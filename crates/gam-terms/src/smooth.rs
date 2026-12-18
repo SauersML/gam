@@ -11,12 +11,6 @@ pub mod penalty_priors;
 
 include!("smooth/term_specs.rs");
 
-// The measure-jet term's outer-ψ plumbing, carved out of `term_specs.rs` and
-// included immediately after it so every path it exposes is unchanged. It is
-// one contract with one invariant — the ψ coordinate ORDER — spread over five
-// functions that must agree coordinate-for-coordinate; see its own header.
-include!("smooth/measure_jet_psi.rs");
-
 mod factor_cells;
 pub use factor_cells::{FrozenCells, RandomEffectBlock, RandomEffectTermSpec, build_random_effect_block};
 

@@ -1,6 +1,6 @@
 use crate::basis::{
     BSplineIdentifiability, CenterStrategy, ConstantCurvatureIdentifiability,
-    MaternIdentifiability, MeasureJetIdentifiability, SpatialIdentifiability,
+    MaternIdentifiability, SpatialIdentifiability,
     SphericalSplineIdentifiability,
 };
 
@@ -40,7 +40,6 @@ fn smooth_basis_family_rank(basis: &SmoothBasisSpec) -> u8 {
         SmoothBasisSpec::Duchon { .. } => 5,
         SmoothBasisSpec::Pca { .. } => 6,
         SmoothBasisSpec::ConstantCurvature { .. } => 8,
-        SmoothBasisSpec::MeasureJet { .. } => 9,
         SmoothBasisSpec::FactorSmooth { .. } => 7,
     }
 }
@@ -74,13 +73,6 @@ fn basis_has_frozen_identifiability(basis: &SmoothBasisSpec) -> bool {
                 || matches!(
                     spec.identifiability,
                     ConstantCurvatureIdentifiability::FrozenTransform { .. }
-                )
-        }
-        SmoothBasisSpec::MeasureJet { spec, .. } => {
-            matches!(spec.center_strategy, CenterStrategy::UserProvided(_))
-                || matches!(
-                    spec.identifiability,
-                    MeasureJetIdentifiability::FrozenTransform { .. }
                 )
         }
         SmoothBasisSpec::Matern { spec, .. } => matches!(

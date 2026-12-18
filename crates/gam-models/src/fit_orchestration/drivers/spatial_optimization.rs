@@ -534,9 +534,7 @@ fn exact_joint_spatial_seed(
     // construction, and any projection site reintroduced between the incumbent
     // and the seed fails here instead of twelve orders of magnitude downstream.
     for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-        if constant_curvature_term_spec(resolvedspec, term_idx).is_some()
-            || measure_jet_term_spec(resolvedspec, term_idx).is_some()
-        {
+        if constant_curvature_term_spec(resolvedspec, term_idx).is_some() {
             continue;
         }
         let Some(incumbent) = get_spatial_length_scale(resolvedspec, term_idx) else {
@@ -838,9 +836,8 @@ impl SearchClock {
     }
 
     /// Record a call at `theta` that began at `since`. The ψ coordinates are
-    /// written out with their signs: measure-jet's ψ is `ln ℓ`, so `‖ψ‖ = 0.718`
-    /// is a trial at `ℓ = 2.05` or at `ℓ = 0.49`, and only the second is outside
-    /// the term's own geometry window (gam#2750).
+    /// written out with their signs: a `ψ` of size 0.718 is a trial at a length scale of
+    /// 2.05 or of 0.49, and only one of them may lie inside the term's window (gam#2750).
     fn record(
         &self,
         call: SearchCall,
@@ -1336,17 +1333,6 @@ fn set_single_term_spatial_aniso_log_scales(
     }
 }
 
-/// Freeze the design-moving representer length-scale dial on every measure-jet
-/// term in `spec` (sets `learn_length_scale = false`), so ℓ stays at its
-/// realized auto value with no outer REML enrollment.
-///
-/// Used by COUPLED-block families (bernoulli marginal-slope: a shared mjs
-/// surface feeds both the marginal mean and the slope). In that coupling a
-/// design-moving kernel-scale dial on the shared covariates is an
-/// identifiability hazard: the outer search can reach a sharp ℓ at which a
-/// marginal smooth direction trades off against the slope into a
-/// separation-scale runaway (#1116). A single Gaussian surface has no such
-/// coupling and keeps ℓ learnable. Returns the number of terms frozen.
 /// The signed sectional curvature κ of a constant-curvature smooth at
 /// `term_idx`, or `None` if that term is not a `curv(...)` smooth. After a fit
 /// with κ-optimization enabled this reads the **fitted κ̂** out of the resolved
@@ -1756,23 +1742,13 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                 .to_string(),
             ));
         }
-        // Measure-jet ψ slots are dial coordinates, not log-κ (dial docs:
-        // the MEASURE_JET_PSI_* bounds block); route through the dial setter
-        // so the κ-translation below never misreads them as log-scales.
-        let measure_jet_term = measure_jet_term_spec(&self.spec, term_idx).is_some();
         // Constant-curvature ψ is the raw signed curvature κ, NOT a log-scale;
         // route through the κ setter so `spatial_term_psi_to_length_scale_and_aniso`
         // never misreads it (and never hits the "no length scale" rejection).
         let constant_curvature_term = constant_curvature_term_spec(&self.spec, term_idx).is_some();
         let mut next_length_scale = None;
         let mut next_aniso: Option<Vec<f64>> = None;
-        if measure_jet_term {
-            if !set_measure_jet_psi_dials(&mut self.spec, term_idx, psi)
-                ?
-            {
-                return Ok(false);
-            }
-        } else if constant_curvature_term {
+        if constant_curvature_term {
             if !set_constant_curvature_kappa(&mut self.spec, term_idx, psi)
                 ?
             {
@@ -1823,13 +1799,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                 .ok_or_else(|| EstimationError::InvalidInput(format!("incremental realizer smooth term {term_idx} out of range")))?
                 .clone(),
         };
-        if measure_jet_term {
-            // The cached build spec carries the frozen geometry (UserProvided
-            // barycenter nodes, frozen quadrature + transform); only the
-            // dials move per trial.
-            set_single_term_measure_jet_psi_dials(&mut build_spec, psi)
-                ?;
-        } else if constant_curvature_term {
+        if constant_curvature_term {
             // The cached build spec carries the κ-fixed geometry (UserProvided
             // centers, frozen ℓ and constraint transform); only κ moves per
             // trial, written through the raw-κ setter to match the collection
@@ -3755,20 +3725,9 @@ fn spatial_kappa_incumbent(
             offset.len()
         );
     }
-    // #2750: choose the measure-jet representer range's SEED from the response
-    // rather than from the node spacing alone. The profiled criterion in `ln ℓ`
-    // is not unimodal, so the local descent that follows cannot leave the basin
-    // it starts in; the screen picks the basin and the search still owns the
-    // range inside it. Runs before `spatial_length_scale_term_indices` only for
-    // readability — the enrollment predicate does not read `length_scale`.
-    // Skipped for pinned, frozen and already-standardized terms; see
-    // `seed_measure_jet_auto_ranges`.
-    let seeded = seed_measure_jet_auto_ranges(data, y.view(), weights.view(), &mut resolvedspec);
     let spatial_terms = spatial_length_scale_term_indices(&resolvedspec);
     if !kappa_options.enabled || spatial_terms.is_empty() {
-        // A seeded range is a different spec from the one the handed design
-        // was realized from.
-        let out = match realized_design.filter(|_| seeded == 0) {
+        let out = match realized_design {
             Some(design) => fit_term_collection_on_realized_design(
                 y.view(),
                 weights.view(),

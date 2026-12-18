@@ -69,7 +69,6 @@ fn terminal_face_decrement_certifies_a_representable_quadratic_minimum() {
             firth_bias_reduction: false,
             coefficient_lower_bounds: lower_bounds,
             linear_constraints,
-            initial_lm_lambda: None,
         };
         let result = runworking_model_pirls(
             &mut RoundedQuadratic,

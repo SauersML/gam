@@ -58,6 +58,8 @@ mod multinomial_saved_model;
 #[cfg(test)]
 mod multinomial_separation_arming_2612;
 #[cfg(test)]
+mod penguin_species_2612;
+#[cfg(test)]
 mod negbin_theta_joint_certificate_3349;
 #[cfg(test)]
 mod noiseless_fits;

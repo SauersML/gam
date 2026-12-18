@@ -957,9 +957,8 @@ impl BernoulliMarginalSlopeFamily {
     /// and returned. Because reuse is gated on exact byte-equality of every
     /// build input (see [`Self::shared_exact_cache_fingerprint`]), a hit is
     /// bit-identical to a fresh build, so the downstream gradient, Hessian, and
-    /// LAML cost are unchanged. Lazily-built interior fields (`row_cell_moments_d15/d21`,
-    /// `surface_*`) are `RayonSafeOnce`/atomic, so sharing one
-    /// `Arc` across the paired evals is safe and yields the same values.
+    /// LAML cost are unchanged. The lazily built `surface_*` tables fill each row once, so
+    /// sharing one `Arc` across the paired evals is safe and yields the same values.
     pub(super) fn build_or_reuse_shared_exact_cache(
         &self,
         block_states: &[ParameterBlockState],
@@ -984,71 +983,6 @@ impl BernoulliMarginalSlopeFamily {
             .map_err(|e| format!("BMS exact-cache store mutex poisoned on write: {e}"))?
             .insert(fingerprint, Arc::clone(&cache));
         Ok(cache)
-    }
-
-    /// Return the lazily-built row-cell-moments bundle at `required_degree`
-    /// (15 or 21) for outer dH/d²H trace paths.
-    ///
-    /// This is an explicit prewarm/build helper: callers invoke it from serial
-    /// setup code before parallel row folds that would benefit from a full-row
-    /// high-degree bundle. Row-local kernels only read already-built bundles and
-    /// never trigger this full-`n` build from inside a Rayon worker.
-    ///
-    /// Returns `Ok(None)` for any `required_degree` outside {15, 21}; callers
-    /// handle that the same way as a missing bundle.
-    pub(super) fn bundle_for_degree<'a>(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        required_degree: usize,
-    ) -> Result<Option<&'a RowCellMomentsBundle>, String> {
-        if let Some(bundle) = cache.row_cell_moments.as_ref()
-            && bundle.max_degree >= required_degree
-        {
-            return Ok(Some(bundle));
-        }
-        let slot = match required_degree {
-            15 => &cache.row_cell_moments_d15,
-            21 => &cache.row_cell_moments_d21,
-            _ => return Ok(None),
-        };
-        // `get_or_compute` stores a `Result<Option<...>, String>` directly;
-        // the closure returns that same type (it IS T).  The outer `?` then
-        // unwraps the stored Result on every access.
-        let stored = slot.get_or_compute(|| {
-            let d15 = match cache.row_cell_moments_d15.get() {
-                Some(stored) if required_degree == 21 => stored.as_ref().map_err(String::clone)?.as_ref(),
-                _ => None,
-            };
-            if let Some(base) = d15.or(cache.row_cell_moments.as_ref()) {
-                return self.extend_row_cell_moments_bundle(base, required_degree);
-            }
-            self.build_row_cell_moments_bundle(block_states, &cache.row_contexts, required_degree)
-        });
-        Ok(stored.as_ref().map_err(|e| e.clone())?.as_ref())
-    }
-
-    /// Builds the degree-`required_degree` cell-moment bundle of every row before a row
-    /// fan-out reads it; without it each row evaluates its own moments. A rigid fit has
-    /// no cells and returns at once.
-    pub(super) fn prewarm_flex_cell_bundle(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        required_degree: usize,
-    ) -> Result<(), String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(());
-        }
-        if let Some(bundle) = self.bundle_for_degree(block_states, cache, required_degree)?
-            && bundle.max_degree < required_degree
-        {
-            return Err(format!(
-                "BMS row-cell-moments prewarm returned degree {} for required degree {}",
-                bundle.max_degree, required_degree
-            ));
-        }
-        Ok(())
     }
 
     /// Per-row uncontracted third-derivative tensor in the rigid path.
@@ -1439,18 +1373,6 @@ impl BernoulliMarginalSlopeFamily {
             beta_w,
             self.probit_frailty_scale(),
         )
-    }
-
-    pub(super) fn max_denested_partition_cells_per_row(&self) -> usize {
-        let score_splits = self
-            .score_warp
-            .as_ref()
-            .map_or(0usize, |runtime| runtime.breakpoints().len());
-        let link_splits = self
-            .link_dev
-            .as_ref()
-            .map_or(0usize, |runtime| runtime.breakpoints().len());
-        score_splits.saturating_add(link_splits).saturating_add(1)
     }
 
     #[inline]
@@ -3547,48 +3469,6 @@ mod empirical_flex_jet_oracle_tests {
                     directions.len(),
                     pair_indices.len(),
                 );
-            }
-        }
-    }
-
-    /// The index and its intercept derivatives, read off the deviations' curves,
-    /// against the cubic-cell partials, inside and outside the support.
-    #[test]
-    fn flex_index_matches_the_cubic_cell_partials_2337() {
-        use crate::marginal_slope_shared::observed_denested_cell_partials;
-        for is_score_warp in [true, false] {
-            let fx = make_fixture(is_score_warp);
-            let beta = Array1::from_iter(fx.beta_dev.iter().copied());
-            let (beta_h, beta_w) = if is_score_warp {
-                (Some(&beta), None)
-            } else {
-                (None, Some(&beta))
-            };
-            let family = &fx.family;
-            let index = family.flex_index(beta_h, beta_w).expect("flex index");
-            let b = 0.35;
-            for a in [-4.0, -0.3, 0.2, 4.0] {
-                for &z in fx.grid.nodes.iter().chain(&[-6.0, 6.0]) {
-                    let partials = observed_denested_cell_partials(
-                        z,
-                        a,
-                        b,
-                        family.score_warp.as_ref(),
-                        beta_h,
-                        family.link_dev.as_ref(),
-                        beta_w,
-                        family.probit_frailty_scale(),
-                    )
-                    .expect("cubic-cell partials");
-                    let expected = [partials.coeff, partials.dc_da, partials.dc_daa]
-                        .map(|coefficients| eval_coeff4_at(&coefficients, z));
-                    for (value, expected) in index.at(a, b, z).into_iter().zip(expected) {
-                        assert!(
-                            (value - expected).abs() <= 1e-11 * (1.0 + expected.abs()),
-                            "kind={is_score_warp} a={a} z={z}: {value:e} vs {expected:e}"
-                        );
-                    }
-                }
             }
         }
     }

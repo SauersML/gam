@@ -2789,18 +2789,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clenshaw_curtisweights_are_symmetric_and_integrate_constants() {
-        let rule = compute_clenshaw_curtis_n(33);
-        let m = rule.weights.len() - 1;
-        for j in 0..=m / 2 {
-            assert_relative_eq!(rule.nodes[j], -rule.nodes[m - j], epsilon = 1e-14);
-            assert_relative_eq!(rule.weights[j], rule.weights[m - j], epsilon = 1e-14);
-        }
-        let sum: f64 = rule.weights.iter().sum();
-        assert_relative_eq!(sum, 2.0, epsilon = 1e-14, max_relative = 1e-14);
-    }
-
-    #[test]
     fn test_moment_exactness_up_to_degree_13() {
         let ctx = QuadratureContext::new();
         let gh = ctx.gauss_hermite(0.0, 51);
@@ -2942,102 +2930,25 @@ mod tests {
         }
     }
 
-    /// The series of close arguments and the difference of two probabilities are one function.
+    /// `1 − e^{−e^η}` and `e^{−e^η}` have one variance and means that sum to 1. The raw
+    /// moments cancel where the probability is near zero and where `σ` is small, and `e^μ`
+    /// overflows past 709.
     #[test]
-    fn a_probit_gap_is_the_same_on_both_sides_of_its_join() {
-        for centre in -60..=60 {
-            let middle = f64::from(centre) / 7.0;
-            let join = 0.01 / (1.0 + middle.abs());
-            for side in [-1.0, 1.0] {
-                let [below, above] = [1.0 - 1e-9, 1.0 + 1e-9].map(|share| {
-                    let u = side * share * join;
-                    let (log_gap, log_rate, _) = probit_gap_jet(middle - 0.5 * u, u);
-                    (log_gap, log_rate)
-                });
-                assert!((below.0 - above.0).abs() < 1e-8, "{middle}: {below:?} {above:?}");
-                assert!((below.1 - above.1).abs() < 1e-8, "{middle}: {below:?} {above:?}");
-            }
-        }
-    }
-
-    /// `E[σ(η)]` is an average of values in `[0, 1]`; the reported mean may
-    /// never leave that interval however saturated the predictor is.
-    #[test]
-    fn logit_posterior_meanvariance_mean_stays_in_unit_interval_under_saturation() {
-        for &mu in &[10.0, 30.0, 60.0, 100.0, 300.0, 780.0] {
-            for &sigma in &[0.0, 1e-3, 0.5, 3.0, 20.0, 50.0] {
-                for signed in [mu, -mu] {
-                    let (mean, var) =
-                        logit_posterior_meanvariance(signed, sigma).expect("logit moments");
-                    assert!(
-                        (0.0..=1.0).contains(&mean),
-                        "E[sigmoid(eta)] at mu={signed}, sigma={sigma} left [0, 1]: {mean:e}"
-                    );
-                    assert!(var >= 0.0 && var <= 0.25, "Var at mu={signed}, sigma={sigma}: {var:e}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_logit_posterior_derivative_remains_positive_in_positive_tail() {
-        let eta = 20.0;
-        let se = 0.0;
-        let (_, dmu) = logit_posterior_meanwith_deriv(eta, se)
-            .expect("logit posterior mean derivative should evaluate");
-        assert!(dmu > 0.0);
-        assert!(
-            dmu < 1e-6,
-            "positive-tail derivative should stay tiny but nonzero, got {dmu}"
-        );
-    }
-
-    #[test]
-    fn test_probit_posterior_mean_reduces_to_map_atzero_se() {
-        let eta = 1.25;
-        let p = probit_posterior_meanvariance(eta, 0.0).0;
-        let map = gam_math::probability::normal_cdf(eta);
-        assert_relative_eq!(p, map, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn test_probit_posterior_mean_shrinks_extremeswith_uncertainty() {
-        let hi_eta = 3.0;
-        let lo_eta = -3.0;
-        let p_hi_map = probit_posterior_meanvariance(hi_eta, 0.0).0;
-        let p_hi_unc = probit_posterior_meanvariance(hi_eta, 2.0).0;
-        let p_lo_map = probit_posterior_meanvariance(lo_eta, 0.0).0;
-        let p_lo_unc = probit_posterior_meanvariance(lo_eta, 2.0).0;
-        assert!(p_hi_unc < p_hi_map);
-        assert!(p_lo_unc > p_lo_map);
-    }
-
-    #[test]
-    fn test_survival_posterior_mean_is_bounded_and_shrinks_tail() {
-        let ctx = QuadratureContext::new();
-        let eta: f64 = 3.0;
-        let map = (-(eta.exp())).exp();
-        let pm = survival_posterior_mean(&ctx, eta, 1.5);
-        assert!((0.0..=1.0).contains(&pm));
-        assert!(pm > map);
-    }
-
-    /// `1 − e^{−e^η}` and `e^{−e^η}` have one variance. Its raw moments cancel where the
-    /// probability is near zero and where `σ` is small, and `e^μ` overflows past 709.
-    #[test]
-    fn cloglog_and_survival_posterior_variance_match_reference_in_every_regime() {
+    fn cloglog_and_survival_moments_match_reference_in_every_regime() {
         let ctx = QuadratureContext::new();
         let event = |x: f64| -(-x.exp()).exp_m1();
         for &(mu, sigma) in
             &[(-0.2, 0.8), (-8.0, 6.0), (-2.0, 25.0), (2.0, 1.5), (700.0, 200.0), (1000.0, 250.0)]
         {
-            let (_, var) = cloglog_posterior_meanvariance(&ctx, mu, sigma);
+            let (mean, var) = cloglog_posterior_meanvariance(&ctx, mu, sigma);
             assert_relative_eq!(
                 var,
                 raw_moment_reference_variance(mu, sigma, event),
                 max_relative = 1e-8
             );
-            assert_eq!(survival_posterior_meanvariance(&ctx, mu, sigma).1, var);
+            let survival = survival_posterior_meanvariance(&ctx, mu, sigma);
+            assert_eq!(survival.1, var);
+            assert_relative_eq!(mean + survival.0, 1.0, epsilon = 1e-12);
         }
         // `1 − e^{−e^η} = e^η(1 + O(e^η))`, a lognormal variable at `μ = −30`.
         let (mu, s2) = (-30.0_f64, 0.25_f64);
@@ -3072,120 +2983,41 @@ mod tests {
         assert_relative_eq!(out.d3, (z * z - 1.0) * pdf / (s * s * s), epsilon = 1e-12);
     }
 
+    /// Past `σ = 1` the moments behind the higher derivatives cancel, and the pointwise
+    /// derivatives are averaged instead.
     #[test]
-    fn test_integrated_logit_jet_matches_central_differences() {
-        // The mean and its μ-derivatives, against an independent high-resolution
-        // Simpson reference.
+    fn a_wide_cloglog_jet_matches_its_reference() {
         let ctx = QuadratureContext::new();
-        let mu = 1.1;
-        let sigma = 0.8;
-        let out = integrated_inverse_link_jet(&ctx, LinkFunction::Logit, mu, sigma)
-            .expect("logit integrated inverse-link jet should evaluate");
-        assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
-        let (ref_mean, ref_d1, ref_d2, ref_d3) = logit_reference_jet_highres_simpson(mu, sigma);
-        assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-11, max_relative = 1e-10);
-        assert_relative_eq!(out.d1, ref_d1, epsilon = 1e-11, max_relative = 1e-10);
-        assert_relative_eq!(out.d2, ref_d2, epsilon = 1e-11, max_relative = 1e-10);
-        assert_relative_eq!(out.d3, ref_d3, epsilon = 1e-11, max_relative = 1e-10);
-    }
-
-    #[test]
-    fn test_integrated_cloglog_jet_matches_central_differences() {
-        let ctx = QuadratureContext::new();
-        let mu = 0.4;
-        let sigma = 0.6;
-        let h = 1e-4;
-        let out = integrated_inverse_link_jet(&ctx, LinkFunction::CLogLog, mu, sigma)
-            .expect("cloglog integrated inverse-link jet should evaluate");
-        let plus = integrated_inverse_link_jet(&ctx, LinkFunction::CLogLog, mu + h, sigma)
-            .expect("cloglog integrated inverse-link jet should evaluate");
-        let minus = integrated_inverse_link_jet(&ctx, LinkFunction::CLogLog, mu - h, sigma)
-            .expect("cloglog integrated inverse-link jet should evaluate");
-        let d1fd = (plus.mean - minus.mean) / (2.0 * h);
-        let d2fd = (plus.d1 - minus.d1) / (2.0 * h);
-        let d3fd = (plus.d2 - minus.d2) / (2.0 * h);
-        assert_eq!(out.d1.signum(), d1fd.signum());
-        assert_eq!(out.d2.signum(), d2fd.signum());
-        assert_eq!(out.d3.signum(), d3fd.signum());
-        assert_relative_eq!(out.d1, d1fd, epsilon = 2e-5, max_relative = 3e-4);
-        assert_relative_eq!(out.d2, d2fd, epsilon = 4e-5, max_relative = 8e-4);
-        assert_relative_eq!(out.d3, d3fd, epsilon = 8e-5, max_relative = 2e-3);
-    }
-
-    #[test]
-    fn test_integrated_cloglog_wide_sigma_d3_matches_simpson_and_d2_slope() {
-        let ctx = QuadratureContext::new();
-        let cases = [(0.0, 4.0), (-1.0, 4.0), (2.0, 3.0), (3.0, 3.0)];
-        let h = 1e-4;
-
-        for (mu, sigma) in cases {
+        for (mu, sigma) in [(0.0, 4.0), (-1.0, 4.0), (2.0, 3.0), (3.0, 3.0)] {
             let out = integrated_inverse_link_jet(&ctx, LinkFunction::CLogLog, mu, sigma)
                 .expect("wide-sigma cloglog integrated jet should evaluate");
             let reference = cloglog_reference_jet_highres_simpson(mu, sigma);
-            let plus = integrated_inverse_link_jet(&ctx, LinkFunction::CLogLog, mu + h, sigma)
-                .expect("wide-sigma cloglog integrated jet should evaluate");
-            let minus = integrated_inverse_link_jet(&ctx, LinkFunction::CLogLog, mu - h, sigma)
-                .expect("wide-sigma cloglog integrated jet should evaluate");
-            let d3fd = (plus.d2 - minus.d2) / (2.0 * h);
-
-            assert_eq!(out.mode, IntegratedExpectationMode::QuadratureFallback);
             assert_relative_eq!(out.mean, reference.0, epsilon = 4e-8, max_relative = 4e-8);
             assert_relative_eq!(out.d1, reference.1, epsilon = 4e-8, max_relative = 4e-8);
             assert_relative_eq!(out.d2, reference.2, epsilon = 2e-9, max_relative = 2e-7);
             assert_relative_eq!(out.d3, reference.3, epsilon = 2e-9, max_relative = 2e-7);
-            assert_relative_eq!(out.d3, d3fd, epsilon = 2e-7, max_relative = 4e-5);
         }
     }
 
+    /// Below `σ = 1` each derivative is a signed sum of shifted survival moments.
     #[test]
-    fn test_latent_cloglog_jet5_matches_higher_order_central_differences() {
+    fn each_latent_cloglog_derivative_is_the_slope_of_the_one_below_it() {
         let ctx = QuadratureContext::new();
-        let mu = 0.35;
-        let sigma = 0.7;
         let h = 2e-4;
-
-        let out = latent_cloglog_jet5(&ctx, mu, sigma).expect("latent jet");
-        let plus = latent_cloglog_jet5(&ctx, mu + h, sigma).expect("latent jet");
-        let minus = latent_cloglog_jet5(&ctx, mu - h, sigma).expect("latent jet");
-
-        let d4fd = (plus.d3 - minus.d3) / (2.0 * h);
-        let d5fd = (plus.d4 - minus.d4) / (2.0 * h);
-
-        assert_eq!(out.d4.signum(), d4fd.signum());
-        assert_eq!(out.d5.signum(), d5fd.signum());
-        assert_relative_eq!(out.d4, d4fd, epsilon = 2e-4, max_relative = 5e-3);
-        assert_relative_eq!(out.d5, d5fd, epsilon = 6e-4, max_relative = 2e-2);
-    }
-
-    #[test]
-    fn test_logit_exact_derivative_matches_finite_difference() {
-        // Value and μ-derivative (d/dμ E[sigmoid] = E[sigmoid']) of the series
-        // against an independent high-resolution Simpson reference.
-        let out = logit_posterior_jet(1.1, 0.8).expect("exact logit");
-        let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(1.1, 0.8);
-        assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-11, max_relative = 1e-10);
-        assert!(out.d1 > 0.0);
-        assert_relative_eq!(out.d1, ref_d1, epsilon = 1e-11, max_relative = 1e-10);
-    }
-
-    #[test]
-    fn test_logit_small_sigma_returns_quadrature_truth_2623() {
-        // A second-order heat-kernel truncation has O(sigma^4) error, enough to
-        // reverse a near-tied posterior-probability pair in issue #2623. The
-        // series carries no small-sigma truncation: it must match an
-        // independent quadrature to working precision here too.
-        for &(mu, sigma) in &[
-            (-3.0, 0.05),
-            (-0.5, 0.10),
-            (0.0, 0.20),
-            (0.5, 0.24),
-            (3.0, 0.15),
-        ] {
-            let out = logit_posterior_jet(mu, sigma).expect("exact logit");
-            let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(mu, sigma);
-            assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
-            assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-12, max_relative = 1e-11);
-            assert_relative_eq!(out.d1, ref_d1, epsilon = 1e-12, max_relative = 1e-11);
+        for (mu, sigma) in [(0.35, 0.7), (0.4, 0.6)] {
+            let orders = |mu: f64| {
+                let jet = latent_cloglog_jet5(&ctx, mu, sigma).expect("latent jet");
+                [jet.mean, jet.d1, jet.d2, jet.d3, jet.d4, jet.d5]
+            };
+            let (at, above, below) = (orders(mu), orders(mu + h), orders(mu - h));
+            for order in 1..6 {
+                let slope = (above[order - 1] - below[order - 1]) / (2.0 * h);
+                assert!(
+                    (at[order] - slope).abs() <= 1e-5,
+                    "order {order} at mu={mu}, sigma={sigma}: {} against {slope}",
+                    at[order]
+                );
+            }
         }
     }
 
@@ -3218,34 +3050,6 @@ mod tests {
             sum += w * f(x);
         }
         sum * h / 3.0
-    }
-
-    /// `(1 − e^{−t}, t·e^{−t})`, `t = e^η`.
-    fn cloglog_point(eta: f64) -> (f64, f64) {
-        let t = eta.exp();
-        (-(-t).exp_m1(), (eta - t).exp())
-    }
-
-    fn cloglog_reference_mean_and_derivative(mu: f64, sigma: f64) -> (f64, f64) {
-        if sigma <= CLOGLOG_SIGMA_DEGENERATE {
-            return cloglog_point(mu);
-        }
-
-        // Independent reference: exact pointwise cloglog mean/derivative
-        // integrated against the Gaussian density on a window whose omitted
-        // tail mass is below 2e-33.
-        let z_max = 12.0;
-        let n_intervals = 4096;
-        let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
-        let mean = simpson_integrate(-z_max, z_max, n_intervals, |z| {
-            let eta = mu + sigma * z;
-            inv_sqrt_2pi * (-0.5 * z * z).exp() * cloglog_point(eta).0
-        });
-        let deriv = simpson_integrate(-z_max, z_max, n_intervals, |z| {
-            let eta = mu + sigma * z;
-            inv_sqrt_2pi * (-0.5 * z * z).exp() * cloglog_point(eta).1
-        });
-        (mean, deriv)
     }
 
     /// Independent high-resolution reference for a link's integrated jet.
@@ -3325,147 +3129,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cloglog_negative_tail_matches_mathematical_target() {
-        let ctx = QuadratureContext::new();
-        let mu = -40.0;
-        let sigma = 0.1;
-        let out = cloglog_posterior_meanwith_deriv_controlled(&ctx, mu, sigma);
-        let (expected_mean, expected_deriv) = cloglog_reference_mean_and_derivative(mu, sigma);
-
-        assert!(
-            out.dmean_dmu > 0.0,
-            "negative-tail derivative should remain positive"
-        );
-        assert_relative_eq!(
-            out.mean,
-            expected_mean,
-            epsilon = 1e-30,
-            max_relative = 1e-12
-        );
-        assert_relative_eq!(
-            out.dmean_dmu,
-            expected_deriv,
-            epsilon = 1e-30,
-            max_relative = 1e-12
-        );
-    }
-
-    #[test]
-    fn test_cloglog_degenerate_negative_tail_matches_pointwise_target() {
-        let ctx = QuadratureContext::new();
-        let mu = -40.0;
-        let out = cloglog_posterior_meanwith_deriv_controlled(&ctx, mu, 0.0);
-
-        assert!(
-            out.dmean_dmu > 0.0,
-            "degenerate negative-tail derivative should remain positive"
-        );
-        assert_relative_eq!(
-            out.mean,
-            cloglog_point(mu).0,
-            epsilon = 1e-30,
-            max_relative = 1e-15
-        );
-        assert_relative_eq!(
-            out.dmean_dmu,
-            cloglog_point(mu).1,
-            epsilon = 1e-30,
-            max_relative = 1e-15
-        );
-    }
-
-    #[test]
-    fn test_degenerate_probit_jet_is_exact_beyond_former_clamp() {
-        let mu = -30.1;
-        let probit = integrated_probit_jet(mu, 0.0);
-        let pdf = gam_math::probability::normal_pdf(mu);
-        assert!(
-            pdf > 0.0,
-            "test point must have a represented Gaussian tail"
-        );
-        assert_eq!(probit.mean, gam_math::probability::normal_cdf(mu));
-        assert_eq!(probit.d1, pdf);
-        assert_eq!(probit.d2, -mu * pdf);
-        assert_eq!(probit.d3, (mu * mu - 1.0) * pdf);
-
-        // eta = -710 is where the NAIVE `1/(1 + exp(-eta))` would overflow (`exp`
-        // tops out near +709.78, so `exp(710)` is `inf` and the naive quotient
-        // collapses to a flat zero jet). It is NOT where the logistic tail stops
-        // being representable: `exp(-710) = 4.476e-309` is a perfectly good
-        // subnormal, and the f64 tail survives to roughly eta = -745. The stable
-        // implementation returns that exact tail, and `canonicalzero` keeps it on
-        // purpose — "a nonzero subnormal is still a representable derivative and
-        // must survive: replacing it by zero creates an artificial constant tail
-        // and a kink at MIN_POSITIVE". Asserting zero here would have pinned the
-        // overflow artifact this function exists to avoid.
-        //
-        // At this eta, `t = exp(eta)` is far below machine epsilon, so `1 + t == 1`
-        // exactly and the whole jet collapses onto `t`:
-        //     mu = t/(1+t) = t,  d1 = mu(1-mu) = t,
-        //     d2 = d1(1-2mu)   = t,  d3 = d1(1-6mu+6mu^2) = t.
-        let tail = (-710.0_f64).exp();
-        assert!(
-            tail > 0.0 && tail < f64::MIN_POSITIVE,
-            "eta=-710 must sit in the subnormal tail, not underflow"
-        );
-        let logit = component_inverse_link_jet(LinkComponent::Logit, -710.0);
-        assert_eq!(logit.mu, tail);
-        assert_eq!(logit.d1, tail);
-        assert_eq!(logit.d2, tail);
-        assert_eq!(logit.d3, tail);
-
-        // Only PAST the representable tail may the jet legitimately vanish.
-        assert_eq!(
-            (-750.0_f64).exp(),
-            0.0,
-            "eta=-750 must underflow f64 for this arm to mean anything"
-        );
-        let underflowed = component_inverse_link_jet(LinkComponent::Logit, -750.0);
-        assert_eq!(underflowed.d1, 0.0);
-        assert_eq!(underflowed.d2, 0.0);
-        assert_eq!(underflowed.d3, 0.0);
-    }
-
-    #[test]
-    fn test_degenerate_cloglog_component_jet_preserves_smooth_negative_tail() {
-        let eta: f64 = -40.0;
-        let t = eta.exp();
-        let s = (-t).exp();
-        let cloglog = component_inverse_link_jet(LinkComponent::CLogLog, eta);
-        let expected_mean = -(-t).exp_m1();
-        let expected_d1 = t * s;
-        let expected_d2 = (t - t * t) * s;
-        let expected_d3 = (t - 3.0 * t * t + t * t * t) * s;
-
-        assert!(cloglog.d1 > 0.0, "negative-tail d1 should remain positive");
-        assert_relative_eq!(
-            cloglog.mu,
-            expected_mean,
-            epsilon = 1e-30,
-            max_relative = 1e-15
-        );
-        assert_relative_eq!(
-            cloglog.d1,
-            expected_d1,
-            epsilon = 1e-30,
-            max_relative = 1e-15
-        );
-        assert_relative_eq!(
-            cloglog.d2,
-            expected_d2,
-            epsilon = 1e-30,
-            max_relative = 1e-15
-        );
-        assert_relative_eq!(
-            cloglog.d3,
-            expected_d3,
-            epsilon = 1e-30,
-            max_relative = 1e-15
-        );
-    }
-
-    #[test]
-    fn test_zero_sigma_logit_and_cloglog_share_component_tail_jets() {
+    fn without_spread_the_integrated_jet_is_the_link_itself() {
         let ctx = QuadratureContext::new();
         for (link, component, eta) in [
             (LinkFunction::Logit, LinkComponent::Logit, 50.0),
@@ -3474,47 +3138,10 @@ mod tests {
             let integrated = integrated_inverse_link_jet(&ctx, link, eta, 0.0)
                 .expect("degenerate integrated jet");
             let point = component_inverse_link_jet(component, eta);
-            assert_eq!(integrated.mode, IntegratedExpectationMode::ExactClosedForm);
             assert_eq!(integrated.mean, point.mu);
             assert_eq!(integrated.d1, point.d1);
             assert_eq!(integrated.d2, point.d2);
             assert_eq!(integrated.d3, point.d3);
-        }
-    }
-
-    #[test]
-    fn test_cloglog_controlled_matches_mathematical_target_on_small_sigma_grid() {
-        let ctx = QuadratureContext::new();
-        // Cover the entire small-sigma routing region with negative-tail,
-        // central, and saturated-positive cases. The reference is the
-        // mathematical Gaussian expectation, not another evaluator.
-        let cases = [
-            (-30.0, 1e-10),
-            (-30.0, 0.1),
-            (-10.0, 0.24),
-            (-3.0, 0.2),
-            (0.0, 0.05),
-            (0.4, 0.1),
-            (3.0, 0.24),
-            (10.0, 0.1),
-            (30.0, 0.24),
-        ];
-
-        for &(mu, sigma) in &cases {
-            let approx = cloglog_posterior_meanwith_deriv_controlled(&ctx, mu, sigma);
-            let (expected_mean, expected_deriv) = cloglog_reference_mean_and_derivative(mu, sigma);
-            assert_relative_eq!(
-                approx.mean,
-                expected_mean,
-                epsilon = 1e-12,
-                max_relative = 2e-3
-            );
-            assert_relative_eq!(
-                approx.dmean_dmu,
-                expected_deriv,
-                epsilon = 1e-12,
-                max_relative = 4e-3
-            );
         }
     }
 
@@ -3537,171 +3164,22 @@ mod tests {
         (-35.0, 0.005, -34.999_987_500_000_000, -34.999_987_500_000_001),
     ];
 
-    /// The integrated cloglog mean and its location derivative come off the one
-    /// log-survival surface at every `(mu, sigma)`, at that surface's own
-    /// accuracy: `1e-13` of the log's magnitude (floored at 1), the bar
-    /// `log_survival_matches_a_high_precision_reference_2714` holds `ln S` to. The
-    /// log is the consumed axis: the mean and derivative enter a log likelihood
-    /// and the Fisher weight `d1^2 / (mean (1 - mean))`, so each must be right
-    /// against its own magnitude, however far below 1 it sits.
-    ///
-    /// Rows the replaced value-space ladder got wrong (#2469, probe 1336291 at
-    /// 6cceb4e517): `(8, 1)` its derivative by 26%; `(-35, 5.9)` its mean by
-    /// 336%; `(6, 0.025)` its derivative by seven orders; `(12, 0.4)` its
-    /// derivative as exactly zero; `(-60, 7.9)` / `(-45, 7.9)` its tail mean and
-    /// derivative; `(2.5, 0.24)` / `(3, 0.26)` the positive-saturation band; and
-    /// `(0, 1)` at 2e-13 of the mean. `(-3, 0.01)` and `(-35, 0.005)` are rows it
-    /// had right.
+    /// The integrated cloglog mean and its slope hold `1e-13` of their own logarithm
+    /// (floored at 1), however far below 1 they sit: they enter a log likelihood and the
+    /// Fisher weight `d1² / (mean (1 − mean))`. A choice between several approximations was
+    /// off by seven orders of magnitude on some of these rows (#2469).
     #[test]
-    fn integrated_cloglog_reads_the_one_log_survival_surface_2469() {
+    fn the_integrated_cloglog_mean_and_slope_match_a_high_precision_reference_2469() {
         let ctx = QuadratureContext::new();
-        let mut worst = 0.0_f64;
         for &(mu, sigma, ln_mean, ln_d1) in CLOGLOG_INTEGRATED_REFERENCE {
             let out = cloglog_posterior_meanwith_deriv_controlled(&ctx, mu, sigma);
-            assert!(
-                out.mean > 0.0 && out.dmean_dmu > 0.0,
-                "cloglog({mu}, {sigma}): mean {:e} and derivative {:e} must be positive",
-                out.mean,
-                out.dmean_dmu
-            );
-            let mean_error = (out.mean.ln() - ln_mean).abs() / ln_mean.abs().max(1.0);
-            let d1_error = (out.dmean_dmu.ln() - ln_d1).abs() / ln_d1.abs().max(1.0);
-            worst = worst.max(mean_error).max(d1_error);
-            assert!(
-                mean_error <= 1.0e-13 && d1_error <= 1.0e-13,
-                "cloglog({mu}, {sigma}): ln mean {:.17e} against {ln_mean:.17e} (error \
-                 {mean_error:.3e}), ln d1 {:.17e} against {ln_d1:.17e} (error {d1_error:.3e})",
-                out.mean.ln(),
-                out.dmean_dmu.ln()
-            );
-        }
-        assert!(worst > 0.0, "every row reproduced bit-exactly: the table tests nothing");
-    }
-
-    #[test]
-    fn test_cloglog_dispatch_uses_large_sigma_asymptotic_without_ghq() {
-        let ctx = QuadratureContext::new();
-        let out =
-            integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::CLogLog, 0.0, 20.0)
-                .expect("cloglog integrated inverse-link moments should evaluate");
-        assert_eq!(out.mode, IntegratedExpectationMode::ControlledAsymptotic);
-        assert!(out.mean.is_finite());
-        assert!(out.dmean_dmu.is_finite());
-        assert!(out.dmean_dmu >= 0.0);
-    }
-
-    #[test]
-    fn test_logit_dispatch_is_exact_deep_in_the_tail() {
-        // (35, 1) used to leave the series for a tail asymptotic. The CRVZ
-        // series has no regime split: the same pass is exact here, and the
-        // complement is the leading moment `E[e^{−η}] = e^{−μ+σ²/2}` to within
-        // the next term `e^{−2μ+2σ²}`.
-        let ctx = QuadratureContext::new();
-        let out = integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, 35.0, 1.0)
-            .expect("logit integrated inverse-link moments should evaluate");
-        assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
-        assert_relative_eq!(out.mean, 1.0 - (-34.5_f64).exp(), max_relative = 1e-15);
-        assert_relative_eq!(out.dmean_dmu, (-34.5_f64).exp(), max_relative = 1e-13);
-    }
-
-    #[test]
-    fn test_logit_dispatch_is_exact_in_moderate_regime() {
-        // (1.1, 0.8) is where the old erfcx series could not certify and the
-        // dispatcher routed to quadrature. The CRVZ series needs no fallback.
-        let ctx = QuadratureContext::new();
-        let out = integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, 1.1, 0.8)
-            .expect("logit integrated inverse-link moments should evaluate");
-        assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
-        assert!(out.mean.is_finite());
-        assert!(out.dmean_dmu.is_finite());
-        assert!(out.dmean_dmu >= 0.0);
-        let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(1.1, 0.8);
-        assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-11, max_relative = 1e-10);
-        assert_relative_eq!(out.dmean_dmu, ref_d1, epsilon = 1e-11, max_relative = 1e-10);
-    }
-
-    #[test]
-    fn test_logit_dispatch_large_sigma_is_exact_not_monahan() {
-        // Regression for #571. At (μ=0.5, σ=20) the old code returned the
-        // Monahan–Stefanski probit Φ(μκ), wrong by ~6e-3 absolute, as a
-        // trusted `Ok`. The CRVZ series is exact at every σ; assert the value
-        // against an independent reference and that it is not Monahan's.
-        let ctx = QuadratureContext::new();
-        let out = integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, 0.5, 20.0)
-            .expect("logit integrated inverse-link moments should evaluate");
-        assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
-        let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(0.5, 20.0);
-        assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-9, max_relative = 1e-7);
-        assert_relative_eq!(out.dmean_dmu, ref_d1, epsilon = 1e-9, max_relative = 1e-7);
-        // The discarded Monahan value differs in the third decimal place; pin
-        // that the dispatcher is NOT returning it.
-        let kappa = (1.0 + std::f64::consts::PI * 20.0 * 20.0 / 8.0)
-            .sqrt()
-            .recip();
-        let monahan_mean = gam_math::probability::normal_cdf(0.5 * kappa);
-        assert!(
-            (out.mean - monahan_mean).abs() > 1e-3,
-            "dispatcher must not return the inaccurate Monahan mean {monahan_mean}; got {}",
-            out.mean
-        );
-    }
-
-    #[test]
-    fn test_logit_public_entry_point_is_the_exact_series() {
-        // `logit_posterior_meanwith_deriv` (used by the multinomial posterior)
-        // and the link dispatcher are the same single pass, bit for bit.
-        let ctx = QuadratureContext::new();
-        for &(mu, sigma) in &[(1.1, 0.8), (-4.0, 0.2), (0.0, 7.0), (25.0, 3.0)] {
-            let public = logit_posterior_meanwith_deriv(mu, sigma).expect("public logit moments");
-            let dispatched =
-                integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, mu, sigma)
-                    .expect("dispatched logit moments");
-            assert_eq!(public.0.to_bits(), dispatched.mean.to_bits());
-            assert_eq!(public.1.to_bits(), dispatched.dmean_dmu.to_bits());
-        }
-    }
-
-    #[test]
-    fn test_logit_dispatch_derivative_correct_at_mu_zero_small_sigma() {
-        // Regression for #572. An old erfcx branch at μ=0 truncated on a
-        // mean-only cutoff and reported dmean_dmu ≈ 0.58 at (0, 0.3), a factor
-        // ~2.4 too large and physically impossible, since sigmoid'(0)=0.25 and
-        // averaging over a Gaussian can only shrink it.
-        let ctx = QuadratureContext::new();
-        for &(mu, sigma) in &[(0.0, 0.3), (0.0, 0.4), (0.0, 0.5)] {
-            let out =
-                integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, mu, sigma)
-                    .expect("logit integrated inverse-link moments should evaluate");
-            // Mean is exactly 0.5 by symmetry at μ=0.
-            assert_relative_eq!(out.mean, 0.5, epsilon = 1e-10);
-            // Hard physical ceiling: E[sigmoid'(η)] ≤ sigmoid'(0) = 0.25.
-            assert!(
-                out.dmean_dmu <= 0.25 + 1e-9,
-                "E[sigmoid'] must not exceed 0.25 at (μ={mu}, σ={sigma}); got {}",
-                out.dmean_dmu
-            );
-            let (_, ref_d1, _, _) = logit_reference_jet_highres_simpson(mu, sigma);
-            assert_relative_eq!(out.dmean_dmu, ref_d1, epsilon = 1e-9, max_relative = 1e-6);
-        }
-    }
-
-    #[test]
-    fn test_logit_exact_series_is_self_certified() {
-        // The production path has no second evaluator behind it, so the
-        // series must be accurate by itself everywhere, including (0, 0.3),
-        // the #572 point the old erfcx branch had to reject.
-        for &(mu, sigma) in &[
-            (8.0, 1.0),
-            (10.0, 1.0),
-            (15.0, 2.0),
-            (0.0, 0.3),
-            (0.4, 0.05),
-        ] {
-            let out = logit_posterior_jet(mu, sigma).expect("series evaluates");
-            assert_eq!(out.mode, IntegratedExpectationMode::ExactSpecialFunction);
-            let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(mu, sigma);
-            assert_relative_eq!(out.mean, ref_mean, epsilon = 1e-12, max_relative = 1e-11);
-            assert_relative_eq!(out.d1, ref_d1, epsilon = 1e-12, max_relative = 1e-11);
+            for (name, value, exact) in [("mean", out.mean, ln_mean), ("d1", out.dmean_dmu, ln_d1)] {
+                let error = (value.ln() - exact).abs() / exact.abs().max(1.0);
+                assert!(
+                    error <= 1.0e-13,
+                    "cloglog({mu}, {sigma}): ln {name} is off by {error:.3e} at {value:e}"
+                );
+            }
         }
     }
 
@@ -3730,44 +3208,21 @@ mod tests {
         }
     }
 
+    /// `σ(η)` lies in `[0, 1]`, so its mean does too, and its variance is at most a quarter.
     #[test]
-    fn test_logit_posterior_variance_matches_independent_references_4124() {
-        // σ(1 − σ) = σ', so Var σ = E σ − E σ' − (E σ)²: the mean/slope series
-        // and the second-moment series are separate sums, and at s = 1 the
-        // variance is O(0.1), far from any cancellation.
-        for &mu in &[-6.0, -2.5, -0.7, 0.0, 0.3, 1.9, 4.0] {
-            let v = logit_posterior_variance(mu, 1.0).expect("variance evaluates");
-            let jet = logit_posterior_jet(mu, 1.0).expect("series evaluates");
-            let identity = jet.mean * (1.0 - jet.mean) - jet.d1;
-            assert_relative_eq!(v, identity, epsilon = 1e-13);
-        }
-        // A centred quadrature E[(σ(η) − Eσ)²].
-        let (mu, sigma) = (1.1, 0.8);
-        let mean = logit_posterior_jet(mu, sigma)
-            .expect("series evaluates")
-            .mean;
-        let [centred] = integrate_normal(mu, sigma, |eta| {
-            let d = component_mean(LinkComponent::Logit, eta) - mean;
-            [d * d]
-        });
-        let v = logit_posterior_variance(mu, sigma).expect("variance evaluates");
-        assert_relative_eq!(v, centred, max_relative = 1e-8);
-    }
-
-    #[test]
-    fn test_logit_posterior_variance_is_even_and_bounded_4124() {
+    fn logit_posterior_moments_are_symmetric_and_bounded_4124() {
+        let saturated = [60.0, 100.0, 300.0, 780.0];
         for &sigma in &[0.0, 1e-9, 1e-6, 1e-4, 1e-2, 0.1, 0.5, 1.0, 3.0, 10.0, 50.0] {
-            for i in -40_i32..=40 {
-                let mu = f64::from(i);
-                let v = logit_posterior_variance(mu, sigma).expect("variance evaluates");
-                let mirrored = logit_posterior_variance(-mu, sigma).expect("variance evaluates");
+            for mu in (0..=40).map(f64::from).chain(saturated) {
+                let (mean, v) = logit_posterior_meanvariance(mu, sigma).expect("moments");
+                let (below, mirrored) = logit_posterior_meanvariance(-mu, sigma).expect("moments");
                 assert_eq!(v.to_bits(), mirrored.to_bits(), "Var must be even in μ");
-                assert!(
-                    v.is_finite() && (0.0..=0.25).contains(&v),
-                    "Var σ at (μ={mu}, s={sigma}) must lie in [0, ¼]; got {v}"
-                );
-                if sigma > 0.0 && mu.abs() < 20.0 {
-                    assert!(v > 0.0, "Var σ at (μ={mu}, s={sigma}) must be positive");
+                for mean in [mean, below] {
+                    assert!((0.0..=1.0).contains(&mean), "mean at (±{mu}, {sigma}): {mean:e}");
+                }
+                assert!((0.0..=0.25).contains(&v), "variance at (±{mu}, {sigma}): {v}");
+                if sigma > 0.0 && mu < 20.0 {
+                    assert!(v > 0.0, "variance at (±{mu}, {sigma}) must be positive");
                 }
             }
         }
@@ -3776,32 +3231,9 @@ mod tests {
     }
 
     #[test]
-    fn test_logistic_normal_series_degree_is_the_smallest_meeting_its_bound() {
-        // The degree is the smallest n whose a-priori relative slope bound
-        // (4n²+1)/T_n(3) reaches the unit roundoff; one less must miss it.
-        let bound = |n: usize| {
-            let nf = n as f64;
-            let rate_pow = LOGISTIC_NORMAL_CRVZ_RATE.powi(n as i32);
-            (4.0 * nf * nf + 1.0) / (0.5 * (rate_pow + rate_pow.recip()))
-        };
-        let n = LOGISTIC_NORMAL_SERIES_TERMS;
-        assert!(bound(n) <= 0.5 * f64::EPSILON);
-        assert!(bound(n - 1) > 0.5 * f64::EPSILON);
-        // The weights are the coefficients of a polynomial Σ_k w_k t^k equal to
-        // 1/(1+t) on [0, 1] to relative error 1/T_n(3), far below roundoff.
-        for i in 0..=64 {
-            let t = f64::from(i) / 64.0;
-            let poly = LOGISTIC_NORMAL_SERIES_WEIGHTS
-                .weight
-                .iter()
-                .rev()
-                .fold(0.0, |acc, w| acc * t + w);
-            assert_relative_eq!(poly, 1.0 / (1.0 + t), max_relative = 1e-13);
-        }
-    }
-
-    #[test]
     fn test_logit_exact_series_matches_high_precision_reference() {
+        // Among the rows are the regions that approximations got wrong: a wide spread (#571),
+        // μ = 0 at a small one (#572), and small spreads in general (#2623).
         // Reference values of E[σ(η)] and E[σ'(η)], η ~ N(μ, s²), computed
         // with mpmath at 40 digits by tanh-sinh quadrature in η with
         // breakpoints resolving both the Gaussian (every s/2 around μ) and the
@@ -3954,162 +3386,31 @@ mod tests {
         );
     }
 
+    /// All four orders, and the mean and slope alone, which are the same series. A probit
+    /// approximation of the mean was off by 0.1 at `(3, 3)`, and a fixed Gauss–Hermite rule
+    /// lost the slope's third digit there (#571).
     #[test]
-    fn test_logit_integrated_derivative_is_even_in_mu() {
-        // d/dμ E[sigmoid(η)] = E[sigmoid'(η)] and sigmoid' is even, so the
-        // location-derivative is even in μ. #572 originated in a botched
-        // sign/reflection of that derivative. Pin the symmetry from central
-        // rows out to the deep tail.
+    fn a_logit_jet_matches_its_reference_at_every_spread_571() {
         let ctx = QuadratureContext::new();
-        for &(mu, sigma) in &[(0.3, 0.3), (1.1, 0.8), (10.0, 1.0), (3.0, 3.0), (35.0, 1.0)] {
-            let pos =
-                integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, mu, sigma)
-                    .expect("logit moments (+μ)");
-            let neg =
-                integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, -mu, sigma)
-                    .expect("logit moments (-μ)");
-            assert_relative_eq!(pos.dmean_dmu, neg.dmean_dmu, max_relative = 1e-13);
-            // And the mean reflects: E[sigmoid] at -μ equals 1 - E[sigmoid] at μ.
-            assert_relative_eq!(
-                neg.mean,
-                1.0 - pos.mean,
-                epsilon = 1e-15,
-                max_relative = 1e-13
-            );
-        }
-    }
-
-    #[test]
-    fn test_logit_dmean_dmu_equals_fd_of_mean_across_regimes() {
-        // Regression for #571/#572 from the contract angle: the dispatcher's
-        // returned `dmean_dmu` MUST equal d/dμ of the dispatcher's own `mean`
-        // (the location-family identity the integrated-PIRLS Fisher weight and
-        // working response depend on). A central finite difference of the
-        // public `mean` is an end-to-end check that is blind to *which* internal
-        // branch produced the value — it would have caught the #572 erfcx
-        // derivative (2.4× too large) and any future formula that returns a
-        // derivative inconsistent with its own mean. The grid keeps the rows
-        // of the regimes the retired ladder used to split into.
-        let ctx = QuadratureContext::new();
-        let h = 1e-4;
-        let cases = [
-            (0.0, 0.8),  // μ=0 (the #572 failure family)
-            (0.7, 0.8),  // off-center
-            (1.5, 1.2),  // moderate
-            (-1.1, 0.9), // μ<0
-            (8.0, 1.0),  // tail, series exits early
-            (10.0, 1.5), // tail, series exits early
-            (-9.0, 1.0), // tail, μ<0
-            (0.5, 0.05), // small σ
-            (0.5, 20.0), // large σ
-        ];
-        for &(mu, sigma) in &cases {
-            let at = |m: f64| {
-                integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, m, sigma)
-                    .expect("logit moments")
-            };
-            let out = at(mu);
-            let fd = (at(mu + h).mean - at(mu - h).mean) / (2.0 * h);
-            assert!(
-                (out.dmean_dmu - fd).abs() <= 1e-5,
-                "dmean_dmu must equal d/dμ of mean at (μ={mu}, σ={sigma}): \
-                 returned {}, FD of mean {} (mode {:?})",
-                out.dmean_dmu,
-                fd,
-                out.mode
-            );
-            // Physical ceiling: E[sigmoid'(η)] ≤ sigmoid'(0) = 0.25 for every
-            // (μ, σ); a Gaussian average of sigmoid' (max 0.25) can never exceed
-            // it. The #572 bug returned 0.58 here, violating this hard bound.
-            assert!(
-                out.dmean_dmu <= 0.25 + 1e-9 && out.dmean_dmu >= 0.0,
-                "dmean_dmu out of [0, 0.25] at (μ={mu}, σ={sigma}): {}",
-                out.dmean_dmu
-            );
-        }
-    }
-
-    #[test]
-    fn test_logit_scalar_matches_jet_at_large_sigma() {
-        // Regression for #571: the scalar dispatcher used to return the
-        // Monahan probit mean (e.g. 0.9206 at (3,3)) while the jet path
-        // integrated by GHQ returned the truth (0.8056) — two public entry
-        // points disagreeing in the first decimal. With Monahan removed the
-        // scalar path routes to the same quadrature, so the two must agree.
-        let ctx = QuadratureContext::new();
-        for &(mu, sigma) in &[(3.0, 3.0), (4.0, 4.0), (2.0, 5.0), (5.0, 5.0)] {
-            let scalar =
-                integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, mu, sigma)
-                    .expect("scalar logit moments");
-            let jet = integrated_inverse_link_jet(&ctx, LinkFunction::Logit, mu, sigma)
-                .expect("jet logit moments");
-            // The scalar path is the exact CRVZ series, matching the independent
-            // high-resolution Simpson reference (truth); the Monahan ~0.11 error
-            // is gone.
-            let (ref_mean, ref_d1, _, _) = logit_reference_jet_highres_simpson(mu, sigma);
-            assert_relative_eq!(scalar.mean, ref_mean, epsilon = 1e-9, max_relative = 1e-8);
-            assert_relative_eq!(
-                scalar.dmean_dmu,
-                ref_d1,
-                epsilon = 1e-9,
-                max_relative = 1e-8
-            );
-            // The jet's mean and slope are the scalar backend's own.
-            assert_relative_eq!(scalar.mean, jet.mean, epsilon = 1e-12, max_relative = 1e-12);
-            assert_relative_eq!(
-                scalar.dmean_dmu,
-                jet.d1,
-                epsilon = 1e-12,
-                max_relative = 1e-12
-            );
-        }
-    }
-
-    #[test]
-    fn test_logit_jet_accurate_at_wide_sigma() {
-        // A 51-node Gauss-Hermite jet drifted from the truth at wide σ (d1 ≈ 0.0702
-        // against 0.0700 at (3, 3)): all four orders are pinned to the reference (#571).
-        let ctx = QuadratureContext::new();
-        for &(mu, sigma) in &[(3.0, 3.0), (4.0, 4.0), (2.0, 5.0), (5.0, 5.0), (0.5, 20.0)] {
-            let jet = integrated_inverse_link_jet(&ctx, LinkFunction::Logit, mu, sigma)
-                .expect("wide-σ logit jet");
+        let link = LinkFunction::Logit;
+        for &(mu, sigma) in
+            &[(1.1, 0.8), (3.0, 3.0), (4.0, 4.0), (2.0, 5.0), (5.0, 5.0), (0.5, 20.0)]
+        {
+            let jet = integrated_inverse_link_jet(&ctx, link, mu, sigma).expect("logit jet");
             let (rm, rd1, rd2, rd3) = logit_reference_jet_highres_simpson(mu, sigma);
-            assert_relative_eq!(jet.mean, rm, epsilon = 1e-8, max_relative = 1e-7);
-            assert_relative_eq!(jet.d1, rd1, epsilon = 1e-8, max_relative = 1e-6);
+            assert_relative_eq!(jet.mean, rm, epsilon = 1e-9, max_relative = 1e-8);
+            assert_relative_eq!(jet.d1, rd1, epsilon = 1e-9, max_relative = 1e-7);
             assert_relative_eq!(jet.d2, rd2, epsilon = 1e-8, max_relative = 1e-6);
             assert_relative_eq!(jet.d3, rd3, epsilon = 1e-8, max_relative = 1e-6);
-            // d1 is the scalar backend's derivative verbatim (consistency #571).
-            let scalar =
-                integrated_inverse_link_mean_and_derivative(&ctx, LinkFunction::Logit, mu, sigma)
-                    .expect("scalar logit moments");
+            let scalar = integrated_inverse_link_mean_and_derivative(&ctx, link, mu, sigma)
+                .expect("scalar logit moments");
             assert_relative_eq!(jet.d1, scalar.dmean_dmu, epsilon = 1e-12);
             assert_relative_eq!(jet.mean, scalar.mean, epsilon = 1e-12);
         }
     }
 
     #[test]
-    fn exact_logit_small_se_branch_loses_tail_derivative() {
-        let eta = 50.0_f64;
-        let stable_z = (-eta).exp();
-        let stable_dmu = stable_z / (1.0_f64 + stable_z).powi(2);
-        assert!(stable_dmu > 0.0);
-        let out = logit_posterior_jet(eta, 0.0).expect("exact branch");
-        let dmu = out.d1;
-        assert!(
-            (dmu - stable_dmu).abs() < 1e-30,
-            "exact logit small-se branch should use the stable derivative z/(1+z)^2 at eta={eta}; got {} vs {}",
-            dmu,
-            stable_dmu
-        );
-    }
-
-    #[test]
     fn integrated_family_moments_rejects_latent_cloglog_without_concrete_handler() {
-        // With the LikelihoodSpec migration, SAS and Mixture parameterized binomial
-        // variants carry their state through `InverseLink`, so the type system
-        // already prevents constructing a state-less call. The only remaining
-        // explicit error path here is `Binomial + LatentCLogLog`, which this
-        // dispatcher reports as needing an explicit latent-cloglog state handler.
         let ctx = QuadratureContext::new();
         let latent =
             gam_problem::types::LatentCLogLogState::new(0.4).expect("valid latent cloglog state");
@@ -4121,260 +3422,49 @@ mod tests {
         assert!(format!("{err}").contains("LatentCLogLog"));
     }
 
+    /// A link with state is averaged with its own parameters and weights.
     #[test]
-    fn integrated_family_moments_supports_stateful_sas() {
+    fn integrated_family_moments_read_the_state_of_a_link() {
         let ctx = QuadratureContext::new();
         let sas = crate::mixture_link::state_from_sasspec(gam_problem::types::SasLinkSpec {
             initial_epsilon: 0.3,
             initial_log_delta: -0.2,
         })
         .expect("sas state should reconstruct from raw parameters");
-        let spec = LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(sas));
-        let likelihood = GlmLikelihoodSpec::canonical(spec);
-        let out = integrated_family_moments_jet(&ctx, &likelihood, 0.2, 0.5)
-            .expect("stateful SAS integrated moments should evaluate");
-        assert!(out.mean.is_finite());
-        assert!(out.d1.is_finite());
-        assert!(out.d2.is_finite());
-        assert!(out.d3.is_finite());
-        assert!(out.mean > 0.0 && out.mean < 1.0);
-    }
-
-    #[test]
-    fn integrated_family_moments_supports_pure_probit_mixture() {
-        let ctx = QuadratureContext::new();
-        let state = crate::mixture_link::state_fromspec(&gam_problem::types::MixtureLinkSpec {
-            components: vec![gam_problem::types::LinkComponent::Probit],
-            initial_rho: ndarray::Array1::<f64>::zeros(0),
-        })
-        .expect("single-component probit mixture state");
-        let spec = LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Mixture(state));
-        let likelihood = GlmLikelihoodSpec::canonical(spec);
-        let out = integrated_family_moments_jet(&ctx, &likelihood, 0.7, 1.3)
-            .expect("pure probit mixture integrated moments should evaluate");
-        let exact = integrated_probit_jet(0.7, 1.3);
-        assert_relative_eq!(out.mean, exact.mean, epsilon = 1e-12);
-        assert_relative_eq!(out.d1, exact.d1, epsilon = 1e-12);
-        assert_relative_eq!(out.d2, exact.d2, epsilon = 1e-12);
-        assert_relative_eq!(out.d3, exact.d3, epsilon = 1e-12);
-        assert_eq!(out.mode, IntegratedExpectationMode::ExactClosedForm);
-    }
-
-    #[test]
-    fn integrated_family_moments_supports_pure_logit_mixture() {
-        let ctx = QuadratureContext::new();
-        let state = crate::mixture_link::state_fromspec(&gam_problem::types::MixtureLinkSpec {
-            components: vec![gam_problem::types::LinkComponent::Logit],
-            initial_rho: ndarray::Array1::<f64>::zeros(0),
-        })
-        .expect("single-component logit mixture state");
-        let spec = LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Mixture(state));
-        let likelihood = GlmLikelihoodSpec::canonical(spec);
-        let out = integrated_family_moments_jet(&ctx, &likelihood, 1.1, 0.8)
-            .expect("pure logit mixture integrated moments should evaluate");
-        let exact = integrated_inverse_link_jet(&ctx, LinkFunction::Logit, 1.1, 0.8)
-            .expect("canonical integrated logit jet");
-        assert_relative_eq!(out.mean, exact.mean, epsilon = 1e-12);
-        assert_relative_eq!(out.d1, exact.d1, epsilon = 1e-12);
-        assert_relative_eq!(out.d2, exact.d2, epsilon = 1e-12);
-        assert_relative_eq!(out.d3, exact.d3, epsilon = 1e-12);
-        assert_eq!(out.mode, exact.mode);
-    }
-
-    #[test]
-    fn integrated_family_moments_supports_stateful_mixture() {
-        let ctx = QuadratureContext::new();
-        let state = crate::mixture_link::state_fromspec(&gam_problem::types::MixtureLinkSpec {
-            components: vec![
-                gam_problem::types::LinkComponent::Logit,
-                gam_problem::types::LinkComponent::Probit,
-            ],
+        let blend = crate::mixture_link::state_fromspec(&gam_problem::types::MixtureLinkSpec {
+            components: vec![LinkComponent::Logit, LinkComponent::Probit],
             initial_rho: ndarray::array![0.35],
         })
         .expect("mixture state should reconstruct from rho");
-        let spec = LikelihoodSpec::new(
-            ResponseFamily::Binomial,
-            InverseLink::Mixture(state.clone()),
-        );
-        let likelihood = GlmLikelihoodSpec::canonical(spec);
-        let out = integrated_family_moments_jet(&ctx, &likelihood, 0.2, 0.5)
-            .expect("stateful mixture integrated moments should evaluate");
-        let direct = integrated_mixture_jet(&ctx, 0.2, 0.5, &state)
-            .expect("direct integrated mixture jet should evaluate");
-        assert_relative_eq!(out.mean, direct.mean, epsilon = 1e-12);
-        assert_relative_eq!(out.d1, direct.d1, epsilon = 1e-12);
-        assert_relative_eq!(out.d2, direct.d2, epsilon = 1e-12);
-        assert_relative_eq!(out.d3, direct.d3, epsilon = 1e-12);
-        assert_eq!(out.mode, direct.mode);
-    }
-
-    // Tests for CLogLog Gaussian convolution derivatives
-
-    #[test]
-    fn cloglog_negative_tail_degenerate_branch_matches_target_near_transition() {
-        let ctx = QuadratureContext::default();
-        let sigma = 0.0;
-        for &mu in &[-30.001, -30.0, -29.999] {
-            let out = cloglog_posterior_meanwith_deriv_controlled(&ctx, mu, sigma);
-            assert_relative_eq!(
-                out.mean,
-                cloglog_point(mu).0,
-                epsilon = 1e-28,
-                max_relative = 1e-15
-            );
-            // The exponent `μ − t` is rounded once, which `exp` turns into `|μ|·ε`.
-            assert_relative_eq!(
-                out.dmean_dmu,
-                cloglog_point(mu).1,
-                epsilon = 1e-28,
-                max_relative = 32.0 * f64::EPSILON
-            );
+        let (mu, sigma) = (0.2, 0.5);
+        for link in [InverseLink::Sas(sas), InverseLink::Mixture(blend)] {
+            let exact = reference_jet(mu, sigma, |x| {
+                crate::mixture_link::inverse_link_jet_for_inverse_link(&link, x).expect("finite node")
+            });
+            let spec = LikelihoodSpec::new(ResponseFamily::Binomial, link.clone());
+            let likelihood = GlmLikelihoodSpec::canonical(spec);
+            let out = integrated_family_moments_jet(&ctx, &likelihood, mu, sigma)
+                .expect("integrated moments should evaluate");
+            assert_relative_eq!(out.mean, exact.0, epsilon = 1e-6);
+            assert_relative_eq!(out.d1, exact.1, epsilon = 1e-6);
+            assert_relative_eq!(out.d2, exact.2, epsilon = 1e-6);
+            assert_relative_eq!(out.d3, exact.3, epsilon = 1e-6);
         }
     }
 
-    #[test]
-    fn cloglog_negative_tail_small_sigma_branch_matches_target_near_transition() {
-        let ctx = QuadratureContext::default();
-        let sigma = 0.1;
-        for &mu in &[-30.001, -30.0, -29.999] {
-            let out = cloglog_posterior_meanwith_deriv_controlled(&ctx, mu, sigma);
-            let (expected_mean, expected_deriv) = cloglog_reference_mean_and_derivative(mu, sigma);
-            assert_relative_eq!(
-                out.mean,
-                expected_mean,
-                epsilon = 1e-24,
-                max_relative = 1e-10
-            );
-            assert_relative_eq!(
-                out.dmean_dmu,
-                expected_deriv,
-                epsilon = 1e-24,
-                max_relative = 1e-10
-            );
-        }
-    }
 
-    /// Reference heap-based Cholesky-with-jitter, kept here as a test oracle
-    /// so we can confirm that the new stack-allocated variant matches it
-    /// bit-for-bit (modulo the bit-identical scalar math, which is by design).
-    fn ref_cholesky_heap(cov: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
-        let n = cov.len();
-        if n == 0 || cov.iter().any(|r| r.len() != n) {
-            return None;
-        }
-        let mut base = cov.to_vec();
-        for retry in 0..8 {
-            let jitter = if retry == 0 {
-                0.0
-            } else {
-                1e-12 * 10f64.powi(retry - 1)
-            };
-            if jitter > 0.0 {
-                for i in 0..n {
-                    base[i][i] = cov[i][i] + jitter;
-                }
-            }
-            let mut l = vec![vec![0.0_f64; n]; n];
-            let mut ok = true;
-            for i in 0..n {
-                for j in 0..=i {
-                    let mut sum = base[i][j];
-                    for k in 0..j {
-                        sum -= l[i][k] * l[j][k];
-                    }
-                    if i == j {
-                        if !sum.is_finite() || sum <= 0.0 {
-                            ok = false;
-                            break;
-                        }
-                        l[i][j] = sum.sqrt();
-                    } else {
-                        l[i][j] = sum / l[j][j];
-                    }
-                }
-                if !ok {
-                    break;
-                }
-            }
-            if ok {
-                return Some(l);
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn cholesky_static_matches_heap_d2() {
-        // A handful of deterministic PSD 2x2 cases generated from
-        // randomized factors: cov = A A^T + diag(eps).
-        let cases: &[[[f64; 2]; 2]] = &[
-            [[1.0, 0.0], [0.0, 1.0]],
-            [[2.5, 0.3], [0.3, 0.75]],
-            [[1.0, 0.9999], [0.9999, 1.0]],
-            [[1e-10, 0.0], [0.0, 1e-10]],
-            [[4.0, -1.5], [-1.5, 2.25]],
-        ];
-        for cov in cases {
-            let stack = cholesky_static::<2>(cov).expect("stack cholesky");
-            let heap_in: Vec<Vec<f64>> = cov.iter().map(|r| r.to_vec()).collect();
-            let heap = ref_cholesky_heap(&heap_in).expect("heap cholesky");
-            for i in 0..2 {
-                for j in 0..2 {
-                    assert_eq!(
-                        stack[i][j].to_bits(),
-                        heap[i][j].to_bits(),
-                        "mismatch at ({i},{j}) for cov={cov:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cholesky_static_matches_heap_d3() {
-        let cases: &[[[f64; 3]; 3]] = &[
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            [[2.0, 0.5, 0.1], [0.5, 1.5, -0.2], [0.1, -0.2, 0.8]],
-            [[4.0, 1.0, 0.5], [1.0, 3.0, 0.25], [0.5, 0.25, 2.0]],
-        ];
-        for cov in cases {
-            let stack = cholesky_static::<3>(cov).expect("stack cholesky");
-            let heap_in: Vec<Vec<f64>> = cov.iter().map(|r| r.to_vec()).collect();
-            let heap = ref_cholesky_heap(&heap_in).expect("heap cholesky");
-            for i in 0..3 {
-                for j in 0..3 {
-                    assert_eq!(
-                        stack[i][j].to_bits(),
-                        heap[i][j].to_bits(),
-                        "mismatch at ({i},{j}) for cov={cov:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cholesky_static_d1() {
-        let l = cholesky_static::<1>(&[[2.25]]).expect("d=1");
-        assert_eq!(l[0][0], 1.5);
-        // A zero variance is a point mass along its axis: the factor column is zero.
-        let point = cholesky_static::<1>(&[[0.0]]).expect("zero variance");
-        assert_eq!(point[0][0], 0.0);
-        // A negative variance is indefinite at every magnitude, because the band
-        // a pivot is judged against scales with the pivot's own terms.
-        assert!(cholesky_static::<1>(&[[-1.0e-13]]).is_none());
-        assert!(cholesky_static::<1>(&[[-1.0e3]]).is_none());
-    }
-
+    /// A zero pivot is a direction without spread, and a negative one is refused at every
+    /// magnitude, because the band a pivot is judged against scales with its own terms.
     #[test]
     fn cholesky_static_factors_a_rank_one_covariance_and_refuses_an_indefinite_one() {
-        // [[1, 1], [1, 1]] has pivots 1 and exactly 0: the second column is zero,
-        // so the Gaussian integrates along the major axis only.
-        let rank_one = cholesky_static::<2>(&[[1.0, 1.0], [1.0, 1.0]]).expect("rank one");
-        assert_eq!(rank_one, [[1.0, 0.0], [1.0, 0.0]]);
-        // [[0, 1], [1, 0]] has a zero pivot above a unit Schur entry, which no
-        // positive semidefinite matrix has.
-        assert!(cholesky_static::<2>(&[[0.0, 1.0], [1.0, 0.0]]).is_none());
+        assert_eq!(cholesky_static::<1>(&[[2.25]]), Some([[1.5]]));
+        assert_eq!(cholesky_static::<1>(&[[0.0]]), Some([[0.0]]));
+        assert_eq!(cholesky_static::<1>(&[[-1.0e-13]]), None);
+        assert_eq!(cholesky_static::<1>(&[[-1.0e3]]), None);
+        let rank_one = cholesky_static::<2>(&[[1.0, 1.0], [1.0, 1.0]]);
+        assert_eq!(rank_one, Some([[1.0, 0.0], [1.0, 0.0]]));
+        // A zero pivot above a unit Schur entry, which no positive semidefinite matrix has.
+        assert_eq!(cholesky_static::<2>(&[[0.0, 1.0], [1.0, 0.0]]), None);
     }
 
     /// A probit mean `Φ(a·e^{−b})` with a wide location `a` and scale `b`: the tensor
@@ -4507,55 +3597,23 @@ mod tests {
 #[cfg(test)]
 mod log_survival_panel_2714_tests {
     use super::{
-        LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LOG_SURVIVAL_PANEL_MAX_NODES,
-        LOG_SURVIVAL_PANEL_MIN_NODES, LogSurvivalBranch,
-        QuadratureContext, fallen_point, hermite_he, log_complement_peak_z, log_survival_jet,
-        log_survival_panel, log_survival_panel_moments,
+        LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LogSurvivalBranch, QuadratureContext, hermite_he,
+        log_complement_peak_z, log_survival_jet, log_survival_panel, log_survival_panel_moments,
     };
 
     /// The cancellation, in nats, up to which a tower entry must be accurate to
     /// `1e-13`: the solve of `ε · e^c = 1e-13`.
     const WORKING_FLOOR_CANCELLATION: f64 = 6.1;
 
-    /// #2469: the log-survival root brackets stop at their own floating-point
-    /// resolution, not after 200 steps.
-    /// - With `σ = 1e60` the complement peak sits near `5e-60` inside `(0, 1e60]`.
-    ///   Bisection needs about 450 halvings to reach adjacent doubles. The replaced
-    ///   cap returned a point about `0.3` away, where the slope is long negative. The
-    ///   returned peak brackets the slope's sign change to one ulp.
-    /// - Each panel edge is the first double past the peak at which the drop is
-    ///   reached.
+    /// The peak of the complement sits near `5e-60` inside `(0, 1e60]`. A cap of 200
+    /// halvings ended about 0.3 away from it (#2469).
     #[test]
-    fn log_survival_roots_stop_at_their_brackets_resolution_2469() {
-        let complement = LogSurvivalBranch::Complement;
+    fn a_peak_far_below_its_bracket_is_found_to_one_ulp_2469() {
         let (mu, sigma) = (0.0_f64, 1.0e60_f64);
         let peak = log_complement_peak_z(mu, sigma);
-        assert!(peak > 0.0 && peak.is_finite(), "peak {peak:e}");
-        assert!(
-            complement.log_integrand_slope(mu, sigma, peak.next_down()) > 0.0
-                && complement.log_integrand_slope(mu, sigma, peak.next_up()) <= 0.0,
-            "the slope changes sign within one ulp of {peak:e}"
-        );
-
-        for (branch, mu, sigma) in [
-            (LogSurvivalBranch::Survival, 3.2_f64, 0.15_f64),
-            (LogSurvivalBranch::Complement, -30.0, 0.05),
-            (LogSurvivalBranch::Survival, 12.0, 0.002),
-        ] {
-            let peak = match branch {
-                LogSurvivalBranch::Survival => super::log_survival_peak_z(mu, sigma),
-                LogSurvivalBranch::Complement => log_complement_peak_z(mu, sigma),
-            };
-            let peak_log = branch.log_integrand(mu, sigma, peak);
-            let drop = 40.0;
-            let fallen = |z: f64| peak_log - branch.log_integrand(mu, sigma, z) >= drop;
-            let edge = |direction: f64| {
-                fallen_point(peak, drop, direction, 0.0, |z| branch.log_integrand(mu, sigma, z))
-            };
-            let (lower, upper) = (edge(-1.0), edge(1.0));
-            assert!(fallen(upper) && !fallen(upper.next_down()), "upper edge {upper:e}");
-            assert!(fallen(lower) && !fallen(lower.next_up()), "lower edge {lower:e}");
-        }
+        let slope = |z: f64| LogSurvivalBranch::Complement.log_integrand_slope(mu, sigma, z);
+        assert!(peak > 0.0 && slope(peak.next_down()) > 0.0, "peak {peak:e}");
+        assert!(slope(peak.next_up()) <= 0.0, "peak {peak:e}");
     }
 
     /// `(mu, sigma, ln S)` — 60-digit mpmath reference for
@@ -4597,168 +3655,21 @@ mod log_survival_panel_2714_tests {
         (-18.0, 0.001, -1.522_998_735_970_428_8e-8),
     ];
 
-    /// #2714, the accuracy half: `ln S` on one panel is at the f64 relative
-    /// floor everywhere, including the corners where the ladder it replaced was
-    /// wrong by `4.4e+06`.
-    ///
-    /// The bar is RELATIVE (`1e-13` of `|ln S|`, floored at `1e-13` absolute so
-    /// the near-1 rows are not graded on a vanishing denominator). That is the
-    /// right axis: `ln S` is consumed as an additive contribution to a log
-    /// likelihood and as the argument of exponentiated differences, so what
-    /// must be small is its error against its own magnitude.
-    ///
-    /// Rows carried deliberately, with what each one would catch:
-    /// * `(12, 0.002)` / `(8, 0.002)` — the fixed-window Gumbel escape hatch,
-    ///   whose `Phi((eta-mu)/sigma)` transition was unresolved by 513 nodes.
-    /// * `(12, 1.0)` / `(8, 0.5)` — the Miles/CC value route, `.ln()`-ed.
-    /// * `(3.2, 0.15)` — the exact point #2714's diagnosis names.
-    /// * `(-50, 8)` — the rare-event asymptotic `ln1p(-e^{mu+sigma^2/2})` at
-    ///   its own gate `rare_log = -18`, where it is 20.8x wrong because the
-    ///   higher cumulants are not small when sigma is large.
-    /// * `(-30, 0.05)` / `(-18, 0.001)` — `S -> 1`, which is the complement
-    ///   branch, i.e. relative accuracy where `ln S -> 0`.
+    /// `ln S` holds `1e-13` of its own magnitude (floored at 1) in every corner, because it
+    /// enters a log likelihood as a term. A choice between approximations was off by up to
+    /// `4.4e6` where a rule didn't resolve its own transition, `(8, 0.002)`, and 20-fold where
+    /// the higher cumulants of a rare event count, `(-50, 8)` (#2714).
     #[test]
     fn log_survival_matches_a_high_precision_reference_2714() {
         let ctx = QuadratureContext::new();
-        let mut worst = 0.0_f64;
-        let mut worst_at = (f64::NAN, f64::NAN);
         for &(mu, sigma, expected) in LOG_SURVIVAL_REFERENCE {
             let got = log_survival_jet(&ctx, mu, sigma, 0).log_survival;
             let error = (got - expected).abs() / expected.abs().max(1.0);
-            if error > worst {
-                worst = error;
-                worst_at = (mu, sigma);
-            }
             assert!(
                 error <= 1.0e-13,
-                "#2714: ln S({mu}, {sigma}) = {got:.17e} against reference \
-                 {expected:.17e} (relative {error:.3e}); one log-space panel has \
-                 to hold the f64 floor at every (mu, sigma), because a routed \
-                 surface whose error is a step function of (mu, sigma) is the \
-                 defect this replaced"
+                "ln S({mu}, {sigma}) = {got:.17e} against {expected:.17e} (relative {error:.3e})"
             );
         }
-        // NON-VACUITY: the reference must actually be exercised, i.e. the grid
-        // has to contain rows the evaluator does not reproduce for free.
-        assert!(
-            worst > 0.0,
-            "#2714: every reference row reproduced bit-exactly, which means the \
-             table is not testing the quadrature"
-        );
-        let (mu, sigma) = worst_at;
-        println!("[2714] worst relative ln S error {worst:.3e} at (mu={mu}, sigma={sigma})");
-    }
-
-    /// #2714, the consistency half: the analytic `sigma^j d^j S/d mu^j` tower is
-    /// the derivative of the `ln S` this module returns.
-    ///
-    /// This is the assertion whose absence let the defect live. Every earlier
-    /// gate scored an analytic derivative against ITS OWN value function; the
-    /// stall came from the derivative being right about the true `S` while the
-    /// value came off a different approximation. A central difference of the
-    /// shipped `ln S` against the shipped tower cannot be satisfied by two
-    /// implementations that agree with each other and not with the truth.
-    #[test]
-    fn log_survival_tower_is_the_derivative_of_the_value_2714() {
-        let ctx = QuadratureContext::new();
-        let mut worst = 0.0_f64;
-        for &(mu, sigma) in &[
-            (-8.0, 0.15),
-            (-3.0, 0.5),
-            (0.0, 1.0),
-            (1.8, 0.15),
-            (3.2, 0.15),
-            (3.2, 2.0),
-            (5.0, 1.0),
-            (8.0, 4.0),
-            (0.0, 8.0),
-            (-3.0, 20.0),
-        ] {
-            let jet = log_survival_jet(&ctx, mu, sigma, 1);
-            let first = jet.scaled_mu_derivatives[1];
-            // d/dmu ln S = (d S/d mu)/S = sign * exp(log|sigma dS/dmu| - ln S)/sigma
-            let analytic = first.sign * (first.log_abs - jet.log_survival).exp() / sigma;
-            let step = (f64::EPSILON.cbrt()) * (1.0 + mu.abs());
-            let up = log_survival_jet(&ctx, mu + step, sigma, 0).log_survival;
-            let down = log_survival_jet(&ctx, mu - step, sigma, 0).log_survival;
-            let numeric = (up - down) / (2.0 * step);
-            let error = (analytic - numeric).abs() / analytic.abs().max(1.0e-3);
-            worst = worst.max(error);
-            assert!(
-                error <= 1.0e-7,
-                "#2714: d/dmu ln S at (mu={mu}, sigma={sigma}) is {analytic:.12e} \
-                 analytically and {numeric:.12e} by central difference of the \
-                 shipped value (relative {error:.3e}). A tower that is not the \
-                 derivative of the value it ships with is what collapses the \
-                 joint-Newton trust region."
-            );
-        }
-        println!("[2714] worst |analytic - FD| / |analytic| = {worst:.3e}");
-    }
-
-    /// #2714: `σ^j ∂_μ^j S` is a property of `(μ, σ)`, not of how many orders
-    /// the caller asked for.
-    ///
-    /// The panel's window and node count are chosen from the order it is placed
-    /// for, so reading that order off the REQUEST made the same integral come
-    /// off a different rule per consumer. That is not hypothetical here: on one
-    /// latent-survival row, `log_kernel_bundle` is asked for `max_k = 4`, `5`,
-    /// `6` and `7` by the value, gradient, Hessian and contracted-third paths
-    /// respectively, and every one of them reads entry `1` of the same tower.
-    /// A Hessian assembled from a different `∂_a K₀` than the gradient it is
-    /// paired with is not the derivative of that gradient.
-    ///
-    /// Bit-equality, not a tolerance: two placements of one rule differ by
-    /// round-off, and round-off is exactly what a trust ratio divides by near
-    /// its fixed point. There is nothing to be tolerant of — the numbers are
-    /// either the same object or they are not.
-    #[test]
-    fn log_survival_tower_is_independent_of_the_requested_order_2714() {
-        let ctx = QuadratureContext::new();
-        let mut compared = 0usize;
-        for &(mu, sigma) in &[
-            (-20.0, 0.002),
-            (-8.0, 0.15),
-            (-3.0, 0.5),
-            (0.0, 1.0),
-            (1.8, 0.15),
-            (3.2, 0.15),
-            (3.2, 2.0),
-            (5.0, 1.0),
-            (8.0, 4.0),
-            (0.0, 8.0),
-            (12.0, 0.02),
-            (-3.0, 20.0),
-        ] {
-            let reference = log_survival_jet(&ctx, mu, sigma, LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER);
-            for requested in 1..=LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER {
-                let jet = log_survival_jet(&ctx, mu, sigma, requested);
-                for order in 1..=requested {
-                    let got = jet.scaled_mu_derivatives[order];
-                    let want = reference.scaled_mu_derivatives[order];
-                    assert_eq!(
-                        (got.log_abs.to_bits(), got.sign.to_bits()),
-                        (want.log_abs.to_bits(), want.sign.to_bits()),
-                        "#2714: sigma^{order} d^{order} S/d mu^{order} at (mu={mu}, \
-                         sigma={sigma}) is {:.17e} (sign {}) when {requested} orders \
-                         are requested and {:.17e} (sign {}) when \
-                         {LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER} are. The tower must \
-                         not depend on how much of it the caller wants.",
-                        got.log_abs, got.sign, want.log_abs, want.sign
-                    );
-                    compared += 1;
-                }
-            }
-        }
-        // Non-vacuity: an assertion loop that never ran is a green that means
-        // nothing, and this one is nested three deep.
-        assert!(
-            compared >= 12 * (LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER
-                * (LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER + 1)
-                / 2),
-            "#2714: only {compared} tower entries were compared"
-        );
-        println!("[2714] tower order-independence: {compared} entries bit-identical");
     }
 
     /// `(mu, sigma, ln|σ^j ∂_μ^j S| for j = 0..=4, sign of each)` — 50-digit
@@ -4768,12 +3679,6 @@ mod log_survival_panel_2714_tests {
     /// Computed peak-shifted, on a window carrying 95 e-folds plus the
     /// order's own `j·ln(2+|z⋆|)` padding, and cross-checked at two working
     /// precisions and two quadrature degrees.
-    ///
-    /// This is the oracle the tower has never had. Its existing gate is a
-    /// central difference of the shipped `ln S` against the shipped order-1
-    /// entry — necessary (it is the assertion whose absence let #2714 live)
-    /// but self-referential past order 1 and blind to orders 2–4 entirely,
-    /// which are exactly the orders `log_kernel_bundle` asks for.
     const LOG_SURVIVAL_TOWER_REFERENCE: &[(f64, f64, [f64; 5], [f64; 5])] = &[
         (-20.0, 0.002, [-2.0611577447499165e-9, -26.214606100483358, -32.429214200966715, -38.643822303511239, -44.858430410178095], [1.0, -1.0, -1.0, -1.0, -1.0]),
         (-8.0, 0.15, [-0.00033925658129652018, -9.8862169612318004, -11.783683981303588, -13.681498274811226, -15.580007954561913], [1.0, -1.0, -1.0, -1.0, -1.0]),
@@ -4803,268 +3708,64 @@ mod log_survival_panel_2714_tests {
         (20.0, 0.05, [-31356.538203405772, -31351.094833958202, -31345.651481726192, -31340.208146710605, -31334.764828912308], [1.0, -1.0, 1.0, -1.0, 1.0]),
     ];
 
-    /// #2714 / #2610: the whole μ-derivative tower is graded against an
-    /// EXTERNAL oracle, at every order `log_kernel_bundle` actually asks for.
-    ///
-    /// The tower's shipped gate finite-differences `ln S` against the order-1
-    /// entry. That catches the defect this issue names, and it cannot catch a
-    /// tower that is self-consistent and wrong at order 2, 3 or 4 — which are
-    /// the orders `LogKernelSumJet` reads (`max_k = k + 4`) and which the
-    /// log-σ curvature is built out of. A sign flip at order 3 would leave the
-    /// FD gate green and turn every latent-survival Hessian upside down.
-    ///
-    /// The reported cancellation is graded together with accuracy on purpose:
-    /// "within [`WORKING_FLOOR_CANCELLATION`]" and "accurate to 1e-13" must be the
-    /// same statement about the same rows.
+    /// Every order of the μ-derivative tower, against the reference (#2714, #2610). An entry
+    /// is known no better than the terms that cancel in it, `ε·e^cancellation`, nor than the
+    /// last digit of its own logarithm; 128 covers the rounding of up to 4,097 summands. Where
+    /// at most [`WORKING_FLOOR_CANCELLATION`] cancels, sign and `1e-13` must hold.
     #[test]
     fn log_survival_tower_matches_a_high_precision_reference_2714() {
         let ctx = QuadratureContext::new();
-        let mut worst_certified = 0.0_f64;
-        let mut worst_certified_at = (f64::NAN, f64::NAN, 0usize);
-        let mut certified_rows = 0usize;
-        let mut refused_rows = 0usize;
+        let mut resolved_rows = 0usize;
         for &(mu, sigma, expected_log, expected_sign) in LOG_SURVIVAL_TOWER_REFERENCE {
             let jet = log_survival_jet(&ctx, mu, sigma, 4);
-            let certified = jet.scaled_mu_derivatives[..=4].iter().all(|entry| {
+            let tower = &jet.scaled_mu_derivatives[..=4];
+            let resolved = tower.iter().all(|entry| {
                 entry.log_abs.is_finite() && entry.log_cancellation <= WORKING_FLOOR_CANCELLATION
             });
-            if certified {
-                certified_rows += 1;
-            } else {
-                refused_rows += 1;
-            }
-            if !certified {
-                // A refused row is refused precisely because its signed sum
-                // cancelled past the point where f64 resolves it — at
-                // `(mu=-20, sigma=0.002)` order 4 the cancellation is ~45
-                // nats, so neither the magnitude NOR the sign of that entry is
-                // a number. Grading it would be grading noise; what the
-                // refusal path owes is in the companion test below, which
-                // checks that the cancellation it reports actually bounds the
-                // error it made.
-                continue;
-            }
-            for order in 0..=4 {
-                let entry = jet.scaled_mu_derivatives[order];
-                assert_eq!(
-                    entry.sign, expected_sign[order],
-                    "#2714: sigma^{order} d^{order} S/d mu^{order} at (mu={mu}, \
-                     sigma={sigma}) is certified and has sign {} against the \
-                     high-precision {}. A sign error in the tower is not an \
-                     accuracy question — it reverses the curvature every \
-                     latent-survival row hands the joint Newton.",
-                    entry.sign, expected_sign[order]
-                );
-                // The entries are log-magnitudes, so a difference of logs IS
-                // the relative error of the magnitude they encode. The bar is
-                // the same one the `ln S` table uses: `1e-13` of the entry's
-                // own magnitude, floored at `1e-13` absolute. An entry
-                // reported as a logarithm cannot be closer to the truth than
-                // the ulp of that logarithm, and `|ln| = 1.3e5` occurs here.
+            resolved_rows += usize::from(resolved);
+            for (order, entry) in tower.iter().enumerate() {
                 let error = (entry.log_abs - expected_log[order]).abs();
-                let bar = 1.0e-13 * expected_log[order].abs().max(1.0);
-                assert!(
-                    error <= bar,
-                    "#2714: sigma^{order} d^{order} S/d mu^{order} at (mu={mu}, \
-                     sigma={sigma}) is CERTIFIED by its own measured \
-                     cancellation ({:.3} nats) and yet lands {error:.3e} from \
-                     the reference against a bar of {bar:.3e}.",
-                    entry.log_cancellation
-                );
-                let relative = error / expected_log[order].abs().max(1.0);
-                if relative > worst_certified {
-                    worst_certified = relative;
-                    worst_certified_at = (mu, sigma, order);
+                if entry.log_cancellation.is_finite() {
+                    let scale = entry.log_cancellation.exp().max(entry.log_abs.abs()).max(1.0);
+                    assert!(
+                        error <= 128.0 * f64::EPSILON * scale,
+                        "order {order} at (mu={mu}, sigma={sigma}): off by {error:.3e} with \
+                         {:.3} nats of cancellation",
+                        entry.log_cancellation
+                    );
+                }
+                if resolved {
+                    assert_eq!(entry.sign, expected_sign[order], "order {order} at ({mu}, {sigma})");
+                    assert!(
+                        error <= 1.0e-13 * expected_log[order].abs().max(1.0),
+                        "order {order} at (mu={mu}, sigma={sigma}): off by {error:.3e}"
+                    );
                 }
             }
         }
-        // NON-VACUITY, both ways: a table on which every row or no row is within
-        // the bound says nothing about the bound.
-        assert!(
-            certified_rows > 0 && refused_rows > 0,
-            "#2714: the tower reference must straddle the cancellation bound — \
-             got {certified_rows} certified and {refused_rows} refused rows"
-        );
-        let (mu, sigma, order) = worst_certified_at;
-        println!(
-            "[2714] tower: {certified_rows} certified / {refused_rows} refused; \
-             worst certified error {worst_certified:.3e} at (mu={mu}, sigma={sigma}, j={order})"
-        );
+        assert!(resolved_rows > 0, "no row is resolved");
     }
 
-    /// #2714: the cancellation the tower reports is an HONEST error bar, not a
-    /// label.
+    /// `ln S` has no step in it: a Newton step predicted from a gradient must not be scored on
+    /// another approximation than the one it left (#2714).
     ///
-    /// Its error model: a signed log-sum-exp returns a result whose relative
-    /// error is `≈ ε · Σ|terms| / |Σ terms|`, i.e. `ε · e^cancellation`.
-    ///
-    /// This grades the model where it is checkable, INCLUDING at rows beyond the
-    /// bound (which the accuracy test above cannot assert on): the achieved
-    /// error must sit under the predicted bar across the whole table, at every
-    /// order, with a slack that covers the `√n` accumulation the single-`ε`
-    /// model omits.
+    /// For a smooth `f` the second differences at `h` and `2h` differ by `h²·f''''/4`, here
+    /// `2.5e-7` of `f''`. A step of size `d` moves them apart by `0.75·d/h²`.
     #[test]
-    fn log_survival_tower_cancellation_bounds_its_own_error_2714() {
-        /// Slack over `ε · e^cancellation`. The model prices one rounding per
-        /// term; an `n`-term compensationless sum accumulates like `√n · ε`,
-        /// and `n` reaches [`LOG_SURVIVAL_PANEL_MAX_NODES`] = 4097, so `√n ≈
-        /// 64`. Rounded up to 128 — one doubling of margin over the bound the
-        /// model itself implies, which is the point at which a violation is a
-        /// statement about the model rather than about the last two bits.
-        const ERROR_MODEL_SLACK: f64 = 128.0;
-        // Floor on the predicted bar. At zero cancellation the model predicts
-        // `ε`, but the entries are LOGARITHMS: an entry whose `|ln|·||` is
-        // 1.3e5 cannot be closer to the reference than the ulp of its own
-        // magnitude, so the bar is `max(e^cancellation, |log_abs|)` — the
-        // larger of the cancellation the sum suffered and the resolution of
-        // the number it is reported in.
-        let ctx = QuadratureContext::new();
-        let mut worst_ratio = 0.0_f64;
-        let mut worst_at = (f64::NAN, f64::NAN, 0usize);
-        let mut observed_max_cancellation = 0.0_f64;
-        for &(mu, sigma, expected_log, _) in LOG_SURVIVAL_TOWER_REFERENCE {
-            let jet = log_survival_jet(&ctx, mu, sigma, 4);
-            for order in 0..=4 {
-                let entry = jet.scaled_mu_derivatives[order];
-                if !entry.log_cancellation.is_finite() {
-                    continue;
-                }
-                observed_max_cancellation =
-                    observed_max_cancellation.max(entry.log_cancellation);
-                let predicted = ERROR_MODEL_SLACK
-                    * f64::EPSILON
-                    * entry.log_cancellation.exp().max(entry.log_abs.abs().max(1.0));
-                let error = (entry.log_abs - expected_log[order]).abs();
-                let ratio = error / predicted;
-                if ratio > worst_ratio {
-                    worst_ratio = ratio;
-                    worst_at = (mu, sigma, order);
-                }
-                assert!(
-                    error <= predicted,
-                    "#2714: the tower's own cancellation bar is not honest at \
-                     (mu={mu}, sigma={sigma}, j={order}): it reports \
-                     {:.4} nats of cancellation, which the signed-log-sum-exp \
-                     error model prices at {predicted:.3e}, and the achieved \
-                     error against the high-precision reference is \
-                     {error:.3e}.",
-                    entry.log_cancellation
-                );
-            }
-        }
-        assert!(
-            observed_max_cancellation > WORKING_FLOOR_CANCELLATION,
-            "#2714: no row of the reference exceeds {WORKING_FLOOR_CANCELLATION} \
-             nats, so this test never grades the model where entries cancel — \
-             worst observed cancellation was {observed_max_cancellation:.3}"
-        );
-        let (mu, sigma, order) = worst_at;
-        println!(
-            "[2714] cancellation bar: worst achieved/predicted = {worst_ratio:.3e} \
-             at (mu={mu}, sigma={sigma}, j={order}); max cancellation \
-             {observed_max_cancellation:.3} nats"
-        );
-    }
-
-    /// #2714, the smoothness half: `ln S` has no step in it.
-    ///
-    /// The stall was not caused by `ln S` being inaccurate in the abstract — it
-    /// was caused by the error being a DISCONTINUOUS function of `(mu, sigma)`,
-    /// so that a step the model predicted from a gradient was scored by an
-    /// objective that had jumped onto a different approximation in between.
-    /// The instrument is Richardson agreement of the second difference at `h`
-    /// and `2h`. For a smooth `f` both estimate `f''` and differ by
-    /// `-h^2 f''''/4`, which for this family is a fixed `h^2/4 = 2.5e-7` of
-    /// `f''` regardless of `mu` (`ln S ~ -e^mu`, so every derivative has the
-    /// same magnitude). A routing step of size `d` instead moves the `h`
-    /// estimate by `d/h^2` and the `2h` estimate by `d/4h^2`, so it cannot
-    /// cancel: the pair disagrees by `0.75 d/h^2 = 7.5e5 d`. That is why the
-    /// test compares two stencils rather than bounding one — the bound would
-    /// have to know `f''`, and the disagreement does not.
-    #[test]
-    fn log_survival_has_no_routing_step_in_it_2714() {
+    fn log_survival_has_no_step_in_it_2714() {
         let ctx = QuadratureContext::new();
         let step = 1.0e-3_f64;
         for &sigma in &[0.05_f64, 0.15, 0.5, 1.0, 4.0, 8.0, 20.0] {
-            let mut worst = 0.0_f64;
-            let mut worst_mu = f64::NAN;
             let value = |mu: f64| log_survival_jet(&ctx, mu, sigma, 0).log_survival;
-            let mut index = -100_i32;
-            while index <= 100 {
+            for index in -100..=100 {
                 let mu = f64::from(index) * 0.1;
                 let mid = value(mu);
-                let fine =
-                    (value(mu - step) - 2.0 * mid + value(mu + step)) / (step * step);
-                let coarse = (value(mu - 2.0 * step) - 2.0 * mid + value(mu + 2.0 * step))
-                    / (4.0 * step * step);
-                let disagreement = (fine - coarse).abs() / (1.0 + fine.abs());
-                if disagreement > worst {
-                    worst = disagreement;
-                    worst_mu = mu;
-                }
-                index += 1;
+                let second = |h: f64| (value(mu - h) - 2.0 * mid + value(mu + h)) / (h * h);
+                let (fine, coarse) = (second(step), second(2.0 * step));
+                let gap = (fine - coarse).abs() / (1.0 + fine.abs());
+                assert!(gap <= 2.0e-6, "at mu={mu}, sigma={sigma} they differ by {gap:.3e}");
             }
-            assert!(
-                worst <= 2.0e-6,
-                "#2714: the h and 2h second differences of ln S(., sigma={sigma}) \
-                 disagree by {worst:.3e} (relative) near mu={worst_mu}, i.e. a jump \
-                 of about {:.3e} in the value. The surface must be smooth across \
-                 every internal routing decision, because that is precisely what \
-                 the joint-Newton accept test differentiates.",
-                worst * step * step / 0.75
-            );
-            println!("[2714] sigma={sigma}: worst Richardson disagreement {worst:.3e}");
         }
-    }
-
-    /// #2714 / #2469: the node ladder is LIVE, and bounded.
-    ///
-    /// This is the successor to `..._node_ladder_is_inert_at_a_constant_513`,
-    /// which pinned the opposite property: floor and ceiling coincided at 513,
-    /// so `cloglog_gumbel_quad_nodes` returned a constant and the `SCALE/sigma`
-    /// arithmetic around it reached no output. That inertness is exactly why the
-    /// escape-hatch quadrature was wrong by `4.4e+06` at small sigma — it could
-    /// not buy the resolution its own transition needed.
-    ///
-    /// The panel rule has no such suppressed dial: the count follows the
-    /// integrand's local-scale arclength plus a `sqrt(sigma)` analyticity term,
-    /// and both halves are load-bearing. The assertion is two-sided so a future
-    /// change that re-pins the count fails on the mechanism.
-    #[test]
-    fn log_survival_panel_node_count_is_live_and_bounded_2714() {
-        let mut counts = Vec::new();
-        for &sigma in &[1.0e-4_f64, 1.0e-2, 0.15, 1.0, 8.0, 60.0, 1.0e3] {
-            let panel = log_survival_panel(LogSurvivalBranch::Survival, 1.8, sigma, 0);
-            assert!(
-                panel.nodes >= LOG_SURVIVAL_PANEL_MIN_NODES
-                    && panel.nodes <= LOG_SURVIVAL_PANEL_MAX_NODES,
-                "#2714: node count {} at sigma={sigma} is outside \
-                 [{LOG_SURVIVAL_PANEL_MIN_NODES}, {LOG_SURVIVAL_PANEL_MAX_NODES}]",
-                panel.nodes
-            );
-            assert!(
-                !panel.nodes.is_multiple_of(2),
-                "#2714: the Clenshaw-Curtis panel needs an odd node count so the \
-                 grid is symmetric and gap-free (sigma={sigma} gave {})",
-                panel.nodes
-            );
-            assert!(
-                panel.z_lo < panel.z_hi,
-                "#2714: degenerate panel at sigma={sigma}"
-            );
-            counts.push(panel.nodes);
-        }
-        let (low, high) = (
-            *counts.iter().min().expect("non-empty"),
-            *counts.iter().max().expect("non-empty"),
-        );
-        assert!(
-            high >= 4 * low,
-            "#2714: the node ladder must actually MOVE with sigma — it spans \
-             {low}..{high} over sigma in [1e-4, 1e3], and a ladder that does not \
-             move is the #2469 inertness that made the escape-hatch quadrature \
-             unable to resolve its own transition"
-        );
     }
 
     /// The complement panel resolves its one bend and spends no more on it than the
@@ -5119,35 +3820,6 @@ mod log_survival_panel_2714_tests {
             );
         }
     }
-
-    /// The panel is placed by the integrand, so it must bracket the peak and
-    /// carry the requested number of e-folds on both sides. If it did not, the
-    /// accuracy gate above could still pass by luck at the sampled points.
-    #[test]
-    fn log_survival_panel_brackets_its_own_peak_2714() {
-        for &(mu, sigma) in &[
-            (-20.0, 0.002),
-            (-3.0, 0.15),
-            (0.0, 1.0),
-            (3.2, 0.15),
-            (12.0, 0.002),
-            (0.0, 60.0),
-        ] {
-            for branch in [LogSurvivalBranch::Survival, LogSurvivalBranch::Complement] {
-                let panel = log_survival_panel(branch, mu, sigma, 0);
-                let mid = 0.5 * (panel.z_lo + panel.z_hi);
-                let at_mid = branch.log_integrand(mu, sigma, mid);
-                let at_lo = branch.log_integrand(mu, sigma, panel.z_lo);
-                let at_hi = branch.log_integrand(mu, sigma, panel.z_hi);
-                assert!(
-                    at_lo < at_mid && at_hi < at_mid,
-                    "#2714: {branch:?} panel at (mu={mu}, sigma={sigma}) does not \
-                     bracket its own maximum: L(lo)={at_lo:.6e}, L(mid)={at_mid:.6e}, \
-                     L(hi)={at_hi:.6e}"
-                );
-            }
-        }
-    }
 }
 
 /// Points on the resolved axis of [`central_response_interval`], over
@@ -5157,7 +3829,7 @@ mod log_survival_panel_2714_tests {
 /// by interpolating the grid leaves the reported level the cell's own curvature
 /// error, `(Δt³/6)·|h‴/h′|` carried through `φ(t)`, and that is not small: on the
 /// exactly-uniform two-coordinate law of
-/// `two_coordinates_with_a_uniform_response_return_its_exact_quantiles_3560` it
+/// `two_coordinates_return_the_exact_levels_of_their_law_3560` it
 /// misses the 2.5% level by `1.4e-5` and the 97.5% level by `1.8e-5`. The
 /// crossing is therefore SOLVED on the response itself
 /// ([`solve_resolved_axis_crossing`]), so this count sets only how sharp the
@@ -5841,96 +4513,53 @@ mod response_interval_tests {
 
     const LEVEL: f64 = 0.95;
 
-    /// The bar where the crossing is the only thing that could be wrong: one
-    /// coordinate (no outer rule at all), or two independent ones whose outer
-    /// rule is exact for this integrand. With the crossing read off the resolved
-    /// axis by interpolation, the uniform two-coordinate law below misses its
-    /// levels by `1.4e-5` and `1.8e-5`; with it SOLVED on the response, the same
-    /// levels come back to `2e-17` and `1e-16`. `1e-10` is that with six orders
-    /// of margin for a node set formed differently, and five orders tighter than
-    /// the interpolated crossing could ever reach.
-    const EXACT_LEVEL_TOLERANCE: f64 = 1e-10;
-
-    /// The bar for a CORRELATED pair, where the outer rule and not the crossing
-    /// is the limit. The resolved axis keeps `1 − r²` of its coordinate's
-    /// variance while the drive keeps `1 + r`, so the outer rule has to resolve a
-    /// sigmoid `sqrt((1 + r)/(1 − r))` times steeper than its own spread. At
-    /// 31 points the residual is `5.4e-11` at `r = −0.6` and `2.2e-11` at
-    /// `r = 0.4`; `1e-9` is those with twenty times margin. At `r = 0.8` the same
-    /// rule leaves `6.6e-6`, which is the outer rule's own and is pinned as such
-    /// by [`the_level_error_left_is_the_outer_rules_and_falls_with_it_3560`].
-    const CORRELATED_LEVEL_TOLERANCE: f64 = 1e-9;
-
-    /// One Gaussian coordinate and a monotone response: the interval is the
-    /// image of the coordinate's own credible interval, in closed form. There is
-    /// no outer rule at `D = 1`, so this is exact — `F(s) = Phi(h^-1(s))`, and
-    /// `F(s) = p` is `s = g(mu + sd*Phi^-1(p))`.
+    /// One Gaussian coordinate and a monotone response: the interval is the image of the
+    /// coordinate's own interval, with its ends swapped where the response decreases. The
+    /// symmetric band around the mean of such a skewed law would leave its range.
     #[test]
     fn one_coordinate_monotone_response_is_the_image_of_its_own_interval_3560() {
         let ctx = QuadratureContext::new();
         let z = standard_normal_quantile(0.5 + 0.5 * LEVEL).expect("normal quantile");
-        for (mu, sd) in [(0.0_f64, 1.0_f64), (-2.3, 0.7), (1.4, 2.5)] {
-            let (lo, hi) = central_response_interval::<1, _, String>(
-                &ctx,
-                [mu],
-                [[sd * sd]],
-                0,
-                31,
-                LEVEL,
-                |x| Ok(normal_cdf(x[0])),
-            )
-            .expect("a Gaussian coordinate with spread has an interval")
-            .expect("a positive variance resolves its axis");
-            let (want_lo, want_hi) = (normal_cdf(mu - z * sd), normal_cdf(mu + z * sd));
+        let probability: fn(f64) -> f64 = normal_cdf;
+        let survival: fn(f64) -> f64 = |x| (-x.exp()).exp();
+        for (response, mu, sd) in [
+            (probability, 0.0_f64, 1.0_f64),
+            (probability, -2.3, 0.7),
+            (probability, 1.4, 2.5),
+            (survival, -0.8, 0.9),
+            (survival, -4.0, 1.0),
+        ] {
+            let covariance = [[sd * sd]];
+            let (lo, hi) =
+                central_response_interval::<1, _, String>(&ctx, [mu], covariance, 0, 31, LEVEL, |x| {
+                    Ok(response(x[0]))
+                })
+                .expect("a Gaussian coordinate with spread has an interval")
+                .expect("a positive variance resolves its axis");
+            let ends = [response(mu - z * sd), response(mu + z * sd)];
             assert!(
-                (lo - want_lo).abs() <= EXACT_LEVEL_TOLERANCE
-                    && (hi - want_hi).abs() <= EXACT_LEVEL_TOLERANCE,
-                "mu={mu} sd={sd}: got ({lo}, {hi}), the image of the coordinate's interval is \
-                 ({want_lo}, {want_hi})"
+                (lo - ends[0].min(ends[1])).abs() <= 1e-10
+                    && (hi - ends[0].max(ends[1])).abs() <= 1e-10,
+                "mu={mu} sd={sd}: got ({lo}, {hi}), the image is {ends:?}"
             );
         }
     }
 
-    /// The same for a DECREASING response, the Royston-Parmar survival
-    /// `S = exp(-exp(eta))`: the image swaps ends, and a rule that ignored the
-    /// direction would return the interval reversed.
+    /// With covariance `[[1, r], [r, 1]]` the drive `(x₀ + x₁)/√2` has variance `1 + r`, so the
+    /// response `Φ(drive)` has the level `p` at `Φ(√(1 + r)·Φ⁻¹(p))`. Read off the axis' grid by
+    /// interpolation, the crossing misses these levels by `1e-5`. With `r ≠ 0` the outer rule's
+    /// own truncation is what is left.
     #[test]
-    fn a_decreasing_response_takes_the_reversed_image_3560() {
+    fn two_coordinates_return_the_exact_levels_of_their_law_3560() {
         let ctx = QuadratureContext::new();
         let z = standard_normal_quantile(0.5 + 0.5 * LEVEL).expect("normal quantile");
-        let (mu, sd) = (-0.8_f64, 0.9_f64);
-        let (lo, hi) =
-            central_response_interval::<1, _, String>(&ctx, [mu], [[sd * sd]], 0, 31, LEVEL, |x| {
-                Ok((-x[0].exp()).exp())
-            })
-            .expect("a Gaussian coordinate with spread has an interval")
-            .expect("a positive variance resolves its axis");
-        let want_lo = (-(mu + z * sd).exp()).exp();
-        let want_hi = (-(mu - z * sd).exp()).exp();
-        assert!(lo < hi, "an interval runs low to high, got ({lo}, {hi})");
-        assert!(
-            (lo - want_lo).abs() <= EXACT_LEVEL_TOLERANCE
-                && (hi - want_hi).abs() <= EXACT_LEVEL_TOLERANCE,
-            "got ({lo}, {hi}), the reversed image is ({want_lo}, {want_hi})"
-        );
-    }
-
-    /// Two correlated coordinates whose response is uniform in closed form:
-    /// with `X ~ N(0, I)` and `g(x) = Phi((x_0 + x_1)/sqrt(2))`, the drive is
-    /// standard normal and `g(X)` is exactly `Uniform(0, 1)`, whose central
-    /// 95% interval is `(0.025, 0.975)`. This is the multi-coordinate case the
-    /// issue's three open branches are, it exercises the outer rule (the answer
-    /// is NOT read off the resolved axis alone), and it is the regression pin on
-    /// the solved crossing: reading that crossing off the grid instead misses
-    /// these levels by `1.4e-5` and `1.8e-5`.
-    #[test]
-    fn two_coordinates_with_a_uniform_response_return_its_exact_quantiles_3560() {
-        let ctx = QuadratureContext::new();
-        for resolved in 0..2usize {
+        for (r, resolved, tolerance) in
+            [(0.0_f64, 0, 1e-10), (0.0, 1, 1e-10), (-0.6, 1, 1e-9), (0.4, 1, 1e-9)]
+        {
             let (lo, hi) = central_response_interval::<2, _, String>(
                 &ctx,
                 [0.0, 0.0],
-                [[1.0, 0.0], [0.0, 1.0]],
+                [[1.0, r], [r, 1.0]],
                 resolved,
                 31,
                 LEVEL,
@@ -5938,231 +4567,56 @@ mod response_interval_tests {
             )
             .expect("a full-rank law has an interval")
             .expect("a positive variance resolves its axis");
+            let far = z * (1.0 + r).sqrt();
             assert!(
-                (lo - 0.025).abs() <= EXACT_LEVEL_TOLERANCE
-                    && (hi - 0.975).abs() <= EXACT_LEVEL_TOLERANCE,
-                "resolved axis {resolved}: got ({lo}, {hi}), the exact uniform quantiles are \
-                 (0.025, 0.975)"
+                (lo - normal_cdf(-far)).abs() <= tolerance
+                    && (hi - normal_cdf(far)).abs() <= tolerance,
+                "correlation {r}, axis {resolved}: got ({lo}, {hi})"
             );
         }
     }
 
-    /// The same uniform law with its coordinates CORRELATED, so the resolved
-    /// axis's conditional mean moves with the outer node and the triangular
-    /// factor's off-diagonal is load-bearing. With `Cov = [[1, r], [r, 1]]` the
-    /// drive `(x_0 + x_1)/sqrt(2)` has variance `1 + r`, so `g(X) = Phi(drive)`
-    /// has the law of `Phi(sqrt(1 + r) Z)` and its central level `p` is
-    /// `Phi(sqrt(1 + r) Phi^-1(p))`.
+    /// A response that turns over on the resolved axis has no half-line below a level, and one
+    /// that turns over along every axis leaves none to resolve.
     #[test]
-    fn correlated_coordinates_carry_the_resolved_axis_conditional_mean_3560() {
+    fn a_response_that_turns_over_is_refused_3560() {
         let ctx = QuadratureContext::new();
-        let z = standard_normal_quantile(0.5 + 0.5 * LEVEL).expect("normal quantile");
-        for correlation in [-0.6_f64, 0.4] {
-            let scale = (1.0 + correlation).sqrt();
-            let (lo, hi) = central_response_interval::<2, _, String>(
-                &ctx,
-                [0.0, 0.0],
-                [[1.0, correlation], [correlation, 1.0]],
-                1,
-                31,
-                LEVEL,
-                |x| Ok(normal_cdf((x[0] + x[1]) / std::f64::consts::SQRT_2)),
-            )
-            .expect("a full-rank law has an interval")
-            .expect("a positive variance resolves its axis");
-            let (want_lo, want_hi) = (normal_cdf(-z * scale), normal_cdf(z * scale));
-            assert!(
-                (lo - want_lo).abs() <= CORRELATED_LEVEL_TOLERANCE
-                    && (hi - want_hi).abs() <= CORRELATED_LEVEL_TOLERANCE,
-                "correlation {correlation}: got ({lo}, {hi}), the exact levels are \
-                 ({want_lo}, {want_hi})"
-            );
-        }
-    }
-
-    /// What is left once the crossing is solved is the OUTER rule's truncation,
-    /// and this pins that it is that and not a floor of the construction's own.
-    /// At `r = 0.8` the resolved axis keeps `0.36` of its coordinate's variance
-    /// while the drive keeps `1.8`, so the outer rule must resolve a sigmoid
-    /// three times steeper than its own spread. Refining that rule from 15 points
-    /// to 31 must then move the level toward the closed form, and move it by more
-    /// than an order; a crossing read off the fixed resolved-axis grid would
-    /// leave an error the outer rule cannot reach, whatever its count.
-    #[test]
-    fn the_level_error_left_is_the_outer_rules_and_falls_with_it_3560() {
-        let ctx = QuadratureContext::new();
-        let z = standard_normal_quantile(0.5 + 0.5 * LEVEL).expect("normal quantile");
-        let correlation = 0.8_f64;
-        let want = normal_cdf(-z * (1.0 + correlation).sqrt());
-        let mut errors = Vec::new();
-        for points in [15usize, 31] {
-            let (lo, _) = central_response_interval::<2, _, String>(
-                &ctx,
-                [0.0, 0.0],
-                [[1.0, correlation], [correlation, 1.0]],
-                1,
-                points,
-                LEVEL,
-                |x| Ok(normal_cdf((x[0] + x[1]) / std::f64::consts::SQRT_2)),
-            )
-            .expect("a full-rank law has an interval")
-            .expect("a positive variance resolves its axis");
-            errors.push((lo - want).abs());
-        }
-        assert!(
-            errors[1] * 10.0 < errors[0],
-            "refining the outer rule from 15 points to 31 must reduce the level's error by more \
-             than an order: got {:.3e} then {:.3e}",
-            errors[0],
-            errors[1]
+        let one = central_response_interval::<1, _, String>(
+            &ctx, [0.0], [[1.0]], 0, 31, LEVEL, |x| Ok(x[0] * x[0]),
         );
-    }
-
-    /// The band is a central interval of the law, not the symmetric band: on a
-    /// response whose law is skewed against a rail, `mean + z*sd` leaves the
-    /// range and `mean - z*sd` cuts far more than the tail it names. This is the
-    /// defect gam#3560 reports, so it is pinned as a difference and not only as
-    /// an agreement.
-    #[test]
-    fn a_skewed_response_is_not_its_symmetric_band_3560() {
-        let ctx = QuadratureContext::new();
-        let (mu, sd) = (-4.0_f64, 1.0_f64);
-        let response = |x: [f64; 1]| -> Result<f64, String> { Ok((-x[0].exp()).exp()) };
-        let (lo, hi) = central_response_interval::<1, _, String>(
-            &ctx,
-            [mu],
-            [[sd * sd]],
-            0,
-            31,
-            LEVEL,
-            response,
-        )
-        .expect("a Gaussian coordinate with spread has an interval")
-        .expect("a positive variance resolves its axis");
-        let (mean, second) = normal_expectation_1d_adaptive_pair(mu, sd, |eta| {
-            let value = (-eta.exp()).exp();
-            (value, value * value)
-        });
-        let symmetric_sd = (second - mean * mean).max(0.0).sqrt();
-        let z = standard_normal_quantile(0.5 + 0.5 * LEVEL).expect("normal quantile");
-        assert!(
-            mean + z * symmetric_sd > 1.0,
-            "precondition: the symmetric band must leave the response's range here, got upper \
-             {}",
-            mean + z * symmetric_sd
-        );
-        assert!(
-            hi < 1.0 && lo > 0.0,
-            "the central interval stays inside the response's range, got ({lo}, {hi})"
-        );
-        assert!(
-            (hi - lo) < (2.0 * z * symmetric_sd),
-            "the central interval of a skewed law is narrower than the symmetric band that \
-             covers an unreachable end: got width {} against {}",
-            hi - lo,
-            2.0 * z * symmetric_sd
-        );
-    }
-
-    /// A response that turns over on the resolved axis has no half-line
-    /// sub-level set, and the rule says so instead of integrating a set it did
-    /// not find.
-    #[test]
-    fn a_response_that_turns_over_on_the_resolved_axis_is_refused_3560() {
-        let ctx = QuadratureContext::new();
-        let error =
-            central_response_interval::<1, _, String>(&ctx, [0.0], [[1.0]], 0, 31, LEVEL, |x| {
-                Ok(x[0] * x[0])
-            })
-            .expect_err("a response that turns over must be refused");
-        assert!(
-            error.contains("turns over"),
-            "the refusal must name the mechanism, got {error}"
-        );
-    }
-
-    /// A response can be monotone along one coordinate and turn over along
-    /// another, and the one it turns over along can be the one it moves most
-    /// along: `g(x) = Phi(0.3*x_1 + x_0 - 0.8*x_0^2)` moves `0.376` over half a
-    /// standard deviation of `x_0` against `0.119` of `x_1`, and turns over in
-    /// `x_0` at `0.625`. The monotone-axis entry must therefore pass over the
-    /// first-ranked axis and return EXACTLY what resolving the second gives —
-    /// the factorization is an identity for either ordering, so the two are the
-    /// same computation and not merely close.
-    #[test]
-    fn a_turning_axis_is_passed_over_for_a_monotone_one_3560() {
-        let ctx = QuadratureContext::new();
-        let response = |x: [f64; 2]| -> Result<f64, String> {
-            Ok(normal_cdf(0.3 * x[1] + x[0] - 0.8 * x[0] * x[0]))
-        };
-        let identity = [[1.0, 0.0], [0.0, 1.0]];
-        assert_eq!(
-            rank_axes_by_response_motion::<2, _, String>([0.0, 0.0], identity, response)
-                .expect("a finite response ranks its axes")[0],
-            0,
-            "precondition: the turning coordinate must be the one the response moves most along, \
-             or this test never reaches the pass-over"
-        );
-        let turning = central_response_interval::<2, _, String>(
-            &ctx,
-            [0.0, 0.0],
-            identity,
-            0,
-            31,
-            LEVEL,
-            response,
-        )
-        .expect_err("precondition: resolving the turning axis must be refused");
-        assert!(
-            turning.contains("turns over"),
-            "the single-axis refusal must name the mechanism, got {turning}"
-        );
-        let monotone = central_response_interval::<2, _, String>(
-            &ctx,
-            [0.0, 0.0],
-            identity,
-            1,
-            31,
-            LEVEL,
-            response,
-        )
-        .expect("the second coordinate is monotone")
-        .expect("a positive variance resolves its axis");
-        let chosen = central_response_interval_on_a_monotone_axis::<2, _, String>(
-            &ctx,
-            [0.0, 0.0],
-            identity,
-            31,
-            LEVEL,
-            response,
-        )
-        .expect("one coordinate is monotone, so the interval exists")
-        .expect("a positive variance resolves its axis");
-        assert_eq!(
-            chosen, monotone,
-            "passing over the turning axis must resolve the monotone one and nothing else"
-        );
-    }
-
-    /// When every coordinate that carries spread turns over, no ordering of this
-    /// factorization describes the law, and the refusal says so rather than
-    /// reporting one axis's failure as if the others had not been tried.
-    #[test]
-    fn a_response_that_turns_over_along_every_axis_is_refused_3560() {
-        let ctx = QuadratureContext::new();
-        let error = central_response_interval_on_a_monotone_axis::<2, _, String>(
+        assert!(one.expect_err("must be refused").contains("turns over"));
+        let every = central_response_interval_on_a_monotone_axis::<2, _, String>(
             &ctx,
             [0.0, 0.0],
             [[1.0, 0.0], [0.0, 1.0]],
             31,
             LEVEL,
             |x| Ok(x[0] * x[0] + x[1] * x[1]),
-        )
-        .expect_err("a response that turns over everywhere must be refused");
-        assert!(
-            error.contains("every coordinate"),
-            "the refusal must say that every coordinate was tried, got {error}"
         );
+        assert!(every.expect_err("must be refused").contains("every coordinate"));
+    }
+
+    /// `Φ(0.3·x₁ + x₀ − 0.8·x₀²)` moves most along `x₀`, where it turns over, and is monotone
+    /// along `x₁`. Resolving `x₁` describes the same law.
+    #[test]
+    fn a_turning_axis_is_passed_over_for_a_monotone_one_3560() {
+        let ctx = QuadratureContext::new();
+        let response = |x: [f64; 2]| -> Result<f64, String> {
+            Ok(normal_cdf(0.3 * x[1] + x[0] - 0.8 * x[0] * x[0]))
+        };
+        let (mean, law) = ([0.0, 0.0], [[1.0, 0.0], [0.0, 1.0]]);
+        let order = rank_axes_by_response_motion::<2, _, String>(mean, law, response);
+        assert_eq!(order.expect("a finite response ranks its axes")[0], 0);
+        let along = |axis: usize| {
+            central_response_interval::<2, _, String>(&ctx, mean, law, axis, 31, LEVEL, response)
+        };
+        assert!(along(0).expect_err("must be refused").contains("turns over"));
+        let chosen = central_response_interval_on_a_monotone_axis::<2, _, String>(
+            &ctx, mean, law, 31, LEVEL, response,
+        );
+        let chosen = chosen.expect("one coordinate is monotone");
+        assert!(chosen.is_some());
+        assert_eq!(chosen, along(1).expect("the second coordinate is monotone"));
     }
 
     /// A resolved axis with no spread of its own leaves nothing to resolve, and

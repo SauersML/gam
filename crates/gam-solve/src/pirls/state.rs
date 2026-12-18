@@ -262,11 +262,6 @@ pub struct WorkingModelPirlsResult {
     /// absent measurement stays absent rather than borrowing the configured
     /// tolerance as if it had decided something.
     pub final_kkt_tolerance: Option<f64>,
-    /// Levenberg-Marquardt damping coefficient at the last accepted
-    /// inner iter. Used by the REML runtime to seed the next PIRLS call
-    /// at the same outer fit, avoiding 4-6 iters of damping rediscovery
-    /// when the geometry calls for `λ_LM > 1e-6`.
-    pub final_lm_lambda: f64,
     /// Gain ratio (`actual_reduction / predicted_reduction`) at the
     /// last accepted inner iter. `None` when no step was accepted
     /// (rejection-exhausted, MaxIterationsReached without acceptance).
@@ -487,11 +482,6 @@ pub struct PirlsResult {
     pub last_step_halving: usize,
     pub hessian_curvature: HessianCurvatureKind,
     pub exported_laplace_curvature: ExportedLaplaceCurvature,
-    /// Levenberg-Marquardt damping coefficient at the converged inner
-    /// iter. Cached by the REML runtime so the next PIRLS call in the
-    /// same outer optimization can seed `λ_LM` to this value instead
-    /// of cold-starting at `MADSEN_DAMPING_FLOOR`. Mirrors `WorkingModelPirlsResult::final_lm_lambda`.
-    pub final_lm_lambda: f64,
     /// Gain ratio of the last accepted LM step inside this PIRLS solve,
     /// `None` when no step was accepted (e.g. zero-iteration synthesis,
     /// rejection-exhausted, MaxIterations without acceptance). Mirrors
@@ -630,7 +620,6 @@ impl PirlsResult {
             last_step_halving: self.last_step_halving,
             hessian_curvature: self.hessian_curvature,
             exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_lm_lambda: self.final_lm_lambda,
             final_accept_rho: self.final_accept_rho,
             constraint_kkt: self.constraint_kkt.clone(),
             linear_constraints_transformed: self.linear_constraints_transformed.clone(),
@@ -734,7 +723,6 @@ impl PirlsResult {
             last_step_halving: self.last_step_halving,
             hessian_curvature: self.hessian_curvature,
             exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_lm_lambda: self.final_lm_lambda,
             final_accept_rho: self.final_accept_rho,
             constraint_kkt: self.constraint_kkt.clone(),
             linear_constraints_transformed: self.linear_constraints_transformed.clone(),

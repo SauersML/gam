@@ -3,7 +3,6 @@
 
 use crate::cubic_cell_kernel::{self, DenestedPartitionCell, LocalSpanCubic};
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
-use crate::outer_subsample::WeightedOuterRow;
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 use gam_math::nested_dual::JetField;
 use ndarray::{Array1, Array2};
@@ -204,65 +203,6 @@ pub(crate) fn build_denested_partition_cells(
     Ok(cells)
 }
 
-pub(crate) struct ObservedDenestedCellPartials {
-    pub(crate) coeff: [f64; 4],
-    pub(crate) dc_da: [f64; 4],
-    pub(crate) dc_db: [f64; 4],
-    pub(crate) dc_daa: [f64; 4],
-    pub(crate) dc_dab: [f64; 4],
-    pub(crate) dc_dbb: [f64; 4],
-}
-
-impl ObservedDenestedCellPartials {
-    /// The index's coefficient cubic on a score span and a link span, with its
-    /// partials in `(a, b)`.
-    pub(crate) fn on_spans(
-        score_span: LocalSpanCubic,
-        link_span: LocalSpanCubic,
-        a: f64,
-        b: f64,
-        scale: f64,
-    ) -> Self {
-        let scaled = |cubic| scale_coeff4(cubic, scale);
-        let (dc_da, dc_db) =
-            cubic_cell_kernel::denested_cell_coefficient_partials(score_span, link_span, a, b);
-        let (dc_daa, dc_dab, dc_dbb) =
-            cubic_cell_kernel::denested_cell_second_partials(score_span, link_span, a, b);
-        Self {
-            coeff: scaled(cubic_cell_kernel::denested_cell_coefficients(score_span, link_span, a, b)),
-            dc_da: scaled(dc_da),
-            dc_db: scaled(dc_db),
-            dc_daa: scaled(dc_daa),
-            dc_dab: scaled(dc_dab),
-            dc_dbb: scaled(dc_dbb),
-        }
-    }
-}
-
-pub(crate) fn observed_denested_cell_partials(
-    z_obs: f64,
-    a: f64,
-    b: f64,
-    score_warp: Option<&crate::bms::DeviationRuntime>,
-    beta_h: Option<&Array1<f64>>,
-    link_dev: Option<&crate::bms::DeviationRuntime>,
-    beta_w: Option<&Array1<f64>>,
-    scale: f64,
-) -> Result<ObservedDenestedCellPartials, String> {
-    let u_obs = a + b * z_obs;
-    let score_span_obs = if let (Some(runtime), Some(beta_h)) = (score_warp, beta_h) {
-        runtime.local_cubic_at(beta_h.view(), z_obs)?
-    } else {
-        zero_local_span_cubic()
-    };
-    let link_span_obs = if let (Some(runtime), Some(beta_w)) = (link_dev, beta_w) {
-        runtime.local_cubic_at(beta_w.view(), u_obs)?
-    } else {
-        zero_local_span_cubic()
-    };
-    Ok(ObservedDenestedCellPartials::on_spans(score_span_obs, link_span_obs, a, b, scale))
-}
-
 pub(crate) fn psi_derivative_location(
     derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
     psi_index: usize,
@@ -289,25 +229,6 @@ pub(crate) fn parameter_block_specs_match_rows(
         && specs
             .iter()
             .all(|spec| spec.design.nrows() == expected_n && spec.offset.len() == expected_n)
-}
-
-/// Per-row HT-weighted iteration: returns one `WeightedOuterRow` per
-/// retained row when a subsample is active; otherwise returns
-/// `(index, weight = 1.0, stratum = 0)` for every row in `0..n`.
-pub(crate) fn outer_weighted_rows(
-    opts: &crate::custom_family::BlockwiseFitOptions,
-    n: usize,
-) -> Vec<WeightedOuterRow> {
-    match opts.outer_score_subsample.as_ref() {
-        Some(s) => s.rows.as_ref().clone(),
-        None => (0..n)
-            .map(|index| WeightedOuterRow {
-                index,
-                weight: 1.0,
-                stratum: 0,
-            })
-            .collect(),
-    }
 }
 
 /// Shared monotonicity line-search safeguard for linear inequality constraints
@@ -692,18 +613,18 @@ pub(crate) fn reproducible_chunk_parallelism() -> usize {
     })
 }
 
-/// Deterministic-order parallel reduction over a row-index slice.
+/// Deterministic-order parallel reduction over the rows `0..n`.
 ///
-/// Splits `rows` into contiguous chunks sized to saturate the rayon pool
+/// Splits them into contiguous chunks sized to saturate the rayon pool
 /// (several chunks per worker, floored so small `n` stays coarse), processes
 /// each chunk sequentially in parallel via `process_row`, and combines the
 /// per-chunk accumulators in chunk-index order via `combine` on the calling
-/// thread. The chunk count is a pure function of `(rows.len(),
+/// thread. The chunk count is a pure function of `(n,
 /// reproducible_chunk_parallelism())` — the latter a process constant, NOT the
 /// live scoped-pool worker count — so the reduction tree is fixed across calls
 /// and across pool sizes regardless of rayon's work-stealing decisions.
 ///
-/// `try_fold/try_reduce` over `rows.into_par_iter()` does **not** have
+/// `try_fold/try_reduce` over `(0..n).into_par_iter()` does **not** have
 /// this property: rayon's adaptive splitter sets chunk boundaries based
 /// on `current_num_threads()` and runtime work-stealing, so two calls
 /// with identical inputs can return ULP-different floating-point sums
@@ -713,21 +634,19 @@ pub(crate) fn reproducible_chunk_parallelism() -> usize {
 /// row-reduction that the bernoulli / survival sigma-ψ paths funnel
 /// through; their per-row contributions are the dominant non-deterministic
 /// source in the marginal-slope outer-loop score / Hessian sums.
-pub(crate) fn chunked_row_reduction<Item, Acc, Init, Process, Combine>(
-    rows: &[Item],
+pub(crate) fn chunked_row_reduction<Acc, Init, Process, Combine>(
+    n: usize,
     init: Init,
     process_row: Process,
     combine: Combine,
 ) -> Result<Acc, String>
 where
-    Item: Sync + Copy,
     Acc: Send,
     Init: Fn() -> Acc + Sync,
-    Process: Fn(Item, &mut Acc) -> Result<(), String> + Sync,
+    Process: Fn(usize, &mut Acc) -> Result<(), String> + Sync,
     Combine: FnMut(&mut Acc, Acc),
 {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    let n = rows.len();
     if n == 0 {
         return Ok(combine_in_order(&init, Vec::new(), combine));
     }
@@ -738,7 +657,7 @@ where
     // keeps load balanced across an uneven row-cost tail (work-stealing still
     // moves whole chunks, never partial sums) without flooding the sequential
     // `combine` with tiny partials. The count is a pure function of
-    // `(rows.len(), reproducible_chunk_parallelism())`; the latter is the
+    // `(n, reproducible_chunk_parallelism())`; the latter is the
     // process-stable machine parallelism (NOT the live scoped-pool worker
     // count), so chunk boundaries are invariant to the executing pool size and
     // the ordered `Vec` collect + sequential `combine` keep the reduction
@@ -766,7 +685,7 @@ where
         .map(|chunk_idx| -> Result<Acc, String> {
             let start = chunk_idx * chunk_size;
             let end = (start + chunk_size).min(n);
-            reduce_row_chunk(&rows[start..end], &init, &process_row)
+            reduce_row_chunk(start..end, &init, &process_row)
         })
         .collect::<Result<Vec<Acc>, String>>()?;
     Ok(combine_in_order(&init, chunk_states, combine))
@@ -785,19 +704,18 @@ where
 /// is live at most once per stack whatever the inliner does, and the split frame
 /// holds the chunk bounds and three references.
 #[inline(never)]
-fn reduce_row_chunk<Item, Acc, Init, Process>(
-    rows: &[Item],
+fn reduce_row_chunk<Acc, Init, Process>(
+    rows: std::ops::Range<usize>,
     init: &Init,
     process_row: &Process,
 ) -> Result<Acc, String>
 where
-    Item: Copy,
     Init: Fn() -> Acc,
-    Process: Fn(Item, &mut Acc) -> Result<(), String>,
+    Process: Fn(usize, &mut Acc) -> Result<(), String>,
 {
     let mut acc = init();
-    for &item in rows {
-        process_row(item, &mut acc)?;
+    for row in rows {
+        process_row(row, &mut acc)?;
     }
     Ok(acc)
 }
@@ -996,123 +914,5 @@ mod tests {
                 landed[0]
             );
         }
-    }
-}
-
-/// Horvitz-Thompson semantics of the stratified outer-score subsample and its
-/// row helpers, beside the crate-private helpers they pin (moved from
-/// tests/inference/misc/subsample_outer_integration.rs and
-/// tests/regressions/families/family_suite.rs, #2899).
-#[cfg(test)]
-mod outer_row_tests {
-    use super::*;
-    use crate::outer_subsample::OuterScoreSubsample;
-
-    // ---------------------------------------------------------------------------
-    // Per-row Horvitz-Thompson semantics.
-    //
-    // `OuterScoreSubsample` carries per-row inverse-inclusion weights w_i =
-    // N_h / k_h for the row's stratum. The stratified builder uses
-    // ceil(k * N_h / n).max(1), so per-stratum sampling fractions are unequal:
-    //   - the "max(1)" boost produces large w for a one-row sample of a rare
-    //     stratum, exactly the design knob that lets rare classes contribute
-    //     to the outer score
-    //   - the "ceil" boost makes most strata sample slightly above the global
-    //     rate, so per-row HT weights lie below n/m in the bulk and above n/m
-    //     in the rare tail
-    // A single global rescale by mean(w) under-weights rare strata and over-
-    // weights common strata; that bias is exactly what the per-row weights
-    // recover.
-    // ---------------------------------------------------------------------------
-
-    #[test]
-    fn per_row_ht_weight_recovers_full_data_sum_under_constant_within_stratum() {
-        // Construct a tiny dataset where every row in a given stratum has the
-        // same per-row contribution `c_h`, so the full-data sum is exactly
-        // sum_h N_h * c_h. The HT estimator should reproduce that exactly:
-        //   sum_{i in mask} w_i * c_{h(i)} = sum_h k_h * (N_h/k_h) * c_h
-        //                                  = sum_h N_h * c_h
-        // The deliberately-unequal stratum sizes (1 row in stratum A, many
-        // in stratum B) force the builder into the "max(1) for the rare
-        // stratum, ceil for the bulk" regime, which is the exact case where
-        // the legacy global-scale would give the wrong answer.
-        let n_full = 100usize;
-        // Stratum A: a single rare row at index 0; per-row contribution c_A = 7.0.
-        // Stratum B: rows 1..n_full; per-row contribution c_B = 1.0.
-        let c_at = |i: usize| -> f64 { if i == 0 { 7.0 } else { 1.0 } };
-        let true_sum: f64 = (0..n_full).map(c_at).sum();
-        assert!((true_sum - (7.0 + 99.0)).abs() < 1e-12);
-
-        // Subsample: row 0 (the rare A row at k_A=1, N_A=1, w_A=1) plus rows
-        // 1..3 from the bulk (k_B=2, N_B=99, w_B=49.5). The legacy global
-        // weight_scale would be n/m = 100/3 ~ 33.33 and would *bias* both
-        // contributions; the correct HT estimator multiplies row 0 by 1.0 and
-        // rows 1..3 by N_B/k_B = 49.5.
-        let weighted_rows = vec![
-            WeightedOuterRow {
-                index: 0,
-                weight: 1.0,
-                stratum: 0,
-            },
-            WeightedOuterRow {
-                index: 1,
-                weight: 49.5,
-                stratum: 1,
-            },
-            WeightedOuterRow {
-                index: 2,
-                weight: 49.5,
-                stratum: 1,
-            },
-        ];
-        let s = OuterScoreSubsample::from_weighted_rows(weighted_rows, n_full, 0);
-
-        // Per-row HT estimator (the new contract): sum w_i * c_i over masked rows.
-        let ht_sum: f64 = s.rows.iter().map(|r| r.weight * c_at(r.index)).sum();
-        // = 1*7 + 49.5*1 + 49.5*1 = 7 + 99 = 106 = true_sum
-        assert!(
-            (ht_sum - true_sum).abs() < 1e-9,
-            "HT estimator must recover full-data sum: got {ht_sum}, want {true_sum}",
-        );
-
-        // The legacy global rescale (n_full / m = 33.33) would give a
-        // demonstrably biased estimate.
-        let m = s.mask.len() as f64;
-        let masked_sum: f64 = s.mask.iter().map(|&i| c_at(i)).sum();
-        let legacy_global = (n_full as f64 / m) * masked_sum;
-        // legacy = 33.33 * (7 + 1 + 1) = 33.33 * 9 = 300, far from 106.
-        assert!(
-            (legacy_global - true_sum).abs() > 50.0,
-            "legacy global rescale must be biased here; got {legacy_global} vs true {true_sum}",
-        );
-    }
-
-    #[test]
-    fn bug_marginal_slope_outer_weighted_rows_match_documented_row_weights() {
-        let rows = vec![
-            WeightedOuterRow {
-                index: 1,
-                weight: 2.5,
-                stratum: 4,
-            },
-            WeightedOuterRow {
-                index: 3,
-                weight: 5.0,
-                stratum: 7,
-            },
-        ];
-        let mut opts = crate::custom_family::BlockwiseFitOptions::default();
-        opts.outer_score_subsample = Some(OuterScoreSubsample::from_weighted_rows(rows, 5, 123).into());
-
-        let weighted = outer_weighted_rows(&opts, 5);
-        assert_eq!(
-            weighted.len(),
-            2,
-            "outer_weighted_rows must return only retained rows when a subsample is active."
-        );
-        assert!(
-            (weighted[0].weight - 2.5).abs() < 1e-12 && (weighted[1].weight - 5.0).abs() < 1e-12,
-            "outer_weighted_rows must preserve per-row Horvitz-Thompson weights exactly."
-        );
     }
 }

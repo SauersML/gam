@@ -9,12 +9,11 @@
 
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::flex_row::{GRADIENT_DEGREE, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::residual_repair_kernel::{ResidualDriveKernel, residual_hessian_dense};
 use super::row_kernel::*;
 use super::*;
-use crate::row_kernel::{RowKernelCache, RowSet};
+use crate::row_kernel::RowKernelCache;
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use std::ops::Range;
 
@@ -95,12 +94,10 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(state);
         }
         let neg_log_lik = if self.effective_flex_active(block_states)? {
-            let degree = if need_hessian { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
             self.lower_flex_row(
                 row,
                 block_states,
                 Self::row_ctx(cache, row),
-                cache.cell_moments(row, degree),
                 need_hessian,
                 scratch,
             )?
@@ -234,8 +231,8 @@ impl BernoulliMarginalSlopeFamily {
         cache: &RowKernelCache<K>,
     ) -> ExactNewtonJointGradientEvaluation {
         ExactNewtonJointGradientEvaluation {
-            log_likelihood: row_kernel_log_likelihood(cache, &RowSet::All),
-            gradient: -row_kernel_gradient(kernel, cache, &RowSet::All),
+            log_likelihood: row_kernel_log_likelihood(cache),
+            gradient: -row_kernel_gradient(kernel, cache),
         }
     }
 
@@ -246,7 +243,7 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<ExactNewtonJointFusedDenseEvaluation, String> {
         if self.residual_active() {
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel, &RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
                 gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
                 hessian: residual_hessian_dense(&kernel, &cache)?,
@@ -254,10 +251,10 @@ impl BernoulliMarginalSlopeFamily {
         }
         if !self.effective_flex_active(block_states)? {
             let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel, &RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
                 gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
-                hessian: row_kernel_hessian_dense(&kernel, &cache, &RowSet::All)?,
+                hessian: row_kernel_hessian_dense(&kernel, &cache)?,
             });
         }
         let cache = self.build_exact_eval_cache(block_states)?;
@@ -425,7 +422,6 @@ impl BernoulliMarginalSlopeFamily {
         directions: &[Array1<f64>],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
-        self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
         let derivatives = self.pull_back_row_matrices(
             directions.len(),
             &cache.slices,
@@ -456,7 +452,6 @@ impl BernoulliMarginalSlopeFamily {
             .iter()
             .map(|&(u, v)| (position(u), position(v)))
             .collect::<Vec<_>>();
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let derivatives = self.pull_back_row_matrices(
             pairs.len(),
             &cache.slices,

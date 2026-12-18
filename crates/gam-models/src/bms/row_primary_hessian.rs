@@ -1,25 +1,10 @@
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::flex_row::{CellMomentSource, FOURTH_DEGREE, HESSIAN_DEGREE, THIRD_DEGREE};
+use super::flex_row::{FOURTH_DEGREE, HESSIAN_DEGREE, THIRD_DEGREE};
 use super::gradient_paths::*;
 use super::hessian_paths::*;
 use super::*;
 use crate::latent_anchor::{smaller_tail_log_target, solve_log_tail_root};
-
-/// The derivative moments through `degree` of one row's cells. The rows keep them for the
-/// whole coefficient point, so they don't go through the per-cell cache.
-fn row_cell_moments(
-    cells: impl IntoIterator<Item = exact_kernel::DenestedPartitionCell>,
-    degree: usize,
-) -> Result<Vec<CachedDenestedCellMoments>, String> {
-    cells
-        .into_iter()
-        .map(|partition_cell| {
-            exact_kernel::evaluate_cell_derivative_moments_uncached(partition_cell.cell, degree)
-                .map(|state| CachedDenestedCellMoments { partition_cell, state })
-        })
-        .collect()
-}
 
 impl BernoulliMarginalSlopeFamily {
     pub(super) fn intercept_primary_point(
@@ -230,175 +215,14 @@ impl BernoulliMarginalSlopeFamily {
             .into_par_iter()
             .map(|row| self.build_row_exact_context(row, block_states))
             .collect::<Result<Vec<_>, String>>()?;
-        let row_cell_moments = self.build_row_cell_moments_bundle(block_states, &row_contexts, 9)?;
-        // #979 Stage C: when the dense bundle was refused (the large-n
-        // regime), build the certified Chebyshev cell-moment family forest
-        // instead — O(leaves × combos × m²) ladder evaluations once per β,
-        // then transcendental-free per-row moment lookups with per-cell
-        // ladder fallback.
-        let cell_family_forest = if row_cell_moments.is_none() {
-            self.build_cell_family_forest(block_states, &row_contexts)?
-        } else {
-            None
-        };
         Ok(BernoulliMarginalSlopeExactEvalCache {
             slices,
             primary,
             row_contexts,
-            row_cell_moments,
-            cell_family_forest,
-            row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
-            row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
             row_primary_hessians: RowPrimaryEvalCache::Empty,
             surface_thirds: RowTensors::new(n),
             surface_fourths: RowTensors::new(n),
         })
-    }
-
-    /// Build the certified Chebyshev cell-moment family forest for the
-    /// current β snapshot (#979 Stage C). `None` (never an error) when the
-    /// FLEX path is inactive, the latent measure is non-standard-normal,
-    /// there are no deviation breakpoints, or the forest partition fails —
-    /// every caller falls back to direct ladder quadrature per cell, so a
-    /// missing forest is a performance regression only, never a numerical
-    /// one.
-    pub(crate) fn build_cell_family_forest(
-        &self,
-        block_states: &[ParameterBlockState],
-        row_contexts: &[BernoulliMarginalSlopeRowExactContext],
-    ) -> Result<Option<crate::cell_moment_family::CellFamilyForest>, String> {
-        use crate::cell_moment_family::{CellFamilyForest, CellMomentFamilySpec, ComboKey};
-        if !self.effective_flex_active(block_states)? {
-            return Ok(None);
-        }
-        if !matches!(self.latent_measure, LatentMeasureKind::StandardNormal) {
-            return Ok(None);
-        }
-        let n = self.y.len();
-        if row_contexts.len() != n {
-            return Ok(None);
-        }
-        let score_breaks: Vec<f64> = self
-            .score_warp
-            .as_ref()
-            .map(|runtime| runtime.breakpoints().to_vec())
-            .unwrap_or_default();
-        let link_breaks: Vec<f64> = self
-            .link_dev
-            .as_ref()
-            .map(|runtime| runtime.breakpoints().to_vec())
-            .unwrap_or_default();
-        if score_breaks.is_empty() && link_breaks.is_empty() {
-            return Ok(None);
-        }
-        let beta_h = self.score_beta(block_states)?;
-        let beta_w = self.link_beta(block_states)?;
-        let a_rows = row_contexts.iter().map(|context| context.intercept).collect::<Vec<_>>();
-        let b_rows = block_states[1].eta.to_vec();
-        let Ok(mut forest) =
-            CellFamilyForest::partition(&a_rows, &b_rows, &score_breaks, &link_breaks)
-        else {
-            return Ok(None);
-        };
-        // Demand pass: every row's interior finite cells, keyed by combo.
-        // Tail (semi-infinite) cells keep their closed-form affine anchors —
-        // interpolating them would be slower than the closed form.
-        let demands: Vec<(usize, ComboKey, CellMomentFamilySpec)> = (0..n)
-            .into_par_iter()
-            .map(|row| -> Result<Vec<_>, String> {
-                let cells =
-                    self.denested_partition_cells(a_rows[row], b_rows[row], beta_h, beta_w)?;
-                Ok(cells
-                    .into_iter()
-                    .filter(|pc| pc.cell.left.is_finite() && pc.cell.right.is_finite())
-                    .map(|pc| {
-                        (
-                            row,
-                            ComboKey::new(pc.score_span, pc.link_span, pc.left_edge, pc.right_edge),
-                            CellMomentFamilySpec {
-                                score_span: pc.score_span,
-                                link_span: pc.link_span,
-                                left: pc.left_edge,
-                                right: pc.right_edge,
-                                max_degree: 9,
-                            },
-                        )
-                    })
-                    .collect())
-            })
-            .try_reduce(Vec::new, |mut left, right| {
-                left.extend(right);
-                Ok(left)
-            })?;
-        forest.build_families(demands);
-        Ok(Some(forest))
-    }
-
-    /// The moments through `max_degree` of every row's cells, or `None` when the rows have
-    /// no cells (a rigid fit, or a finite law, whose rows sum its nodes) or when they would
-    /// exceed the operator cache; the rows then evaluate their own.
-    pub(super) fn build_row_cell_moments_bundle(
-        &self,
-        block_states: &[ParameterBlockState],
-        row_contexts: &[BernoulliMarginalSlopeRowExactContext],
-        max_degree: usize,
-    ) -> Result<Option<RowCellMomentsBundle>, String> {
-        if !self.effective_flex_active(block_states)?
-            || !matches!(self.latent_measure, LatentMeasureKind::StandardNormal)
-        {
-            return Ok(None);
-        }
-        let n = self.y.len();
-        let max_cells = n.saturating_mul(self.max_denested_partition_cells_per_row());
-        if !self.cell_moments_fit(max_cells, max_degree) {
-            return Ok(None);
-        }
-        let beta_h = self.score_beta(block_states)?;
-        let beta_w = self.link_beta(block_states)?;
-        let rows = (0..n)
-            .into_par_iter()
-            .map(|row| {
-                let cells = self.denested_partition_cells(
-                    row_contexts[row].intercept,
-                    block_states[1].eta[row],
-                    beta_h,
-                    beta_w,
-                )?;
-                row_cell_moments(cells, max_degree)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Some(RowCellMomentsBundle { max_degree, rows }))
-    }
-
-    /// The cells of `base` with their moments through the higher `max_degree`, or `None` when
-    /// those would exceed the operator cache.
-    pub(super) fn extend_row_cell_moments_bundle(
-        &self,
-        base: &RowCellMomentsBundle,
-        max_degree: usize,
-    ) -> Result<Option<RowCellMomentsBundle>, String> {
-        if !self.cell_moments_fit(base.rows.iter().map(Vec::len).sum(), max_degree) {
-            return Ok(None);
-        }
-        let rows = base
-            .rows
-            .par_iter()
-            .map(|cells| row_cell_moments(cells.iter().map(|cell| cell.partition_cell), max_degree))
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Some(RowCellMomentsBundle { max_degree, rows }))
-    }
-
-    /// Whether the moments through `degree` of `cells` cells stay within the operator cache.
-    fn cell_moments_fit(&self, cells: usize, degree: usize) -> bool {
-        let bytes = RowCellMomentsBundle::estimated_resident_bytes(self.y.len(), cells, degree);
-        let limit = self.policy.max_operator_cache_bytes;
-        if bytes > limit {
-            log::debug!(
-                "[BMS row-cell-moments] not stored: n={} cells={cells} degree={degree} bytes={bytes} limit={limit}",
-                self.y.len()
-            );
-        }
-        bytes <= limit
     }
 
     pub(super) fn build_row_primary_hessian_cache(
@@ -495,7 +319,6 @@ impl BernoulliMarginalSlopeFamily {
                             row,
                             block_states,
                             row_ctx,
-                            cache.cell_moments(row, HESSIAN_DEGREE),
                             true,
                             scratch,
                         )?;
@@ -590,9 +413,7 @@ impl BernoulliMarginalSlopeFamily {
         // Flex path: full IFT analytic kernel.
         if self.effective_flex_active(block_states)? {
             let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
-            let moments = CellMomentSource::default();
-            let neglog =
-                self.lower_flex_row(row, block_states, row_ctx, moments, true, &mut scratch)?;
+            let neglog = self.lower_flex_row(row, block_states, row_ctx, true, &mut scratch)?;
             return Ok((neglog, scratch.grad, scratch.hess));
         }
         // Rigid path: closed-form observed eta with probit frailty scaling.

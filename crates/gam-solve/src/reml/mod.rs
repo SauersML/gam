@@ -4499,8 +4499,8 @@ pub(crate) struct PirlsLruCache {
     // Stored tuple: (compacted result, last-touched clock, estimated bytes).
     pub(crate) map: HashMap<Vec<u64>, (Arc<PirlsResult>, u64, usize)>,
     /// The entries of `map` that are seed-independent solves, each with the
-    /// inner problem it solved (#4595): a cold solve, from no warm start, no
-    /// damping hint and no first-step Gram, that reached a certified minimum.
+    /// inner problem it solved (#4595): a cold solve, from no warm start and no
+    /// first-step Gram, that reached a certified minimum.
     /// Such a solve is a function of its key and that problem alone, so an outer
     /// restart that forgets the search path may keep it (see
     /// [`Self::retain_seed_independent`]).
@@ -5306,19 +5306,6 @@ pub(crate) struct RemlState<'a> {
     /// Default 0 / false.
     pub(crate) last_inner_iters: Arc<AtomicUsize>,
     pub(crate) last_inner_converged: Arc<AtomicBool>,
-
-    /// Persisted Levenberg-Marquardt damping coefficient from the most
-    /// recent successful PIRLS solve, bit-packed into an `AtomicU64`
-    /// (`f64::to_bits` low 64 bits). Read at the start of
-    /// `execute_pirls_if_needed` and written into the
-    /// `PirlsConfig::initial_lm_lambda` hint so the inner Newton seeds
-    /// `λ_LM` near the damping the previous solve discovered, instead
-    /// of cold-starting at `1e-6` and burning 4-6 halving steps to
-    /// recover. `0` (the default) signals "no hint"; the inner solver
-    /// clamps any positive hint into `[1e-6, 1e-3]` so a stale value
-    /// cannot destabilize the next solve. Reset on `reset_surface` and
-    /// on failed solves.
-    pub(crate) last_pirls_lm_lambda: Arc<AtomicU64>,
 
     /// The negative-binomial `θ` every inner solve holds, bit-packed `f64`
     /// (`f64::to_bits`), `0` before it is set: the inner solve must not move a `θ`

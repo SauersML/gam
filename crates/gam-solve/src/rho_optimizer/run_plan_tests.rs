@@ -89,52 +89,6 @@ fn certificate_attests_consistent_quadratic() {
     assert!(cert.stationarity.bound() > 0.0 && cert.stationarity.projected_norm().is_finite());
 }
 
-#[test]
-fn closure_objective_default_order_dispatch_preserves_value_lane() {
-    let value_calls = Arc::new(AtomicUsize::new(0));
-    let derivative_calls = Arc::new(AtomicUsize::new(0));
-    let problem = OuterProblem::new(2).with_gradient(Derivative::Analytic);
-    let mut objective = problem.build_objective(
-        (),
-        {
-            let value_calls = Arc::clone(&value_calls);
-            move |_: &mut (), _: &Array1<f64>| {
-                value_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(7.0)
-            }
-        },
-        {
-            let derivative_calls = Arc::clone(&derivative_calls);
-            move |_: &mut (), rho: &Array1<f64>| {
-                derivative_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(OuterEval {
-                    cost: 11.0,
-                    gradient: Array1::ones(rho.len()),
-                    hessian: None,
-                    inner_beta_hint: None,
-                })
-            }
-        },
-        None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-    );
-    let rho = array![0.0, 0.0];
-
-    let value = objective
-        .eval_with_order(&rho, OuterEvalOrder::Value)
-        .expect("value-only closure dispatch");
-    assert_eq!(value.cost, 7.0);
-    assert_eq!(value_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(derivative_calls.load(Ordering::Relaxed), 0);
-
-    let derivative = objective
-        .eval_with_order(&rho, OuterEvalOrder::ValueAndGradient)
-        .expect("derivative-bearing closure dispatch");
-    assert_eq!(derivative.cost, 11.0);
-    assert_eq!(value_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(derivative_calls.load(Ordering::Relaxed), 1);
-}
-
 /// #2414: multi-start screening deliberately stops at first order even when
 /// the objective can supply analytic curvature.  The screening certificate
 /// must therefore require exactly the order it requested, while the eventual
@@ -1360,216 +1314,6 @@ fn certificate_full_space_unchanged_when_nothing_railed() {
     );
 }
 
-// The two `outer_scaled_tolerance_*` tests that lived here have
-// been removed: the helper is gone in favor of opt 0.5.0's
-// `GradientTolerance::relative_to_cost(τ)`. Equivalent threshold
-// coverage now lives upstream as
-// `opt::tests::gradient_tolerance_relative_to_cost_matches_textbook_form`.
-
-#[test]
-fn plan_analytic_hessian_selects_arc() {
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: Derivative::Analytic,
-        n_params: 3,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Arc);
-    assert_eq!(p.hessian_source, HessianSource::Analytic);
-}
-
-#[test]
-fn plan_reserves_analytic_hessian_for_terminal_certificate_2359() {
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: Derivative::Analytic,
-        n_params: 3,
-        psi_dim: 1,
-        fixed_point_available: true,
-        prefer_gradient_only: true,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Bfgs);
-    assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn plan_no_hessian_few_params_selects_bfgs() {
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: Derivative::Unavailable,
-        n_params: 3,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Bfgs);
-    assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn plan_no_hessian_many_params_selects_bfgs() {
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: Derivative::Unavailable,
-        n_params: 12,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Bfgs);
-    assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn plan_cost_only_few_params_fails_loudly_with_bfgs() {
-    // No analytic gradient and no analytic Hessian: a genuinely cost-only
-    // objective, which is a programming error since every outer objective now supplies an
-    // analytic gradient. The planner emits Bfgs, which the runner rejects
-    // loudly for needing a gradient the objective cannot supply — by
-    // design, a cost-only objective has no working primary.
-    let cap = OuterCapability {
-        gradient: Derivative::Unavailable,
-        hessian: Derivative::Unavailable,
-        n_params: 5,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Bfgs);
-}
-
-#[test]
-fn plan_no_gradient_with_declared_hessian_stays_bfgs() {
-    // Contradictory capability (Hessian declared but no gradient) keeps the
-    // Bfgs reject-with-context path.
-    let cap = OuterCapability {
-        gradient: Derivative::Unavailable,
-        hessian: Derivative::Analytic,
-        n_params: 4,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Bfgs);
-    assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn zero_params_selects_arc() {
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: Derivative::Analytic,
-        n_params: 0,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Arc);
-    assert_eq!(p.hessian_source, HessianSource::Analytic);
-}
-
-#[test]
-fn closure_objective_delegates() {
-    let mut obj = ClosureObjective {
-        state: 42_i32,
-        cap: OuterCapability {
-            gradient: Derivative::Analytic,
-            hessian: Derivative::Unavailable,
-            n_params: 1,
-            psi_dim: 0,
-            fixed_point_available: false,
-            prefer_gradient_only: false,
-            disable_fixed_point: false,
-        },
-        cost_fn: |_: &mut i32, _: &Array1<f64>| Ok(1.0),
-        eval_fn: |_: &mut i32, _: &Array1<f64>| {
-            Ok(OuterEval {
-                cost: 1.0,
-                gradient: Array1::zeros(1),
-                hessian: None,
-                inner_beta_hint: None,
-            })
-        },
-        eval_order_fn: None::<
-            fn(&mut i32, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-        >,
-        reset_fn: Some(|st: &mut i32| {
-            *st = 42;
-        }),
-        efs_fn: None::<fn(&mut i32, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-        rail_face_limit_fn: None,
-        zero_smoothing_face_fn: None,
-        criterion_invariance_fn: None,
-        criterion_rank_fn: None,
-        incumbent_mode_excess_fn: None,
-        seed_fn: None::<fn(&mut i32, &Array1<f64>) -> Result<SeedOutcome, EstimationError>>,
-        terminal_eval_order: None,
-    };
-    assert_eq!(obj.capability().n_params, 1);
-    assert_eq!(obj.eval_cost(&Array1::zeros(1)).unwrap(), 1.0);
-}
-
-#[test]
-fn closure_objective_seed_inner_state_delegates_when_hook_present() {
-    let mut obj = ClosureObjective {
-        state: Vec::<f64>::new(),
-        cap: OuterCapability {
-            gradient: Derivative::Analytic,
-            hessian: Derivative::Unavailable,
-            n_params: 1,
-            psi_dim: 0,
-            fixed_point_available: false,
-            prefer_gradient_only: false,
-            disable_fixed_point: false,
-        },
-        cost_fn: |_: &mut Vec<f64>, _: &Array1<f64>| Ok(0.0),
-        eval_fn: |_: &mut Vec<f64>, _: &Array1<f64>| {
-            Ok(OuterEval {
-                cost: 0.0,
-                gradient: Array1::zeros(1),
-                hessian: None,
-                inner_beta_hint: None,
-            })
-        },
-        eval_order_fn: None::<
-            fn(&mut Vec<f64>, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-        >,
-        reset_fn: None::<fn(&mut Vec<f64>)>,
-        efs_fn: None::<fn(&mut Vec<f64>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-        rail_face_limit_fn: None,
-        zero_smoothing_face_fn: None,
-        criterion_invariance_fn: None,
-        criterion_rank_fn: None,
-        incumbent_mode_excess_fn: None,
-        seed_fn: None::<fn(&mut Vec<f64>, &Array1<f64>) -> Result<SeedOutcome, EstimationError>>,
-        terminal_eval_order: None,
-    }
-    .with_seed_inner_state(|state: &mut Vec<f64>, beta: &Array1<f64>| {
-        state.extend(beta.iter().copied());
-        Ok(SeedOutcome::Installed)
-    });
-
-    let outcome = obj.seed_inner_state(&array![1.5, -2.0]).unwrap();
-    assert_eq!(outcome, SeedOutcome::Installed);
-    assert_eq!(obj.state, vec![1.5, -2.0]);
-}
-
 #[test]
 fn writable_inner_seed_hook_does_not_authorize_off_target_evaluations() {
     #[derive(Default)]
@@ -1697,58 +1441,6 @@ fn auxiliary_psi_is_never_synthetically_oversmoothed() {
         .seen
         .iter()
         .all(|theta| theta[1].to_bits() == literal_seed[1].to_bits()));
-}
-
-#[test]
-fn run_bfgs_mode_aware_eval_skips_hessian_work() {
-    let seen_orders = Arc::new(Mutex::new(Vec::new()));
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Unavailable)
-        .with_initial_rho(array![1.0])
-        .with_max_iter(1);
-    let mut obj = problem.build_objective_with_eval_order(
-        (),
-        |_: &mut (), theta: &Array1<f64>| Ok(theta[0] * theta[0]),
-        |_: &mut (), _: &Array1<f64>| {
-            Err(EstimationError::InvalidInput(
-                "legacy eager eval should not run on BFGS".to_string(),
-            ))
-        },
-        {
-            let seen_orders = Arc::clone(&seen_orders);
-            move |_: &mut (), theta: &Array1<f64>, order: OuterEvalOrder| {
-                seen_orders.lock().unwrap().push(order);
-                Ok(OuterEval {
-                    cost: theta[0] * theta[0],
-                    gradient: array![2.0 * theta[0]],
-                    hessian: None,
-                    inner_beta_hint: None,
-                })
-            }
-        },
-        None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-    );
-    let result = problem
-        .run(&mut obj, "mode-aware bfgs first order")
-        .expect("BFGS should use the order-aware first-order bridge");
-    assert_eq!(result.plan_used.solver, Solver::Bfgs);
-    let seen_orders = seen_orders.lock().unwrap();
-    assert!(
-        !seen_orders.is_empty(),
-        "mode-aware eval hook should have been used"
-    );
-    assert!(
-        seen_orders
-            .iter()
-            .all(|order| *order != OuterEvalOrder::ValueGradientHessian),
-        "BFGS must not request Hessian work, saw {seen_orders:?}"
-    );
-    assert!(
-        seen_orders.contains(&OuterEvalOrder::ValueAndGradient),
-        "BFGS should request value+gradient at accepted points, saw {seen_orders:?}"
-    );
 }
 
 /// #2359: a generic objective may DECLARE exact curvature without allowing
@@ -2238,7 +1930,7 @@ fn analytic_route_unavailable_hessian_is_fatal() {
         decrement_verdict_config: None,
     };
     let err = SecondOrderObjective::eval_hessian(&mut bridge, &array![1.0])
-        .expect_err("Analytic route must reject Unavailable Hessian, not pass None to opt");
+        .expect_err("the analytic route refuses a missing Hessian instead of passing it to opt");
     assert!(
         err.is_fatal(),
         "Analytic-route Hessian violations must be Fatal (FD estimation is forbidden); \
@@ -2246,7 +1938,7 @@ fn analytic_route_unavailable_hessian_is_fatal() {
         err.message()
     );
     assert!(
-        err.message().contains("HessianSource::Analytic") && err.message().contains("Unavailable"),
+        err.message().contains("declared an analytic outer Hessian"),
         "fatal message should explain the analytic-route mismatch, saw: {}",
         err.message()
     );
@@ -3762,132 +3454,6 @@ fn probe_noise_floor_capped_never_certifies_steep_point_2241() {
 // and `opt::tests::bfgs_with_initial_sample_serves_first_call_from_cache`.
 
 #[test]
-fn outer_config_default() {
-    let cfg = OuterConfig::default();
-    assert_eq!(cfg.tolerance, 1e-5);
-    assert_eq!(cfg.max_iter, UNBOUNDED_OUTER_ITERATIONS);
-    assert!(cfg.model_domain_bounds.is_none());
-}
-
-// The plan follows the declared derivatives alone, whatever the problem's size.
-
-fn cap_for_routing(
-    gradient: Derivative,
-    hessian: Derivative,
-    n_params: usize,
-) -> OuterCapability {
-    OuterCapability {
-        gradient,
-        hessian,
-        n_params,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    }
-}
-
-#[test]
-fn routing_analytic_analytic_stays_arc_at_large_scale() {
-    // Large-scale standard GAM (n=320K, p=65, k=6) used to trigger the
-    // aggregate `k·n·p²` cost-driven downgrade. Post-#1 the planner has
-    // no scale-driven downgrade, so `(Analytic, Analytic)` must stay on
-    // ARC + Analytic regardless of the problem dimensions.
-    let cap = cap_for_routing(Derivative::Analytic, Derivative::Analytic, 6);
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Arc);
-    assert_eq!(p.hessian_source, HessianSource::Analytic);
-}
-
-#[test]
-fn routing_unavailable_hessian_routes_to_bfgs() {
-    // Spec section 12: when the family cannot provide a second derivative
-    // BFGS is the correct route.
-    let cap = cap_for_routing(Derivative::Analytic, Derivative::Unavailable, 8);
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Bfgs);
-    assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn routing_explicit_prefer_gradient_only_reserves_exact_hessian_for_mint_2359() {
-    // The objective continues to declare exact curvature so terminal
-    // certification can audit the selected point. The explicit lifecycle
-    // policy keeps that expensive derivative order out of search.
-    let mut cap = cap_for_routing(Derivative::Analytic, Derivative::Analytic, 6);
-    cap.prefer_gradient_only = true;
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Bfgs);
-    assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn automatic_fallbacks_preserve_analytic_hessian_for_arc_primary() {
-    // For an (Analytic, Analytic) capability the planner emits ARC. The
-    // cascade MUST NOT add a BFGS+BfgsApprox demotion: doing so discards
-    // the analytic outer Hessian ARC was using, replaces it with a
-    // strictly weaker rank-2 approximation, and silently masks ARC's
-    // actual failure mode (budget exhaustion, indefinite curvature)
-    // under a BFGS Strong-Wolfe plateau. An exhausted ARC budget is a
-    // refusal the caller sees as the genuine analytic-Hessian
-    // non-convergence, verbatim (#2817).
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: Derivative::Analytic,
-        n_params: 12,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    assert_eq!(plan(&cap).solver, Solver::Arc);
-    let attempts = automatic_fallback_attempts(&cap);
-    assert!(
-        attempts.is_empty(),
-        "ARC primary must not lateral-demote to BFGS+BfgsApprox; \
-             ARC budget retries live in the runner",
-    );
-}
-
-#[test]
-fn automatic_fallbacks_escalate_a_gradient_only_primary_to_the_declared_curvature_2898() {
-    // A capability that declares the exact outer Hessian but prefers
-    // gradient-only search plans BFGS (#2359). A search that exhausts without
-    // claiming convergence must get the declared exact-curvature plan once
-    // before the refusal surfaces: BFGS's positive-definite secant model cannot
-    // follow negative curvature, and the Firth-armed multinomial refit stalled
-    // there once custom families searched gradient-only (#2627).
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: Derivative::Analytic,
-        n_params: 12,
-        psi_dim: 0,
-        fixed_point_available: false,
-        prefer_gradient_only: true,
-        disable_fixed_point: false,
-    };
-    assert_eq!(plan(&cap).solver, Solver::Bfgs);
-    let attempts = automatic_fallback_attempts(&cap);
-    assert_eq!(
-        attempts.len(),
-        1,
-        "a gradient-only primary over a declared Hessian gets exactly one exact-curvature attempt"
-    );
-    assert!(!attempts[0].prefer_gradient_only);
-    assert_eq!(attempts[0].gradient, Derivative::Analytic);
-    assert_eq!(attempts[0].hessian, Derivative::Analytic);
-    assert_eq!(plan(&attempts[0]).solver, Solver::Arc);
-
-    // Without a declared analytic Hessian there is no curvature to escalate to.
-    let undeclared = OuterCapability {
-        hessian: Derivative::Unavailable,
-        ..cap.clone()
-    };
-    assert_eq!(plan(&undeclared).solver, Solver::Bfgs);
-    assert!(automatic_fallback_attempts(&undeclared).is_empty());
-}
-
-#[test]
 fn run_malformed_gradient_seed_surfaces_as_error() {
     // A capability that declares Analytic gradient but returns a malformed
     // one must fail loudly. The previous numerical-gradient fallback masked
@@ -3965,26 +3531,6 @@ fn run_bfgs_ignores_malformed_hessian_payload() {
         .expect("valid first-order data should be enough for BFGS");
     assert_eq!(result.plan_used.solver, Solver::Bfgs);
     assert_eq!(result.plan_used.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn finite_outer_eval_reports_gradient_length_mismatch() {
-    let err = finite_outer_eval_or_error(
-        "test gradient mismatch",
-        OuterThetaLayout::new(2, 0),
-        OuterEval {
-            cost: 0.0,
-            gradient: Array1::zeros(1),
-            hessian: None,
-            inner_beta_hint: None,
-        },
-    )
-    .expect_err("gradient mismatch should be rejected");
-    let message = err.into_message();
-    assert!(
-        message.contains("outer gradient length mismatch"),
-        "unexpected error: {message}"
-    );
 }
 
 #[test]

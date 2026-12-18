@@ -27,14 +27,13 @@
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy,
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, MaternBasisSpec,
-    MaternIdentifiability, MaternLengthScale, MaternNu, MeasureJetBasisSpec,
+    MaternIdentifiability, MaternLengthScale, MaternNu,
     OneDimensionalBoundary,
 };
 use gam_terms::smooth::{
     LinearCoefficientGeometry, LinearTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
     TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
-    freeze_term_collection_from_design, measure_jet_term_spec, set_constant_curvature_kappa,
-    set_measure_jet_psi_dials,
+    freeze_term_collection_from_design, set_constant_curvature_kappa,
 };
 use ndarray::{Array2, s};
 
@@ -388,67 +387,46 @@ fn the_residualization_chart_replays_bit_for_bit_on_a_row_subset_2747() {
     );
 }
 
-/// An outer search that moves a frozen term's curvature or range keeps its block orthogonal.
+/// An outer search that moves a frozen term's curvature keeps its block orthogonal.
 ///
 /// The correction `R` belongs to the design it was computed from, so the setters have to say that
 /// the design moved. Replayed at the moved parameter, the old `R` leaves the block overlapping
-/// `[1 | x1]`: the second half shows that these moves are large enough to tell the two apart.
+/// `[1 | x1]`: the second half shows that this move is large enough to tell the two apart.
 #[test]
-fn a_moved_curvature_or_range_re_derives_the_frozen_correction() {
+fn a_moved_curvature_re_derives_the_frozen_correction() {
     let data = cloud();
     let mut constraint = Array2::<f64>::ones((data.nrows(), 2));
     constraint.slice_mut(s![.., 1]).assign(&data.column(0));
-    let measure_jet = SmoothTermSpec {
-        basis: SmoothBasisSpec::MeasureJet {
-            feature_cols: vec![0, 1],
-            spec: MeasureJetBasisSpec {
-                center_strategy: CenterStrategy::FarthestPoint {
-                    num_centers: CENTERS,
-                },
-                ..MeasureJetBasisSpec::default()
-            },
-            input_scale: None,
-        },
-        ..curvature_term("jet")
+    let spec = TermCollectionSpec {
+        linear_terms: vec![linear_term("x1", 0)],
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![curvature_term("curv")],
+        level: Default::default(),
     };
-    for term in [curvature_term("curv"), measure_jet] {
-        let name = term.name.clone();
-        let spec = TermCollectionSpec {
-            linear_terms: vec![linear_term("x1", 0)],
-            random_effect_terms: Vec::new(),
-            smooth_terms: vec![term],
-            level: Default::default(),
-        };
-        let design = build_term_collection_design(data.view(), &spec).expect("design builds");
-        let mut moved = freeze_term_collection_from_design(&spec, &design).expect("freeze");
-        let changed = match measure_jet_term_spec(&moved, 0).map(|jet| jet.length_scale) {
-            Some(length_scale) => {
-                set_measure_jet_psi_dials(&mut moved, 0, &[(1.5 * length_scale).ln()])
-            }
-            None => set_constant_curvature_kappa(&mut moved, 0, &[-0.5]),
-        };
-        assert!(changed.expect("the parameter is in range"));
+    let design = build_term_collection_design(data.view(), &spec).expect("design builds");
+    let mut moved = freeze_term_collection_from_design(&spec, &design).expect("freeze");
+    let changed = set_constant_curvature_kappa(&mut moved, 0, &[-0.5]);
+    assert!(changed.expect("the parameter is in range"));
 
-        let overlap = |spec: &TermCollectionSpec| {
-            let design = build_term_collection_design(data.view(), spec).expect("design rebuilds");
-            relative_cross(&block_of(&design, &name), &constraint)
-        };
-        let rebuilt = overlap(&moved);
-        assert!(
-            rebuilt <= SHIPPED_ORTHOGONALITY_BAR,
-            "{name}: the moved block overlaps [1 | x1] by {rebuilt:e}"
-        );
-        moved.smooth_terms[0]
-            .frozen_parametric_residualization
-            .as_mut()
-            .expect("the term overlaps x1, so it carries a correction")
-            .correction_is_stale = false;
-        let replayed = overlap(&moved);
-        assert!(
-            replayed > 1e3 * SHIPPED_ORTHOGONALITY_BAR,
-            "{name}: the old correction still fits the moved design ({replayed:e})"
-        );
-    }
+    let overlap = |spec: &TermCollectionSpec| {
+        let design = build_term_collection_design(data.view(), spec).expect("design rebuilds");
+        relative_cross(&block_of(&design, "curv"), &constraint)
+    };
+    let rebuilt = overlap(&moved);
+    assert!(
+        rebuilt <= SHIPPED_ORTHOGONALITY_BAR,
+        "the moved block overlaps [1 | x1] by {rebuilt:e}"
+    );
+    moved.smooth_terms[0]
+        .frozen_parametric_residualization
+        .as_mut()
+        .expect("the term overlaps x1, so it carries a correction")
+        .correction_is_stale = false;
+    let replayed = overlap(&moved);
+    assert!(
+        replayed > 1e3 * SHIPPED_ORTHOGONALITY_BAR,
+        "the old correction still fits the moved design ({replayed:e})"
+    );
 }
 
 /// The same two properties on a MATERN smooth, from a spec whose identifiability

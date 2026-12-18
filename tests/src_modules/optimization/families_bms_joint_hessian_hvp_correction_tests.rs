@@ -590,7 +590,7 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
 #[test]
 fn bernoulli_rigid_batched_all_axes_derivatives_match_the_per_axis_scatter() {
     use crate::row_kernel::{
-        RowSet, row_kernel_directional_derivative, row_kernel_directional_derivative_all_axes,
+        row_kernel_directional_derivative, row_kernel_directional_derivative_all_axes,
         row_kernel_second_directional_derivative,
         row_kernel_second_directional_derivative_all_axes,
     };
@@ -623,19 +623,19 @@ fn bernoulli_rigid_batched_all_axes_derivatives_match_the_per_axis_scatter() {
             ..make_rigid_test_family(n)
         };
         let kernel = super::row_kernel::BernoulliRigidRowKernel::new(family, states.clone());
-        let first = row_kernel_directional_derivative_all_axes(&kernel, &RowSet::All)
+        let first = row_kernel_directional_derivative_all_axes(&kernel)
             .expect("batched first derivatives");
         let second =
-            row_kernel_second_directional_derivative_all_axes(&kernel, &RowSet::All, &delta)
+            row_kernel_second_directional_derivative_all_axes(&kernel, &delta)
                 .expect("batched second derivatives");
         assert_eq!((first.len(), second.len()), (p, p));
         for a in 0..p {
             let mut axis = vec![0.0_f64; p];
             axis[a] = 1.0;
-            let first_scatter = row_kernel_directional_derivative(&kernel, &RowSet::All, &axis)
+            let first_scatter = row_kernel_directional_derivative(&kernel, &axis)
                 .expect("first derivative along one axis");
             let second_scatter =
-                row_kernel_second_directional_derivative(&kernel, &RowSet::All, &delta, &axis)
+                row_kernel_second_directional_derivative(&kernel, &delta, &axis)
                     .expect("second derivative along one axis");
             for (order, batched, scatter) in [
                 ("first", &first[a], &first_scatter),

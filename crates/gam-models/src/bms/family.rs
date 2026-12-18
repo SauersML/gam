@@ -459,10 +459,6 @@ pub(crate) struct BernoulliMarginalLinkMap {
     /// composition's expansion point to be honest.
     pub eta: f64,
     pub mu: f64,
-    pub mu1: f64,
-    pub mu2: f64,
-    pub mu3: f64,
-    pub mu4: f64,
     pub q: f64,
     pub q1: f64,
     pub q2: f64,
@@ -475,8 +471,8 @@ pub(crate) struct BernoulliMarginalLinkMap {
 /// likelihood keeps its exact slope and curvature in the marginal coefficients
 /// however deep into a tail a trial point walks (gam#2978). Every anchored
 /// route solves its calibration from `q` in log space on the smaller tail
-/// (`latent_anchor::solve_anchor`); `μ = Φ(η)` and its derivative stack are
-/// the exact probability for the routes that integrate in probability space.
+/// (`latent_anchor::solve_anchor`); `μ = Φ(η)` is the exact probability for the
+/// routes that integrate in probability space.
 pub(crate) fn bernoulli_marginal_link_map(
     base_link: &InverseLink,
     eta: f64,
@@ -487,18 +483,9 @@ pub(crate) fn bernoulli_marginal_link_map(
             "bernoulli marginal-slope marginal index is non-finite: eta={eta}"
         ));
     }
-    let phi_eta = normal_pdf(eta);
-    let mu1 = phi_eta;
-    let mu2 = -eta * phi_eta;
-    let mu3 = (eta * eta - 1.0) * phi_eta;
-    let mu4 = -(eta.powi(3) - 3.0 * eta) * phi_eta;
     Ok(BernoulliMarginalLinkMap {
         eta,
         mu: normal_cdf(eta),
-        mu1,
-        mu2,
-        mu3,
-        mu4,
         q: eta,
         q1: 1.0,
         q2: 0.0,

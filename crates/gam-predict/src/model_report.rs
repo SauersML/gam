@@ -9,24 +9,19 @@ use gam_data::EncodedDataset;
 use gam_linalg::roundoff::accumulation_growth;
 use gam_math::probability::{inverse_gaussian_cdf, standard_normal_quantile};
 use gam_models::fit_orchestration::is_binary_response;
-use gam_models::inference::model::{
-    FittedModel, PredictModelClass, saved_lambdas_index_rebuilt_layout,
-};
+use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::inference::saved_summary::saved_model_report_input;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
 use gam_models::report::{
-    AloData, AloRow, CalibrationData, ContinuousOrderRow, DiagnosticsInput, MeasureJetSpectrumRow,
-    ReportInput, ResidualDiagnostics, SmoothPlotData,
+    AloData, AloRow, CalibrationData, ContinuousOrderRow, DiagnosticsInput, ReportInput,
+    ResidualDiagnostics, SmoothPlotData,
 };
 use gam_solve::estimate::{
     ContinuousSmoothnessOrderStatus, SummaryBlockOffset, smooth_term_summary_rows,
 };
-use gam_solve::model_types::UnifiedFitResult;
 use gam_problem::ResponseFamily;
-use gam_terms::basis::{BasisMetadata, PenaltySource};
 use gam_terms::smooth::{
-    SmoothBasisSpec, TermCollectionDesign, build_term_collection_design,
-    term_collection_has_nonzero_anchor,
+    SmoothBasisSpec, build_term_collection_design, term_collection_has_nonzero_anchor,
 };
 use ndarray::{Array1, ArrayView1, s};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -501,8 +496,8 @@ fn calibration_deciles(y: &[f64], p: &[f64]) -> CalibrationData {
     }
 }
 
-/// Adds what the smooth terms show on the design of the table's rows: their continuous orders,
-/// measure-jet spectra and partial effects.
+/// Adds what the smooth terms show on the design of the table's rows: their continuous orders
+/// and partial effects.
 fn add_smooths(
     report: &mut ReportInput,
     model: &FittedModel,
@@ -539,13 +534,6 @@ fn add_smooths(
             kappa2: finite(order.kappa2),
             status: status.to_string(),
         });
-    }
-    let spectra = measure_jet_spectra(&design, fit)?;
-    // The card carries the realized measure-jet band from the frozen spec. A
-    // design rebuilt from the data also has the penalty layout the per-scale
-    // λ̂_ℓ come from, and those rows replace the spec-only ones.
-    if !spectra.is_empty() {
-        report.measure_jet_spectra = spectra;
     }
     let anchored = term_collection_has_nonzero_anchor(&spec);
     for (name, range) in design.column_layout().smooth_ranges {
@@ -584,7 +572,6 @@ fn single_axis(basis: &SmoothBasisSpec) -> Option<usize> {
         | SmoothBasisSpec::Sphere { feature_cols, .. }
         | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
         | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
         | SmoothBasisSpec::Duchon { feature_cols, .. }
         | SmoothBasisSpec::Pca { feature_cols, .. }
         | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => feature_cols,
@@ -593,104 +580,6 @@ fn single_axis(basis: &SmoothBasisSpec) -> Option<usize> {
         [column] => Some(column),
         _ => None,
     }
-}
-
-/// Measure-jet scale spectrum: the realized band per term, plus
-/// the per-scale fitted λ̂_ℓ and implied order when the term
-/// carries one non-ridge λ per band scale (per-scale-candidate
-/// mode); a single fused jet-energy penalty reports only the
-/// band and the spec's order. The implied-order diagnostic uses
-/// λ_raw = λ̃ / ||S_raw,ℓ||_F, before the arbitrary Mellin
-/// ε_ℓ^(-2s0)·log_step gauge is folded into the fit-time forms.
-fn measure_jet_spectra(
-    design: &TermCollectionDesign,
-    fit: &UnifiedFitResult,
-) -> Result<Vec<MeasureJetSpectrumRow>, String> {
-    let mut spectra = Vec::new();
-    let mut next_penalty = design.leading_penalty_blocks_before_smooth();
-    for term in &design.smooth.terms {
-        let penalties = next_penalty..next_penalty + term.active_penalties.len();
-        next_penalty = penalties.end;
-        let BasisMetadata::MeasureJet {
-            eps_band,
-            length_scale,
-            order_s,
-            raw_penalty_normalization_scales,
-            ..
-        } = &term.metadata
-        else {
-            continue;
-        };
-        let (Some(&eps_min), Some(&eps_max)) = (eps_band.first(), eps_band.last()) else {
-            continue;
-        };
-        // λ̃ is read by the rebuilt layout's global index, so a rebuild
-        // with another block count must refuse rather than misread it.
-        saved_lambdas_index_rebuilt_layout(
-            design.penalties.len(),
-            fit,
-            "report measure-jet spectrum",
-        )
-        .map_err(|error| error.to_string())?;
-        let mut scale_lambdas = vec![None; eps_band.len()];
-        for index in penalties {
-            let (Some(info), Some(&lambda)) = (design.penaltyinfo.get(index), fit.lambdas.get(index))
-            else {
-                break;
-            };
-            let PenaltySource::MeasureJetScale { level } = info.penalty.source else {
-                continue;
-            };
-            if let Some(&norm) = raw_penalty_normalization_scales.get(level)
-                && norm.is_finite()
-                && norm > 0.0
-                && let Some(slot) = scale_lambdas.get_mut(level)
-            {
-                *slot = Some(lambda / norm);
-            }
-        }
-        // One scale has no slope to regress.
-        let per_scale: Vec<(f64, f64)> = match scale_lambdas.into_iter().collect::<Option<Vec<_>>>()
-        {
-            Some(lambdas) if lambdas.len() >= 2 => eps_band.iter().copied().zip(lambdas).collect(),
-            _ => Vec::new(),
-        };
-        spectra.push(MeasureJetSpectrumRow {
-            term_name: term.name.clone(),
-            eps_min,
-            eps_max,
-            n_scales: eps_band.len(),
-            // MeasureJet is the family that stores its range
-            // STANDARDIZED, so this row reports a standardized
-            // length beside a standardized `eps_band` — the
-            // section is internally consistent but the rendered
-            // label does not say so (see #2636 discussion).
-            length_scale: length_scale.standardized_value(),
-            spec_order_s: *order_s,
-            implied_order: measure_jet_implied_order(&per_scale),
-            per_scale,
-        });
-    }
-    Ok(spectra)
-}
-
-/// Implied continuous order from a measure-jet raw-form per-scale λ spectrum:
-/// ŝ = −½ · (least-squares slope of ln λ̂_ℓ on ln ε_ℓ). `None` unless at
-/// least two scales carry finite positive (ε_ℓ, λ̂_ℓ) and the band has
-/// nonzero log-spread.
-fn measure_jet_implied_order(per_scale: &[(f64, f64)]) -> Option<f64> {
-    let points: Vec<(f64, f64)> = per_scale
-        .iter()
-        .map(|&(eps, lambda)| (eps.ln(), lambda.ln()))
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
-        .collect();
-    let n = points.len() as f64;
-    let x_mean = points.iter().map(|p| p.0).sum::<f64>() / n;
-    let y_mean = points.iter().map(|p| p.1).sum::<f64>() / n;
-    let spread = points.iter().map(|p| (p.0 - x_mean).powi(2)).sum::<f64>();
-    let cross = points.iter().map(|p| (p.0 - x_mean) * (p.1 - y_mean)).sum::<f64>();
-    let order = -0.5 * (cross / spread);
-    (spread > 0.0 && order.is_finite()).then_some(order)
 }
 
 #[cfg(test)]

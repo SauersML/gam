@@ -205,14 +205,14 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             // gradient pullback is exact; only the Hessian channels carry the
             // curvature of `v`.
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel, &crate::row_kernel::RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             Self::row_kernel_joint_gradient(&kernel, &cache)
         } else if self.effective_flex_active(block_states)? {
             let cache = self.build_exact_eval_cache(block_states)?;
             self.flex_joint_gradient(block_states, &cache)?
         } else {
             let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel, &crate::row_kernel::RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             Self::row_kernel_joint_gradient(&kernel, &cache)
         };
         Ok(Some(gradient))
@@ -304,7 +304,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let sl = d_beta_flat.as_slice().ok_or("non-contiguous d_beta")?;
             crate::row_kernel::row_kernel_directional_derivative(
                 &kern,
-                &crate::row_kernel::RowSet::All,
                 sl,
             )
             .map(Some)
@@ -337,7 +336,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let sv = d_beta_v_flat.as_slice().ok_or("non-contiguous d_beta_v")?;
             crate::row_kernel::row_kernel_second_directional_derivative(
                 &kern,
-                &crate::row_kernel::RowSet::All,
                 su,
                 sv,
             )

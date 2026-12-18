@@ -863,9 +863,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         let Some(information) = at.information.as_ref() else {
             return Ok(None);
         };
-        let full_data = self.options.outer_score_subsample.is_none();
-        let workspace = at.workspace.as_ref().filter(|_| full_data);
-        information.term(self.family, &at.states, self.specs, workspace)
+        information.term(self.family, &at.states, self.specs, at.workspace.as_ref())
     }
 
     /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
@@ -1178,8 +1176,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         } else {
             None
         },
-        shares_hessian: options.outer_score_subsample.is_none()
-            && family.joint_jeffreys_information_matches_observed_hessian(),
+        shares_hessian: family.joint_jeffreys_information_matches_observed_hessian(),
     };
     let (ranges, s_lambdas) = (problem.ranges.as_slice(), problem.roots.s_lambdas());
     let start = problem.iterate(states, None, None)?;
