@@ -3,7 +3,6 @@
 
 use crate::custom_family::CustomFamilyBlockPsiDerivative;
 use crate::survival::lognormal_kernel::probit_frailty_scale_components;
-use ndarray::Array1;
 
 pub fn probit_frailty_scale(gaussian_frailty_sd: Option<f64>) -> f64 {
     probit_frailty_scale_components(gaussian_frailty_sd.unwrap_or(0.0)).0
