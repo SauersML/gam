@@ -406,7 +406,7 @@ impl<'a> SurvivalFitSearch<'a> {
                 .map_err(refuse)?;
                 self.refusal_evidence.replace(None);
                 mode_branch.borrow_mut().record_value(
-                    requested_mode,
+                    mode,
                     theta,
                     selection.result.warm_start.clone(),
                     selection.result.inner_converged,
