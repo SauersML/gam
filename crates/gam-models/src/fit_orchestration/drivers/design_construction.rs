@@ -2659,7 +2659,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             let BasisMetadata::Duchon {
                 centers,
                 identifiability_transform,
-                operator_collocation_points,
                 radial_reparam,
                 aniso_log_scales,
                 ..
@@ -2681,14 +2680,11 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             if let Some(resolved) = aniso_log_scales.as_ref() {
                 spec_local.aniso_log_scales = Some(resolved.clone());
             }
-            gam_terms::basis::build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspace(
+            gam_terms::basis::build_duchon_basis_log_kappa_aniso_derivatives(
                 x.view(),
                 &spec_local,
                 centers.view(),
                 identifiability_transform.as_ref(),
-                operator_collocation_points
-                    .as_ref()
-                    .map(|points| points.view()),
                 &mut BasisWorkspace::default(),
             )
             .map_err(EstimationError::from)?

@@ -78,21 +78,6 @@ fn build_fixture(
     n: usize,
     centers: usize,
 ) -> CtnKappaFixture {
-    build_fixture_with_penalties(order, power, d, n, centers, DuchonOperatorPenaltySpec::default())
-}
-
-/// `operator_penalties`: `DuchonOperatorPenaltySpec::default()` (mass + tension,
-/// the programmatic default) or `all_disabled()` — what a `duchon(...)` term
-/// written in a CLI formula gets (`term_builder.rs`, gam#1718), i.e. the
-/// large-scale CTN preprocessor's actual configuration (gam#979).
-fn build_fixture_with_penalties(
-    order: DuchonNullspaceOrder,
-    power: f64,
-    d: usize,
-    n: usize,
-    centers: usize,
-    operator_penalties: DuchonOperatorPenaltySpec,
-) -> CtnKappaFixture {
     let (data, response) = synthetic_ctn_rows(n, d);
     let weights = Array1::<f64>::ones(n);
     let offset = Array1::<f64>::zeros(n);
@@ -115,7 +100,7 @@ fn build_fixture_with_penalties(
                     nullspace_order: order,
                     identifiability: SpatialIdentifiability::default(),
                     aniso_log_scales: None,
-                    operator_penalties,
+                    operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                     boundary: OneDimensionalBoundary::Open,
                 },
                 input_scale: None,
@@ -511,28 +496,6 @@ fn ctn_exact_joint_gradient_matches_fd_duchon_order0_power9_16d() {
         pass,
         "transformation-normal exact-joint gradient (order=0, power=9, 16-D) disagrees with \
          the criterion; worst_psi_rel={worst_psi_rel:.3e}\n  {}",
-        violations.join("\n  ")
-    );
-}
-
-/// The benchmark's CTN preprocessor exactly: the formula-built term carries
-/// the Primary penalty only.
-#[test]
-fn ctn_exact_joint_gradient_matches_fd_duchon_order0_power9_16d_formula_penalties() {
-    let fixture = build_fixture_with_penalties(
-        DuchonNullspaceOrder::Zero,
-        9.0,
-        16,
-        CTN_16D_ROWS,
-        24,
-        DuchonOperatorPenaltySpec::all_disabled(),
-    );
-    let CtnKappaFdReport { pass, violations, worst_psi_rel } =
-        ctn_kappa_fd_driver("ctn_duchon_order0_power9_16d_formula", &fixture, CtnFdScope::PsiOnly);
-    assert!(
-        pass,
-        "transformation-normal exact-joint gradient (order=0, power=9, 16-D, Primary-only) disagrees \
-         with the criterion; worst_psi_rel={worst_psi_rel:.3e}\n  {}",
         violations.join("\n  ")
     );
 }

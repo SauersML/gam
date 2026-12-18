@@ -1191,6 +1191,8 @@ pub(crate) fn duchon_power_to_usize(power: f64) -> usize {
     }
 }
 
+/// The penalties on a Duchon spline's values, first and second derivatives, beside the one of its
+/// kernel. They belong to a spline without a length scale.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DuchonOperatorPenaltySpec {
     pub mass: OperatorPenaltySpec,
@@ -1239,28 +1241,11 @@ impl DuchonOperatorPenaltySpec {
             stiffness: OperatorPenaltySpec::Disabled,
         }
     }
-}
 
-/// Returns the maximum derivative order required by the *active* operator
-/// penalties: 2 if stiffness is Active, else 1 if tension is Active, else 0.
-/// Mass-only (or no active operator) penalties only require kernel validity
-/// (`2(p+s) > d`), tension requires D1 collocation (`2(p+s) > d+1`), and
-/// stiffness requires D2 collocation (`2(p+s) > d+2`).
-pub fn duchon_max_active_operator_derivative_order(
-    operator_penalties: &DuchonOperatorPenaltySpec,
-) -> usize {
-    if matches!(
-        operator_penalties.stiffness,
-        OperatorPenaltySpec::Active { .. }
-    ) {
-        2
-    } else if matches!(
-        operator_penalties.tension,
-        OperatorPenaltySpec::Active { .. }
-    ) {
-        1
-    } else {
-        0
+    pub(crate) fn any_active(&self) -> bool {
+        [&self.mass, &self.tension, &self.stiffness]
+            .iter()
+            .any(|penalty| matches!(penalty, OperatorPenaltySpec::Active { .. }))
     }
 }
 
@@ -1365,11 +1350,6 @@ pub enum BasisMetadata {
         input_scale: crate::IsotropicScale,
         /// Per-axis anisotropy log-scales η_a, stored for prediction.
         aniso_log_scales: Option<Vec<f64>>,
-        /// Support points used to build the active lower-order operator
-        /// penalties (mass/tension/stiffness). Stored so runtime adaptive
-        /// caches can rebuild the exact same operator rows instead of guessing
-        /// from centers.
-        operator_collocation_points: Option<Array2<f64>>,
         /// Data-metric radial reparameterization `V` (#1355). When `Some`, the
         /// constrained kernel transform is folded to `Z·V` so predict-time and
         /// κ-trial rebuilds replay the exact fit-time rotated radial basis.
