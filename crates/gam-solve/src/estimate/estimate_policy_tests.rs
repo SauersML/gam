@@ -698,8 +698,8 @@ fn a_solve_beside_the_search_holds_its_precision_2632() {
     let state = state(&y, &w, &x, &cfg);
     let held = 11.0_f64;
     state.frozen_scale.store(held.to_bits(), Ordering::Relaxed);
-    let result = state.execute_pirls_stateless_for_test(&array![0.0]).expect("a Beta fit");
-    match result.likelihood.resolved_scale().expect("a Beta scale") {
+    let bundle = state.obtain_eval_bundle(&array![0.0]).expect("a Beta fit");
+    match bundle.pirls_result.likelihood.resolved_scale().expect("a Beta scale") {
         gam_problem::ResolvedLikelihoodScale::BetaPrecision { precision, estimated: false } => {
             assert_eq!(precision.value().to_bits(), held.to_bits());
         }

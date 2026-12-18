@@ -267,11 +267,11 @@ pub(crate) fn optimize_external_design_with_specs(
     }
 
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
-    let free = accept_fit(&state, &cfg, None, y, w, offset, &rho)?;
+    let free = accept_fit(&state, &cfg, None, &rho)?;
     let constrained = constraints
         .as_ref()
         .filter(|_| !gaussian)
-        .map(|constraints| accept_fit(&state, &cfg, Some(constraints), y, w, offset, &rho))
+        .map(|constraints| accept_fit(&state, &cfg, Some(constraints), &rho))
         .transpose()?;
     let accepted = constrained.as_ref().unwrap_or(&free);
     let rows = crate::model_types::weighted_row_count(w);
@@ -523,14 +523,11 @@ fn accept_fit(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
     constraints: Option<&pirls::LinearInequalityConstraints>,
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
 ) -> Result<PirlsResult, EstimationError> {
     // The search's last mode is at this ρ.
     let mode = state.current_original_basis_beta().map(Coefficients::new);
-    fit_from(state, cfg, constraints, y, w, offset, rho, mode.as_ref())
+    fit_from(state, cfg, constraints, rho, mode.as_ref())
 }
 
 /// [`accept_fit`] from the coefficients `start`, or from none where they lead nowhere.
@@ -538,9 +535,6 @@ fn fit_from(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
     constraints: Option<&pirls::LinearInequalityConstraints>,
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
     start: Option<&Coefficients>,
 ) -> Result<PirlsResult, EstimationError> {
@@ -560,9 +554,9 @@ fn fit_from(
             rho,
             pirls::PirlsProblem {
                 x: state.x(),
-                offset,
-                y,
-                priorweights: w,
+                offset: state.offset.view(),
+                y: state.y,
+                priorweights: state.weights,
                 gaussian_fixed_cache: statistics.as_deref(),
                 glm_first_step_gram: None,
             },
