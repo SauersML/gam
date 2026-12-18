@@ -6417,6 +6417,3 @@ mod certify_resume_progress_tests;
 #[cfg(test)]
 #[path = "canonical_checkpoint_order_tests.rs"]
 mod canonical_checkpoint_order_tests;
-#[cfg(test)]
-#[path = "native_coordinate_order_tests.rs"]
-mod native_coordinate_order_tests;

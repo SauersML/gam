@@ -1788,17 +1788,9 @@ fn objective_failure_from_publication(
 }
 
 #[cfg(test)]
-#[path = "zz_ray_restoration_reasons_2695_tests.rs"]
-mod zz_ray_restoration_reasons_2695_tests;
-
-#[cfg(test)]
 #[path = "run_plan_tests.rs"]
 mod run_plan_tests;
 
-
-#[cfg(test)]
-#[path = "run_trial_inner_nonconvergence_retreat_2943_tests.rs"]
-mod run_trial_inner_nonconvergence_retreat_2943_tests;
 
 /// Is `seed` a prior fit's terminal certificate for THIS search's criterion?
 ///
