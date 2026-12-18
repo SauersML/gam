@@ -15,7 +15,7 @@ use crate::fit_orchestration::{
 };
 use super::model::{FittedModel, FittedModelPayload, PredictModelClass};
 use super::model_payload_builders::fit_formula_to_payload;
-use super::predict_input::build_transformation_normal_observed_scores;
+use super::predict_input::{PredictInputError, build_transformation_normal_observed_scores};
 
 const SCORE: &str = "__gamfit_ctn_score";
 
@@ -110,9 +110,9 @@ fn project(data: &EncodedDataset, names: &BTreeSet<String>) -> Result<EncodedDat
 
 /// Evaluate the saved score transform with the native observed-score evaluator.
 pub fn observed_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f64>,
-                       columns: &HashMap<String, usize>) -> Result<Array1<f64>, String> {
+                       columns: &HashMap<String, usize>) -> Result<Array1<f64>, PredictInputError> {
     if model.predict_model_class() != PredictModelClass::TransformationNormal || model.score_transform.is_some() {
-        return Err("score transformation requires one standalone fitted CTN".into());
+        return Err("score transformation requires one standalone fitted CTN".to_string().into());
     }
     let parsed = parse_formula(&model.formula).map_err(|error| error.to_string())?;
     let response = columns.get(&parsed.response).ok_or_else(|| format!("missing CTN response '{}'", parsed.response))?;
@@ -150,6 +150,7 @@ fn scores_from_schema(transform: &FittedModel, data: ndarray::ArrayView2<'_, f64
         }
     }
     observed_scores(transform, recoded.as_ref().map_or(data, |values| values.view()), columns)
+        .map_err(String::from)
 }
 
 /// One authoritative score read for both marginal-slope prediction families.

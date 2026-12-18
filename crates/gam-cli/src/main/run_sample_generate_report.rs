@@ -113,8 +113,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     for start in (0..args.n_draws).step_by(chunk_draws) {
         let draws = chunk_draws.min(args.n_draws - start);
         let values =
-            gam::generative::sampleobservation_seeded_replicates(&spec, start, draws, seed)
-                .map_err(|error| format!("failed to sample synthetic observations: {error}"))?;
+            gam::generative::sampleobservation_seeded_replicates(&spec, start, draws, seed)?;
         table.append(draws * rows, |index, record| {
             let (draw, row) = (index / rows, index % rows);
             record.push_field((start + draw).to_string().as_bytes());
