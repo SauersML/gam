@@ -974,25 +974,36 @@ impl<'a> RemlState<'a> {
         self.eval_bundle(rho, self.rhokey_sanitized(theta), BundleRows::Observed)
     }
 
+    /// The Hessian of what `fit` minimizes, at its mode and in its frame: `XᵀWX + S`, less the
+    /// curvature of the Jeffreys term where it has one.
     pub(crate) fn objective_innerhessian(
         &self,
-        rho: &Array1<f64>,
+        fit: &PirlsResult,
     ) -> Result<Array2<f64>, EstimationError> {
-        let bundle = self.obtain_outer_eval_bundle(rho)?;
-        if let Some(sparse) = bundle.sparse_exact.as_ref() {
-            let h = sparse.factor.assemble_dense();
-            if h.nrows() != self.p || h.ncols() != self.p {
-                crate::bail_invalid_estim!(
-                    "sparse exact objective inner Hessian shape {}x{} != {}x{}",
-                    h.nrows(),
-                    h.ncols(),
-                    self.p,
-                    self.p
-                );
-            }
-            return Ok(h);
+        self.innerhessian_with(fit, self.jeffreys_operator_at_mode(fit)?.as_deref())
+    }
+
+    /// [`Self::objective_innerhessian`] with the Jeffreys operator at the mode of `fit`.
+    fn innerhessian_with(
+        &self,
+        fit: &PirlsResult,
+        jeffreys: Option<&FirthDenseOperator>,
+    ) -> Result<Array2<f64>, EstimationError> {
+        let mut hessian = self.effectivehessian(fit)?;
+        if let Some(operator) = jeffreys {
+            let curvature = operator.hphi_at_mode()?;
+            hessian -= &match fit.coordinate_frame {
+                pirls::PirlsCoordinateFrame::Original => curvature,
+                pirls::PirlsCoordinateFrame::TransformedQs => {
+                    let qs = &fit.reparam_result.qs;
+                    gam_linalg::faer_ndarray::fast_atb(
+                        qs,
+                        &gam_linalg::faer_ndarray::fast_ab(&curvature, qs),
+                    )
+                }
+            };
         }
-        Ok(bundle.h_total.as_ref().clone())
+        Ok(hessian)
     }
 
     /// Whether this fit's criterion prices the constrained Laplace term `L = ½ln|M| + C` over the
@@ -1738,25 +1749,13 @@ impl<'a> RemlState<'a> {
         decision: SparseRemlDecision,
     ) -> Result<EvalShared, EstimationError> {
         let (pirls_result, rows) = self.execute_pirls_if_needed(rho, rows)?;
-        let mut h_total = self.effectivehessian(pirls_result.as_ref())?;
         // The inner P-IRLS arms the Jeffreys penalty whenever Firth is requested
         // (`firth_active` in `loop_driver`), so the outer criterion carries `Φ` at
         // every problem scale too (#825, #2900). The implicit solves use the same
         // surface, `H_total = XᵀWX + S − H_φ`.
         let firth_dense_operator = self.jeffreys_operator_at_mode(pirls_result.as_ref())?;
-        if let Some(firth_op) = firth_dense_operator.as_ref() {
-            let hphi = firth_op.hphi_at_mode()?;
-            h_total -= &match pirls_result.coordinate_frame {
-                pirls::PirlsCoordinateFrame::Original => hphi,
-                pirls::PirlsCoordinateFrame::TransformedQs => {
-                    let qs = &pirls_result.reparam_result.qs;
-                    gam_linalg::faer_ndarray::fast_atb(
-                        qs,
-                        &gam_linalg::faer_ndarray::fast_ab(&hphi, qs),
-                    )
-                }
-            };
-        }
+        let h_total =
+            self.innerhessian_with(pirls_result.as_ref(), firth_dense_operator.as_deref())?;
 
         // A Firth fit prices the Jeffreys-completed observed curvature.
         let expected_curvature = match &firth_dense_operator {

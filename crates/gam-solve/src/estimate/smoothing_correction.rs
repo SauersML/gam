@@ -90,7 +90,7 @@ pub(crate) struct FirstOrderCorrection {
     /// fit that can't hold a `p × p` matrix keeps the correction in this form (#3283).
     pub factor: Array2<f64>,
     pub rho_covariance: Array2<f64>,
-    /// `−J`.
+    /// `J`.
     pub slopes: Array2<f64>,
 }
 
@@ -301,7 +301,7 @@ pub fn invert_identified_rho_hessian(
     Ok(InvertedRhoHessian { root, classifications })
 }
 
-/// The correction at the certified optimum `rho`.
+/// The correction at the certified optimum `rho`, for the coefficients of `fit`.
 ///
 /// `outer_hessian` is the matrix the outer certificate judged. A second assembly at the same `ρ`
 /// differs from it by rounding, and could refuse a point accepted at the edge of the
@@ -354,9 +354,10 @@ pub(crate) fn first_order_correction(
         );
     }
 
-    // `∂β̂/∂ρ_k = −H⁻¹·λ_k S̃_k β̂` through the stationarity system the fit solved: `H` is
-    // `XᵀWX + S`, less the curvature of the Jeffreys term under Firth.
-    let hessian = reml_state.objective_innerhessian(rho).map_err(|error| error.to_string())?;
+    // `∂β̂/∂ρ_k = −H⁻¹·λ_k S̃_k β̂` through the stationarity system this fit solved, all three in its
+    // frame. The criterion's own solve at `ρ` is another fit where there are constraints: it holds
+    // them, and turns the coefficients where a Gaussian fit without them doesn't.
+    let hessian = reml_state.objective_innerhessian(fit).map_err(|error| error.to_string())?;
     let beta = fit.beta_transformed.as_ref();
     let p = beta.len();
     let mut slopes = Array2::<f64>::zeros((p, rho.len()));

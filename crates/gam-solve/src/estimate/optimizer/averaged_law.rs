@@ -14,8 +14,8 @@
 //! The published coefficients stay where they are. How far they are from the average's mean belongs
 //! to their uncertainty.
 
-use super::inference::{AcceptedFit, inverse_root};
-use super::inference_factor::OriginalBasisHessianFactor;
+use super::inference::AcceptedFit;
+use super::mode_inverse::ModeInverse;
 use super::posterior_center::{NearestLaw, nearest_law, row_spreads};
 use super::*;
 use crate::estimate::penalty::map_hessian_to_original_basis;
@@ -85,11 +85,7 @@ impl Reference {
         let factor = InferenceHessianFactor::new(transformed, state.y.len(), penalized)?;
         let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
         let place = Place { rho, lambdas, pirls, hessian };
-        let (qs, label) = (&place.pirls.reparam_result.qs, "the average over the smoothing parameters");
-        let original = OriginalBasisHessianFactor::new(&place.hessian, Some(&factor), qs, label)
-            .map_err(|error| EstimationError::RemlOptimizationFailed(error.to_string()))?;
-        let inverse_root = inverse_root(&place.accepted(fit), &original)?;
-        drop(original);
+        let inverse_root = ModeInverse::at(&place.accepted(fit), &factor)?.into_root();
         Ok(Self { place, factor, inverse_root })
     }
 }

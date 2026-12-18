@@ -5,7 +5,7 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, CowArray, Ix2};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, flatten, from_flat, identity,
-    matrix_det, matrix_exp, orthonormal_completion, skew_log_orthogonal, sym,
+    is_reflection, matrix_exp, orthonormal_completion, skew_log_orthogonal, sym,
     tangent_basis_metric_orthonormal,
 };
 use crate::manifolds::sphere::SphereManifold;
@@ -397,7 +397,7 @@ fn stiefel_canonical_log(
             frame_yt[[i, k + j]] = y_perp_t[[i, j]];
         }
     }
-    if c_dim >= 1 && matrix_det(&frame_yt) < 0.0 {
+    if c_dim >= 1 && is_reflection(&frame_yt) {
         for i in 0..n {
             frame_yt[[i, n - 1]] = -frame_yt[[i, n - 1]];
         }

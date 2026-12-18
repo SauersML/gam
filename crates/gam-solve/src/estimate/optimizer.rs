@@ -33,6 +33,7 @@ mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
 mod jeffreys_average;
+mod mode_inverse;
 mod posterior_center;
 mod response_units;
 mod search;

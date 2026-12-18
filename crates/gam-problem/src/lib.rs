@@ -89,7 +89,6 @@ pub use custom_family_error::{
 pub use dispersion::{Dispersion, DispersionError};
 pub use dispersion_cov::{
     CovarianceStandardErrorError,
-    PhiScaledCovariance,
     UnscaledPrecision,
     se_from_covariance,
 };

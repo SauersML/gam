@@ -224,30 +224,7 @@ pub struct ConstrainedPosteriorCorrection {
 }
 
 impl ConstrainedPosteriorCorrection {
-    /// `Σ ← Σ − G Δ Gᵀ`, in place. The correction is rank `q`, so this never
-    /// allocates a second `p × p` matrix next to the one being corrected.
-    pub fn apply_to_covariance_in_place(&self, covariance: &mut Array2<f64>) {
-        let scaled = self.lift.dot(&self.removed_normal_variance);
-        let p = covariance.nrows();
-        for i in 0..p {
-            for j in 0..=i {
-                let removed = scaled.row(i).dot(&self.lift.row(j));
-                covariance[[i, j]] -= removed;
-                if i != j {
-                    covariance[[j, i]] = covariance[[i, j]];
-                }
-            }
-        }
-    }
-
-    /// `Σ_π = Σ − G Δ Gᵀ`.
-    pub fn apply_to_covariance(&self, covariance: &Array2<f64>) -> Array2<f64> {
-        let mut corrected = covariance.clone();
-        self.apply_to_covariance_in_place(&mut corrected);
-        corrected
-    }
-
-    /// The same `Σ_π`, assembled as a SUM OF TWO GRAMS instead of as a
+    /// `Σ_π = Σ − G Δ Gᵀ`, assembled as a SUM OF TWO GRAMS instead of as a
     /// subtraction — so its diagonal cannot be a cancellation and cannot come
     /// out negative (#2705 group A).
     ///

@@ -32,7 +32,7 @@ use gam_linalg::matrix::DesignMatrix;
 use gam_math::roundoff::accumulation_growth;
 use gam_runtime::resource::MemoryGovernor;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, Axis, concatenate, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -445,6 +445,27 @@ impl PenalizedRoot {
             }
         };
         self.inverse.get_or_init(|| InverseRoot::new(factor))
+    }
+
+    /// `W`, with `W·Wᵀ = H⁻¹` on what the rows and the penalties see.
+    pub(crate) fn coefficients_of_the_basis(&self) -> &Array2<f64> {
+        &self.inverse().factor
+    }
+
+    /// `√λ_k·R_k·W` of penalty `k`.
+    pub(crate) fn penalized_rows(&self, index: usize) -> ArrayView2<'_, f64> {
+        let rows = self.rows.penalties[index].as_ref().map_or(0..0, |(rows, _)| rows.clone());
+        self.range.slice(s![rows, ..])
+    }
+
+    /// `R` and `C` with `XᵀWX = RᵀR − CᵀC`, each with its product with `W`.
+    pub(crate) fn of_the_data(&self) -> [(ArrayView2<'_, f64>, ArrayView2<'_, f64>); 2] {
+        let SignedRows { with, against } = &self.rows.signed;
+        let seen = self.rows.of_design;
+        [
+            (with.slice(s![..seen, ..]), self.range.slice(s![..seen, ..])),
+            (against.view(), self.against.view()),
+        ]
     }
 
     /// The eigenpairs of `H`, for the readers of single directions, and `h`, the matrix they are
