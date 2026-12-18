@@ -375,41 +375,85 @@ fn a_flexible_rows_contractions_and_traces_are_one_tensor() {
     }
 }
 
-/// The drifts of the joint Hessian in the coefficients, which contract the rows' third and fourth
-/// derivatives through the designs, are the derivatives of that Hessian (gam#932).
+/// The joint log likelihood, its gradient, its Hessian and that Hessian's first and second drift, each
+/// the derivative of the one before, with both deviations, with either alone and with none (gam#932).
+/// The Hessians of the blocks are the joint one's diagonal blocks.
 #[test]
-fn the_joint_hessians_drifts_are_its_derivatives_932() {
+fn every_joint_derivative_is_the_derivative_of_the_one_before_932() {
     let mut misses = Vec::new();
-    for law in [
-        LatentMeasureKind::StandardNormal,
-        LatentMeasureKind::GlobalEmpirical { grid: five_point_law() },
-    ] {
-        let fixture = FlexFixture::new(law, 3);
+    let laws = [
+        ("normal", LatentMeasureKind::StandardNormal),
+        ("finite", LatentMeasureKind::GlobalEmpirical { grid: five_point_law() }),
+    ];
+    let layouts = [
+        ("both deviations", [true, true]),
+        ("score warp alone", [true, false]),
+        ("link deviation alone", [false, true]),
+        ("no deviation", [false, false]),
+    ];
+    for ((law_name, law), (layout, kept)) in
+        laws.iter().flat_map(|law| layouts.map(|layout| (law, layout)))
+    {
+        let name = |what: &str| format!("{law_name} law, {layout}, {what}");
+        let fixture = FlexFixture::new(law.clone(), 3).keep(kept);
         let (family, beta) = (&fixture.family, &fixture.beta);
-        let u = Array1::from_shape_fn(beta.len(), |i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.45);
-        let v = Array1::from_shape_fn(beta.len(), |i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5);
+        let r = beta.len();
+        let axes: Vec<Array1<f64>> =
+            (0..r).map(|axis| Array1::from_shape_fn(r, |k| f64::from(k == axis))).collect();
+        let u = Array1::from_shape_fn(r, |i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.45);
+        let v = Array1::from_shape_fn(r, |i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5);
         let moved = |along: &Array1<f64>, t: f64| fixture.states(&(beta + &(along * t)));
+        let value = |states: &[ParameterBlockState]| {
+            vec![family.log_likelihood_only(states).expect("log likelihood")]
+        };
+        let blocks = |states: &[ParameterBlockState]| -> Vec<(Array1<f64>, Array2<f64>)> {
+            let evaluation = family.evaluate(states).expect("evaluation");
+            let newton = evaluation.blockworking_sets.into_iter().map(|set| match set {
+                BlockWorkingSet::ExactNewton { gradient, hessian } => (gradient, hessian.to_dense()),
+                _ => panic!("every block takes exact Newton steps"),
+            });
+            newton.collect()
+        };
+        let gradient = |states: &[ParameterBlockState]| -> Vec<f64> {
+            blocks(states).into_iter().flat_map(|(gradient, _)| gradient).collect()
+        };
         let hessian = |states: &[ParameterBlockState]| {
-            family
-                .exact_newton_joint_hessian(states)
-                .expect("joint Hessian")
-                .expect("a flexible fit has one")
+            family.exact_newton_joint_hessian(states).expect("joint Hessian").expect("there is one")
         };
         let drift = |states: &[ParameterBlockState]| {
             family
                 .exact_newton_joint_hessian_directional_derivative(states, &v)
                 .expect("first drift")
-                .expect("a flexible fit has one")
+                .expect("there is one")
         };
         let states = fixture.states(beta);
+        let joint = hessian(&states);
         let second = family
             .exact_newton_joint_hessiansecond_directional_derivative(&states, &u, &v)
             .expect("second drift")
-            .expect("a flexible fit has one");
-        misses.extend(difference_misses_at("first drift", &drift(&states), 1e-4, &|t| {
+            .expect("there is one");
+
+        let at_beta = Array1::from(gradient(&states)).insert_axis(ndarray::Axis(0));
+        misses.extend(difference_misses_at(&name("gradient"), &at_beta, 1e-4, &|t| {
+            columns(&axes, |along| value(&moved(along, t)))
+        }));
+        // The Hessian is that of the negative log likelihood.
+        misses.extend(difference_misses_at(&name("Hessian"), &joint, 1e-4, &|t| {
+            -columns(&axes, |along| gradient(&moved(along, t)))
+        }));
+        misses.extend(difference_misses_at(&name("first drift"), &drift(&states), 1e-4, &|t| {
             hessian(&moved(&v, t))
         }));
-        misses.extend(difference_misses_at("second drift", &second, 1e-4, &|t| drift(&moved(&u, t))));
+        misses.extend(difference_misses_at(&name("second drift"), &second, 1e-4, &|t| {
+            drift(&moved(&u, t))
+        }));
+        let mut start = 0;
+        for (_, block) in blocks(&states) {
+            let end = start + block.nrows();
+            assert_close(&name("block"), &block, &joint.slice(s![start..end, start..end]).to_owned());
+            start = end;
+        }
+        assert_eq!(start, r, "{}", name("the blocks cover the coefficients"));
     }
     assert_no_misses(&misses);
 }
