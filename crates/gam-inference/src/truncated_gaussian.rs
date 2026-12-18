@@ -101,7 +101,8 @@ impl HmcDraws {
     pub(crate) fn of_parts(parts: &[Self]) -> Self {
         let width = |part: &Self| part.chains.len_of(Axis(2));
         let (chains, n_samples, _) = parts[0].chains.dim();
-        let mut joined = Array3::zeros((chains, n_samples, parts.iter().map(width).sum()));
+        let coefficients: usize = parts.iter().map(width).sum();
+        let mut joined = Array3::<f64>::zeros((chains, n_samples, coefficients));
         let mut start = 0;
         for part in parts {
             let end = start + width(part);

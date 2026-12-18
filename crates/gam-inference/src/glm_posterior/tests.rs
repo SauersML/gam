@@ -10,6 +10,8 @@ use super::{
 use crate::draws::{CHAINS, PosteriorSamples, SamplingConfig};
 use crate::mixing::worst_rhat_and_ess;
 use gam_math::probability::normal_logcdf;
+use gam_models::inference::model::SavedLinkWiggleRuntime;
+use gam_models::wiggle::CentredWarp;
 use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LinkComponent,
     LogLikelihoodNormalization, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
@@ -156,6 +158,7 @@ impl Case {
                 cone: constraints
                     .as_ref()
                     .map(|constraints| Cone { constraints, center: &center }),
+                warp: None,
             },
             &SamplingConfig {
                 n_samples: DRAWS,
@@ -537,6 +540,142 @@ fn draws_above_a_floor_match_quadrature() {
     );
     logit.floor = Some(0.0);
     logit.check();
+}
+
+/// A learned link bends the index `u` to `u + h(u)`. Over one span of knots its warp has one
+/// coefficient, between two walls that keep the link from falling.
+#[test]
+fn draws_of_a_learned_link_match_quadrature() {
+    let knots = vec![-5.0, -3.0, -1.0, 1.0, 3.0, 5.0];
+    let warp = CentredWarp::new(&Array1::from_vec(knots.clone()), 2).expect("a warp");
+    assert_eq!(warp.width(), 1);
+    let link = SavedLinkWiggleRuntime { knots, degree: 2, beta: vec![0.0], centred: true };
+    let walls = link.never_falling().expect("the walls of the warp");
+    let constraints = LinearInequalityConstraints {
+        a: Array2::from_shape_fn((walls.b.len(), 2), |(row, column)| {
+            if column == 1 { walls.a[[row, 0]] } else { 0.0 }
+        }),
+        b: walls.b.clone(),
+    };
+    let bounds = walls.a.column(0).to_owned();
+    let limit = |rising: bool| {
+        let rows = bounds.iter().zip(&walls.b).filter(|(a, _)| (**a > 0.0) == rising);
+        rows.map(|(a, b)| b / a).fold(None, |worst: Option<f64>, bound| {
+            Some(worst.map_or(bound, |w| if rising { w.max(bound) } else { w.min(bound) }))
+        })
+    };
+    let (low, high) = (limit(true).expect("a lower wall"), limit(false).expect("an upper wall"));
+
+    let y = array![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+    let n = y.len();
+    let x = Array2::from_shape_fn((n, 1), |(i, _)| -2.5 + 5.0 * i as f64 / (n - 1) as f64);
+    let penalty = array![[0.5, 0.0], [0.0, 0.1]];
+    let rows = |slope: f64| {
+        let index = x.column(0).mapv(|x| slope * x);
+        let bends = warp.basis(index.view(), 0).expect("the warp").column(0).to_owned();
+        (index, bends)
+    };
+    let density = |(index, bends): &(Array1<f64>, Array1<f64>), slope: f64, bend: f64| -> f64 {
+        let likelihood: f64 = (0..n)
+            .map(|i| index[i] + bend * bends[i])
+            .zip(&y)
+            .map(|(eta, y)| y * eta - softplus(eta))
+            .sum();
+        likelihood - 0.5 * (penalty[[0, 0]] * slope * slope + penalty[[1, 1]] * bend * bend)
+    };
+    let cells = 800;
+    let slope_at = |i: usize| -9.0 + 18.0 * (i as f64 + 0.5) / cells as f64;
+    let bend_at = |j: usize| low + (high - low) * (j as f64 + 0.5) / cells as f64;
+    let mut grid = Array2::<f64>::zeros((cells, cells));
+    for (i, mut line) in grid.rows_mut().into_iter().enumerate() {
+        let slope = slope_at(i);
+        let at = rows(slope);
+        for (j, cell) in line.iter_mut().enumerate() {
+            *cell = density(&at, slope, bend_at(j));
+        }
+    }
+    let ((i, j), &peak) = grid
+        .indexed_iter()
+        .max_by(|one, other| one.1.total_cmp(other.1))
+        .expect("a grid");
+    for edge in [grid.row(0), grid.row(cells - 1)] {
+        assert!(edge.iter().all(|value| value - peak < -14.0), "the grid cuts the posterior");
+    }
+    let mode = array![slope_at(i), bend_at(j)];
+    let h = 1e-3;
+    let near = |a: f64, b: f64| {
+        let slope = mode[0] + a * h;
+        density(&rows(slope), slope, mode[1] + b * h)
+    };
+    let mixed = near(1.0, 1.0) - near(1.0, -1.0) - near(-1.0, 1.0) + near(-1.0, -1.0);
+    let straight = |plus: f64, minus: f64| (2.0 * near(0.0, 0.0) - plus - minus) / (h * h);
+    let hessian = array![
+        [straight(near(1.0, 0.0), near(-1.0, 0.0)), -mixed / (4.0 * h * h)],
+        [-mixed / (4.0 * h * h), straight(near(0.0, 1.0), near(0.0, -1.0))],
+    ];
+
+    let likelihood = GlmLikelihoodSpec {
+        spec: LikelihoodSpec {
+            response: ResponseFamily::Binomial,
+            link: InverseLink::Standard(StandardLink::Logit),
+        },
+        scale: UNIT,
+    };
+    let dispersion = dispersion_from_likelihood(&likelihood, None).expect("a dispersion");
+    let draws = sample_glm_posterior(
+        likelihood.spec,
+        &GlmFlatInputs {
+            x: &x,
+            y: y.view(),
+            weights: Array1::ones(n).view(),
+            penalty_matrix: penalty.view(),
+            mode: mode.view(),
+            hessian: hessian.view(),
+            likelihood_scale: UNIT,
+            dispersion,
+            firth_bias_reduction: false,
+            offset: None,
+            cone: Some(Cone { constraints: &constraints, center: &mode }),
+            warp: Some(&warp),
+        },
+        &SamplingConfig { n_samples: DRAWS, seed: 34 },
+    )
+    .expect("draws of a learned link");
+    assert!(draws.converged, "rhat {} ess {}", draws.rhat, draws.ess);
+    let acceptance = draws.sampler.acceptance_rate().expect("a Metropolis test");
+    assert!(acceptance > 0.6, "acceptance {acceptance}");
+    let inside = |bend: &f64| *bend > low - 1e-9 && *bend < high + 1e-9;
+    assert!(draws.samples.column(1).iter().all(inside), "a draw has a falling link");
+
+    let weights = grid.mapv(|value| (value - peak).exp());
+    let mass = weights.sum();
+    // An edge between two cells.
+    let middle = 0.5 * (low + high);
+    let functionals: [(&str, &dyn Fn(f64, f64) -> f64); 5] = [
+        ("slope", &|slope, _| slope),
+        ("bend", &|_, bend| bend),
+        ("square of the slope", &|slope, _| slope * slope),
+        ("square of the bend", &|_, bend| bend * bend),
+        ("mass of the upper bends", &|_, bend| f64::from(u8::from(bend > middle))),
+    ];
+    for (what, of) in functionals {
+        let average = |of: &dyn Fn(f64, f64) -> f64| {
+            let total: f64 = weights
+                .indexed_iter()
+                .map(|((i, j), weight)| weight * of(slope_at(i), bend_at(j)))
+                .sum();
+            total / mass
+        };
+        let exact = average(of);
+        let spread = average(&|slope, bend| (of(slope, bend) - exact).powi(2)).sqrt();
+        let values = Array3::from_shape_fn((CHAINS, DRAWS, 1), |(c, d, _)| {
+            let row = draws.samples.row(c * DRAWS + d);
+            of(row[0], row[1])
+        });
+        let (_, ess) = worst_rhat_and_ess(values.view());
+        let z = (values.mean().expect("draws") - exact) / (spread / ess.sqrt());
+        assert!(z.abs() < 5.0, "{what}: {z} errors from {exact}, ess {ess}");
+    }
 }
 
 /// The penalty of a profiled Gaussian carries the residual variance that its
@@ -1029,6 +1168,7 @@ fn a_jeffreys_prior_without_a_fisher_weight_jet_is_refused() {
             firth_bias_reduction: true,
             offset: None,
             cone: None,
+            warp: None,
         },
         &cfg,
     ) {
@@ -1075,6 +1215,7 @@ fn too_few_draws_for_the_diagnostics_are_refused() {
                 firth_bias_reduction: false,
                 offset: None,
                 cone: None,
+                warp: None,
             },
             &cfg,
         )

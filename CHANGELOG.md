@@ -5,12 +5,11 @@
   types are independent given the smoothing, so each now has its own run of the same sampler, and
   `method` is `"hmc"`. A fit whose events are separated by a covariate keeps the approximation. An event
   code the model was not fitted to is refused.
-- **`sample()` draws from the exact posterior of a GLM with constraints.** A model with a shape constraint
-  or a slope kept in a range by `min=` or `max=` drew from a normal distribution cut at the constraint,
-  unless it was Gaussian, where that is exact. All of them now draw from their own likelihood and
-  report `method == "hmc"`. With few events the difference is large: for two events in ten rows, the
-  old draws put the intercept half a standard deviation too high, with four fifths of its spread. A
-  `flexible(...)` link still draws from the normal approximation.
+- **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with
+  a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link drew from a
+  normal distribution cut at the constraint, unless it was Gaussian, where that is exact. All of them
+  now draw from their own likelihood and report `method == "hmc"`. With few events the difference is large: for two events in ten rows, the
+  old draws put the intercept half a standard deviation too high, with four fifths of its spread.
 - **A learned link has a sensible number of degrees of freedom.** For a link much steeper than the
   probit the total was -26, and `summary()` refused it. The count read a curvature that can be
   negative, both across a bound that holds the link up and through a term with the sign of the
