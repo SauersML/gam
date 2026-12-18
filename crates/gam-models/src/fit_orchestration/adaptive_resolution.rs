@@ -616,7 +616,10 @@ fn refit_start(
     let mut start = current.log_strengths()?;
     let certificate = current.fit.artifacts.criterion_certificate.as_ref();
     for &railed in certificate.iter().flat_map(|certificate| &certificate.lambdas_railed) {
-        start[railed] = f64::NAN;
+        // The dispersion that a fit searches with its strengths comes after them.
+        if let Some(strength) = start.get_mut(railed) {
+            *strength = f64::NAN;
+        }
     }
     for refinement in refinements {
         let term = Some(refinement.term_name.as_str());
@@ -1326,6 +1329,39 @@ mod adaptive_spatial_resolution_tests {
         assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
         let (scale, _) = shares(1.0, |mean, turn| f64::from(u8::from(turn < mean)));
         assert_eq!(scale, Scale::known(1.0));
+    }
+
+    /// A Gaussian fit with a bounded slope searches its dispersion with the strengths. A first
+    /// basis that misses the wave leaves all of it to the noise, at the edge of that search, and
+    /// the refit still starts.
+    #[test]
+    fn a_dispersion_at_its_edge_is_no_strength_to_start_from() {
+        let rows = (0..1500).map(|i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            let z = (0.754_877_666_246_693 * f64::from(i)).fract();
+            let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+            let y = (24.0 * std::f64::consts::PI * x).sin() + 0.5 * z + turn - 0.5;
+            StringRecord::from([y, x, z].map(|value| value.to_string()).to_vec())
+        });
+        let headers = ["y", "x", "z"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the rows");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            adaptive_resolution: Some(Vec::new()),
+            evidence_only: true,
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ bounded(z, min=0, max=1) + s(x)", &data, &config);
+        let outcome = outcome.expect("the rows fit");
+        let fit = standard_result(&outcome).expect("a standard fit");
+        let strengths = fit.log_strengths().expect("strengths").len();
+        let certificate = fit.fit.artifacts.criterion_certificate.as_ref().expect("a certificate");
+        assert!(certificate.lambdas_railed.contains(&strengths), "{certificate:?}");
+        let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
+        let found = found.expect("a matching term list");
+        let refinement = found.first().expect("a larger basis");
+        assert_eq!(refit_start(fit, &[refinement]).expect("a start").len(), strengths);
     }
 
     /// The weight of a count says how often its row was seen, so a table with weights and the
