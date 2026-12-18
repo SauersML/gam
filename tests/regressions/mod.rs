@@ -1,6 +1,5 @@
 mod factors;
 pub(crate) mod families;
-mod gpu;
 pub(crate) mod misc;
 mod optimization;
 mod predict;
