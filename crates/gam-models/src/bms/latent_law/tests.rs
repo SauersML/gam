@@ -52,3 +52,9 @@ fn a_saved_local_law_mixed_again_is_the_law_of_the_fit_2929() {
         assert_eq!(law.with_rebuilt_training_mixtures(covariates.view()), Ok(law.clone()));
     }
 }
+
+#[test]
+fn the_nodes_of_a_law_rise() {
+    let refusal = EmpiricalZGrid::new(vec![0.0, -1.0], vec![0.5, 0.5], "a test");
+    assert!(refusal.expect_err("a refusal").contains("nodes must be sorted ascending"));
+}

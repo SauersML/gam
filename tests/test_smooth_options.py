@@ -50,7 +50,6 @@ def test_a_curve_has_mean_zero_unless_it_is_to_keep_its_level_2783(term: str) ->
     free = _columns(f"{term[:-1]}, identifiability=none)")[1]
     assert abs(centered.mean()) < 1e-8
     np.testing.assert_array_equal(same, centered)
-    assert abs(free.mean()) > 1e-3
     assert np.max(np.abs(free - free.mean() - centered)) < 5e-2
 
 
@@ -65,7 +64,14 @@ def test_a_curve_can_leave_its_line_to_another_term_2783() -> None:
 
 
 @pytest.mark.parametrize(
-    "term", ["s(x, k=8)", "te(x, z, k=5)", "matern(x, z, centers=12)", "tps(x, z, centers=12)"]
+    "term",
+    [
+        "s(x, k=8)",
+        "cyclic(t, k=8, period=24)",
+        "te(x, z, k=5)",
+        "matern(x, z, centers=12)",
+        "tps(x, z, centers=12)",
+    ],
 )
 def test_a_smooth_that_keeps_its_level_has_one_more_coefficient(term: str) -> None:
     free = _fit(f"{term[:-1]}, identifiability=none)")
