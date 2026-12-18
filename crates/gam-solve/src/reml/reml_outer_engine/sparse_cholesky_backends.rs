@@ -94,34 +94,6 @@ impl SparseCholeskyOperator {
         trace
     }
 
-    pub(crate) fn takahashi_left_multiply_block(
-        taka: &gam_linalg::sparse_exact::TakahashiInverse,
-        block: &Array2<f64>,
-        start: usize,
-    ) -> Array2<f64> {
-        let dim = block.nrows();
-        let mut out = Array2::<f64>::zeros((dim, dim));
-        for i in 0..dim {
-            let z_diag = taka.get(start + i, start + i);
-            if z_diag != 0.0 {
-                for k in 0..dim {
-                    out[[i, k]] += z_diag * block[[i, k]];
-                }
-            }
-            for j in (i + 1)..dim {
-                let z = taka.get(start + i, start + j);
-                if z == 0.0 {
-                    continue;
-                }
-                for k in 0..dim {
-                    out[[i, k]] += z * block[[j, k]];
-                    out[[j, k]] += z * block[[i, k]];
-                }
-            }
-        }
-        out
-    }
-
     /// The coefficient range `op` acts on.
     fn operator_range(&self, op: &dyn HyperOperator) -> std::ops::Range<usize> {
         op.block_local_data()
@@ -176,75 +148,6 @@ impl SparseCholeskyOperator {
             );
         });
         trace
-    }
-
-    /// `(H⁻¹·op)` on `rows × cols`.
-    fn solve_operator_block(
-        &self,
-        op: &dyn HyperOperator,
-        cols: std::ops::Range<usize>,
-        rows: std::ops::Range<usize>,
-    ) -> Array2<f64> {
-        let mut solved = Array2::<f64>::zeros((rows.len(), cols.len()));
-        let first = cols.start;
-        self.for_each_operator_chunk(op, cols, |start, columns| {
-            let offset = start - first;
-            solved
-                .slice_mut(ndarray::s![.., offset..offset + columns.ncols()])
-                .assign(&Self::solved(
-                    gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
-                        &self.factor,
-                        &columns,
-                        rows.start,
-                        rows.end,
-                    ),
-                ));
-        });
-        solved
-    }
-
-    /// `tr(H⁻¹·matrix·H⁻¹·op)`: over the operator's columns `j`, the product of
-    /// row `j` of `H⁻¹·matrix` with column `j` of `H⁻¹·op`. An operator on part
-    /// of the coefficients needs only those rows, which come from unit solves.
-    pub(crate) fn trace_hinv_matrix_operator_cross_exact(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> f64 {
-        let range = self.operator_range(op);
-        let solved_matrix = (range.len() == self.n_dim).then(|| self.solve_multi(matrix));
-        let mut trace = 0.0_f64;
-        self.for_each_operator_chunk(op, range, |start, columns| {
-            let end = start + columns.ncols();
-            let solved_op = self.solve_columns(columns);
-            let rows_t = match solved_matrix.as_ref() {
-                Some(solved) => solved.slice(ndarray::s![start..end, ..]).t().to_owned(),
-                None => {
-                    let mut unit = Array2::<f64>::zeros((self.n_dim, end - start));
-                    for (local, index) in (start..end).enumerate() {
-                        unit[[index, local]] = 1.0;
-                    }
-                    matrix.t().dot(&self.solve_columns(unit.view()))
-                }
-            };
-            trace += (&rows_t * &solved_op).sum();
-        });
-        trace
-    }
-
-    pub(crate) fn trace_hinv_operator_cross_exact(
-        &self,
-        left: &dyn HyperOperator,
-        right: &dyn HyperOperator,
-    ) -> f64 {
-        let (left_range, right_range) = (self.operator_range(left), self.operator_range(right));
-        let solved_left =
-            self.solve_operator_block(left, left_range.clone(), right_range.clone());
-        if std::ptr::addr_eq(left, right) {
-            return dense::trace_product(&solved_left, &solved_left);
-        }
-        let solved_right = self.solve_operator_block(right, right_range, left_range);
-        (&solved_left * &solved_right.t()).sum()
     }
 }
 
@@ -665,56 +568,6 @@ impl HessianFactorization for SparseCholeskyOperator {
 
     fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
         self.solve_columns(rhs.view())
-    }
-
-    fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        // For general dense matrices, column solves are better than materializing
-        // full Z from Takahashi (O(p * nnz) vs O(p³)). Takahashi cross-traces
-        // are only used for block-local operators via trace_hinv_operator_cross.
-        let solved_a = self.solve_multi(a);
-        if std::ptr::eq(a, b) {
-            return dense::trace_product(&solved_a, &solved_a);
-        }
-        let solved_b = self.solve_multi(b);
-        dense::trace_product(&solved_a, &solved_b)
-    }
-
-    fn trace_hinv_matrix_operator_cross(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> f64 {
-        // For mixed dense-matrix × block-local-operator, column solves are
-        // still better than materializing full Z. Only use Takahashi when both
-        // sides are block-local (handled in trace_hinv_operator_cross).
-        self.trace_hinv_matrix_operator_cross_exact(matrix, op)
-    }
-
-    fn trace_hinv_operator_cross(
-        &self,
-        left: &dyn HyperOperator,
-        right: &dyn HyperOperator,
-    ) -> f64 {
-        // Takahashi fast path: when both operators are block-local to the same
-        // block, compute tr(Z A Z B) using only the block of Z = H⁻¹.
-        if let Some(ref taka) = self.takahashi
-            && let (Some((a_local, a_start, a_end)), Some((b_local, b_start, b_end))) =
-                (left.block_local_data(), right.block_local_data())
-            && a_start == b_start
-            && a_end == b_end
-        {
-            // Same block: tr(Z_block * A_local * Z_block * B_local)
-            let za = Self::takahashi_left_multiply_block(taka, a_local, a_start);
-            if std::ptr::addr_eq(left, right) {
-                return dense::trace_product(&za, &za);
-            }
-            let zb = Self::takahashi_left_multiply_block(taka, b_local, b_start);
-            // tr(ZA * ZB) = sum_ij (ZA)_ij * (ZB^T)_ij
-            return (&za * &zb.t()).sum();
-        }
-        // Different blocks: column solves are better than materializing
-        // full p×p Z. Fall through to exact path.
-        self.trace_hinv_operator_cross_exact(left, right)
     }
 
     fn contracts_block_root_drifts(&self) -> bool {
