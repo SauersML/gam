@@ -46,8 +46,8 @@ use gam_runtime::resource::MemoryGovernor;
 use gam_solve::model_types::InferenceCovarianceMode;
 use gam_solve::pirls::LinearInequalityConstraints;
 
-use crate::hmc_io::{
-    MAX_RHAT, MIN_ESS, MIN_NUTS_SAMPLES, NUTS_CHAINS, NutsResult, PosteriorSampler,
+use crate::draws::{
+    CHAINS, MAX_RHAT, MIN_DRAWS_PER_CHAIN, MIN_ESS, PosteriorSampler, PosteriorSamples,
     mixing_converged,
 };
 use crate::mixing::{split_rhat_and_ess, worst_rhat_and_ess};
@@ -88,7 +88,7 @@ pub(crate) struct GaussianReference<'a> {
 /// Posterior draws after burn-in.
 #[derive(Debug)]
 pub(crate) struct HmcDraws {
-    /// `(NUTS_CHAINS, n_samples, p)` draws.
+    /// `(CHAINS, n_samples, p)` draws.
     pub(crate) chains: Array3<f64>,
     /// Transitions each chain ran before its first kept draw.
     pub(crate) warmup_transitions: usize,
@@ -97,7 +97,7 @@ pub(crate) struct HmcDraws {
 }
 
 impl HmcDraws {
-    /// The kept draws stacked chain-major as a `(NUTS_CHAINS·n_samples, p)`
+    /// The kept draws stacked chain-major as a `(CHAINS·n_samples, p)`
     /// matrix, row `chain·n_samples + draw`.
     pub(crate) fn into_stacked(self) -> Array2<f64> {
         let (chains, n_samples, p) = self.chains.dim();
@@ -108,21 +108,19 @@ impl HmcDraws {
 
     /// The draws at the fitted smoothing parameters, with diagnostics measured on
     /// their chains.
-    pub(crate) fn into_result(self, sampler: PosteriorSampler) -> NutsResult {
+    pub(crate) fn into_result(self, sampler: PosteriorSampler) -> PosteriorSamples {
         let (rhat, ess) = worst_rhat_and_ess(self.chains.view());
-        let mut result = NutsResult {
-            samples: Array2::zeros((0, 0)),
-            posterior_mean: Array1::zeros(0),
-            posterior_std: Array1::zeros(0),
+        PosteriorSamples {
             rhat,
             ess,
             converged: mixing_converged(rhat, ess),
             warmup_transitions: self.warmup_transitions,
             sampler,
-            covariance: InferenceCovarianceMode::Conditional,
-        };
-        result.set_samples(self.into_stacked());
-        result
+            ..PosteriorSamples::independent(
+                self.into_stacked(),
+                InferenceCovarianceMode::Conditional,
+            )
+        }
     }
 }
 
@@ -151,7 +149,7 @@ pub(crate) fn sample_truncated_gaussian_posterior(
     )
 }
 
-/// Draw `n_samples` posterior samples per chain from [`NUTS_CHAINS`] chains, in
+/// Draw `n_samples` posterior samples per chain from [`CHAINS`] chains, in
 /// the coefficient coordinates of `reference`.
 ///
 /// * `feasible_start` satisfies the constraints to the solver's tolerance and has
@@ -214,8 +212,8 @@ pub(crate) fn sample_reflective_hmc<'a>(
         frame: Frame::new(center.clone(), &coloring, &(&lower.t() / sqrt_scale)),
     };
 
-    let mut chains = Vec::with_capacity(NUTS_CHAINS);
-    for chain in 0..NUTS_CHAINS {
+    let mut chains = Vec::with_capacity(CHAINS);
+    for chain in 0..CHAINS {
         let rng = StdRng::seed_from_u64(
             seed ^ ((chain as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
         );
@@ -228,7 +226,7 @@ pub(crate) fn sample_reflective_hmc<'a>(
     }
 
     let (steps, warmup_transitions) = burn_in(&mut kernel, &mut chains)?;
-    let mut draws = Array3::<f64>::zeros((NUTS_CHAINS, n_samples, p));
+    let mut draws = Array3::<f64>::zeros((CHAINS, n_samples, p));
     let (_, accepted) = kernel.run(&mut chains, steps, draws.view_mut())?;
     Ok(HmcDraws {
         chains: draws,
@@ -258,13 +256,13 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
     let mut mixed_before = false;
     let mut disagreeing_windows = 0;
     let mut steps = FEWEST_KICKS;
-    let mut window_len = MIN_NUTS_SAMPLES;
+    let mut window_len = MIN_DRAWS_PER_CHAIN;
     let mut transitions = 0;
     let mut mixing = (f64::INFINITY, 0.0);
     loop {
         // The window, and the two copies a refit of the reference makes of it.
         let window_memory = MemoryGovernor::global()
-            .try_reserve_dense_f64_copies(NUTS_CHAINS * window_len, p, 3, "HMC burn-in window")
+            .try_reserve_dense_f64_copies(CHAINS * window_len, p, 3, "HMC burn-in window")
             .map_err(|err| {
                 let (rhat, ess) = mixing;
                 format!(
@@ -274,7 +272,7 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
                     MIN_ESS
                 )
             })?;
-        let mut window = Array3::<f64>::zeros((NUTS_CHAINS, window_len, p));
+        let mut window = Array3::<f64>::zeros((CHAINS, window_len, p));
         let (repeats, accepted) = kernel.run(chains, steps, window.view_mut())?;
         transitions += window_len;
         steps = cheapest_steps(steps, repeats);
@@ -1099,7 +1097,7 @@ mod tests {
         let s = sample_truncated_gaussian_posterior(&mode, &mode, &h, 1.0, &c, n, 31337)
             .expect("sampler")
             .into_stacked();
-        assert_eq!(s.dim(), (n * NUTS_CHAINS, p));
+        assert_eq!(s.dim(), (n * CHAINS, p));
         assert_all_feasible(&s, &c);
         // The free coordinate is unconstrained → its sample mean tracks the mode.
         assert!((s.column(0).mean().unwrap() - 1.0).abs() < 0.05);
@@ -1276,7 +1274,7 @@ mod tests {
         let stacked = draws
             .chains
             .clone()
-            .into_shape_with_order((NUTS_CHAINS * n_samples, 2))
+            .into_shape_with_order((CHAINS * n_samples, 2))
             .expect("stacked draws");
         (stacked.dot(&unmix.t()), draws)
     }
@@ -1306,7 +1304,7 @@ mod tests {
         use statrs::function::gamma::digamma;
         let (u, draws) = log_gamma_draws(None, 20_000, 11);
         assert!(
-            draws.accepted > NUTS_CHAINS * 20_000 / 2,
+            draws.accepted > CHAINS * 20_000 / 2,
             "only {} proposals were accepted",
             draws.accepted
         );
@@ -1471,7 +1469,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(5);
         let len = 2000;
         let mut window = |stretch: &Array2<f64>, shift: &Array1<f64>| {
-            let mut draws = Array3::<f64>::zeros((NUTS_CHAINS, len, 2));
+            let mut draws = Array3::<f64>::zeros((CHAINS, len, 2));
             for mut draw in draws.lanes_mut(Axis(2)) {
                 let normal = Array1::from_shape_fn(2, |_| standard_normal(&mut rng));
                 let z = stretch.dot(&normal) + shift;
@@ -1479,7 +1477,7 @@ mod tests {
             }
             draws
         };
-        let ess = (NUTS_CHAINS * len) as f64;
+        let ess = (CHAINS * len) as f64;
         let same = window(&Array2::eye(2), &Array1::zeros(2));
         assert!(fit_reference(&laplace, &same, ess).is_none());
 

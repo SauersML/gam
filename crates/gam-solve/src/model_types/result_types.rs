@@ -4786,7 +4786,7 @@ pub fn validate_dense_hessian_export(
 }
 
 /// Validate that a saved penalized Hessian is an explicit dense precision matrix suitable for
-/// HMC/NUTS whitening.
+/// HMC whitening.
 ///
 /// The structural gate of [`validate_dense_hessian_export`] and a bare Cholesky without a
 /// δ-ridge, because the whitening Jacobian is sensitive to any artificial floor. Call it from
@@ -4803,7 +4803,7 @@ pub fn validate_explicit_dense_hessian_for_whitening(
     }
     hessian.to_owned().cholesky(Side::Lower).map_err(|err| {
         EstimationError::InvalidInput(format!(
-            "{label} must be positive definite for HMC/NUTS whitening; Cholesky failed: {err:?}"
+            "{label} must be positive definite for HMC whitening; Cholesky failed: {err:?}"
         ))
     })?;
     Ok(())

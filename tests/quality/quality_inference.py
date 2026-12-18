@@ -149,7 +149,7 @@ def test_posterior_draws(quality: Quality) -> None:
 
 
 def test_draws_follow_a_known_posterior(quality: Quality) -> None:
-    """Poisson counts in four groups, each with a free log mean, drawn by NUTS.
+    """Poisson counts in four groups, each with a free log mean, drawn by HMC.
 
     Without a penalty the mean of a group with the total c over n rows has a
     Gamma(c, n) posterior. The totals run from 1 to 1000, so the posterior is

@@ -11,16 +11,13 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     require_dataset_rows("sample", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
     let training_headers = model.training_headers.as_ref();
-    let default = NutsConfig::default();
-    let cfg = NutsConfig {
+    let default = SamplingConfig::default();
+    let cfg = SamplingConfig {
         n_samples: args.samples.unwrap_or(default.n_samples),
         seed: args.seed.unwrap_or(default.seed),
     };
 
-    // Unified dispatch over saved model class; the inference::sample module
-    // routes Survival/Standard to their NUTS paths and every other class to
-    // the Laplace-Gaussian fallback.
-    let nuts = gam::sample::sample_saved_model(
+    let draws = gam::sample::sample_saved_model(
         &model,
         ds.values.view(),
         &col_map,
@@ -32,25 +29,25 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         .out
         .unwrap_or_else(|| default_output_path_from_model(&args.model, ".posterior.csv"));
 
-    let names = draw_names(&model, nuts.samples.ncols())?;
+    let names = draw_names(&model, draws.samples.ncols())?;
     let header: Vec<&str> = names.iter().map(String::as_str).collect();
-    write_csv_table(&out, None, &header, nuts.samples.nrows(), |draw, record| {
-        for &value in nuts.samples.row(draw) {
+    write_csv_table(&out, None, &header, draws.samples.nrows(), |draw, record| {
+        for &value in draws.samples.row(draw) {
             record.push_field(csv_float(value).as_bytes());
         }
     })?;
     cli_out!(
         "wrote posterior samples: {} (rows={}, cols={})",
         out.display(),
-        nuts.samples.nrows(),
-        nuts.samples.ncols()
+        draws.samples.nrows(),
+        draws.samples.ncols()
     );
 
     // Each coefficient's posterior mean, standard deviation and central 95% interval.
     let summary: Vec<[f64; 4]> = (0..names.len())
         .map(|j| {
-            let (lower, upper) = nuts.posterior_interval_of(|row| row[j], 2.5, 97.5);
-            [nuts.posterior_mean_of(|row| row[j]), nuts.posterior_std[j], lower, upper]
+            let (lower, upper) = draws.posterior_interval_of(|row| row[j], 2.5, 97.5);
+            [draws.posterior_mean_of(|row| row[j]), draws.posterior_std[j], lower, upper]
         })
         .collect();
     let width = names.iter().map(|name| name.chars().count()).fold(5, usize::max);
@@ -70,18 +67,18 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     cli_out!();
     cli_out!(
         "  convergence: rhat={:.4}  ess={:.1}  converged={}  warmup={} transitions per chain",
-        nuts.rhat,
-        nuts.ess,
-        nuts.converged,
-        nuts.warmup_transitions
+        draws.rhat,
+        draws.ess,
+        draws.converged,
+        draws.warmup_transitions
     );
-    match nuts.sampler.acceptance_rate() {
+    match draws.sampler.acceptance_rate() {
         Some(rate) => cli_out!(
             "  sampler: {}  acceptance rate={:.4}",
-            nuts.sampler.label(),
+            draws.sampler.label(),
             rate
         ),
-        None => cli_out!("  sampler: {}", nuts.sampler.label()),
+        None => cli_out!("  sampler: {}", draws.sampler.label()),
     }
 
     let summary_path = out.with_extension("summary.csv");
