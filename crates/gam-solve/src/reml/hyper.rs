@@ -30,6 +30,9 @@ pub(crate) struct TauObjects {
     second_order: Option<TauSecondOrder>,
     /// What a Jeffreys term differentiates along the design; absent without one.
     jeffreys: Option<Arc<TauGeometry>>,
+    /// The derivatives of a learned link's criterion with the design's motion in them; absent for a
+    /// link without a shape.
+    learned_link: Option<super::reml_outer_engine::SinglePredictorGlmDerivatives>,
 }
 
 struct TauSecondOrder {
@@ -46,6 +49,9 @@ impl TauObjects {
         assembly: &mut super::assembly::InnerAssembly<'_>,
     ) -> Result<(), EstimationError> {
         assembly.ext_coords = self.coords;
+        if let Some(derivatives) = self.learned_link {
+            assembly.deriv_provider = Some(Box::new(derivatives));
+        }
         if let Some(second_order) = self.second_order {
             assembly.ext_coord_pair_fn = Some(second_order.ext_pair);
             assembly.rho_ext_pair_fn = Some(second_order.rho_ext_pair);
@@ -66,7 +72,7 @@ pub(super) struct TauDirection {
     pub(super) s_tau: Arc<PenaltyMotion>,
     /// `X_τ β̂`.
     pub(super) eta_tau: Array1<f64>,
-    /// `c ⊙ X_τ β̂`, absent where the working weights do not move with `η`.
+    /// `c ⊙ X_τ β̂` of the priced weights, absent where the working weights do not move with `η`.
     c_eta_tau: Option<SignedWeightsArc>,
     /// The rows of `X_τ`, held exactly when the criterion carries the Jeffreys
     /// term, whose partials read them.
@@ -87,11 +93,13 @@ pub(super) struct TauGeometry {
     pub(super) beta: Array1<f64>,
     /// `u = ∂ℓ/∂η`.
     score: Array1<f64>,
-    /// Observed-information working weights, signed for non-canonical links.
+    /// Observed-information working weights, signed for non-canonical links, and `∂W/∂η`. The
+    /// partials of `F` and of its score read these.
     weights: SignedWeightsArc,
-    /// `∂W/∂η` and `∂²W/∂η²`.
-    c: Array1<f64>,
-    d: Array1<f64>,
+    c: Arc<Array1<f64>>,
+    /// The weight the criterion prices, with its first two derivatives in `η`. The curvature `B` reads
+    /// these. They are the observed ones, except for a learned link (`super::expected_curvature`).
+    priced: PricedWeights,
     firth: Option<Arc<super::FirthDenseOperator>>,
     pld: Arc<super::penalty_logdet::PenaltyPseudologdet>,
     pub(super) directions: Vec<TauDirection>,
@@ -103,12 +111,26 @@ pub(super) struct TauGeometry {
     pub(super) penalty_partials: Vec<Vec<Option<Arc<PenaltyMotion>>>>,
 }
 
+struct PricedWeights {
+    w: SignedWeightsArc,
+    c: Arc<Array1<f64>>,
+    d: Array1<f64>,
+}
+
 impl TauGeometry {
     /// `X_τ v`.
     pub(super) fn forward(&self, index: usize, v: &Array1<f64>) -> Result<Array1<f64>, String> {
         self.directions[index]
             .x_tau
             .forward_mul_original(v)
+            .map_err(|error| format!("ψ coordinate {index}: {error}"))
+    }
+
+    /// `X_τᵀ v`.
+    pub(super) fn transpose(&self, index: usize, v: &Array1<f64>) -> Result<Array1<f64>, String> {
+        self.directions[index]
+            .x_tau
+            .transpose_mul_original(v)
             .map_err(|error| format!("ψ coordinate {index}: {error}"))
     }
 
@@ -125,7 +147,7 @@ impl TauGeometry {
     /// | `B`    | `X_iᵀWX_j + X_ijᵀWX + X_iᵀdiag(c⊙η_j)X + X_jᵀdiag(c⊙η_i)X` and its transpose, `+ Xᵀdiag(d⊙η_i⊙η_j + c⊙η_ij)X + S_ij` |
     /// | `ld_s` | `∂²log\|S\|₊/∂τ_i∂τ_j` |
     ///
-    /// with `η_i = X_{τ_i}β̂` and `η_ij = X_{τ_iτ_j}β̂`.
+    /// with `η_i = X_{τ_i}β̂` and `η_ij = X_{τ_iτ_j}β̂`. In `B` the weights are the priced ones.
     fn tau_tau_pair(
         &self,
         i: usize,
@@ -140,9 +162,9 @@ impl TauGeometry {
         let mut g = di.x_tau.transpose_mul_original(&w_eta_j).map_err(shape)?
             + dj.x_tau.transpose_mul_original(&(w * &di.eta_tau)).map_err(shape)?;
         let mut under_x = Array1::<f64>::zeros(self.score.len());
-        let mut curvature = di.c_eta_tau.as_ref().map(|c_eta_i| {
-            under_x += &(&**c_eta_i * &dj.eta_tau);
-            &(&self.d * &di.eta_tau) * &dj.eta_tau
+        let mut curvature = di.c_eta_tau.is_some().then(|| {
+            under_x += &(&*self.c * &di.eta_tau * &dj.eta_tau);
+            &self.priced.d * &di.eta_tau * &dj.eta_tau
         });
         if let Some(x_ij) = second.x.as_ref() {
             let eta_ij = x_ij.forward_mul_original(&self.beta).map_err(shape)?;
@@ -150,7 +172,7 @@ impl TauGeometry {
             g -= &x_ij.transpose_mul_original(&self.score).map_err(shape)?;
             under_x += &(w * &eta_ij);
             if let Some(curvature) = curvature.as_mut() {
-                *curvature += &(&self.c * &eta_ij);
+                *curvature += &(&*self.priced.c * &eta_ij);
             }
         }
         g += &self.x.transpose_vector_multiply(&under_x);
@@ -178,9 +200,9 @@ impl TauGeometry {
         } else {
             moved.push((Arc::clone(&dj.x_tau), di.c_eta_tau.clone()));
         }
-        let cross = Some((0, moved.len() - 1, self.weights.clone()));
+        let cross = Some((0, moved.len() - 1, self.priced.w.clone()));
         if let Some(x_ij) = second.x.as_ref() {
-            moved.push((Arc::clone(x_ij), Some(self.weights.clone())));
+            moved.push((Arc::clone(x_ij), Some(self.priced.w.clone())));
         }
         Ok(super::reml_outer_engine::HyperCoordPair {
             a,
@@ -213,12 +235,12 @@ impl TauGeometry {
         let x_delta = self.x.matrixvectormultiply(delta);
         let mut under_x = self.forward(index, delta)?;
         Zip::from(&mut under_x)
-            .and(&self.c)
-            .and(&self.d)
+            .and(&*self.priced.c)
+            .and(&self.priced.d)
             .and(&x_delta)
             .and(&direction.eta_tau)
             .par_for_each(|value, &c, &d, &xd, &eta| *value = c * *value + d * xd * eta);
-        let c_x_delta = &self.c * &x_delta;
+        let c_x_delta = &*self.priced.c * &x_delta;
         Ok(c_x_delta
             .iter()
             .chain(under_x.iter())
@@ -368,6 +390,7 @@ impl<'a> RemlState<'a> {
                 coords: Vec::new(),
                 second_order: None,
                 jeffreys: None,
+                learned_link: None,
             });
         }
         let pirls_result = bundle.pirls_result.as_ref();
@@ -395,7 +418,20 @@ impl<'a> RemlState<'a> {
             p,
         )?;
 
-        let c = pirls_result.solve_c_array.to_owned();
+        let c = Arc::new(pirls_result.solve_c_array.to_owned());
+        let weights = SignedWeightsArc::from_array(pirls_result.finalweights.to_owned());
+        let priced = match &bundle.expected_curvature {
+            Some(expected) => PricedWeights {
+                w: SignedWeightsArc::from_array(expected.weight.clone()),
+                c: Arc::new(expected.slope.clone()),
+                d: expected.curvature.clone(),
+            },
+            None => PricedWeights {
+                w: weights.clone(),
+                c: Arc::clone(&c),
+                d: pirls_result.solve_d_array.to_owned(),
+            },
+        };
         let directions = hyper_dirs
             .iter()
             .map(|dir| {
@@ -409,7 +445,7 @@ impl<'a> RemlState<'a> {
                         p,
                     )?),
                     c_eta_tau: (!is_gaussian_identity).then(|| {
-                        SignedWeightsArc::from_array(directional_curvature_weights(&c, &eta_tau))
+                        SignedWeightsArc::from_array(directional_curvature_weights(&priced.c, &eta_tau))
                     }),
                     jeffreys: firth.as_ref().map(|op| op.motion(rows.as_ref(), eta_tau.clone())),
                     eta_tau,
@@ -451,9 +487,9 @@ impl<'a> RemlState<'a> {
         let geometry = Arc::new(TauGeometry {
             x: Arc::new(self.x().clone()),
             score: pirls_result.likelihood_score(),
-            weights: SignedWeightsArc::from_array(pirls_result.finalweights.to_owned()),
+            weights,
             c,
-            d: pirls_result.solve_d_array.to_owned(),
+            priced,
             beta,
             firth,
             pld,
@@ -483,7 +519,7 @@ impl<'a> RemlState<'a> {
                 g,
                 drift: HyperCoordDrift::from_operator(Arc::new(DesignDriftOperator {
                     x: Arc::clone(&geometry.x),
-                    moved: vec![(Arc::clone(&direction.x_tau), Some(geometry.weights.clone()))],
+                    moved: vec![(Arc::clone(&direction.x_tau), Some(geometry.priced.w.clone()))],
                     cross: None,
                     curvature: direction.c_eta_tau.clone(),
                     penalty: Some(Arc::clone(&direction.s_tau)),
@@ -494,11 +530,16 @@ impl<'a> RemlState<'a> {
             });
         }
         let jeffreys = geometry.firth.is_some().then(|| Arc::clone(&geometry));
+        let learned_link = bundle.expected_curvature.as_ref().map(|expected| {
+            let motion = super::expected_curvature::BendMotion::Design(Arc::clone(&geometry));
+            expected.derivatives(self.x(), motion)
+        });
         if !second_order {
             return Ok(TauObjects {
                 coords,
                 second_order: None,
                 jeffreys,
+                learned_link,
             });
         }
 
@@ -510,6 +551,7 @@ impl<'a> RemlState<'a> {
         Ok(TauObjects {
             coords,
             jeffreys,
+            learned_link,
             second_order: Some(TauSecondOrder {
                 ext_pair: Box::new(move |i: usize, j: usize| ext_geometry.tau_tau_pair(i, j)),
                 rho_ext_pair: Box::new(move |k: usize, j: usize| {
@@ -558,7 +600,7 @@ impl<'a> RemlState<'a> {
     /// searched with ρ: the shape of a learned link, `(ln σ, ln ν)` of a Student-t
     /// response and `ln θ` of an estimated negative binomial. `None` for every other
     /// likelihood.
-    fn likelihood_parameter_columns(
+    pub(super) fn likelihood_parameter_columns(
         &self,
         bundle: &EvalShared,
     ) -> Result<Option<crate::pirls::ParameterColumns>, EstimationError> {
@@ -596,7 +638,7 @@ impl<'a> RemlState<'a> {
                     complement,
                     jets.jet,
                     &[jets.djet_depsilon, jets.djet_dlog_delta],
-                    [&jets.d2mu_dparams2, &jets.d2d1_dparams2, &jets.d2d2_dparams2],
+                    [&jets.d2mu_dparams2, &jets.d2d1_dparams2],
                 )
             })
         } else if let Some(mixture) = mixture {
@@ -609,7 +651,7 @@ impl<'a> RemlState<'a> {
                     1.0 - jets.jet.mu,
                     jets.jet,
                     &jets.djet_drho,
-                    [&jets.d2mu_drho2, &jets.d2d1_drho2, &jets.d2d2_drho2],
+                    [&jets.d2mu_drho2, &jets.d2d1_drho2],
                 )
             })
         } else if likelihood.student_t_parameters().is_some() {
@@ -643,19 +685,15 @@ impl<'a> RemlState<'a> {
     }
 
     /// Build [`HyperCoord`] objects for the parameters of
-    /// [`Self::likelihood_parameter_columns`]; none where the likelihood has no such
-    /// parameter.
+    /// [`Self::likelihood_parameter_columns`].
     ///
-    /// At fixed β they are `a = −Σ w ∂ℓ/∂θ`, `g = −Xᵀ(w ∂u/∂θ)` and
-    /// `B = Xᵀ diag(w ∂W/∂θ) X`, with `W` the observed information, the curvature the
-    /// Laplace approximation carries for these families.
-    pub(crate) fn build_link_ext_coords(
+    /// At fixed β they are `a = −Σ ∂ℓ/∂θ`, `g = −Xᵀ ∂u/∂θ` and `B = Xᵀ diag(∂w/∂θ) X`, with `w` the
+    /// weight the criterion prices: the expected one of a learned link
+    /// (`super::expected_curvature`), the observed one of the others.
+    pub(super) fn build_link_ext_coords(
         &self,
-        bundle: &EvalShared,
+        columns: &crate::pirls::ParameterColumns,
     ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        let Some(columns) = self.likelihood_parameter_columns(bundle)? else {
-            return Ok(Vec::new());
-        };
         let x = self.link_ext_design()?;
         Ok(columns
             .score
@@ -687,13 +725,13 @@ impl<'a> RemlState<'a> {
     /// ```text
     ///   pair.a     = ∂²F/∂θ_i∂θ_j |_β        = −∂²ℓ/∂θ_i∂θ_j
     ///   pair.g     = ∂³F/∂β∂θ_i∂θ_j |_β      = −Xᵀ ∂²u/∂θ_i∂θ_j
-    ///   pair.b_mat = ∂²H/∂θ_i∂θ_j |_β        =  Xᵀ diag(∂²W_obs/∂θ_i∂θ_j) X
+    ///   pair.b_mat = ∂²H/∂θ_i∂θ_j |_β        =  Xᵀ diag(∂²w/∂θ_i∂θ_j) X
     ///   pair.ld_s  = ∂²log|S(λ)|₊/∂θ_i∂θ_j   =  0
     /// ```
     ///
-    /// with `u_n = ∂ℓ_n/∂η_n` the per-observation score and `W_obs` the
-    /// observed-information working weight, matching the first-order
-    /// quantities `build_link_ext_coords` installs on the coords themselves.
+    /// with `u_n = ∂ℓ_n/∂η_n` the per-observation score and `w` the weight the
+    /// criterion prices, matching the first-order quantities
+    /// `build_link_ext_coords` installs on the coords themselves.
     /// Only `ld_s` is zero, and it is zero for the reason the ρ-link block is
     /// zero: the penalty matrices do not depend on the link parameters.
     ///
@@ -706,30 +744,27 @@ impl<'a> RemlState<'a> {
     ///
     /// and the middle pair — the cross term between explicit θ-movement and β̂
     /// movement — is exactly what the outer Hessian asks this hook
-    /// for. `W_obs` depends on β only through `η = Xβ`, so
-    /// `D_β B_i[δ] = Xᵀ diag((∂²W_obs/∂θ_i∂η) ⊙ (Xδ)) X`.
-    pub(crate) fn build_link_ext_pair_objects(
+    /// for. `w` depends on β only through `η = Xβ`, so
+    /// `D_β B_i[δ] = Xᵀ diag((∂²w/∂θ_i∂η) ⊙ (Xδ)) X`.
+    pub(super) fn build_link_ext_pair_objects(
         &self,
-        bundle: &EvalShared,
-    ) -> Result<Option<LinkExtPairObjects>, EstimationError> {
-        let Some(columns) = self.likelihood_parameter_columns(bundle)? else {
-            return Ok(None);
-        };
-        Ok(Some(link_ext_pair_objects_from_rows(
+        columns: crate::pirls::ParameterColumns,
+    ) -> Result<LinkExtPairObjects, EstimationError> {
+        Ok(link_ext_pair_objects_from_rows(
             columns.score.len(),
             self.link_ext_design()?,
             -columns.log_likelihood2,
             columns.score2,
             columns.weight2,
             columns.weight_eta,
-        )))
+        ))
     }
 }
 
 /// Assemble the ext-ext pair callback and drift derivative from per-row
 /// second-order partials: `a_pairs[i,j] = ∂²F/∂θ_i∂θ_j`, and per pair index
-/// `i·aux_dim + j` the row vectors `∂²u/∂θ_i∂θ_j` and `∂²W_obs/∂θ_i∂θ_j`, plus
-/// `∂²W_obs/∂θ_i∂η` per parameter.
+/// `i·aux_dim + j` the row vectors `∂²u/∂θ_i∂θ_j` and `∂²w/∂θ_i∂θ_j`, plus
+/// `∂²w/∂θ_i∂η` per parameter.
 fn link_ext_pair_objects_from_rows(
     aux_dim: usize,
     x_eff: std::sync::Arc<Array2<f64>>,

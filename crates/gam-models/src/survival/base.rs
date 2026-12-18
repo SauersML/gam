@@ -3683,6 +3683,7 @@ impl WorkingModelSurvival {
             rho_prior: gam_problem::RhoPrior::Flat,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
+            free_curvature: None,
             deriv_provider: reparam_inner.deriv_provider,
             firth: None,
             nullspace_dim: None,
