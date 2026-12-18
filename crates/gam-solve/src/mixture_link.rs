@@ -847,22 +847,22 @@ pub(crate) fn bernoulli_log_jet6_from_inverse_link_jet(
 /// `log μ′(η)` and its first five derivatives: a law's log-density, for the likelihood
 /// of an observed time or value.
 ///
-/// The probability links have closed forms, which stay representable where `μ′` underflows;
-/// every other link takes the Taylor logarithm of `μ′(η+t)/μ′(η) = Σ μ^(m+1)/(m!·μ′)·t^m`.
-/// Where the density is zero the jet isn't finite.
+/// The probability links and the SAS link have forms of their own, which stay representable
+/// where `μ′` underflows; every other link takes the logarithm of its derivatives. Where the
+/// density is zero the jet isn't finite.
 pub fn log_density_jet_for_inverse_link(
     link: &InverseLink,
     eta: f64,
 ) -> Result<[f64; 6], EstimationError> {
     let standard = match link {
         InverseLink::Standard(standard) => standard_component(*standard),
+        InverseLink::Sas(state) => {
+            return sas_log_density_jet(eta, state.epsilon, state.log_delta);
+        }
         _ => None,
     };
     Ok(match standard {
-        Some(LinkComponent::Probit) => {
-            let log_normalizer = 0.5 * (2.0 * std::f64::consts::PI).ln();
-            [-0.5 * eta * eta - log_normalizer, -eta, -1.0, 0.0, 0.0, 0.0]
-        }
+        Some(LinkComponent::Probit) => normal_log_density_jet(eta),
         Some(LinkComponent::Logit) => {
             // μ′ = μ(1−μ), so (log μ′)′ = (1−μ) − μ.
             let [d1, d2, d3, d4] = component_derivatives(LinkComponent::Logit, eta);
@@ -893,16 +893,25 @@ pub fn log_density_jet_for_inverse_link(
             }
             jet
         }
-        None => {
-            let [density, higher @ ..]: [f64; 6] = inverse_link_derivatives(link, eta)?;
-            let mut series = [0.0; 6];
-            for (m, derivative) in higher.into_iter().enumerate() {
-                series[m] = derivative / (SERIES_FACTORIALS6[m] * density);
-            }
-            let [d1, d2, d3, d4, d5, _] = log_of_normalized_series6(series);
-            [density.ln(), d1, d2, d3, d4, d5]
-        }
+        None => log_slope_jet(inverse_link_derivatives(link, eta)?),
     })
+}
+
+/// `log φ(z)` and its first five derivatives.
+fn normal_log_density_jet(z: f64) -> [f64; 6] {
+    let log_normalizer = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    [-0.5 * z * z - log_normalizer, -z, -1.0, 0.0, 0.0, 0.0]
+}
+
+/// `log h′` and its first five derivatives from `h′, …, h⁽⁶⁾`: the Taylor logarithm of
+/// `h′(x+t)/h′(x) = Σ h⁽ᵐ⁺¹⁾/(m!·h′)·tᵐ`.
+fn log_slope_jet([slope, higher @ ..]: [f64; 6]) -> [f64; 6] {
+    let mut series = [0.0; 6];
+    for (m, derivative) in higher.into_iter().enumerate() {
+        series[m] = derivative / (SERIES_FACTORIALS6[m] * slope);
+    }
+    let [d1, d2, d3, d4, d5, _] = log_of_normalized_series6(series);
+    [slope.ln(), d1, d2, d3, d4, d5]
 }
 
 /// `f(−η)`'s derivative jet from `f`'s jet evaluated at `−η`:
@@ -2353,6 +2362,26 @@ fn sas_log_jet6(
     Ok(chain.along_eta(|k| outer[k - 1]))
 }
 
+/// The log-density jet of the SAS link, `log φ(z) + log z′(r) + log r′(η)`: probit's at `z`,
+/// taken along `η`, and the slopes of the two maps in between. Its terms are of the size of
+/// the result, where those in the logarithm of `μ′, …, μ⁽⁶⁾` are of the size of `z⁵`, and
+/// cancel.
+fn sas_log_density_jet(
+    eta: f64,
+    epsilon: f64,
+    log_delta: f64,
+) -> Result<[f64; 6], EstimationError> {
+    let chain = SasChain::<6>::at(eta, epsilon, log_delta)?;
+    let [normal, normal_slopes @ ..] = normal_log_density_jet(chain.z);
+    let [d1, d2, d3, d4, d5] = normal_slopes;
+    let normal_slopes = compose_derivatives([d1, d2, d3, d4, d5, 0.0], chain.latent);
+    let [latent, latent_slopes @ ..] = log_slope_jet(chain.latent);
+    let [inner, inner_slopes @ ..] = log_slope_jet(chain.inner);
+    let outer: [f64; 5] = chain.along_eta(|k| normal_slopes[k - 1] + latent_slopes[k - 1]);
+    let [d1, d2, d3, d4, d5] = std::array::from_fn(|k| outer[k] + inner_slopes[k]);
+    Ok([normal + latent + inner, d1, d2, d3, d4, d5])
+}
+
 /// `(∂f‴/∂ε, ∂f‴/∂log δ)` of the SAS density's third derivative `f‴ = μ⁗`
 /// (#2904).
 pub(crate) fn sas_inverse_link_pdfthird_derivative_param_partials(
@@ -2869,6 +2898,56 @@ mod tests {
                         at[order]
                     );
                 }
+            }
+        }
+    }
+
+    /// Reference values of 60 digits, the second where the density has underflowed to zero. The
+    /// logarithm of `μ′, …, μ⁽⁶⁾` had seven digits of the fifth derivative in the first, and no
+    /// value in the second.
+    #[test]
+    fn the_sas_log_density_keeps_its_digits_and_its_tail_932() {
+        for (eta, expected) in [
+            (
+                -2.3,
+                [
+                    -1.62930021107241032e1,
+                    1.99101279347706708e1,
+                    -1.54869389424641390e1,
+                    5.58044207322013541,
+                    3.25206659825121758e-1,
+                    8.95824676285878196e-2,
+                ],
+            ),
+            (
+                -9.5,
+                [
+                    -8.82489160732212440e2,
+                    2.62770273796864728e2,
+                    -5.07279588604699754e1,
+                    4.47623040423085872,
+                    7.62306935264741997e-2,
+                    9.28525571574938258e-3,
+                ],
+            ),
+            (
+                0.4,
+                [
+                    2.73668623038905989e-1,
+                    -3.81677008929803330e-1,
+                    -1.09183647715565946,
+                    -2.20964304603901640,
+                    -8.82595544608508220,
+                    5.01502964122523736e1,
+                ],
+            ),
+        ] {
+            let jet = log_density_jet_for_inverse_link(&sas(-0.25, 0.35), eta).expect("a jet");
+            for (order, (value, expected)) in jet.iter().zip(expected).enumerate() {
+                assert!(
+                    (value - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                    "order {order} at {eta}: {value:e} against {expected:e}"
+                );
             }
         }
     }

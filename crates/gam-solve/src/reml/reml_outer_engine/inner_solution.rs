@@ -143,8 +143,8 @@ pub struct ProfiledConeScale {
 }
 
 impl ConeNormalizerTerm {
-    /// Price `L` at a mode, and return it with `Λ = M + AᵀT̃A`, the precision the criterion's
-    /// log-determinant is then taken on.
+    /// Price `L` at a mode. The criterion's log-determinant is then taken on `Λ = M + AᵀT̃A`, whose
+    /// second part is [`Self::added_rows`].
     ///
     /// `precision` is `M`, the precision the criterion prices, in the objective's own (unscaled)
     /// units; it may be indefinite along an active row's normal, which is the regime the
@@ -152,14 +152,13 @@ impl ConeNormalizerTerm {
     /// minimum on the cone, so the criterion's log-determinant on it is an ordinary determinant
     /// with no rank floor and no eigenvalue regularization.
     ///
-    /// This is the ONE place `Λ` is derived. [`crate::estimate::reml::assembly::InnerAssembly`]
-    /// calls it as it builds a solution and installs the returned precision as that solution's
-    /// `hessian_op`; nothing else may form a second one.
+    /// [`crate::estimate::reml::assembly::InnerAssembly`] calls it as it builds a solution, and
+    /// installs `Λ` as that solution's `hessian_op`; nothing else may form a second one.
     pub fn price(
         input: &Arc<ConeNormalizerInput>,
         beta: &Array1<f64>,
         precision: &Array2<f64>,
-    ) -> Result<(Self, Array2<f64>), crate::constrained_posterior::ConeLaplaceRefusal> {
+    ) -> Result<Self, crate::constrained_posterior::ConeLaplaceRefusal> {
         // The integral is `∫_{Aβ ≥ b} exp(−E(β)/φ̂)`, so the posterior it truncates has precision
         // `M/φ̂` and gradient `g/φ̂`. At fixed dispersion `φ̂` is 1 and both are the objective's
         // own; a profiled scale divides them, and `Λ̃ = φ̂Λ = M + φ̂AᵀT̃A` multiplies back, so the
@@ -182,10 +181,6 @@ impl ConeNormalizerTerm {
             &scaled_gradient,
             &scaled_precision,
         )?;
-        let mut lambda = laplace.laplace_precision().clone();
-        if phi != 1.0 {
-            lambda.mapv_inplace(|value| value * phi);
-        }
         let profiled = input.profiled_scale.map(|_| {
             let inverse = laplace.laplace_precision_inverse();
             // Both factors are symmetric, so the trace is their entrywise product.
@@ -203,20 +198,12 @@ impl ConeNormalizerTerm {
                 laplace_precision_inverse: inverse.clone(),
             }
         });
-        Ok((
-            Self {
-                laplace,
-                input: Arc::clone(input),
-                face: None,
-                profiled,
-            },
-            lambda,
-        ))
+        Ok(Self { laplace, input: Arc::clone(input), face: None, profiled })
     }
 
-    /// `Λ − M` in the objective's own units.
-    pub(crate) fn added_precision(&self) -> Array2<f64> {
-        self.laplace.added_precision() * self.input.profiled_scale.unwrap_or(1.0)
+    /// The rows of `Λ − M` in the objective's own units.
+    pub(crate) fn added_rows(&self) -> SignedRows {
+        self.laplace.added_rows().times(self.input.profiled_scale.unwrap_or(1.0))
     }
 }
 

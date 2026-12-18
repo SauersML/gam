@@ -191,8 +191,13 @@ impl HessianFactorization for PenalizedCholeskyOperator {
         self.logdet_error.is_finite().then_some(self.logdet_error)
     }
 
-    fn penalized_parts(&self) -> Option<&PenalizedCurvature> {
-        Some(&self.parts)
+    fn with_added(
+        &self,
+        scale: f64,
+        added: &SignedRows,
+    ) -> Result<Arc<dyn HessianFactorization>, String> {
+        let parts = self.parts.with_added(scale, &added.curvature());
+        factor_penalized_curvature(parts, PseudoLogdetMode::PositiveDefinite)
     }
 
     fn inverted_span(&self) -> Option<InvertedSpan> {

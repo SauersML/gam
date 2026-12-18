@@ -27,7 +27,7 @@ pub(crate) fn detect_format(path: &Path) -> Result<DataFormat, DataError> {
         "parquet" | "pq" | "pqt" => Ok(DataFormat::Parquet),
         other => Err(DataError::ParseError {
             reason: format!(
-                "unsupported data file extension '.{other}'; expected csv, tsv, txt, parquet, or pq: '{}'",
+                "unsupported data file extension '.{other}'; expected csv, tsv, txt, tab, parquet, pq, or pqt: '{}'",
                 path.display()
             ),
         }),

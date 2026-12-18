@@ -39,7 +39,7 @@ impl SurvivalMarginalSlopeFamily {
         let index = deviations.at_slope(slope);
         let scale = index.scale;
         // The key covers every input of the equation, so a hit is a root of this very equation, and
-        // a rejected trust-region trial or a subsampled probe cannot poison another's.
+        // a rejected trust-region trial cannot poison another's.
         let key = hash_intercept_warm_start_key(q, slope, scale, law, beta_h, beta_w);
         let slot = slot.zip(self.intercept_warm_starts.as_ref());
         // Without one the search starts at the root of the row without deviations, on its own law.

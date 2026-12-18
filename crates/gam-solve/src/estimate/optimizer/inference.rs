@@ -317,14 +317,13 @@ pub(super) fn inverse_root(
         &fit.state.canonical_penalties,
     )?;
     let lambdas = fit.lambdas.to_vec();
-    let inputs = crate::estimate::reml::laml_logdet::HessianRootInputs {
-        design: fit.state.x(),
-        weights: weights.view(),
-        penalties: &penalties,
-        lambdas: &lambdas,
-        data_root: Some(&fit.state.data_root_cache),
-    };
-    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(&inputs).map_err(failed)?;
+    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(
+        fit.state.x(),
+        weights.view(),
+        &penalties,
+        &lambdas,
+    )
+    .map_err(failed)?;
     if triangle.nrows() < triangle.ncols() || triangle.diag().iter().any(|&pivot| pivot == 0.0) {
         return Ok(factor.inverse_root());
     }

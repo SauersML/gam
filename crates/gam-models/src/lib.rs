@@ -48,7 +48,6 @@ pub mod multinomial;
 pub mod multinomial_predictive;
 pub(crate) mod multinomial_reml;
 pub use multinomial_reml::{MultinomialFamily, MultinomialLogitRowProgram};
-pub mod outer_subsample;
 pub mod parameter_block;
 pub mod penalized_projection;
 pub(crate) mod row_kernel;

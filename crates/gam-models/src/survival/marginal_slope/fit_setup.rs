@@ -115,9 +115,8 @@ pub(crate) fn inner_fit_from_certified_outer(
     theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<UnifiedFitResult, crate::custom_family::CustomFamilyError> {
-    let options = crate::outer_subsample::exact_outer_options(options);
     fit_custom_family_fixed_log_lambdas_from_mode_selection(
-        family, blocks, &options, mode, theta, outer,
+        family, blocks, options, mode, theta, outer,
     )
 }
 
