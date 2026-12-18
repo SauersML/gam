@@ -684,7 +684,7 @@ impl<'a> FitProblem<'a> {
             &kappa_options,
             &setup,
             outer_hessian_available,
-            Some(walk_signals),
+            walk_signals,
             |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
                 if let Some(reason) = runaway.borrow().clone() {
                     return Err(FitFailure::input(reason));

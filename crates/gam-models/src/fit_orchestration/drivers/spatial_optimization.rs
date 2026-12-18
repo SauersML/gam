@@ -2960,7 +2960,7 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     kappa_options: &SpatialLengthScaleOptimizationOptions,
     joint_setup: &ExactJointHyperSetup,
     outer_hessian_available: bool,
-    walk_signals: Option<crate::exact_mode_branch::OuterWalkSignals>,
+    walk_signals: crate::exact_mode_branch::OuterWalkSignals,
     mut fit_fn: FitFn,
     mut exact_fn: ExactFn,
 ) -> Result<SpatialLengthScaleOptimizationResult<FitOut>, FitFailure>
@@ -3153,7 +3153,7 @@ where
         SearchClock::start(n_total, theta_dim, log_kappa_dim, state.cache.design_revision());
 
     use gam_problem::OuterEval;
-    use gam_solve::rho_optimizer::OuterEvalOrder;
+    use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
 
     // Joint design width across blocks → the `p` reported to the outer solver's
     // operator-vs-dense Hessian crossover. `n_total` is the load-bearing
@@ -3183,8 +3183,7 @@ where
     // (#979). The search of one model above follows the exact curvature: 19 Gaussian Matérn fits took
     // 31 s with 826 evaluations, where gradients alone took 67 s with 4,493.
     .with_prefer_gradient_only(true);
-    let problem =
-        crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
+    let problem = walk_signals.subscribe(problem);
 
     // Helper: collect specs and designs from cache into owned Vecs for closure calls.
     fn collect_specs(cache: &ExactJointDesignCache<'_>) -> Vec<TermCollectionSpec> {
@@ -3194,7 +3193,7 @@ where
         cache.designs().into_iter().cloned().collect()
     }
 
-    let result = {
+    let search = |problem: OuterProblem, state: &mut NBlockExactJointState<'_, Mode>| {
         let evaluate = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
                         theta: &Array1<f64>,
                         order: OuterEvalOrder|
@@ -3264,7 +3263,7 @@ where
         };
 
         let obj = problem.build_objective_with_eval_order(
-            &mut state,
+            state,
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
                 evaluate(ctx, theta, OuterEvalOrder::Value).map(|(cost, ..)| cost)
             },
@@ -3276,11 +3275,9 @@ where
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
              theta: &Array1<f64>,
              order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
-            walk_signals.as_ref().map(|signals| {
-                signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
-                    ctx.terminal_mode = None;
-                })
-            }),
+            Some(walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
+                ctx.terminal_mode = None;
+            })),
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this
@@ -3314,12 +3311,41 @@ where
 
         // The outer search's verdict stays typed: a search whose every seed was
         // refused is not the same failure as one that started and stalled.
-        problem.run_certified(&mut obj, "n-block exact-joint spatial")?
-    }; // obj dropped here, releasing mutable borrow on state
+        problem.run_certified(&mut obj, "n-block exact-joint spatial")
+    };
+    let mut outcome = search(problem.clone(), &mut state);
+
+    // Whether that search ended with a certificate or not, its criterion was the whole posterior's
+    // only where the coefficients have one solution. The evaluator is asked for a second one there,
+    // and where it finds one the search goes on with the average over both.
+    if let Some(theta) = crate::custom_family::end_of_the_search(&outcome) {
+        let mut ask = || -> Result<(), EstimationError> {
+            state.ensure_theta(&theta)?;
+            walk_signals.search_has_ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mode = state.take_terminal_mode(&theta);
+            let ExactJointEvaluation { objective, mode, .. } = (*exact_fn_cell.borrow_mut())(
+                &theta,
+                &collect_specs(&state.cache),
+                &collect_designs(&state.cache),
+                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
+                mode,
+            )?;
+            state.install_terminal_mode(&theta, objective, mode);
+            Ok(())
+        };
+        match ask() {
+            Ok(()) if walk_signals.averages.load(std::sync::atomic::Ordering::Relaxed) => {
+                outcome = search(problem.with_initial_rho(theta), &mut state);
+            }
+            Ok(()) => {}
+            // A search that failed says why itself.
+            Err(refusal) => outcome = outcome.and(Err(refusal)),
+        }
+    }
 
     clock.stop(state.cache.design_revision());
 
-    let certified_outer = result;
+    let certified_outer = outcome?;
     let theta_star = certified_outer.rho().clone();
 
     // The returned theta and certificate belong to the certified optimum. No

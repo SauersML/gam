@@ -115,16 +115,14 @@ fn fit_survival_location_scale_spec_from_outer(
     spec: SurvivalLocationScaleSpec,
     theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
-    mode: crate::custom_family::CustomFamilyOwnedMode,
+    mode: crate::custom_family::CustomFamilyJointHyperModeSelection,
 ) -> Result<UnifiedFitResult, FitFailure> {
     let prepared = prepare_survival_location_scale_model(&spec)?;
+    let (family, blocks) = (&prepared.family, &prepared.blockspecs);
+    let options = survival_blockwise_fit_options();
+    let mode = mode.into_posterior(family, blocks, &options)?;
     let fit = fit_custom_family_fixed_log_lambdas_from_owned_mode(
-        &prepared.family,
-        &prepared.blockspecs,
-        &survival_blockwise_fit_options(),
-        mode,
-        theta,
-        outer,
+        family, blocks, &options, mode, theta, outer,
     )?;
     finalized_survival_location_scale_fit(&prepared, &fit)
 }
@@ -591,7 +589,7 @@ pub(crate) fn fit_survival_location_scale_terms(
         kappa_options,
         &joint_setup,
         outer_hessian_available,
-        Some(walk_signals),
+        walk_signals,
         // The final fit, with the inverse link and baseline it was taken at: the fit's
         // own result does not carry these outer coordinates.
         |theta, _, designs: &[TermCollectionDesign], provenance| {
@@ -620,7 +618,7 @@ pub(crate) fn fit_survival_location_scale_terms(
          specs: &[TermCollectionSpec],
          designs: &[TermCollectionDesign],
          eval_mode,
-         _| {
+         value_mode| {
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
             let baseline = baseline_at(theta)?;
             let assembled = build_spec(
@@ -655,23 +653,14 @@ pub(crate) fn fit_survival_location_scale_terms(
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
             let eval_options = survival_blockwise_fit_options();
-            let start = exact_mode_branch.start(theta, &rho);
-            let owned = evaluate_custom_family_joint_hyper_owned(
+            let point = JointPoint::new(
                 &prepared.family,
                 &prepared.blockspecs,
                 &eval_options,
                 &rho,
-                &hyper_layout,
-                start.as_ref(),
-                eval_mode,
+                Arc::new(hyper_layout),
             )?;
-            exact_mode_branch.record(eval_mode, theta, owned.result.warm_start.clone());
-            Ok(ExactJointEvaluation {
-                objective: owned.result.objective,
-                gradient: owned.result.gradient,
-                hessian: owned.result.outer_hessian,
-                mode: owned.mode,
-            })
+            Ok(exact_mode_branch.evaluate(&point, theta, eval_mode, value_mode)?)
         },
     )?;
 

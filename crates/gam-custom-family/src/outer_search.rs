@@ -88,52 +88,6 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     }
 }
 
-/// The certified mode at the smoothing coordinates `rho` of `layout`, solved from `start` as
-/// strictly as the criterion needs it.
-pub(crate) fn certified_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    layout: &PenaltyLabelLayout,
-    rho: &Array1<f64>,
-    start: Option<&ConstrainedWarmStart>,
-) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-    let criterion_options = criterion_inner_solve_options(options, layout.family_parameters);
-    let solve_options = criterion_options.as_ref().unwrap_or(options);
-    let (inner, _) = correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
-    let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
-    let rho_dim = layout.penalty_counts.iter().sum::<usize>();
-    certify_inner_mode(&labeled_options, &inner, rho_dim, layout.family_parameters)?;
-    Ok(inner)
-}
-
-/// [`evaluate_lowest_mode`] at the smoothing coordinates `rho` of `layout`.
-pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    layout: &PenaltyLabelLayout,
-    rho: &Array1<f64>,
-    starts: &[Option<&ConstrainedWarmStart>],
-    rho_prior: &gam_problem::RhoPrior,
-    eval_mode: EvalMode,
-) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    evaluate_lowest_mode(
-        family,
-        specs,
-        rho,
-        starts,
-        eval_mode,
-        |start| certified_labeled_mode(family, specs, options, layout, rho, start),
-        |inner, eval_mode| {
-            outerobjective_from_coefficient_mode_labeled(
-                family, specs, options, layout, rho, rho_prior, inner, eval_mode,
-            )
-        },
-    )
-    .map(|published| published.evaluation)
-}
-
 /// The outer criterion of one fit. The search's own history is in [`CustomOuterState`].
 pub(crate) struct OuterCriterion<'a> {
     pub(crate) specs: &'a [ParameterBlockSpec],
@@ -143,7 +97,74 @@ pub(crate) struct OuterCriterion<'a> {
     pub(crate) hessian_declared: bool,
 }
 
+/// The smoothing strengths of labelled penalties and the family's own parameters, at one value.
+pub(crate) struct LabeledPoint<'a, F> {
+    criterion: &'a OuterCriterion<'a>,
+    family: &'a F,
+    rho: &'a Array1<f64>,
+    options: std::borrow::Cow<'a, BlockwiseFitOptions>,
+}
+
+impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for LabeledPoint<'_, F> {
+    fn specs(&self) -> &[ParameterBlockSpec] {
+        self.criterion.specs
+    }
+
+    fn rho(&self) -> &Array1<f64> {
+        self.rho
+    }
+
+    fn options(&self) -> &BlockwiseFitOptions {
+        &self.options
+    }
+
+    fn may_have_several_modes(&self) -> bool {
+        inner_objective_may_have_several_modes(self.family)
+    }
+
+    fn certified_mode(
+        &self,
+        options: &BlockwiseFitOptions,
+        start: Option<&ConstrainedWarmStart>,
+    ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
+        let OuterCriterion { specs, layout, .. } = self.criterion;
+        let tightened = criterion_inner_solve_options(options, layout.family_parameters);
+        let options = tightened.as_ref().unwrap_or(options);
+        let (inner, _) =
+            correct_labeled_mode(self.family, specs, options, layout, self.rho, start)?;
+        Ok(inner)
+    }
+
+    fn price(
+        &self,
+        options: &BlockwiseFitOptions,
+        inner: BlockwiseInnerResult,
+        eval_mode: EvalMode,
+    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+        let OuterCriterion { specs, layout, rho_prior, .. } = self.criterion;
+        outerobjective_from_coefficient_mode_labeled(
+            self.family,
+            specs,
+            options,
+            layout,
+            self.rho,
+            rho_prior,
+            inner,
+            eval_mode,
+        )
+    }
+}
+
 impl OuterCriterion<'_> {
+    pub(crate) fn at<'a, F>(
+        &'a self,
+        family: &'a F,
+        rho: &'a Array1<f64>,
+    ) -> Result<LabeledPoint<'a, F>, CustomFamilyError> {
+        let options = labeled_options_for_rho(self.options, self.specs, self.layout, rho)?;
+        Ok(LabeledPoint { criterion: self, family, rho, options })
+    }
+
     /// Price the criterion at `rho` with the derivatives `order` asks for.
     ///
     /// A failure is a statement about this `rho`: the search steps away from it, and a cause
@@ -172,7 +193,19 @@ impl OuterCriterion<'_> {
             outer.terminal_mode = None;
         }
         let seed = SeedIdentity::of(outer.seed_for(rho));
-        let line = outer.line.clone();
+        let price = |outer: &CustomOuterState,
+                     inner: Option<BlockwiseInnerResult>|
+         -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+            let point = self.at(family, rho)?;
+            match (&outer.line, inner) {
+                (Some(line), _) => {
+                    Ok(line.average(&point, outer.seed_for(rho), mode)?.evaluation())
+                }
+                (None, Some(inner)) => point.price(point.options(), inner, mode),
+                (None, None) => evaluate_lowest_mode(&point, &outer.mode_starts_for(rho), mode)
+                    .map(|published| published.evaluation),
+            }
+        };
         let mut answered = false;
         let priced = match outer.published_at(rho, &seed) {
             Some((published, incumbent_mode_excess)) => match published.answer(mode) {
@@ -180,19 +213,7 @@ impl OuterCriterion<'_> {
                     answered = true;
                     Ok(eval)
                 }
-                None => match &line {
-                    Some(line) => self.along(family, line, rho, outer.seed_for(rho), mode),
-                    None => outerobjective_from_coefficient_mode_labeled(
-                        family,
-                        self.specs,
-                        self.options,
-                        self.layout,
-                        rho,
-                        self.rho_prior,
-                        published.evaluation.inner.clone(),
-                        mode,
-                    ),
-                },
+                None => price(&*outer, Some(published.evaluation.inner.clone())),
             }
             .map(|eval| OuterObjectiveEvalResult {
                 incumbent_mode_excess,
@@ -202,19 +223,7 @@ impl OuterCriterion<'_> {
             None => {
                 // Its outer Hessian may hold a whole workspace, and this solve needs the room.
                 outer.published = None;
-                match &line {
-                    Some(line) => self.along(family, line, rho, outer.seed_for(rho), mode),
-                    None => evaluate_labeled_lowest_mode(
-                        family,
-                        self.specs,
-                        self.options,
-                        self.layout,
-                        rho,
-                        &outer.mode_starts_for(rho),
-                        self.rho_prior,
-                        mode,
-                    ),
-                }
+                price(&*outer, None)
             }
         };
         let eval = match priced {
