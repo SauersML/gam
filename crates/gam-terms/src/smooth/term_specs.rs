@@ -2398,6 +2398,29 @@ pub fn spatial_term_psi_bounds(
     Ok((psi_lo, psi_hi))
 }
 
+/// How large the values are that the columns of a built Matérn smooth are made of
+/// ([`matern_value`]), as a root mean square over the pairs of its centers, and the power of the
+/// length scale by which they fall in a long kernel. `None` for another basis.
+pub fn matern_value_size(basis: &SmoothBasisSpec) -> Result<Option<(f64, f64)>, BasisError> {
+    let SmoothBasisSpec::Matern { spec, input_scale, .. } = basis else { return Ok(None) };
+    let (Some(scale), CenterStrategy::UserProvided(centers), Some(length_scale)) =
+        (*input_scale, &spec.center_strategy, spec.length_scale.resolved())
+    else {
+        crate::bail_invalid_basis!("a Matérn smooth has no kernel values before it is built");
+    };
+    let (value, less_one) = matern_value(spec.identifiability.chart().map(|chart| chart.view()));
+    let centers = expand_periodic_centers(centers, spec.periodic.as_deref())?;
+    let length_scale = standardized_length(scale, length_scale);
+    let k = centers.nrows();
+    let mut squares = 0.0;
+    for (row, column) in (0..k).flat_map(|row| (0..k).map(move |column| (row, column))) {
+        let r = center_distance(centers.view(), row, column, spec.aniso_log_scales.as_deref());
+        squares += value(r, length_scale, spec.nu)?.powi(2);
+    }
+    let fall = if less_one { (2.0 * spec.nu.half_integer_value()).min(2.0) } else { 0.0 };
+    Ok(Some((squares.sqrt() / k as f64, fall)))
+}
+
 /// The ψ box the κ optimizer SEARCHES, as opposed to the data-geometry window
 /// [`spatial_term_psi_bounds`] describes.
 ///
