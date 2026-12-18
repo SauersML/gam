@@ -13,7 +13,6 @@ pub struct PreparedSurvivalTimeStack {
     pub time_design_derivative_exit: gam_linalg::matrix::DesignMatrix,
     pub time_penalties: Vec<Array2<f64>>,
     pub time_nullspace_dims: Vec<usize>,
-    pub timewiggle_build: Option<crate::survival::construction::SurvivalTimeWiggleBuild>,
     pub timewiggle_block: Option<TimeWiggleBlockInput>,
     /// Each time penalty's natural `log λ` REML seed: the log ratio of the mean Gram
     /// diagonal of the columns it penalizes (the exit time basis, or for a time
@@ -116,23 +115,19 @@ pub fn prepare_survival_time_stack(
         &mut eta_offset_exit,
         &mut derivative_offset_exit,
     )?;
-    let timewiggle_build = if let Some(cfg) = effective_timewiggle {
-        Some(build_survival_timewiggle_from_baseline(
-            &eta_offset_entry,
-            &eta_offset_exit,
-            &derivative_offset_exit,
-            cfg,
-        )?)
-    } else {
-        None
-    };
     let mut time_design_entry = time_build.x_entry_time.clone();
     let mut time_design_exit = time_build.x_exit_time.clone();
     let mut time_design_derivative_exit = time_build.x_derivative_time.clone();
     let mut time_penalties = time_build.penalties.clone();
     let mut time_nullspace_dims = time_build.nullspace_dims.clone();
     let mut timewiggle_block = None;
-    if let Some(wiggle) = timewiggle_build.as_ref() {
+    if let Some(cfg) = effective_timewiggle {
+        let wiggle = build_survival_timewiggle_from_baseline(
+            &eta_offset_entry,
+            &eta_offset_exit,
+            &derivative_offset_exit,
+            cfg,
+        )?;
         let p_base = time_design_exit.ncols();
         append_zero_tail_columns(
             &mut time_design_entry,
@@ -152,7 +147,7 @@ pub fn prepare_survival_time_stack(
             time_nullspace_dims.push(wiggle.nullspace_dims.get(idx).copied().unwrap_or(0));
         }
         timewiggle_block = Some(TimeWiggleBlockInput {
-            knots: wiggle.knots.clone(),
+            knots: wiggle.knots,
             degree: wiggle.degree,
             ncols: wiggle.ncols,
         });
@@ -192,7 +187,6 @@ pub fn prepare_survival_time_stack(
         time_design_derivative_exit,
         time_penalties,
         time_nullspace_dims,
-        timewiggle_build,
         timewiggle_block,
         time_initial_log_lambdas,
     })

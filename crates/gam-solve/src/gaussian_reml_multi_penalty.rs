@@ -147,10 +147,8 @@ pub struct GaussianRemlMultiPenaltyEvaluation {
     pub sigma2: f64,
     /// `log|XᵀX + S_λ|`, counted once (the criterion carries it `m` times).
     pub log_det_penalized_normal: f64,
-    pub log_det_penalized_normal_roundoff: f64,
     /// `log|S_λ|₊`, counted once.
     pub log_pseudo_det_penalty: f64,
-    pub log_pseudo_det_penalty_roundoff: f64,
     /// `τ_k = λ_k tr(K⁻¹S_k)`: the shrinkage penalty `k` exerts; `edf = p − Σ_k τ_k`.
     pub penalty_trace: Array1<f64>,
     /// `tr(K⁻¹XᵀX)`, shared by every column.
@@ -797,9 +795,7 @@ impl GaussianRemlMultiPenaltyProblem {
             dispersion_dof: nu,
             sigma2: residual / nu,
             log_det_penalized_normal: log_det_normal,
-            log_det_penalized_normal_roundoff: log_det_normal_roundoff,
             log_pseudo_det_penalty: log_pseudo_det,
-            log_pseudo_det_penalty_roundoff: log_pseudo_det_roundoff,
             penalty_trace,
             edf,
             edf_roundoff,
