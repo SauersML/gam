@@ -9,8 +9,8 @@ use gam_problem::EvalMode;
 pub(crate) struct CriterionFixture {
     pub x: Array2<f64>,
     pub y: Array1<f64>,
-    weights: Array1<f64>,
-    offset: Array1<f64>,
+    pub weights: Array1<f64>,
+    pub offset: Array1<f64>,
     /// Each penalty with the number of directions it leaves free in its block.
     pub penalties: Vec<(PenaltySpec, usize)>,
     pub constraints: Option<crate::pirls::LinearInequalityConstraints>,

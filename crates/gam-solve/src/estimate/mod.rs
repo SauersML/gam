@@ -136,13 +136,13 @@ mod invert_regularized_rho_hessian_tests;
 #[cfg(test)]
 mod link_ext_hessian_2665_tests;
 #[cfg(test)]
-mod many_smoothing_parameter_correction_tests;
-#[cfg(test)]
 mod row_variance_tests;
 #[cfg(test)]
 mod ridge_continuity_tests;
 #[cfg(test)]
 mod likelihood_parameter_laml_tests;
+#[cfg(test)]
+mod smoothing_correction_tests;
 #[cfg(test)]
 mod wide_design_reml_derivatives_tests;
 
