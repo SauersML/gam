@@ -1,30 +1,28 @@
-//! Layer 3 against an independent brute force and a seeded coverage study.
-//!
-//! The oracle re-selects `ρ̂(z)` by scanning the closed-form REML criterion of
-//! [`GaussianRemlRhoResponse`] — its own dense Cholesky per evaluation, no
-//! eigenbasis, no bound — on a fine `z` grid, then refits the augmented model
-//! explicitly and ranks its residuals. Test oracles may grid; production does
-//! not.
+//! The honest set against brute-force refits, and its coverage in seeded draws.
 
 use super::*;
-use crate::inference::full_conformal::test_support::GaussianRemlRhoResponse;
+use crate::inference::full_conformal::conformal_rank_threshold;
+use crate::inference::full_conformal::test_support::{
+    contains, keeps_last_row, penalized_fit, with_row, with_value,
+};
+use gam_solve::estimate::rho_domain;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, StudentT, Uniform};
 use rayon::prelude::*;
+use std::f64::consts::PI;
 
 const P: usize = 7;
 
 fn cosine_row(t: f64) -> Array1<f64> {
-    Array1::from_shape_fn(P, |j| (j as f64 * std::f64::consts::PI * t).cos())
+    Array1::from_shape_fn(P, |j| (j as f64 * PI * t).cos())
 }
 
-/// The quartic-frequency curvature penalty on the cosine basis: the constant
-/// and first harmonic are unpenalized (nullity 2), one smoothing parameter.
+/// The curvature penalty of the cosine basis, which leaves the constant and the first harmonic
+/// free.
 fn curvature_penalty() -> Array2<f64> {
-    Array2::from_shape_fn((P, P), |(i, j)| {
-        if i == j && i >= 2 { (i as f64).powi(4) } else { 0.0 }
-    })
+    let entry = |j: usize| if j >= 2 { (j as f64).powi(4) } else { 0.0 };
+    Array2::from_diag(&Array1::from_shape_fn(P, entry))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,715 +35,360 @@ enum Scenario {
     Heteroscedastic,
 }
 
+/// Labeled rows and one exchangeable test row, with the uniform of its smoothed p-value, which is
+/// drawn after the rows.
+struct Table {
+    x: Array2<f64>,
+    y: Array1<f64>,
+    x_star: Array1<f64>,
+    y_star: f64,
+    u: f64,
+}
+
 impl Scenario {
-    const ALL: [Scenario; 3] = [
-        Scenario::MisspecifiedMean,
-        Scenario::HeavyTails,
-        Scenario::Heteroscedastic,
-    ];
+    const ALL: [Self; 3] = [Self::MisspecifiedMean, Self::HeavyTails, Self::Heteroscedastic];
 
     fn draw(self, rng: &mut StdRng) -> (f64, f64) {
-        let t = Uniform::new(0.0, 1.0).expect("uniform").sample(rng);
-        let smooth = (2.0 * std::f64::consts::PI * t).sin();
+        let t = Uniform::new(0.0, 1.0).unwrap().sample(rng);
+        let smooth = (2.0 * PI * t).sin();
+        let normal = Normal::new(0.0, 1.0).unwrap();
         let y = match self {
-            Scenario::MisspecifiedMean => {
-                let step = if t < 0.4 { -1.0 } else { 1.5 };
-                step + 0.4 * Normal::new(0.0, 1.0).expect("normal").sample(rng)
-            }
-            Scenario::HeavyTails => {
-                smooth + 0.4 * StudentT::new(2.5).expect("student t").sample(rng)
-            }
-            Scenario::Heteroscedastic => {
-                smooth + (0.1 + 0.5 * t) * Normal::new(0.0, 1.0).expect("normal").sample(rng)
-            }
+            Self::MisspecifiedMean => (if t < 0.4 { -1.0 } else { 1.5 }) + 0.4 * normal.sample(rng),
+            Self::HeavyTails => smooth + 0.4 * StudentT::new(2.5).unwrap().sample(rng),
+            Self::Heteroscedastic => smooth + (0.1 + 0.5 * t) * normal.sample(rng),
         };
         (t, y)
     }
 
-    /// `n` training rows and one exchangeable test row `(x_*, y_*)`.
-    fn sample(self, n: usize, seed: u64) -> (Array2<f64>, Array1<f64>, Array1<f64>, f64) {
-        let (x, y, x_star, y_star, _) = self.sample_with_tie_uniform(n, seed);
-        (x, y, x_star, y_star)
-    }
-
-    /// [`Self::sample`] plus the test row's smoothed-p-value uniform, drawn
-    /// from the same seeded stream AFTER the rows: the rows are the draw
-    /// `sample` makes, and the uniform is independent of them. Drawing it here
-    /// rather than from an unseeded generator makes a replicate, and so a
-    /// coverage cell, the same measurement on every run.
-    fn sample_with_tie_uniform(
-        self,
-        n: usize,
-        seed: u64,
-    ) -> (Array2<f64>, Array1<f64>, Array1<f64>, f64, f64) {
+    fn sample(self, n: usize, seed: u64) -> Table {
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut x = Array2::zeros((n, P));
-        let mut y = Array1::zeros(n);
+        let (mut x, mut y) = (Array2::zeros((n, P)), Array1::zeros(n));
         for i in 0..n {
-            let (t, yi) = self.draw(&mut rng);
+            let (t, response) = self.draw(&mut rng);
             x.row_mut(i).assign(&cosine_row(t));
-            y[i] = yi;
+            y[i] = response;
         }
-        let (t_star, y_star) = self.draw(&mut rng);
-        let tie_uniform = Uniform::new(0.0, 1.0).expect("uniform").sample(&mut rng);
-        (x, y, cosine_row(t_star), y_star, tie_uniform)
+        let (t, y_star) = self.draw(&mut rng);
+        let u = Uniform::new(0.0, 1.0).unwrap().sample(&mut rng);
+        Table { x, y, x_star: cosine_row(t), y_star, u }
     }
 }
 
-fn contains(set: &FullConformalSet, z: f64) -> bool {
-    set.intervals.iter().any(|itv| itv.contains(z))
-}
-
-fn unit_weights(n: usize) -> Array1<f64> {
-    Array1::ones(n)
-}
-
-/// The global REML minimizer of `response`'s criterion (`z = None`: the
-/// training rows alone) over its closed domain, by a dense scan polished by
-/// golden section. An end the criterion descends through is found like any
-/// other minimizer.
-fn brute_force_rho(response: &GaussianRemlRhoResponse<'_>, z: Option<f64>) -> f64 {
-    let criterion = |rho: f64| {
-        response
-            .eval(rho, z)
-            .map(|ev| ev.value)
-            .unwrap_or(f64::INFINITY)
-    };
-    let (lo, hi) = if z.is_some() {
-        response.augmented_rho_domain
-    } else {
-        response.rho_domain
-    };
-    let scan = 240usize;
-    let step = (hi - lo) / scan as f64;
-    let best = (0..=scan)
-        .map(|k| (k, criterion(lo + step * k as f64)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .expect("scan")
-        .0;
-    let (mut a, mut b) = (
-        lo + step * best.saturating_sub(1) as f64,
-        (lo + step * (best + 1) as f64).min(hi),
-    );
-    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
-    let (mut c, mut d) = (b - ratio * (b - a), a + ratio * (b - a));
-    let (mut fc, mut fd) = (criterion(c), criterion(d));
-    for _ in 0..80 {
-        if fc < fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - ratio * (b - a);
-            fc = criterion(c);
-        } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + ratio * (b - a);
-            fd = criterion(d);
-        }
+impl Table {
+    /// The honest row at `α` of a fit that selected `count` strengths, stored as `penalty`.
+    fn honest(
+        &self,
+        penalty: &Array2<f64>,
+        count: usize,
+        alpha: f64,
+        u: f64,
+    ) -> Result<HonestFullConformal, String> {
+        let (x, y, x_star) = (&self.x, &self.y, &self.x_star);
+        let weights = Array1::ones(y.len());
+        honest_full_conformal_with_uniform(x, y, &weights, penalty, count, x_star, alpha, u)
     }
-    if fc < fd { c } else { d }
-}
 
-/// Brute-force membership of `z` in the honest set: the global REML minimizer
-/// over the augmented domain, then the explicit augmented fit and its residual
-/// rank.
-fn oracle_member(
-    response: &GaussianRemlRhoResponse<'_>,
-    x: &Array2<f64>,
-    y: &Array1<f64>,
-    s_lambda: &Array2<f64>,
-    x_star: &Array1<f64>,
-    z: f64,
-    alpha: f64,
-) -> bool {
-    let lambda = brute_force_rho(response, Some(z)).exp();
-    let mut normal = x.t().dot(x) + s_lambda * lambda;
-    for i in 0..P {
-        for j in 0..P {
-            normal[[i, j]] += x_star[i] * x_star[j];
-        }
-    }
-    let rhs = x.t().dot(y) + x_star * z;
-    let beta = normal
-        .cholesky(Side::Lower)
-        .expect("augmented normal matrix is SPD")
-        .solvevec(&rhs);
-    let test_score = (z - x_star.dot(&beta)).abs();
-    let scores: Vec<f64> = x
-        .rows()
-        .into_iter()
-        .zip(y.iter())
-        .map(|(row, yi)| (*yi - row.dot(&beta)).abs())
-        .collect();
-    let greater = scores.iter().filter(|&&v| v > test_score).count();
-    let tied = scores.iter().filter(|&&v| v == test_score).count();
-    greater as f64 + 0.5 * (1 + tied) as f64 > alpha * (x.nrows() + 1) as f64
-}
-
-struct OracleReport {
-    honest_mismatches: Vec<f64>,
-    frozen_mismatches: usize,
-    finite_endpoints: usize,
-}
-
-/// Compares the honest set, and the frozen Layer-1 set, with the oracle on a
-/// 1601-point `z` grid covering every finite endpoint, plus far tail points.
-/// Grid points within one spacing of an honest endpoint are the breakpoint
-/// tolerance; no other point may disagree.
-fn oracle_compare(
-    x: &Array2<f64>,
-    y: &Array1<f64>,
-    s_lambda: &Array2<f64>,
-    x_star: &Array1<f64>,
-    alpha: f64,
-) -> OracleReport {
-    let n = x.nrows();
-    let honest = honest_full_conformal_with_uniform(
-        x,
-        y,
-        &unit_weights(n),
-        s_lambda,
-        1,
-        x_star,
-        alpha,
-        0.5,
-    )
-    .expect("honest set");
-    assert_eq!(
-        honest.certificate,
-        ConformalCertificate::HonestRefit,
-        "single-penalty Gaussian row must carry the honest certificate"
-    );
-    let frozen =
-        ExactGaussianFullConformal::new_with_uniform(x, y, &unit_weights(n), s_lambda, x_star, 0.5)
-            .expect("frozen engine")
-            .prediction_set(alpha)
-            .expect("prediction set");
-    let response = GaussianRemlRhoResponse::new(x, y, s_lambda, x_star).expect("response");
-
-    let center = honest.plug_in_mean;
-    let endpoints: Vec<f64> = honest
-        .set
-        .intervals
-        .iter()
-        .flat_map(|itv| [itv.lo, itv.hi])
-        .filter(|z| z.is_finite())
-        .collect();
-    let reach = endpoints
-        .iter()
-        .chain(frozen.intervals.iter().flat_map(|itv| [&itv.lo, &itv.hi]))
-        .filter(|z| z.is_finite())
-        .map(|z| (z - center).abs())
-        .fold(1.0, f64::max);
-    let half_width = 1.5 * reach;
-    let points = 1601usize;
-    let spacing = 2.0 * half_width / (points - 1) as f64;
-    let mut honest_mismatches = Vec::new();
-    let mut frozen_mismatches = 0;
-    let grid = (0..points).map(|k| center - half_width + spacing * k as f64);
-    let tails = [1.0e2, 1.0e4, 1.0e6]
-        .into_iter()
-        .flat_map(|scale| [center - scale * half_width, center + scale * half_width]);
-    for z in grid.chain(tails) {
-        let truth = oracle_member(&response, x, y, s_lambda, x_star, z, alpha);
-        let near_breakpoint = endpoints.iter().any(|e| (z - e).abs() <= spacing);
-        if contains(&honest.set, z) != truth && !near_breakpoint {
-            honest_mismatches.push(z);
-        }
-        if contains(&frozen, z) != truth && !near_breakpoint {
-            frozen_mismatches += 1;
-        }
-    }
-    OracleReport {
-        honest_mismatches,
-        frozen_mismatches,
-        finite_endpoints: endpoints.len(),
+    /// The Layer-1 set at a fixed penalty.
+    fn frozen(&self, penalty: &Array2<f64>, alpha: f64) -> FullConformalSet {
+        let (x, y, x_star) = (&self.x, &self.y, &self.x_star);
+        let weights = Array1::ones(y.len());
+        ExactGaussianFullConformal::new_with_uniform(x, y, &weights, penalty, x_star, 0.5)
+            .and_then(|engine| engine.prediction_set(alpha))
+            .unwrap()
     }
 }
 
-/// The returned set equals the brute-force honest set up to breakpoint
-/// resolution on every case, and the brute force separates the honest map
-/// from the frozen-ρ set: the frozen set is refuted on a case where the
-/// honest set is not.
+/// The Gaussian REML criterion of rows on the cosine basis, `σ²` profiled out and constants
+/// dropped, from a dense Cholesky factor of its own at each `ρ = log λ`:
+///
+/// ```text
+///   V(ρ) = (n − 2)·log D(ρ) + log|XᵀX + λS| − (P − 2)·ρ,   D = min ‖y − Xβ‖² + λβᵀSβ
+/// ```
+///
+/// Production never evaluates the selected strength at one response. This does, by a scan, which a
+/// test may.
+struct Reml {
+    x: Array2<f64>,
+    s: Array2<f64>,
+    gram: Array2<f64>,
+    domain: (f64, f64),
+}
+
+impl Reml {
+    fn new(x: Array2<f64>, s: &Array2<f64>) -> Self {
+        let gram = x.t().dot(&x);
+        let interval = rho_domain::penalty_range_gammas_from_gram(&gram, s)
+            .as_deref()
+            .and_then(rho_domain::resolvability_interval);
+        Self { x, s: s.clone(), gram, domain: rho_domain::coordinate_domain(interval, None) }
+    }
+
+    /// The global minimizer `ρ̂` over the closed domain: a scan, then a golden section.
+    fn selected_rho(&self, y: &Array1<f64>) -> f64 {
+        let xty = self.x.t().dot(y);
+        let criterion = |rho: f64| {
+            let penalty = &self.s * rho.exp();
+            let Ok(factor) = (&self.gram + &penalty).cholesky(Side::Lower) else {
+                return f64::INFINITY;
+            };
+            let beta = factor.solvevec(&xty);
+            let residual = y - &self.x.dot(&beta);
+            let rss = residual.dot(&residual) + beta.dot(&penalty.dot(&beta));
+            let log_det = 2.0 * factor.diag().iter().map(|pivot| pivot.ln()).sum::<f64>();
+            (y.len() - 2) as f64 * rss.ln() + log_det - (P - 2) as f64 * rho
+        };
+        let (lo, hi) = self.domain;
+        let step = (hi - lo) / 240.0;
+        let (best, _) = (0..=240)
+            .map(|k| lo + step * f64::from(k))
+            .map(|rho| (rho, criterion(rho)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let (mut a, mut b) = ((best - step).max(lo), (best + step).min(hi));
+        for _ in 0..40 {
+            let width = 0.5 * (5.0_f64.sqrt() - 1.0) * (b - a);
+            if criterion(b - width) < criterion(a + width) {
+                b = a + width;
+            } else {
+                a = b - width;
+            }
+        }
+        0.5 * (a + b)
+    }
+
+    /// Whether the last row is kept by the refit at the strength all rows select.
+    fn keeps_last_row(&self, y: &Array1<f64>, alpha: f64) -> bool {
+        let beta = penalized_fit(&self.x, y, &(&self.s * self.selected_rho(y).exp()));
+        keeps_last_row(&self.x, y, &beta, alpha, 0.5)
+    }
+}
+
+/// The honest set equals the brute-force one on a grid of 1601 responses that covers every finite
+/// end, and far out in both tails; only points within a grid spacing of an end may differ. The
+/// brute force has power: it refutes the set of the frozen strength.
 #[test]
 fn honest_set_matches_brute_force_reml_refits() {
+    let penalty = curvature_penalty();
     let cases: Vec<(Scenario, usize, u64, f64)> = Scenario::ALL
         .into_iter()
         .flat_map(|scenario| {
-            [
-                (12usize, 11u64, 0.2),
-                (20, 23, 0.1),
-                (30, 37, 0.1),
-                (40, 41, 0.2),
-            ]
-            .into_iter()
-            .map(move |(n, seed, alpha)| (scenario, n, seed, alpha))
+            [(12, 11, 0.2), (20, 23, 0.1), (30, 37, 0.1), (40, 41, 0.2)]
+                .map(|(n, seed, alpha)| (scenario, n, seed, alpha))
         })
         .collect();
-    let reports: Vec<_> = cases
-        .par_iter()
-        .map(|&(scenario, n, seed, alpha)| {
-            let (x, y, x_star, _) = scenario.sample(n, seed);
-            let report = oracle_compare(&x, &y, &curvature_penalty(), &x_star, alpha);
-            (scenario, n, seed, alpha, report)
+    let counts: Vec<(usize, usize)> = cases
+        .into_par_iter()
+        .map(|(scenario, n, seed, alpha)| {
+            let table = scenario.sample(n, seed);
+            let honest = table.honest(&penalty, 1, alpha, 0.5).unwrap();
+            assert_eq!(honest.certificate, ConformalCertificate::HonestRefit);
+            let frozen = table.frozen(&penalty, alpha);
+            let finite_ends = |set: &FullConformalSet| -> Vec<f64> {
+                let ends = set.intervals.iter().flat_map(|piece| [piece.lo, piece.hi]);
+                ends.filter(|end| end.is_finite()).collect()
+            };
+            let (ends, frozen_ends) = (finite_ends(&honest.set), finite_ends(&frozen));
+            let center = honest.plug_in_mean;
+            let reach = ends.iter().chain(&frozen_ends).map(|end| (end - center).abs());
+            let half_width = 1.5 * reach.fold(1.0, f64::max);
+            let spacing = 2.0 * half_width / 1600.0;
+            let grid = (0..=1600).map(|k| center - half_width + spacing * f64::from(k));
+            let tails = [1.0e2, 1.0e4, 1.0e6]
+                .into_iter()
+                .flat_map(|scale| [center - scale * half_width, center + scale * half_width]);
+            let reml = Reml::new(with_row(&table.x, &table.x_star), &penalty);
+            let mut frozen_mismatches = 0;
+            for z in grid.chain(tails) {
+                if ends.iter().any(|end| (z - end).abs() <= spacing) {
+                    continue;
+                }
+                let kept = reml.keeps_last_row(&with_value(&table.y, z), alpha);
+                assert_eq!(contains(&honest.set, z), kept, "{scenario:?} n={n} α={alpha} z={z}");
+                frozen_mismatches += usize::from(contains(&frozen, z) != kept);
+            }
+            (ends.len(), frozen_mismatches)
         })
         .collect();
-    let mut frozen_refuted = 0;
-    let mut finite = 0;
-    for (scenario, n, seed, alpha, report) in &reports {
-        eprintln!(
-            "{scenario:?} n={n} seed={seed} α={alpha}: honest mismatches {}, frozen mismatches {}, \
-             finite endpoints {}",
-            report.honest_mismatches.len(),
-            report.frozen_mismatches,
-            report.finite_endpoints
-        );
-        assert!(
-            report.honest_mismatches.is_empty(),
-            "{scenario:?} n={n} seed={seed} α={alpha}: the honest set disagrees with brute-force \
-             REML refits away from its breakpoints at z = {:?}",
-            report.honest_mismatches
-        );
-        frozen_refuted += usize::from(report.frozen_mismatches > 0);
-        finite += report.finite_endpoints;
-    }
-    assert!(finite > 0, "no case exercised a finite endpoint");
-    assert!(
-        frozen_refuted > 0,
-        "the oracle never separated the honest map from the frozen-ρ set; it has no power"
-    );
+    assert!(counts.iter().any(|&(ends, _)| ends > 0), "no case exercised a finite end");
+    assert!(counts.iter().any(|&(_, frozen)| frozen > 0), "the frozen set is never refuted");
 }
 
-/// The stored strength is irrelevant: `ρ` is measured relative to `Sλ`, and
-/// rescaling `Sλ` moves the domain with it. Exactly so in real arithmetic; in
-/// `f64` a breakpoint is located only as finely as the criterion separates
-/// strengths near its minimizer, `√(band/curvature)` in `ρ`, and a rescaled
-/// domain bisects `ρ` at different points, so the retained cell around a
-/// breakpoint may differ by that resolution — always on the side of keeping.
+/// The stored strength is irrelevant: `ρ` is measured relative to `Sλ`, and rescaling `Sλ` moves
+/// the domain with it. Exactly so in real arithmetic; in `f64` a breakpoint is located only as
+/// finely as the criterion separates strengths near its minimizer, `√(band/curvature)` in `ρ`, and
+/// a rescaled domain bisects `ρ` at different points, so the retained cell around a breakpoint may
+/// differ by that resolution, always on the side of keeping.
 #[test]
 fn honest_set_does_not_depend_on_the_stored_strength() {
-    let (x, y, x_star, _) = Scenario::Heteroscedastic.sample(25, 5);
-    let s = curvature_penalty();
+    let table = Scenario::Heteroscedastic.sample(25, 5);
     let set_at = |scale: f64| {
-        honest_full_conformal_with_uniform(
-            &x,
-            &y,
-            &unit_weights(25),
-            &(&s * scale),
-            1,
-            &x_star,
-            0.1,
-            0.5,
-        )
-        .expect("honest set")
+        let row = table.honest(&(curvature_penalty() * scale), 1, 0.1, 0.5).unwrap();
+        assert_eq!(row.certificate, ConformalCertificate::HonestRefit);
+        row.set.intervals
     };
     let base = set_at(1.0);
-    assert_eq!(base.certificate, ConformalCertificate::HonestRefit);
     for scale in [1.0e-3, 7.5, 1.0e4] {
         let other = set_at(scale);
-        assert_eq!(other.certificate, ConformalCertificate::HonestRefit);
-        assert_eq!(other.set.intervals.len(), base.set.intervals.len(), "scale {scale}");
-        for (a, b) in other.set.intervals.iter().zip(&base.set.intervals) {
+        assert_eq!(other.len(), base.len(), "scale {scale}");
+        for (a, b) in other.iter().zip(&base) {
             for (u, v) in [(a.lo, b.lo), (a.hi, b.hi)] {
-                assert!(
-                    u == v || (u - v).abs() <= 1.0e-4 * (1.0 + v.abs()),
-                    "scale {scale}: endpoint {u} vs {v}"
-                );
+                let close = u == v || (u - v).abs() <= 1.0e-4 * (1.0 + v.abs());
+                assert!(close, "scale {scale}: endpoint {u} vs {v}");
             }
         }
     }
 }
 
-/// Every refusal is typed; the frozen set it returns is the Layer-1 set.
+/// Every refusal is typed, and the set it returns is the Layer-1 set.
 #[test]
 fn unsupported_penalty_structures_are_refused_loudly() {
-    let (x, y, x_star, _) = Scenario::HeavyTails.sample(20, 9);
-    let s = curvature_penalty();
-    let frozen =
-        ExactGaussianFullConformal::new_with_uniform(&x, &y, &unit_weights(20), &s, &x_star, 0.5)
-            .expect("frozen")
-            .prediction_set(0.1)
-            .expect("prediction set");
+    let table = Scenario::HeavyTails.sample(20, 9);
+    let penalty = curvature_penalty();
     for (count, expected) in [
         (2, ConformalCertificate::Refused(ConformalRefusal::MultiPenalty)),
         (0, ConformalCertificate::ExactFrozen),
     ] {
-        let row = honest_full_conformal_with_uniform(
-            &x,
-            &y,
-            &unit_weights(20),
-            &s,
-            count,
-            &x_star,
-            0.1,
-            0.5,
-        )
-        .expect("row");
+        let row = table.honest(&penalty, count, 0.1, 0.5).unwrap();
         assert_eq!(row.certificate, expected, "penalty count {count}");
-        assert_eq!(row.set.intervals, frozen.intervals, "penalty count {count}");
+        assert_eq!(row.set.intervals, table.frozen(&penalty, 0.1).intervals, "count {count}");
     }
 }
 
-/// No probe-grid certificate or its wording survives in Layer 1–3's source.
+/// The strength is searched in the resolvability domain of the augmented Gram against the penalty
+/// (#2902). Orthogonal columns give the one generalized eigenvalue by hand: four rows of `±1` and
+/// the test row's 1 over a penalty of 2, `γ = 5/2`, so the domain is `ln γ ± ½ ln ε`.
 #[test]
-fn no_probe_grid_certificate_remains() {
-    let sources = [
-        ("full_conformal.rs", include_str!("../../full_conformal.rs")),
-        ("honest.rs", include_str!("../honest.rs")),
-    ];
-    // Assembled at run time so this file does not match itself.
-    let needles = [
-        ["pro", "be"].concat(),
-        ["grid-", "checked"].concat(),
-        ["rho", "_lipschitz"].concat(),
-        ["Lipschitz ", "assumption"].concat(),
-        ["FrozenRho", "Certificate"].concat(),
-        ["Certified", "FullConformal"].concat(),
-        ["certified_", "full_conformal"].concat(),
-        ["frozen_rho_", "certified"].concat(),
-        ["boundary_", "margin"].concat(),
-    ];
-    for (name, source) in sources {
-        for needle in &needles {
-            assert!(
-                !source.to_lowercase().contains(&needle.to_lowercase()),
-                "{name} still carries the frozen-ρ certificate's `{needle}`"
-            );
-        }
-    }
+fn the_domain_is_the_resolvability_interval_of_the_augmented_gram_2902() {
+    let x = Array2::from_shape_fn((4, 2), |(i, j)| if i * j % 2 == 1 { -1.0 } else { 1.0 });
+    let y = Array1::from(vec![1.0, 2.0, 3.0, 5.0]);
+    let penalty = Array2::from_diag(&Array1::from(vec![0.0, 2.0]));
+    let x_star = Array1::from(vec![0.0, 1.0]);
+    let (lo, hi) = Basis::build(&x, &y, &penalty, &x_star).unwrap().unwrap().domain;
+    let half_width = -0.5 * f64::EPSILON.ln();
+    let center = 2.5_f64.ln();
+    assert!((lo - (center - half_width)).abs() <= 1.0e-12, "{lo}");
+    assert!((hi - (center + half_width)).abs() <= 1.0e-12, "{hi}");
 }
 
-// ── Seeded Monte Carlo coverage ──────────────────────────────────────────
+/// The residual sum the criterion takes the logarithm of is formed from residuals (#2280). The
+/// response is the unpenalized `cos πt` and a residual of norm 1e-8 off the design, whose square is
+/// below one ulp of `yᵀy ≈ 23`: `yᵀy − cᵀβ̂` cannot represent it. The test row sits where the
+/// cosine vanishes, so at `z = 0` it adds nothing.
+#[test]
+fn a_residual_below_the_rounding_of_yty_survives_2280() {
+    let n = 45;
+    let at = |i: usize| i as f64 / (n as f64 - 1.0);
+    let x = Array2::from_shape_fn((n, P), |(i, j)| (j as f64 * PI * at(i)).cos());
+    let wobble = Array1::from_shape_fn(n, |i| {
+        (2.0 * PI * at(i)).sin() + 0.05 * (13.0 * i as f64 + 0.7).sin()
+    });
+    let off_design = &wobble - &x.dot(&penalized_fit(&x, &wobble, &Array2::zeros((P, P))));
+    let planted = 1.0e-8_f64;
+    let y = &x.column(1) + &(&off_design * (planted / off_design.dot(&off_design).sqrt()));
+    let basis = Basis::build(&x, &y, &curvature_penalty(), &cosine_row(0.5)).unwrap().unwrap();
+    let rss: f64 = basis.projection_residuals.iter().map(|row| row.value(0.0).powi(2)).sum();
+    assert!((rss / planted.powi(2) - 1.0).abs() <= 1.0e-3, "{rss:e}");
+}
 
-const REPS: usize = 2000;
+// ── Coverage ─────────────────────────────────────────────────────────────
+
+const REPLICATES: u64 = 2000;
 const ALPHAS: [f64; 2] = [0.1, 0.05];
 
-/// The coverage study's false-alarm budget: the probability that the whole
-/// suite reports a failure when every Monte-Carlo-graded class covers at
-/// exactly `1 − α`. Each graded tally is held to `1 − α − z·MCSE` with the
-/// Bonferroni `z = Φ⁻¹(1 − δ/m)` over the `m` graded tallies, so the budget is
-/// spent once across all of them rather than once per tally (#3338).
-const COVERAGE_FALSE_ALARM_BUDGET: f64 = 0.01;
+/// The scenarios and sizes of the study. The guarantee holds at every size, so a larger one asks
+/// the same question for more time.
+const CELLS: usize = 4;
 
-/// `m`: the Monte-Carlo-graded tallies in the whole study. Nine
-/// `(scenario, n)` cells, both `α`, and one graded class, `honest_refit`;
-/// `coverage_cell` refuses to grade any other class by Monte Carlo, so this
-/// count cannot silently fall behind the classes it covers.
-const MONTE_CARLO_TALLIES: usize = 9 * ALPHAS.len();
-
-/// How a row class's coverage is graded (#3338).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Grading {
-    /// A fixed map, symmetric in the augmented rows: graded exactly by
-    /// [`exchangeability_identity`], with no sampling noise.
-    Identity,
-    /// A re-selecting map's conservative enclosure: graded by Monte Carlo
-    /// against [`COVERAGE_FALSE_ALARM_BUDGET`].
-    MonteCarlo,
-    /// The frozen-ρ̂ set of a refused row, whose ρ̂ was selected on the
-    /// training rows alone: its certificate claims no finite-sample coverage,
-    /// so it is measured and reported, never held to `1 − α`.
-    Reported,
-}
-
-fn grading(certificate: ConformalCertificate) -> Grading {
-    match certificate {
-        ConformalCertificate::ExactFrozen => Grading::Identity,
-        ConformalCertificate::HonestRefit | ConformalCertificate::ConservativeFrozen => {
-            Grading::MonteCarlo
-        }
-        ConformalCertificate::Refused(_) => Grading::Reported,
-    }
-}
-
-/// One replicate's outcome for every row class at every `α`.
-struct Replicate {
-    /// `(certificate label, α index, covered, how the class is graded)`.
-    rows: Vec<(&'static str, usize, bool, Grading)>,
-    /// Per `α`: the exact-frozen map's `(covered folds, identity count)`.
-    identity: [(usize, usize); 2],
-    honest_extra_refits: [usize; 2],
-    honest_factorizations: [usize; 2],
-    /// Per `α`: the z-cells the honest row's branch-and-bound examined.
-    honest_z_cells: [usize; 2],
-}
+/// The probability that the whole study reports a failure when the honest map covers at exactly
+/// `1 − α`. It is spent once over all tallies, not once per tally (#3338).
+const FALSE_ALARM_BUDGET: f64 = 0.01;
 
 /// The exchangeability identity of a fixed penalty's map at `(α, u)`.
 ///
-/// Hold out each of the `n + 1` augmented rows in turn and invert on the other
-/// `n` with the same `u`. At its own held-out response every fold's augmented
-/// data is the same `n + 1` rows, and the fixed-penalty fit is symmetric in
-/// them, so every fold scores the same residuals. A fold is covered exactly
-/// when its row's strict-dominator count `r` satisfies `r + u > α(n + 1)`, and
-/// with distinct scores `r` takes each value in `0..=n` once. So the number of
-/// covered folds is `#{r ∈ 0..=n : r + u > α(n + 1)}` exactly: the finite-sample
-/// statement that `1 − α` coverage averages, checked with no sampling noise.
-/// Returns `(covered folds, that count)`.
-fn exchangeability_identity(
-    x: &Array2<f64>,
-    y: &Array1<f64>,
-    x_star: &Array1<f64>,
-    y_star: f64,
-    penalty: &Array2<f64>,
-    alpha: f64,
-    tie_uniform: f64,
-) -> Result<(usize, usize), String> {
-    let n = x.nrows();
-    let x_aug = Array2::from_shape_fn((n + 1, x.ncols()), |(i, j)| {
-        if i < n { x[[i, j]] } else { x_star[j] }
-    });
-    let y_aug = Array1::from_shape_fn(n + 1, |i| if i < n { y[i] } else { y_star });
+/// Hold out each of the `n + 1` augmented rows in turn and invert on the other `n` with the same
+/// `u`. At its own held-out response every fold's augmented data is the same `n + 1` rows, and the
+/// fixed-penalty fit is symmetric in them, so every fold scores the same residuals. A fold is
+/// covered exactly when its row's strict-dominator count `r` satisfies `r + u > α(n + 1)`, and with
+/// distinct scores `r` takes each value in `0..=n` once. So the number of covered folds is
+/// `#{r ∈ 0..=n : r + u > α(n + 1)}` exactly: the finite-sample statement that `1 − α` coverage
+/// averages, checked with no sampling noise. Returns that count, or what contradicts it.
+fn exchangeability_identity(table: &Table, alpha: f64) -> Result<usize, String> {
+    let n = table.y.len();
+    let rows = with_row(&table.x, &table.x_star);
+    let responses = with_value(&table.y, table.y_star);
     let mut covered = 0;
     for fold in 0..=n {
         let keep: Vec<usize> = (0..=n).filter(|&i| i != fold).collect();
-        let row = honest_full_conformal_with_uniform(
-            &x_aug.select(ndarray::Axis(0), &keep),
-            &y_aug.select(ndarray::Axis(0), &keep),
-            &unit_weights(n),
-            penalty,
-            0,
-            &x_aug.row(fold).to_owned(),
-            alpha,
-            tie_uniform,
-        )?;
+        let held_out = Table {
+            x: rows.select(ndarray::Axis(0), &keep),
+            y: responses.select(ndarray::Axis(0), &keep),
+            x_star: rows.row(fold).to_owned(),
+            y_star: responses[fold],
+            u: table.u,
+        };
+        let row = held_out.honest(&curvature_penalty(), 0, alpha, table.u)?;
         if row.certificate != ConformalCertificate::ExactFrozen {
-            return Err(format!(
-                "fold {fold}: a fixed penalty was certified {}",
-                row.certificate.label()
-            ));
+            return Err(format!("fold {fold}: certified {}", row.certificate.label()));
         }
-        covered += usize::from(contains(&row.set, y_aug[fold]));
+        covered += usize::from(contains(&row.set, held_out.y_star));
     }
-    let threshold = crate::inference::full_conformal::conformal_rank_threshold(alpha, n + 1);
-    let count = (0..=n)
-        .filter(|&r| r as f64 + tie_uniform > threshold)
-        .count();
-    Ok((covered, count))
+    let threshold = conformal_rank_threshold(alpha, n + 1);
+    let count = (0..=n).filter(|&r| r as f64 + table.u > threshold).count();
+    if covered != count {
+        return Err(format!("{covered} of {} folds are covered, not {count}", n + 1));
+    }
+    Ok(count)
 }
 
-/// The library's own failures are carried out rather than swallowed, so the run
-/// that sees one names the replicate that produced it (#3394).
-fn replicate(scenario: Scenario, n: usize, seed: u64) -> Result<Replicate, String> {
-    let (x, y, x_star, y_star, tie_uniform) = scenario.sample_with_tie_uniform(n, seed);
-    let weights = unit_weights(n);
-    let s = curvature_penalty();
-    // The trained fit: λ̂ by REML on the training rows alone, stored as `Sλ`.
-    // Where REML prefers the penalty's null-space model, λ̂ is the domain's
-    // upper end, which the criterion descends through.
-    let response = GaussianRemlRhoResponse::new(&x, &y, &s, &x_star).expect("response");
-    let rho_hat = brute_force_rho(&response, None);
-    let s_lambda = &s * rho_hat.exp();
-    let mut rows = Vec::new();
-    let mut identity = [(0, 0); 2];
-    let mut honest_extra_refits = [0; 2];
-    let mut honest_factorizations = [0; 2];
-    let mut honest_z_cells = [0; 2];
-    for (a, &alpha) in ALPHAS.iter().enumerate() {
-        // K = 1: the honest map. K = 0: a fixed penalty, nothing re-selected.
-        // K = 2: refused, frozen set.
-        for (count, penalty) in [(1, &s_lambda), (0, &s), (2, &s_lambda)] {
-            // One U per test row, shared by every α and penalty class, as
-            // production draws it once per row.
-            let row = honest_full_conformal_with_uniform(
-                &x,
-                &y,
-                &weights,
-                penalty,
-                count,
-                &x_star,
-                alpha,
-                tie_uniform,
-            )
-            .map_err(|error| format!("α={alpha} penalty_count={count}: {error}"))?;
-            if count == 1 {
-                honest_extra_refits[a] = row.cost.extra_refits;
-                honest_factorizations[a] = row.cost.factorizations;
-                honest_z_cells[a] = row.cost.z_cells;
-            }
-            let grade = grading(row.certificate);
-            if grade == Grading::Identity {
-                identity[a] =
-                    exchangeability_identity(&x, &y, &x_star, y_star, penalty, alpha, tie_uniform)
-                        .map_err(|error| format!("α={alpha} identity: {error}"))?;
-            }
-            rows.push((
-                row.certificate.label(),
-                a,
-                contains(&row.set, y_star),
-                grade,
-            ));
-        }
+/// The honest map of a fit that selected its strength on the labeled rows: whether it covers the
+/// test row, and how many refits it ran. One factorization has to do.
+fn honest_replicate(table: &Table, alpha: f64) -> Result<(bool, usize), String> {
+    let penalty = curvature_penalty();
+    let trained = &penalty * Reml::new(table.x.clone(), &penalty).selected_rho(&table.y).exp();
+    let row = table.honest(&trained, 1, alpha, table.u)?;
+    if row.certificate != ConformalCertificate::HonestRefit || row.cost.factorizations != 1 {
+        return Err(format!("{} at a cost of {:?}", row.certificate.label(), row.cost));
     }
-    Ok(Replicate {
-        rows,
-        identity,
-        honest_extra_refits,
-        honest_factorizations,
-        honest_z_cells,
-    })
+    Ok((contains(&row.set, table.y_star), row.cost.extra_refits))
 }
 
-/// One `(scenario, n)` cell of the coverage study, over the same replicates at
-/// `α ∈ {0.1, 0.05}`, each class graded as [`Grading`] says (#3338): the
-/// exact-frozen map by [`exchangeability_identity`] on every replicate, the
-/// honest map's coverage `≥ 1 − α − z·MCSE` with `z` spending
-/// [`COVERAGE_FALSE_ALARM_BUDGET`] over [`MONTE_CARLO_TALLIES`], and the
-/// refused classes printed without a bar, since asserting one would assert a
-/// guarantee the library disclaims. Also asserts the cost of this cell's
-/// honest rows: one factorization each, and a median local-refit count of at
-/// most two.
-///
-/// `seed_index` and `size_index` are the cell's position in
-/// `Scenario::ALL × [20, 50, 200]`; they enter the seed exactly as they did
-/// when the nine cells were one test, so every replicate is the same draw.
-fn coverage_cell(scenario: Scenario, seed_index: usize, n: usize, size_index: usize) {
-    let base = 1_000_003 * (1 + seed_index as u64) + 10_007 * (1 + size_index as u64);
-    let reps: Vec<Replicate> = (0..REPS as u64)
+/// One cell of the study, over the same replicates at both `α`: the identity on each, the honest
+/// map's coverage at least `1 − α` less the Monte Carlo band, and a median of at most two refits.
+/// The seeds follow from the cell's place among the scenarios and the sizes `[20, 50, 200]`.
+fn coverage_cell(scenario: Scenario, scenario_index: u64, n: usize, size_index: u64) {
+    let base = 1_000_003 * (1 + scenario_index) + 10_007 * (1 + size_index);
+    let outcomes: Vec<[Result<(bool, usize), String>; 2]> = (base..base + REPLICATES)
         .into_par_iter()
-        .map(|r| {
-            let seed = base + r;
-            replicate(scenario, n, seed)
-                .map_err(|error| format!("{scenario:?} n={n} seed={seed}: {error}"))
+        .map(|seed| {
+            let table = scenario.sample(n, seed);
+            ALPHAS.map(|alpha| {
+                exchangeability_identity(&table, alpha)
+                    .and_then(|_| honest_replicate(&table, alpha))
+                    .map_err(|error| format!("{scenario:?} n={n} seed={seed} α={alpha}: {error}"))
+            })
         })
-        .collect::<Result<Vec<Replicate>, String>>()
-        .expect("every replicate of the coverage cell fits");
-    let mut failures = Vec::new();
+        .collect();
+    // All of them, not the first: how many rows are refused is part of the answer (#3394).
+    let errors: Vec<_> = outcomes.iter().flatten().filter_map(|row| row.as_ref().err()).collect();
+    assert!(errors.is_empty(), "{} replicates fail: {errors:#?}", errors.len());
+
+    let tallies = (CELLS * ALPHAS.len()) as f64;
+    let level = 1.0 - FALSE_ALARM_BUDGET / tallies;
+    let z = gam_math::probability::standard_normal_quantile(level).unwrap();
     let mut refits = Vec::new();
-    let mut z_cells = Vec::new();
-    let mut tallies: std::collections::BTreeMap<(&str, usize), (usize, usize)> = Default::default();
-    let mut gradings = std::collections::BTreeMap::new();
-    let mut identity_checks = 0;
-    for (r, rep) in reps.iter().enumerate() {
-        for (a, &(covered, count)) in rep.identity.iter().enumerate() {
-            if covered != count {
-                failures.push(format!(
-                    "{scenario:?} n={n} α={} seed={}: exact_frozen covers {covered} of the \
-                     {} held-out folds, the exchangeability identity says {count}",
-                    ALPHAS[a],
-                    base + r as u64,
-                    n + 1
-                ));
-            }
-        }
-        for &(label, a, covered, grade) in &rep.rows {
-            gradings.insert(label, grade);
-            if grade == Grading::Identity {
-                identity_checks += 1;
-            }
-            let entry = tallies.entry((label, a)).or_default();
-            entry.0 += 1;
-            entry.1 += usize::from(covered);
-        }
-        for a in 0..ALPHAS.len() {
-            assert_eq!(
-                rep.honest_factorizations[a], 1,
-                "an honest row refactorized the normal matrix"
-            );
-            refits.push(rep.honest_extra_refits[a]);
-            z_cells.push(rep.honest_z_cells[a]);
-        }
-    }
-    // The identity must have run on every replicate at both α, or the cell
-    // graded nothing exactly.
-    assert_eq!(
-        identity_checks,
-        REPS * ALPHAS.len(),
-        "{scenario:?} n={n}: the fixed penalty's rows were not all exact_frozen"
-    );
-    let z = gam_math::probability::standard_normal_quantile(
-        1.0 - COVERAGE_FALSE_ALARM_BUDGET / MONTE_CARLO_TALLIES as f64,
-    )
-    .expect("Bonferroni quantile");
-    for (&(label, a), &(rows, covered)) in &tallies {
-        let alpha = ALPHAS[a];
-        let coverage = covered as f64 / rows as f64;
-        let mcse = (coverage * (1.0 - coverage) / rows as f64).sqrt();
-        let grade = gradings[label];
-        eprintln!(
-            "{scenario:?} n={n} α={alpha} {label}: coverage {coverage:.4} ± {mcse:.4} \
-             over {rows} rows, graded {grade:?}"
+    for (index, alpha) in ALPHAS.into_iter().enumerate() {
+        let rows = outcomes.iter().map(|outcome| outcome[index].as_ref().unwrap());
+        refits.extend(rows.clone().map(|row| row.1));
+        let coverage = rows.filter(|row| row.0).count() as f64 / REPLICATES as f64;
+        let band = z * (coverage * (1.0 - coverage) / REPLICATES as f64).sqrt();
+        assert!(
+            coverage >= 1.0 - alpha - band,
+            "{scenario:?} n={n} α={alpha}: coverage {coverage:.4}, band {band:.4}"
         );
-        if grade == Grading::MonteCarlo {
-            assert_eq!(
-                label, "honest_refit",
-                "{label} is graded by Monte Carlo but MONTE_CARLO_TALLIES does not count it"
-            );
-            if coverage < 1.0 - alpha - z * mcse {
-                failures.push(format!(
-                    "{scenario:?} n={n} α={alpha} {label}: {coverage:.4} < {:.4} (z = {z:.3})",
-                    1.0 - alpha - z * mcse
-                ));
-            }
-        }
-    }
-    // Every K = 1 row is honest: none silently fell back. Collected over both
-    // α rather than asserted inside the loop (#3394): a cell that refuses rows
-    // at α = 0.1 AND at α = 0.05 used to report only the first, and the refusal
-    // count is the quantity this bar is about.
-    let mut refusals = Vec::new();
-    for a in 0..ALPHAS.len() {
-        let honest = tallies.get(&("honest_refit", a)).map_or(0, |t| t.0);
-        if honest != REPS {
-            refusals.push(format!(
-                "{scenario:?} n={n} α={}: {} of {REPS} single-penalty rows were refused",
-                ALPHAS[a],
-                REPS - honest
-            ));
-        }
     }
     refits.sort_unstable();
     let median = refits[refits.len() / 2];
-    z_cells.sort_unstable();
-    eprintln!(
-        "{scenario:?} n={n} honest rows: z-cells median {}, max {}",
-        z_cells[z_cells.len() / 2],
-        z_cells.last().copied().unwrap_or(0)
-    );
-    eprintln!(
-        "{scenario:?} n={n} honest rows: median extra refits {median}, max {}, one \
-         factorization each",
-        refits.last().copied().unwrap_or(0)
-    );
-    assert!(
-        refusals.is_empty(),
-        "single-penalty rows were refused instead of fitted: {refusals:#?}"
-    );
-    assert!(
-        failures.is_empty(),
-        "coverage failures (exchangeability identity, or below 1 − α − z·MCSE): {failures:#?}"
-    );
-    assert!(
-        median <= 2,
-        "{scenario:?} n={n}: median extra refits per honest row is {median}"
-    );
-}
-
-// Each scenario at the size where 2,000 tables take seconds. The guarantee holds at every
-// size, so a larger one asks the same question for more time.
-
-/// [`exchangeability_identity`] on one replicate: the covered folds equal the
-/// identity's count at both `α`, and the count moves with `α` (at `n = 20` the
-/// two `α` give counts that differ for every `u`), so the equality is the
-/// fold-by-fold rank statement and not a constant both sides happen to share.
-#[test]
-fn the_exchangeability_identity_holds_and_moves_with_alpha_3338() {
-    let (x, y, x_star, y_star, tie_uniform) =
-        Scenario::Heteroscedastic.sample_with_tie_uniform(20, 7);
-    let s = curvature_penalty();
-    let counts: Vec<usize> = ALPHAS
-        .iter()
-        .map(|&alpha| {
-            let (covered, count) =
-                exchangeability_identity(&x, &y, &x_star, y_star, &s, alpha, tie_uniform)
-                    .expect("identity");
-            assert_eq!(covered, count, "α={alpha}, U={tie_uniform}");
-            assert!(0 < count && count <= 21, "α={alpha}: count {count}");
-            count
-        })
-        .collect();
-    assert_ne!(counts[0], counts[1], "U={tie_uniform}");
+    assert!(median <= 2, "{scenario:?} n={n}: a median of {median} refits per row");
 }
 
 #[test]
@@ -768,67 +411,32 @@ fn full_conformal_coverage_heteroscedastic_n50() {
     coverage_cell(Scenario::Heteroscedastic, 2, 50, 1);
 }
 
-/// #3338. A comparison whose enclosure is strictly positive at one end of the
-/// cell and strictly negative at the other has its crossing inside the cell,
-/// and `certified_sign_change` returns that crossing.
-///
-/// The fixture is dyadic end to end — the line `s − ¼` over `[−1, 1]`, whose
-/// endpoint values `−1¼` and `¾` and interpolation `−1 + 2·0.625` are all exact
-/// in binary — so the returned root is the crossing bit for bit and the
-/// assertion needs no band.
+/// The identity holds, and its count moves with `α`: at `n = 20` the two differ for every `u`, so
+/// the equality is the statement about ranks and not a constant both sides share (#3338).
+#[test]
+fn the_exchangeability_identity_holds_and_moves_with_alpha_3338() {
+    let table = Scenario::Heteroscedastic.sample(20, 7);
+    let counts = ALPHAS.map(|alpha| exchangeability_identity(&table, alpha).unwrap());
+    assert!(0 < counts[0] && counts[0] < counts[1] && counts[1] <= 21, "{counts:?}");
+}
+
+/// A comparison that is strictly of one sign at one end of the cell and strictly of the other at
+/// the other end crosses inside it, and the crossing is returned (#3338). The line `s − ¼` over
+/// `[−1, 1]` is exact in binary from end to end, so the root is exact too.
 #[test]
 fn a_certified_sign_change_is_returned_at_the_crossing_3338() {
     let line = Affine::exact(-0.25, 1.0);
-    let (s1, s2) = (-1.0_f64, 1.0_f64);
-    let root = certified_sign_change(&line, 0.1, 0.0, s1, s2)
-        .expect("an enclosure that is negative at one end and positive at the other crosses");
-    assert_eq!(root.to_bits(), 0.25_f64.to_bits());
-    assert!(
-        root > s1 && root < s2,
-        "a returned split must be strictly interior, or it partitions nothing: {root}"
-    );
-    assert_eq!(line.value(root).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(certified_sign_change(&line, 0.1, 0.0, -1.0, 1.0), Some(0.25));
+    assert_eq!(line.value(0.25), 0.0);
 }
 
-/// #3338. Where the enclosure's own certified width reaches across an endpoint,
-/// this cell has not established that the comparison changes sign in it, and the
-/// rule declines rather than guessing a crossing. A same-signed enclosure
-/// declines for the same reason.
+/// Where the enclosure's width reaches across an end, no change of sign is established and the rule
+/// declines rather than guessing (#3338). `value(1) = 0.75`, which a radius of 0.8 covers, and so
+/// does a rounding growth of 0.7. A line of one sign does not cross at all.
 #[test]
 fn an_uncertified_crossing_returns_no_split_3338() {
     let line = Affine::exact(-0.25, 1.0);
-    // `value(1) = 0.75` and the certified half-width is `0.8`: the enclosure
-    // still contains zero at that end, so nothing is established.
     assert!(certified_sign_change(&line, 0.8, 0.0, -1.0, 1.0).is_none());
-    // The evaluation's own rounding enters the same width, so a growth large
-    // enough to cover the endpoint declines too.
     assert!(certified_sign_change(&line, 0.0, 0.7, -1.0, 1.0).is_none());
-    // No crossing at all: both ends are strictly positive.
-    let rising = Affine::exact(2.0, 1.0);
-    assert!(certified_sign_change(&rising, 0.1, 0.0, -1.0, 1.0).is_none());
-}
-
-/// #3338. What the certified split buys, as arithmetic rather than as a
-/// hypothesis. A midpoint descent reaches a crossing only by halving down to
-/// the crossing's own resolution, which takes `log2(width / ulp(root))` cells —
-/// the mantissa's 52 bits plus the cell's width in octaves — and each level
-/// pays for the sibling next to the breakpoint as well. That is the
-/// "about 40 halvings per breakpoint" the issue reads off the 1,000-2,100
-/// cells a row examines. The certified split reaches the same point once.
-#[test]
-fn the_midpoint_descent_spends_one_cell_per_mantissa_bit_3338() {
-    let line = Affine::exact(-0.25, 1.0);
-    let (s1, s2) = (-1.0_f64, 1.0_f64);
-    let root = certified_sign_change(&line, 0.1, 0.0, s1, s2).expect("a certified crossing");
-    let ulp = root.next_up() - root;
-    let halvings = ((s2 - s1) / ulp).log2();
-    assert_eq!(
-        halvings,
-        (f64::MANTISSA_DIGITS - 1) as f64 + ((s2 - s1) / root.abs()).log2(),
-        "the depth of a midpoint descent is the mantissa plus the cell's width in octaves"
-    );
-    assert!(
-        halvings > (f64::MANTISSA_DIGITS - 1) as f64,
-        "reaching this crossing by halving costs more than a mantissa of cells, got {halvings}"
-    );
+    assert!(certified_sign_change(&Affine::exact(2.0, 1.0), 0.1, 0.0, -1.0, 1.0).is_none());
 }

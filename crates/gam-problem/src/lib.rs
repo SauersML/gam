@@ -830,13 +830,9 @@ impl DriftDerivResult {
     }
 }
 
+/// The callback `M_i[u] = D_β B_i[u]`, shared for the same reason as [`HyperCoordPairFn`] and as
+/// exact under projection.
 pub type FixedDriftDerivFn =
-    Box<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
-
-/// The callback `M_i[u] = D_β B_i[u]` as an `InnerSolution` stores it. It is shared for the same
-/// reason as [`HyperCoordPairFn`], and as exact under projection. A builder hands over a
-/// [`FixedDriftDerivFn`]; `Arc::from` converts it.
-pub type SharedFixedDriftDerivFn =
     Arc<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
 
 pub struct ContractedPsiSecondOrder {

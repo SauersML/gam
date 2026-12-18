@@ -1,5 +1,5 @@
 """``summary().curvature_estimands`` and ``Model.curvature`` (#944). Whether the estimate is
-right is checked in ``tests/identifiability/misc/constant_curvature_inference.rs``.
+right is checked in ``tests/manifolds/curvature_estimate.rs``.
 """
 
 import numpy as np

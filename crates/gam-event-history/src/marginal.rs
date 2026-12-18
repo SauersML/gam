@@ -582,7 +582,8 @@ pub(crate) struct FilteredNode<S> {
     pub log_normaliser: S,
     pub likelihood: NodeLikelihood<S>,
     /// `log_alpha` split into its smooth part and the explicit node factors
-    /// conditioned on since the last gap, for the kernel out of this node.
+    /// conditioned on since the last gap, for the kernel out of this node. At an event
+    /// it lives on a grid of its own ([`node_grids`]).
     pub density: SplitDensity<S>,
 }
 
@@ -628,11 +629,12 @@ fn normalised_factor<S: JetField>(likelihood: &NodeLikelihood<S>, log_normaliser
 
 /// The split of a density conditioned on a node:
 /// `ln α = s + f_prior + (ell − shift − ln c)`, with `s` the smooth part on
-/// the node's grid, `f_prior` the factors the conditioned-on density already
+/// `grid`, `f_prior` the factors the conditioned-on density already
 /// carried explicitly (across a gap of zero length), and the counting marks' term
-/// kept as the function it is. A reading joins `s`: the node's grid already
+/// kept as the function it is. A reading joins `s`: the grid already
 /// follows it, so against that grid's Gaussian `s` stays as smooth as it was.
 pub(crate) fn conditioned_density<S: JetField>(
+    grid: Arc<Grid<S>>,
     smooth: Vec<S>,
     prior: Option<&LogFactor<S>>,
     likelihood: &NodeLikelihood<S>,
@@ -643,15 +645,14 @@ pub(crate) fn conditioned_density<S: JetField>(
         Some(prior) => prior.joined(&node),
         None => node,
     };
-    SplitDensity { smooth: with_readings(smooth, likelihood), factor }
+    SplitDensity { smooth: with_readings(&grid, smooth, likelihood), grid, factor }
 }
 
-/// `smooth` plus the node's readings, on the grid `likelihood` was formed on.
-fn with_readings<S: JetField>(smooth: Vec<S>, likelihood: &NodeLikelihood<S>) -> Vec<S> {
-    match &likelihood.read {
-        Some((_, values)) => smooth.iter().zip(values).map(|(s, value)| s.add(value)).collect(),
-        None => smooth,
-    }
+/// `smooth` on `grid` plus the node's readings there.
+fn with_readings<S: JetField>(grid: &Grid<S>, smooth: Vec<S>, likelihood: &NodeLikelihood<S>) -> Vec<S> {
+    let Some((readings, _)) = &likelihood.read else { return smooth };
+    let values = readings.log_likelihood(&grid.states(&grid.rules()));
+    smooth.iter().zip(&values).map(|(s, value)| s.add(value)).collect()
 }
 
 /// The first node: the stationary law conditioned on the node's own term.
@@ -663,17 +664,17 @@ fn filter_start<S: JetField>(
     derivatives: bool,
     label: &str,
 ) -> Result<FilteredNode<S>, EventHistoryError> {
-    let grid = placed_grid(gh, &Grid::standard(gh, axis_order(rates), like), node_terms, label)?;
-    let log_predicted = log_standard_prior(&grid, like);
-    filtered_node(grid, Vec::new(), log_predicted, node_terms, derivatives, label)
+    let prior = Grid::standard(gh, axis_order(rates), like);
+    filtered_node(gh, prior, &[], &|grid| log_standard_prior(grid, like), node_terms, derivatives, label)
 }
 
-/// The grid a node conditions on: at the posterior mean, with the spread of the
-/// `predictive` grid. The mean is the one the node's factor gives the Gaussian envelope of
-/// `predictive`, which has the predicted density's own mean and covariance. Any centre near
-/// the posterior mean serves, because the density is evaluated on this grid through the
-/// forward kernel, not through the envelope. Readings of the state come first: they narrow
-/// the envelope itself, exactly.
+/// The grid a node conditions on, and the one it hands its density on.
+///
+/// It conditions at the posterior mean, with the spread of the `predictive` grid. The mean is
+/// the one the node's factor gives the Gaussian envelope of `predictive`, which has the
+/// predicted density's own mean and covariance. Any centre near the posterior mean serves,
+/// because the density is evaluated on this grid through the forward kernel, not through the
+/// envelope. Readings of the state come first: they narrow the envelope itself, exactly.
 ///
 /// The Gauss-Hermite rule integrates the filtered density against the grid's envelope,
 /// exactly when their ratio is a polynomial of degree below twice the order. The Poisson
@@ -692,59 +693,62 @@ fn filter_start<S: JetField>(
 /// than the predictive spread (a large integrated intensity at one node) makes the ratio a
 /// narrow bump that only a high order resolves; the mesh refinement of the fit keeps every
 /// node mildly informative.
-fn placed_grid<S: JetField>(
+///
+/// The next kernel interpolates the predicted density, and that is smooth over its own
+/// spread, not over the posterior's. An event moves the mean by its loadings, up to several
+/// spreads, and a grid that followed it would reach far into the wall the compensators before
+/// it have cut: no polynomial passes through values that fall by hundreds between two nodes,
+/// and what it does between the others is noise that changes with every coefficient. The
+/// event's own term is exact at every inner point wherever the grid lies. So an event's
+/// density stays on the predictive grid, given the node's readings.
+fn node_grids<S: JetField>(
     gh: &GaussHermite,
-    predictive: &Grid<S>,
+    predictive: Grid<S>,
     node_terms: &dyn Fn(&Grid<S>, bool) -> NodeLikelihood<S>,
     label: &str,
-) -> Result<Grid<S>, EventHistoryError> {
-    let node = node_terms(predictive, false);
-    let Some((readings, _)) = &node.read else {
-        return centred_grid(gh, predictive, &predictive.log_envelope(), &node, label);
-    };
-    let given = predictive.given(gh, readings);
-    let mut node = node_terms(&given, false);
-    // The envelope of `given` holds the readings already, so they leave the node.
-    // `condition` relies on an envelope of mass one.
-    if let Some((_, values)) = node.read.take() {
-        for (ell, value) in node.ell.iter_mut().zip(&values) {
-            *ell = ell.sub(value);
+) -> Result<(Arc<Grid<S>>, Arc<Grid<S>>), EventHistoryError> {
+    let mut envelope = predictive;
+    let mut node = node_terms(&envelope, false);
+    if let Some((readings, _)) = node.read.take() {
+        envelope = envelope.given(gh, &readings);
+        node = node_terms(&envelope, false);
+        // The envelope holds the readings already, so they leave the node.
+        // `condition` relies on an envelope of mass one.
+        if let Some((_, values)) = node.read.take() {
+            for (ell, value) in node.ell.iter_mut().zip(&values) {
+                *ell = ell.sub(value);
+            }
+            node.shift = node.ell.iter().map(|v| v.value()).fold(f64::NEG_INFINITY, f64::max);
         }
-        node.shift = node.ell.iter().map(|v| v.value()).fold(f64::NEG_INFINITY, f64::max);
     }
-    centred_grid(gh, &given, &given.log_envelope(), &node, label)
+    let state = condition(&envelope, &envelope.log_envelope(), &node.ell, node.shift, label)?;
+    let (means, _) = posterior_moments(&envelope, &state.alpha, label)?;
+    let own = Arc::new(envelope.recentred(gh, means));
+    let event = node.factor.marks.iter().any(|mark| mark.count != 0.0);
+    let handed_on = if event { Arc::new(envelope) } else { Arc::clone(&own) };
+    Ok((own, handed_on))
 }
 
-/// `grid` moved to the mean of the density `log_density` on it given `node`.
-fn centred_grid<S: JetField>(
-    gh: &GaussHermite,
-    grid: &Grid<S>,
-    log_density: &[S],
-    node: &NodeLikelihood<S>,
-    label: &str,
-) -> Result<Grid<S>, EventHistoryError> {
-    let state = condition(grid, log_density, &node.ell, node.shift, label)?;
-    let (means, _) = posterior_moments(grid, &state.alpha, label)?;
-    Ok(grid.recentred(gh, means))
-}
-
-/// The node conditioned on `grid`, which `transitions` reached with the
-/// density `log_predicted`.
+/// The node conditioned on its grid ([`node_grids`]), which `transitions` reached with the
+/// law of the grid `predictive` and the log density `predicted`.
 fn filtered_node<S: JetField>(
-    grid: Grid<S>,
-    transitions: Vec<AtomTransition<S>>,
-    log_predicted: Vec<S>,
+    gh: &GaussHermite,
+    predictive: Grid<S>,
+    transitions: &[AtomTransition<S>],
+    predicted: &dyn Fn(&Grid<S>) -> Vec<S>,
     node_terms: &dyn Fn(&Grid<S>, bool) -> NodeLikelihood<S>,
     derivatives: bool,
     label: &str,
 ) -> Result<FilteredNode<S>, EventHistoryError> {
+    let (grid, handed_on) = node_grids(gh, predictive, node_terms, label)?;
+    let log_predicted = predicted(&grid);
     let likelihood = node_terms(&grid, derivatives);
     let state = condition(&grid, &log_predicted, &likelihood.ell, likelihood.shift, label)?;
-    let density =
-        conditioned_density(log_predicted.clone(), None, &likelihood, &state.log_normaliser);
+    let smooth = if Arc::ptr_eq(&grid, &handed_on) { log_predicted.clone() } else { predicted(&handed_on) };
+    let density = conditioned_density(handed_on, smooth, None, &likelihood, &state.log_normaliser);
     Ok(FilteredNode {
-        grid: Arc::new(grid),
-        transitions,
+        grid,
+        transitions: transitions.to_vec(),
         log_predicted,
         log_alpha: state.log_alpha,
         alpha: state.alpha,
@@ -772,24 +776,22 @@ fn predictive_grid<S: JetField>(
 /// the filtered log density on `previous_grid`.
 pub(crate) fn predict<S: Jet>(
     gh: &GaussHermite,
-    previous_grid: &Grid<S>,
+    previous_grid: &Arc<Grid<S>>,
     previous_log_alpha: &[S],
     previous_density: &SplitDensity<S>,
     transitions: &[AtomTransition<S>],
     label: &str,
-) -> Result<(Grid<S>, Vec<S>), EventHistoryError> {
+) -> Result<(Arc<Grid<S>>, Vec<S>), EventHistoryError> {
     if stands_still(transitions) {
-        return Ok((previous_grid.clone(), previous_log_alpha.to_vec()));
+        return Ok((Arc::clone(previous_grid), previous_log_alpha.to_vec()));
     }
     let alpha: Vec<S> = previous_log_alpha.iter().map(exp).collect();
     let grid = predictive_grid(gh, previous_grid, &alpha, transitions, label)?;
-    let log_predicted =
-        ForwardKernel::new(gh, previous_grid, previous_density, &grid, transitions).log_predicted();
-    Ok((grid, log_predicted))
+    let log_predicted = ForwardKernel::new(gh, previous_density, &grid, transitions).log_predicted();
+    Ok((Arc::new(grid), log_predicted))
 }
 
-/// Predict the filtered node `from` across one gap and condition on the next, on the grid
-/// of [`placed_grid`].
+/// Predict the filtered node `from` across one gap and condition on the next.
 fn filter_step<S: Jet>(
     gh: &GaussHermite,
     from: &FilteredNode<S>,
@@ -803,17 +805,15 @@ fn filter_step<S: Jet>(
         let state = condition(&from.grid, &from.log_alpha, &likelihood.ell, likelihood.shift, label)?;
         // The state does not move: the density conditioned on is the previous
         // one, whose explicit factors stay explicit.
-        let density = conditioned_density(from.density.smooth.clone(), Some(&from.density.factor),
-            &likelihood, &state.log_normaliser);
+        let density = conditioned_density(Arc::clone(&from.density.grid), from.density.smooth.clone(),
+            Some(&from.density.factor), &likelihood, &state.log_normaliser);
         return Ok(FilteredNode { grid: Arc::clone(&from.grid), transitions,
             log_predicted: from.log_alpha.clone(), log_alpha: state.log_alpha,
             alpha: state.alpha, log_normaliser: state.log_normaliser, likelihood, density });
     }
     let predictive = predictive_grid(gh, &from.grid, &from.alpha, &transitions, label)?;
-    let grid = placed_grid(gh, &predictive, node_terms, label)?;
-    let log_predicted =
-        ForwardKernel::new(gh, &from.grid, &from.density, &grid, &transitions).log_predicted();
-    filtered_node(grid, transitions, log_predicted, node_terms, derivatives, label)
+    let predicted = |to: &Grid<S>| ForwardKernel::new(gh, &from.density, to, &transitions).log_predicted();
+    filtered_node(gh, predictive, &transitions, &predicted, node_terms, derivatives, label)
 }
 
 /// The forward filter: a subject's nodes conditioned in time order, from the
@@ -1022,9 +1022,9 @@ pub(crate) fn subject_marginal<S: Jet>(
     };
 
     // The forward sweep. `carried[q * size + i]` is `C_m(z_i)[q]` of the module docs on
-    // node `m`'s filtered grid, and `carried_smoothed` the same function on the node's
-    // smoothed grid, where it has one (see [`backward_smoother`]) and the expectations
-    // of node `m` are summed.
+    // the grid of the density node `m` hands on, and on the last node's own grid.
+    // `carried_smoothed` is the same function on the node's smoothed grid, where it has
+    // one (see [`backward_smoother`]) and the expectations of node `m` are summed.
     //
     // `mean` is `E[g | y]`. `hessian` collects `E[∂²L_c + g gᵀ | y]` up to its
     // antisymmetric part: with `v` the score of node `m`, the products
@@ -1037,9 +1037,10 @@ pub(crate) fn subject_marginal<S: Jet>(
     // no posterior spread, so only the expected curvature and the mean are formed.
     let latent_variance = atoms > 0;
     let nothing_on = |size: usize| vec![zero.clone(); if latent_variance { total * size } else { 0 }];
-    let mut carried: Vec<S> = nothing_on(filtered[0].grid.size());
+    let carrier = |m: usize| if m + 1 == n_nodes { &filtered[m].grid } else { &filtered[m].density.grid };
+    let mut carried: Vec<S> = nothing_on(carrier(0).size());
     let mut carried_smoothed: Option<Vec<S>> =
-        smoothed_chain.grids[0].as_ref().map(|grid| nothing_on(grid.size()));
+        smoothed_chain.densities[0].as_ref().map(|density| nothing_on(density.grid.size()));
     for m in 0..n_nodes {
         let grid = smoothed_chain.grid(m, &filtered);
         let size = grid.size();
@@ -1048,7 +1049,7 @@ pub(crate) fn subject_marginal<S: Jet>(
             grid.weights.iter().zip(&smoothed_chain.marginals[m]).map(|(w, density)| w.mul(density)).collect();
         // The node's scores and curvatures on the smoothed grid.
         let own_likelihood =
-            smoothed_chain.grids[m].as_ref().map(|grid| inputs.node_likelihood(grid, m, &compensated, true));
+            smoothed_chain.densities[m].as_ref().map(|_| inputs.node_likelihood(grid, m, &compensated, true));
         let node = own_likelihood.as_ref().unwrap_or(&filtered[m].likelihood);
         let mut slopes: Vec<Slopes<S>> = (0..marks).map(|d| slopes_at(m, d)).collect();
         slopes.extend(node.noise.iter().map(|noise| vec![(noise_start + noise.slot, 0, Slope::Known(1.0))]));
@@ -1115,8 +1116,13 @@ pub(crate) fn subject_marginal<S: Jet>(
         match carried_smoothed.as_mut() {
             Some(on_smoothed) => {
                 on_smoothed.iter_mut().zip(&own).for_each(|(to, own)| *to = to.add(own));
-                let filtered_grid = &filtered[m].grid;
-                absorb(&mut carried, &slopes, &scores_on(filtered_grid, &filtered[m].likelihood), filtered_grid.size());
+                let grid = carrier(m);
+                let scores = if Arc::ptr_eq(grid, &filtered[m].grid) {
+                    scores_on(grid, &filtered[m].likelihood)
+                } else {
+                    scores_on(grid, &inputs.node_likelihood(grid, m, &compensated, true))
+                };
+                absorb(&mut carried, &slopes, &scores, grid.size());
             }
             None => carried.iter_mut().zip(&own).for_each(|(to, own)| *to = to.add(own)),
         }
@@ -1140,23 +1146,23 @@ pub(crate) fn subject_marginal<S: Jet>(
         // truncation of `C_m(z) ≈ e^{a z}` there, `(a·hull)^G / G!`, stops the Hessian from
         // converging in `G`. The mass for a `z'` in node m+1's smoothed region sits on the
         // smoothed grid. The kernel is built from the filtered density either way, read at
-        // the source grid's points (`Smoothed::predicted`).
+        // the source grid's points (`Smoothed::densities`).
         //
         // `carried` still moves on the filtered chain: the last node has no smoothed grid
         // of its own, and its expectations contract against that carrier.
         //
         // Across a gap of zero length `z' = z`: the carried functions pass through
-        // unchanged. The filtered grid does not move, so `carried` stays as it is. Node m+1's
+        // unchanged. Where the grid does not move, `carried` stays as it is. Node m+1's
         // smoothed grid is a grid of its own, and the kernel, whose inner rule collapses
         // onto `z = z'/φ` at `q = 0`, carries the functions to it.
-        let propagate = |from: &Grid<S>, density: &SplitDensity<S>, values: &[S], target: &Grid<S>| -> Vec<S> {
-            let kernel = ForwardKernel::new(inputs.gh, from, density, target, transitions);
+        let propagate = |density: &SplitDensity<S>, values: &[S], target: &Grid<S>| -> Vec<S> {
+            let kernel = ForwardKernel::new(inputs.gh, density, target, transitions);
             let mut propagated = nothing_on(target.size());
             for rows in kernel.rows() {
                 let batch = rows.targets.len();
                 let transfer = rows.transfer();
                 for (values, to) in
-                    values.chunks_exact(from.size()).zip(propagated.chunks_exact_mut(target.size()))
+                    values.chunks_exact(density.grid.size()).zip(propagated.chunks_exact_mut(target.size()))
                 {
                     for (value, shares) in values.iter().zip(transfer.chunks_exact(batch)) {
                         for (to, share) in to[rows.targets.clone()].iter_mut().zip(shares) {
@@ -1167,18 +1173,15 @@ pub(crate) fn subject_marginal<S: Jet>(
             }
             propagated
         };
-        let source = &filtered[m];
-        carried_smoothed = smoothed_chain.grids[m + 1].as_ref().map(|target| {
-            match (carried_smoothed.as_ref(), smoothed_chain.predicted[m].as_ref()) {
-                (Some(values), Some(smooth)) => {
-                    let density = SplitDensity { smooth: smooth.clone(), factor: source.density.factor.clone() };
-                    propagate(grid, &density, values, target)
-                }
-                _ => propagate(&source.grid, &source.density, &carried, target),
+        let source = &filtered[m].density;
+        carried_smoothed = smoothed_chain.densities[m + 1].as_ref().map(|target| {
+            match (carried_smoothed.as_ref(), smoothed_chain.densities[m].as_ref()) {
+                (Some(values), Some(density)) => propagate(density, values, &target.grid),
+                _ => propagate(source, &carried, &target.grid),
             }
         });
-        if transitions.iter().any(|t| t.innovation.value() != 0.0) {
-            carried = propagate(&source.grid, &source.density, &carried, &next.grid);
+        if !Arc::ptr_eq(carrier(m), carrier(m + 1)) {
+            carried = propagate(source, &carried, carrier(m + 1));
         }
     }
 
@@ -1198,22 +1201,17 @@ pub(crate) fn subject_marginal<S: Jet>(
 /// What the backward pass yields: every node's smoothed marginal, normalised to a
 /// probability, with its grid.
 struct Smoothed<S> {
-    /// A node's own smoothed grid, or `None` where the smoothed marginal lives on the
-    /// filtered grid: at the last node and at every node of a static chain.
-    grids: Vec<Option<Grid<S>>>,
-    /// `ln p̂_n` and the node's readings on the node's own smoothed grid: the smooth half of
-    /// the filtered log density `ln α_n = ln p̂_n + f_n`, and the only half bound to a
-    /// grid. `f_n` is a [`LogFactor`], which the kernel evaluates wherever it needs it, so
-    /// `SplitDensity { smooth: predicted[n], factor: filtered[n].density.factor }` is the
-    /// filtered density at the smoothed grid's points. `None` exactly where `grids[n]` is.
-    predicted: Vec<Option<Vec<S>>>,
+    /// The filtered density on the node's own smoothed grid, or `None` where the smoothed
+    /// marginal lives on the filtered grid: at the last node and at every node of a static
+    /// chain.
+    densities: Vec<Option<SplitDensity<S>>>,
     marginals: Vec<Vec<S>>,
 }
 
 impl<S> Smoothed<S> {
     /// The grid node `n`'s smoothed marginal lives on.
     fn grid<'a>(&'a self, n: usize, filtered: &'a [Arc<FilteredNode<S>>]) -> &'a Grid<S> {
-        self.grids[n].as_ref().unwrap_or(&filtered[n].grid)
+        self.densities[n].as_ref().map_or(&filtered[n].grid, |density| &density.grid)
     }
 }
 
@@ -1320,8 +1318,7 @@ fn backward_smoother<S: Jet>(
     let n_nodes = filtered.len();
     let last = &filtered[n_nodes - 1];
     if crate::static_state::is_static(inputs.rates) {
-        return Ok(Smoothed { grids: vec![None; n_nodes], predicted: vec![None; n_nodes],
-            marginals: vec![last.alpha.clone(); n_nodes] });
+        return Ok(Smoothed { densities: vec![None; n_nodes], marginals: vec![last.alpha.clone(); n_nodes] });
     }
     let atoms = inputs.rates.len();
     let gh = inputs.gh;
@@ -1340,8 +1337,7 @@ fn backward_smoother<S: Jet>(
         }
         filter_operators.push(through);
     }
-    let mut grids: Vec<Option<Grid<S>>> = vec![None; n_nodes];
-    let mut predicted: Vec<Option<Vec<S>>> = vec![None; n_nodes];
+    let mut densities: Vec<Option<SplitDensity<S>>> = vec![None; n_nodes];
     let mut marginals: Vec<Vec<S>> = vec![Vec::new(); n_nodes];
     let mut log_beta: Vec<Vec<S>> = vec![Vec::new(); n_nodes];
     log_beta[n_nodes - 1] = vec![zero.clone(); last.grid.size()];
@@ -1351,7 +1347,7 @@ fn backward_smoother<S: Jet>(
     for n in (0..n_gaps).rev() {
         let label = format!("node {n}");
         let transitions = &filtered[n + 1].transitions;
-        let next = grids[n + 1].as_ref().unwrap_or(&filtered[n + 1].grid);
+        let next = densities[n + 1].as_ref().map_or(&filtered[n + 1].grid, |density| &density.grid);
         let (filtered_means, filtered_covariance) =
             posterior_moments(&filtered[n].grid, &filtered[n].alpha, &label)?;
         let (next_means, next_covariance) = posterior_moments(next, &marginals[n + 1], &label)?;
@@ -1377,9 +1373,7 @@ fn backward_smoother<S: Jet>(
         } else {
             let previous = &filtered[n - 1];
             (
-                ForwardKernel::new(gh, &previous.grid, &previous.density, &grid,
-                    &filtered[n].transitions)
-                    .log_predicted(),
+                ForwardKernel::new(gh, &previous.density, &grid, &filtered[n].transitions).log_predicted(),
                 filter_operators[n - 1] + 1,
             )
         };
@@ -1389,8 +1383,6 @@ fn backward_smoother<S: Jet>(
             .zip(likelihood.ell.iter())
             .map(|(p, e)| p.add(&add_real(e, -likelihood.shift)))
             .collect();
-        // `log_predicted` is kept for `predicted`: the Louis carried vector is propagated
-        // from this grid, not from the filtered one (#3013).
         let arriving = &filtered[n + 1].likelihood;
         let kernel = BackwardKernel::new(gh, next, transitions, arriving.read.as_ref().map(|(readings, _)| readings));
         let factor =
@@ -1403,14 +1395,15 @@ fn backward_smoother<S: Jet>(
         marginals[n] =
             smoothed_marginal(&grid, &log_raw, &log_beta_n, gh, operators, tolerance, &label)?;
         log_beta[n] = log_beta_n;
-        grids[n] = Some(grid);
-        predicted[n] = Some(with_readings(log_predicted, &likelihood));
+        // The Louis carried vector is propagated from this grid, not from the filtered
+        // one (#3013).
+        densities[n] = Some(SplitDensity {
+            smooth: with_readings(&grid, log_predicted, &likelihood),
+            grid: Arc::new(grid),
+            factor: filtered[n].density.factor.clone(),
+        });
     }
-    Ok(Smoothed {
-        grids,
-        predicted,
-        marginals,
-    })
+    Ok(Smoothed { densities, marginals })
 }
 
 /// The posterior mean and covariance of the latent state at every node of a subject given
@@ -1514,7 +1507,7 @@ pub(crate) fn spells(
             _ => None,
         };
         let (grid, log_predicted) =
-            before_reading.as_ref().map_or((&*filtered[n].grid, &filtered[n].log_predicted), |(grid, log)| (grid, log));
+            before_reading.as_ref().map_or((&filtered[n].grid, &filtered[n].log_predicted), |(grid, log)| (grid, log));
         let intensities = expected_intensities(
             grid,
             log_predicted,
@@ -1660,6 +1653,56 @@ mod tests {
         assert!((share(carrier) / share(peak) - 1.0).abs() < 1e-12);
         let refusal = marginal(0.1 * bar).expect_err("half the mass is unresolved").to_string();
         assert!(refusal.contains("smoothed marginal's mass"), "{refusal}");
+    }
+
+    /// Two events close together move the state by more than two of its spreads each, right
+    /// after nodes whose compensators cut its density off on that side. The value and its
+    /// curvature in the loading are held to a fine even grid's, at the fit's order and at the
+    /// next: on the grid that follows the event the value was off by 5e-2 and the curvature
+    /// of the computed value was twenty times the true one.
+    #[test]
+    fn two_events_in_a_row_leave_the_value_and_its_curvature_right() {
+        use crate::cohort::{CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory, expand_nodes};
+        let cohort = EventHistoryCohort {
+            mark_names: vec!["a".to_string(), "b".to_string()],
+            mark_kinds: vec![MarkKind::Recurrent; 2],
+            covariate_names: Vec::new(),
+            covariate_levels: Vec::new(),
+            covariates: ndarray::Array2::zeros((1, 0)),
+            subjects: vec![SubjectHistory {
+                readings: Vec::new(),
+                id: "two in a row".to_string(),
+                entry: 0.0,
+                exit: 1.0,
+                events: vec![Event { time: 1.0 / 83.0, mark: 0 }, Event { time: 2.0 / 83.0, mark: 1 }],
+                segments: vec![CovariateSegment { start: 0.0, row: 0 }],
+            }],
+        };
+        let nodes = expand_nodes(&cohort, 9, 0).expect("nodes");
+        let subject = &nodes.subjects[0];
+        let eta0 = [-2.322849441915, -2.453600823990].repeat(subject.len());
+        let value = |gh: &GaussHermite, loading: f64| {
+            let inputs = SubjectInputs {
+                log_noise: &[],
+                nodes: subject,
+                eta0: &eta0,
+                loadings: &[loading, 2.141150411301],
+                rates: &[1.0],
+                time_scale: 1.0,
+                gh,
+                continuation_gap: 0.0,
+                log_normaliser: None,
+            };
+            subject_marginal(&inputs, Evaluation::Value).expect("value").loglik
+        };
+        let (loading, step) = (2.418155684083, 1e-3);
+        for (order, off, bent) in [(9, 4e-3, 0.05), (17, 2e-5, 5e-3)] {
+            let gh = GaussHermite::new(order).expect("rule");
+            let [below, at, above] = [-step, 0.0, step].map(|by| value(&gh, loading + by));
+            let curvature = (2.0 * at - below - above) / (step * step);
+            assert!((at + 3.582438385).abs() < off, "order {order}: value {at}");
+            assert!((curvature - 0.41928).abs() < bent, "order {order}: curvature {curvature}");
+        }
     }
 
     /// A slow atom's first smoothed marginal is right although it is far narrower than its

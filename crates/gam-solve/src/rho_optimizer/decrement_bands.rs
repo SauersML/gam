@@ -19,76 +19,53 @@ pub(crate) fn coordinate_parts<'e>(
     parts.iter().find(|part| part.index == native)
 }
 
-/// The error bands of a Newton-decrement stationarity certificate at a point
-/// whose curvature is in hand (#2954), over `coordinates` gradient components,
-/// together with the objective band by term.
+/// The error bands by which a Newton decrement certifies a stationary point (#2954), over
+/// `coordinates` components of the gradient, and the band of the objective by term.
 ///
-/// Every band is the forward error of the quantity it bands, charged with the
-/// u-based growth factor `γ_m = m·u/(1 − m·u)` (`accumulation_growth`) at the
-/// sequential count `m = n + p²` over the declared `n` rows and `p`
-/// coefficients, the largest count any accumulation in these channels can have:
+/// Each is the forward error of what it bands. It is charged with `γ_m = m·u/(1 − m·u)`
+/// (`accumulation_growth`) for `m = n + p²` operations over the declared `n` rows and `p`
+/// coefficients, the most that any sum here has.
 ///
-/// * each gradient component's band is `γ_m·(|fixed_beta_k| + |logdet_h_k| +
-///   |logdet_s_k|) + |kkt_k|`. The magnitudes are read from the evaluation's own
-///   [`RhoGradientParts`](crate::estimate::outer_eval_capture::RhoGradientParts),
-///   where `kkt_k = total − (fixed_beta + logdet_h + logdet_s)` is the applied
-///   implicit-function correction. Charging the assembled `|g_k|` instead can
-///   only understate `band_λ²` when the channels cancel, and so only certify more;
-/// * the Hessian's band is `γ_m·‖H‖_F` at the same count;
-/// * `band_f = B_channels + B_factor + |E_r| + B_quadrature`, the error the evaluated `V` itself
-///   carries. A decrease below it is one the evaluator cannot resolve, so
-///   demanding it would refuse points the criterion cannot tell apart:
-///   * the channel term `B_channels = γ_m·(|fixed_beta| + |logdet_h| +
-///     |logdet_s| + |kkt|)` charges each additive channel of `V`
-///     ([`CertificateCriterion`]) on its own magnitude, because the assembled
-///     `|V|` understates the rounding whenever the channels cancel. A route that
-///     publishes no channels is charged `γ_1·|V|`;
-///   * the factor term `B_factor = ½·(δ_logdet + δ_penalty)` is the first-order forward error
-///     the two factorizations' own backward errors carry into the `½·log|H_β|` and
-///     `½·log|S_λ|₊` channels ([`InnerFactorCondition`]), with the `O(‖δH‖²)`
-///     remainder dropped. The factor in hand derives it for its own kernel: for
-///     the symmetric eigensolver (Weyl, a normwise backward error `‖E‖₂ ≤
-///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for the SVD of a root
-///     whose singular values have band `b`, `δ_logdet = 2b·Σ 1/√σ_i`; for Cholesky (Higham
-///     Thm 10.3, componentwise `|δH| ≤ γ_(p+1)·|L||Lᵀ|`) `δ_logdet =
-///     p·γ_(p+1)·‖H̃⁻¹‖_F` with `H̃ = D⁻¹HD⁻¹`, `D = diag(H)^(1/2)`, the
-///     equilibrated condition van der Sluis makes the right one there. No
-///     equilibration tightens the eigensolver's normwise error. The eigenvalues
-///     summed are the regularized `r_ε(σ_i)` the operator prices `log|H_β|₊`
-///     with, so the floor that regularization applies bounds each term. Where
-///     the channel is nonzero and the factor derives no bound, no verdict is
-///     taken;
-///   * the quadrature term is the #784 block-local Gauss--Hermite correction's
-///     own certified error in `Δ_b`, which `V` carries as `−Δ_b`
-///     ([`QuadratureCharge`]). It used to be left out, which was harmless only
-///     while the order search resolved `Δ_b` to `1/n_eff²` — five decades under
-///     `band_f`. Once the order target is `band_f` itself (#3004) the two are the
-///     same size, and a certificate that ignores an error of its own size is not
-///     a certificate. Zero exactly where no correction is spliced;
-///   * the inner-mode term `E_r = ½·rᵀH_β⁻¹r` is the error `V` carries because
-///     its inner mode stops at a residual `r` rather than at the exact mode, in
-///     `V`'s units ([`InnerResidualCharge`]): the iterative inner Newton's own
-///     final penalized gradient, or a direct solve's normal-equation residual
-///     `(XᵀWX + S_λ)β̂ − XᵀWz`, including the moving-Hessian log-det response
-///     where the IFT correction formed it. A deviance read off the factorization of a direct solve
-///     adds its rounding, which grows with the coefficients and which `B_channels` doesn't see.
-///     Where the evaluation can form no residual, no verdict is taken;
+/// - A component of the gradient has
+///   `γ_m·(|fixed_beta_k| + |logdet_h_k| + |logdet_s_k|) + |kkt_k|`, from the evaluation's own
+///   [`RhoGradientParts`](crate::estimate::outer_eval_capture::RhoGradientParts), where `kkt_k` is
+///   the correction for the inner residual. The sum `|g_k|` itself would understate the band where
+///   the parts cancel, and certify more.
+/// - The Hessian has `γ_m·‖H‖_F`.
+/// - The value has `band_f = B_channels + B_factor + |E_r| + B_quadrature`. The evaluation can't
+///   resolve a smaller decrease, and to demand one would refuse points that the criterion can't
+///   tell apart.
 ///
-/// `Err` names why no bands can be formed, and the caller's first-order ladder
-/// decides instead: the route declares no problem size (no formation count to
-/// charge), the evaluation published no parts for some coordinate (no term
-/// magnitudes to charge), its `log|H_β|` came from a factor that derives no
-/// forward error for it, or it formed no inner residual.
+/// The four terms of `band_f`:
 ///
-/// The verdict's tolerance is [`DecrementTolerance::value`], `max(τ_stat −
-/// band_f, band_f)` over the statistical resolution `τ_stat = 1/(2·n_eff)` (C3,
-/// boundary-probability §3.6). It replaces `rel_cost_floor·(1 + |V|)`, which
-/// moved with the units of `y` and with any additive constant in `V`.
+/// - `B_channels = γ_m·(|fixed_beta| + |logdet_h| + |logdet_s| + |kkt|)` charges each part of `V`
+///   on its own size ([`CertificateCriterion`]), again because parts cancel. Without published
+///   parts it is `γ_1·|V|`.
+/// - `B_factor = ½·(δ_logdet + δ_penalty)` is what the backward errors of the two factorizations do
+///   to `½·log|H_β|` and `½·log|S_λ|₊`, to first order ([`InnerFactorCondition`]). Each kind of
+///   factor derives its own. A symmetric eigensolver has `‖E‖₂ ≤ p·ε·‖H‖₂`, so
+///   `δ_logdet = p·ε·‖H‖₂·Σ 1/σ_i` over the active and regularized eigenvalues; equilibration can't
+///   tighten that. The singular values of a root with band `b` give `2b·Σ 1/√σ_i`. Cholesky's error
+///   is bounded entry by entry (Higham, Theorem 10.3), so `δ_logdet = p·γ_(p+1)·‖H̃⁻¹‖_F` for the
+///   equilibrated `H̃ = D⁻¹HD⁻¹`, `D = diag(H)^(1/2)`. A factor without a bound beside a part that
+///   isn't zero takes no verdict.
+/// - `B_quadrature` is the certified error of the block-local correction `Δ_b`
+///   ([`QuadratureCharge`], #784). The nodes are chosen to resolve just `band_f` (#3004), so it is
+///   as large as the rest. It is zero without a correction.
+/// - `E_r = ½·rᵀH_β⁻¹r` is what the residual `r` of the inner mode does to `V`
+///   ([`InnerResidualCharge`]): the last penalized gradient of the inner Newton, or
+///   `(XᵀWX + S_λ)β̂ − XᵀWz` of a direct solve, with the response of the log-determinant where the
+///   correction formed it. The deviance read off a direct solve's factorization adds its own
+///   rounding, which grows with the coefficients and which `B_channels` doesn't see. Without a
+///   residual there is no verdict.
 ///
-/// [`CertificateCriterion`]: crate::estimate::outer_eval_capture::CertificateCriterion
-/// [`QuadratureCharge`]: crate::estimate::outer_eval_capture::QuadratureCharge
-/// [`InnerFactorCondition`]: crate::estimate::outer_eval_capture::InnerFactorCondition
-/// [`InnerResidualCharge`]: crate::estimate::outer_eval_capture::InnerResidualCharge
+/// `Err` says why there are no bands, and the first-order tests of the caller decide: no declared
+/// problem size, no published parts for a coordinate, a factor without a bound for `log|H_β|`, or
+/// no inner residual.
+///
+/// The verdict's tolerance is [`DecrementTolerance::value`], `max(τ_stat − band_f, band_f)` with
+/// the statistical resolution `τ_stat = 1/(2·n_eff)`. It depends neither on the units of `y` nor on
+/// a constant added to `V`.
 pub(crate) fn outer_decrement_bands(
     config: &OuterConfig,
     hessian: &Array2<f64>,
@@ -378,26 +355,17 @@ impl DecrementTolerance {
     }
 }
 
-/// The criterion's resolution at a comparison whose evaluated values carry the
-/// summed band `band` (#3286, #3192): the certificate's own tolerance
-/// [`DecrementTolerance::value`], `max(τ_stat − band, band)`, over the criterion's
-/// statistical resolution `tau_stat` ([`outer_criterion_resolution`]).
+/// How large a decrease between two values matters, if their bands add up to `band` (#3286, #3192):
+/// [`DecrementTolerance::value`], `max(τ_stat − band, band)`, over the statistical resolution
+/// `tau_stat` ([`outer_criterion_resolution`]).
 ///
-/// A decrease is of consequence exactly when it exceeds this. A measured decrease
-/// `d` between two values within `b_a` and `b_b` of the exact criterion proves no
-/// true decrease above `τ_stat` once `d + b_a + b_b ≤ τ_stat`, so the upper arm is
-/// `τ_stat − (b_a + b_b)`; and no comparison can claim a resolution finer than the
-/// arithmetic's own `b_a + b_b`, the lower arm. Every consumer asking whether a
-/// decrease matters reads this one number: the cost-stall guard's resolved-descent
-/// and stall tests, the fixed-point progress certificate, the online decrement
-/// stops, and the certificate's rungs.
+/// A measured decrease `d` proves no true one above `τ_stat` if `d + band ≤ τ_stat`, which is the
+/// first arm. No comparison resolves more than its own arithmetic, which is the second. Whoever
+/// asks whether a decrease matters reads this one number.
 ///
-/// A route that declares no observation count has `τ_stat = 0`, no statistical
-/// slack, and decides at its arithmetic resolution `band`. Reading the bare
-/// `τ_stat` there resolved every difference and so switched both of ARC's stops
-/// off (#3286).
-///
-/// [`outer_criterion_resolution`]: super::run::outer_criterion_resolution
+/// A route that declares no number of observations has `τ_stat = 0` and decides at `band`. With
+/// `τ_stat` alone every difference counted as resolved, which switched both of ARC's stops off
+/// (#3286).
 pub(crate) fn outer_resolution(tau_stat: f64, band: f64) -> f64 {
     DecrementTolerance {
         tau_stat,
@@ -442,19 +410,17 @@ pub(crate) struct OuterDecrementDecision {
     pub(crate) tolerance: DecrementTolerance,
 }
 
-/// The stationarity bound a decrement verdict publishes, with its rung (#2954).
+/// The bound on the gradient that a decrement's verdict publishes, with its rung (#2954).
 ///
-/// A certificate records a gradient bound beside `|Pg|`, so the verdict is
-/// rendered as the gradient norm along the measured direction at which the
-/// decrement reaches the verdict's tolerance with the measured rounding held
-/// fixed: `|Pg|·√((tol − band_λ²)/λ̂²)`, where `tol` is the evidence's `tolerance`
-/// field, the tolerance [`DecrementTolerance::value`] handed to the verdict. It clears `|Pg|` exactly when the verdict
-/// certifies and falls strictly below it on `DecrementAboveTolerance`. A verdict
-/// that cannot decide publishes `0`, so the point refuses unless large-step
-/// flatness removes its flat coordinates and a second verdict certifies.
+/// A certificate shows a bound beside `|Pg|`. So the verdict is told as the size of the gradient
+/// along the measured direction at which the decrement reaches its tolerance, with the rounding
+/// held fixed: `|Pg|·√((tol − band_λ²)/λ̂²)`, where `tol` is the evidence's `tolerance`. It is
+/// above `|Pg|` exactly when the verdict certifies. A verdict that can't decide publishes `0`, and
+/// the point is refused unless its flat coordinates can be taken out and a second verdict
+/// certifies.
 ///
-/// `None` for a genuine saddle: stationarity stays on the first-order ladder
-/// there, so the negative-curvature adjudication still runs on it.
+/// `None` at a saddle: there the first-order tests decide on stationarity, so that the negative
+/// curvature is still looked at.
 pub(crate) fn decrement_stationarity_bound(
     projected_grad_norm: f64,
     verdict: &opt::DecrementVerdict,

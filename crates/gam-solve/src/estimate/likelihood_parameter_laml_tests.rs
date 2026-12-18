@@ -1,21 +1,10 @@
-//! Parameters of the likelihood that are LAML hyperparameters, estimated jointly
-//! with the smoothing parameters: the scale σ and degrees of freedom ν of a
-//! Student-t response, and the overdispersion θ of a negative binomial.
-//!
-//! For each:
-//!
-//! * the analytic outer gradient and Hessian in ρ and the parameters reproduce
-//!   central differences of the same criterion (the value for the gradient,
-//!   the analytic gradient for the Hessian), with ρ as the control arm;
-//! * the parameters are recovered from simulated data;
-//! * on data from the limit family (Gaussian, Poisson) the fit walks to that
-//!   limit and reproduces the limit family's fit.
-#![cfg(test)]
+//! Parameters of the likelihood that a search moves together with the strengths: the scale `σ` and
+//! the degrees of freedom `ν` of a Student-t response, and the overdispersion `θ` of a negative
+//! binomial. They are recovered from simulated data, and on data from the limit family (Gaussian,
+//! Poisson) the fit walks to that limit and is the fit of that family.
 
+use super::criterion_fixture::{CriterionFixture, Probe};
 use super::*;
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_terms::smooth::BlockwisePenalty;
-use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::Distribution;
@@ -49,7 +38,11 @@ fn sine_design(xs: &Array1<f64>) -> (Array2<f64>, BlockwisePenalty) {
 }
 
 /// `n` equispaced covariates with `y = f(x) + noise`.
-fn simulate(n: usize, seed: u64, mut noise: impl FnMut(&mut StdRng) -> f64) -> (Array1<f64>, Array1<f64>) {
+fn simulate(
+    n: usize,
+    seed: u64,
+    mut noise: impl FnMut(&mut StdRng) -> f64,
+) -> (Array1<f64>, Array1<f64>) {
     let mut rng = StdRng::seed_from_u64(seed);
     let xs = Array1::from_iter((0..n).map(|i| (i as f64 + 0.5) / n as f64));
     let y = xs.mapv(|x| mean_function(x) + noise(&mut rng));
@@ -112,7 +105,12 @@ fn fitted_theta(fit: &UnifiedFitResult) -> f64 {
         .expect("a negative-binomial fit reports its fitted theta")
 }
 
-fn fit(x: &Array2<f64>, y: &Array1<f64>, penalty: &BlockwisePenalty, family: LikelihoodSpec) -> UnifiedFitResult {
+fn fit(
+    x: &Array2<f64>,
+    y: &Array1<f64>,
+    penalty: &BlockwisePenalty,
+    family: LikelihoodSpec,
+) -> UnifiedFitResult {
     fit_under(x, y, penalty, family, None)
 }
 
@@ -161,197 +159,34 @@ fn truth_mse(x: &Array2<f64>, xs: &Array1<f64>, beta: &Array1<f64>) -> f64 {
         / xs.len() as f64
 }
 
-// ---------------------------------------------------------------------------
-// Outer derivatives against finite differences.
-// ---------------------------------------------------------------------------
-
-const PROBE_N: usize = 150;
-const PROBE_RHO: f64 = -6.0;
-
-/// A likelihood with its data, and the outer point `(ρ, parameters)` its
-/// derivatives are checked at.
-struct Probe {
-    xs: Array1<f64>,
-    y: Array1<f64>,
-    family: fn(&[f64]) -> LikelihoodSpec,
-    at: Vec<f64>,
-    labels: &'static [&'static str],
-    trend_limit: Option<f64>,
-}
-
-/// Both likelihoods, each free, under a constraint that binds and under one that does not.
-fn probes() -> Vec<Probe> {
-    [None, Some(0.0), Some(50.0)]
-        .into_iter()
-        .flat_map(|trend_limit| {
-            [student_t_probe(), negative_binomial_probe()]
-                .map(|probe| Probe { trend_limit, ..probe })
-        })
-        .collect()
-}
-
-fn student_t_probe() -> Probe {
-    let t = rand_distr::StudentT::new(3.0).expect("valid degrees of freedom");
-    let (xs, y) = simulate(PROBE_N, 20_260_919, |rng| 0.4 * t.sample(rng));
-    Probe {
-        xs,
-        y,
-        family: |at| student_t_family(at[0].exp(), at[1].exp()),
-        at: vec![PROBE_RHO, -1.0, 1.0],
-        labels: &["rho", "ln sigma", "ln nu"],
-        trend_limit: None,
-    }
-}
-
-fn negative_binomial_probe() -> Probe {
-    let (xs, y) = simulate_counts(PROBE_N, 20_261_216, Some(2.0));
-    Probe {
-        xs,
-        y,
-        family: |at| negative_binomial_family(at[0].exp()),
-        at: vec![PROBE_RHO, 0.4],
-        labels: &["rho", "ln theta"],
-        trend_limit: None,
-    }
-}
-
-impl Probe {
-    /// The joint criterion at `at` on a fresh state, so no point can be answered
-    /// from a bundle cached at another one.
-    fn evaluate(
-        &self,
-        at: &[f64],
-        mode: crate::estimate::reml::reml_outer_engine::EvalMode,
-    ) -> crate::estimate::reml::reml_outer_engine::RemlLamlResult {
-        let (x, penalty) = sine_design(&self.xs);
-        let n = self.y.len();
-        let p = x.ncols();
-        let weights = Array1::<f64>::ones(n);
-        let offset = Array1::<f64>::zeros(n);
-        let config = RemlConfig::external(
-            gam_problem::GlmLikelihoodSpec::canonical((self.family)(&at[1..])),
-            1e-12,
-            false,
-        );
-        let (canonical_penalties, active_nullspace_dims) =
-            gam_terms::construction::canonicalize_penalty_specs(
-                &[PenaltySpec::from_blockwise_ref(&penalty)],
-                &[0],
-                p,
-                "likelihood-parameter LAML derivative fixture",
-            )
-            .expect("canonicalize the one-penalty fixture");
-        let mut state = crate::estimate::reml::RemlState::newwith_offset(
-            self.y.view(),
-            x,
-            weights.view(),
-            offset.view(),
-            canonical_penalties,
-            p,
-            &config,
-            Some(active_nullspace_dims),
-            self.trend_limit.map(trend_at_most),
-        )
-        .expect("build the REML state");
-        state.set_likelihood_parameters(&config.likelihood);
-        state
-            .evaluate_unified_with_link_ext(&Array1::from_elem(1, at[0]), mode)
-            .expect("the criterion must evaluate at the probe point")
-    }
-
-    fn gradient(&self, at: &[f64]) -> Array1<f64> {
-        let gradient = self
-            .evaluate(
-                at,
-                crate::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient,
-            )
-            .gradient
-            .expect("ValueAndGradient must return a gradient");
-        assert_eq!(
-            gradient.len(),
-            self.at.len(),
-            "the gradient must span rho and every parameter; a shorter one means the \
-             fixture fell back to the rho-only criterion"
-        );
-        gradient
-    }
-
-    /// The probe point with `axis` moved by `step`.
-    fn moved(&self, axis: usize, step: f64) -> Vec<f64> {
-        let mut at = self.at.clone();
-        at[axis] += step;
-        at
-    }
-}
-
-fn relative_error(analytic: f64, reference: f64) -> f64 {
-    (analytic - reference).abs() / reference.abs().max(1.0e-8)
-}
-
+/// Free, and with the trend held where its bound binds and where it does not.
 #[test]
-fn outer_gradient_matches_finite_difference_of_the_criterion() {
-    const BAR: f64 = 1.0e-4;
-    const STEP: f64 = 1.0e-4;
-    for probe in probes() {
-        let analytic = probe.gradient(&probe.at);
-        for (axis, label) in probe.labels.iter().enumerate() {
-            let mode = crate::estimate::reml::reml_outer_engine::EvalMode::ValueOnly;
-            let cost = |step: f64| probe.evaluate(&probe.moved(axis, step), mode).cost;
-            let reference = (cost(STEP) - cost(-STEP)) / (2.0 * STEP);
-            let error = relative_error(analytic[axis], reference);
-            assert!(
-                error < BAR,
-                "d LAML / d {label}, trend at most {:?}: analytic {:.10e} vs central difference {reference:.10e} \
-                 (relative error {error:.3e} exceeds {BAR:.1e})",
-                probe.trend_limit,
-                analytic[axis]
-            );
+fn the_derivatives_are_exact_along_the_parameters_of_a_likelihood() {
+    let student: fn(&[f64]) -> LikelihoodSpec = |at| student_t_family(at[0].exp(), at[1].exp());
+    let counts: fn(&[f64]) -> LikelihoodSpec = |at| negative_binomial_family(at[0].exp());
+    let heavy_tails = rand_distr::StudentT::new(3.0).expect("three degrees of freedom");
+    let real = simulate(150, 20_260_919, |rng| 0.4 * heavy_tails.sample(rng));
+    let whole = simulate_counts(150, 20_261_216, Some(2.0));
+    for (family, (xs, y), at) in
+        [(student, real, vec![-6.0, -1.0, 1.0]), (counts, whole, vec![-6.0, 0.4])]
+    {
+        let (x, penalty) = sine_design(&xs);
+        let fit = CriterionFixture::new(x, y, vec![(penalty, 0)], family(&at[1..]));
+        for limit in [None, Some(0.0), Some(50.0)] {
+            let mut fit = fit.clone();
+            fit.constraints = limit.map(trend_at_most);
+            Probe {
+                name: format!("{:?}, trend at most {limit:?}", family(&at[1..]).response),
+                fit,
+                searched: Some(family),
+                at: at.clone(),
+                gradient: (1e-4, 1e-5),
+                hessian: Some((1e-4, 1e-3)),
+            }
+            .check();
         }
     }
 }
-
-#[test]
-fn outer_hessian_matches_finite_difference_of_the_gradient() {
-    const BAR: f64 = 1.0e-3;
-    const STEP: f64 = 1.0e-4;
-    for probe in probes() {
-        let dim = probe.at.len();
-        let Some(analytic) = probe
-            .evaluate(
-                &probe.at,
-                crate::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian,
-            )
-            .hessian
-        else {
-            panic!("the gate needs the dense analytic outer Hessian in {:?}", probe.labels)
-        };
-        assert_eq!(analytic.dim(), (dim, dim));
-        let mut reference = Array2::<f64>::zeros((dim, dim));
-        for axis in 0..dim {
-            let column = (probe.gradient(&probe.moved(axis, STEP))
-                - probe.gradient(&probe.moved(axis, -STEP)))
-                / (2.0 * STEP);
-            reference.column_mut(axis).assign(&column);
-        }
-        let reference = 0.5 * (&reference + &reference.t());
-        let scale = reference.iter().map(|v| v * v).sum::<f64>().sqrt();
-        for ((i, j), &entry) in analytic.indexed_iter() {
-            let error = (entry - reference[[i, j]]).abs() / scale;
-            assert!(
-                error < BAR,
-                "outer Hessian entry ({}, {}), trend at most {:?}: error {error:.3e} of the Hessian norm exceeds \
-                 {BAR:.1e}\nanalytic:\n{analytic:?}\nfinite difference:\n{reference:?}",
-                probe.labels[i],
-                probe.labels[j],
-                probe.trend_limit
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// End-to-end fits.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn student_t_fit_recovers_scale_and_degrees_of_freedom() {

@@ -484,144 +484,83 @@ fn lower_root(matrix: &Array2<f64>, floor: impl Fn(usize) -> f64) -> Array2<f64>
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AloPosterior, AloRowGeometry, MultiBlockAloInput, accumulation_growth,
-        compute_multiblock_alo, delete_row,
-    };
-    use gam_linalg::matrix::DesignMatrix;
+    use super::*;
+    use faer::Side;
+    use gam_linalg::faer_ndarray::FaerCholesky;
     use gam_math::probability::{normal_cdf, normal_pdf};
-    use ndarray::{Array1, Array2, array};
+    use ndarray::array;
 
-    #[test]
-    fn multiblock_b1_matches_scalar_leverage() {
-        // With B=1 the multi-block formula should reduce to the scalar case.
-        // H_ii = x_i^T H^{-1} x_i * w_i  (scalar).
-        let n = 3;
-        let p = 2;
-        let x = Array2::from_shape_vec((n, p), vec![1.0, 0.5, 0.8, -0.3, 0.2, 1.1]).unwrap();
-        // H = X'WX + I (simple regularisation).
-        let w = [1.0, 2.0, 0.5];
-        let mut h = Array2::<f64>::eye(p);
-        for i in 0..n {
-            for r in 0..p {
-                for c in 0..p {
-                    h[(r, c)] += w[i] * x[(i, r)] * x[(i, c)];
-                }
-            }
-        }
-        // Invert H (2x2).
-        let det = h[(0, 0)] * h[(1, 1)] - h[(0, 1)] * h[(1, 0)];
-        let mut h_inv = Array2::<f64>::zeros((p, p));
-        h_inv[(0, 0)] = h[(1, 1)] / det;
-        h_inv[(1, 1)] = h[(0, 0)] / det;
-        h_inv[(0, 1)] = -h[(0, 1)] / det;
-        h_inv[(1, 0)] = -h[(1, 0)] / det;
-
-        // Scalar leverages: a_ii = w_i * x_i^T H^{-1} x_i
-        let mut scalar_lev = vec![0.0f64; n];
-        for i in 0..n {
-            let mut xhx = 0.0;
-            for r in 0..p {
-                for c in 0..p {
-                    xhx += x[(i, r)] * h_inv[(r, c)] * x[(i, c)];
-                }
-            }
-            scalar_lev[i] = w[i] * xhx;
-        }
-
-        let coordinate_designs = vec![DesignMatrix::from(x.clone())];
-        let coordinate_coefficient_ranges = vec![0..p];
-        let input = MultiBlockAloInput {
-            n_obs: n,
-            coordinate_designs: &coordinate_designs,
-            coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            posterior: AloPosterior::Precision(&h),
-            row: &|i| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_elem(1, 0.1),
-                    observed_hessian: Array2::from_elem((1, 1), w[i]),
-                    coordinate_values: Array1::from_elem(1, i as f64),
-                })
-            },
-        };
-
-        let result = compute_multiblock_alo(&input).unwrap();
-        for i in 0..n {
-            assert!(
-                (result.leverage[i] - scalar_lev[i]).abs() < 1e-10,
-                "leverage mismatch at i={}: got {}, expected {}",
-                i,
-                result.leverage[i],
-                scalar_lev[i]
-            );
-        }
+    fn row<const B: usize>(
+        score: [f64; B],
+        observed_hessian: Array2<f64>,
+        values: [f64; B],
+    ) -> AloRowGeometry {
+        let [nll_score, coordinate_values] = [score, values].map(Array1::from_iter);
+        AloRowGeometry { nll_score, observed_hessian, coordinate_values }
     }
 
+    fn without_each_row(
+        posterior: AloPosterior<'_>,
+        designs: &[(Array2<f64>, Range<usize>)],
+        rows: &[AloRowGeometry],
+    ) -> Result<MultiBlockAloDiagnostics, EstimationError> {
+        let (designs, ranges): (Vec<_>, Vec<_>) = designs
+            .iter()
+            .map(|(design, range)| (DesignMatrix::from(design.clone()), range.clone()))
+            .unzip();
+        compute_multiblock_alo(&MultiBlockAloInput {
+            n_obs: rows.len(),
+            coordinate_designs: &designs,
+            coordinate_coefficient_ranges: &ranges,
+            posterior,
+            row: &|index| Ok(rows[index].clone()),
+        })
+    }
+
+    /// Where the likelihood is quadratic, the shortcut is the fit without the row. Two coordinates
+    /// read one coefficient in common, and the Hessians of the rows are full, indefinite and zero.
     #[test]
-    fn multiblock_b2_matches_closed_form_with_cross_geometry() {
-        // A one-row B=2 identity-Jacobian fixture pins every matrix ordering:
-        // A=H^-1, M=I-WA, delta=A M^-1 s, leverage=tr(AW). Diagonal-only code
-        // cannot pass this fixture. Both coordinates address the same full
-        // parameter range, exercising the shared-coefficient contract used by
-        // survival and latent rows.
-        let coordinate_designs = vec![
-            DesignMatrix::from(Array2::from_shape_vec((1, 2), vec![1.0, 0.0]).unwrap()),
-            DesignMatrix::from(Array2::from_shape_vec((1, 2), vec![0.0, 1.0]).unwrap()),
+    fn a_quadratic_fit_loses_a_row_exactly() {
+        let designs = [
+            (array![[1.0, 0.5], [0.8, -0.3], [0.2, 1.1]], 0..2),
+            (array![[0.4, 0.9], [-0.7, 0.2], [1.3, -0.6]], 1..3),
         ];
-        let coordinate_coefficient_ranges = vec![0..2, 0..2];
-        let h = Array2::from_shape_vec((2, 2), vec![2.0, 0.25, 0.25, 3.0]).unwrap();
-        let w = Array2::from_shape_vec((2, 2), vec![0.2, 0.05, 0.05, 0.3]).unwrap();
-        let row = AloRowGeometry {
-            nll_score: Array1::from_vec(vec![0.4, -0.2]),
-            observed_hessian: w.clone(),
-            coordinate_values: Array1::from_vec(vec![1.0, -0.5]),
+        let rows = [
+            row([0.4, -0.2], array![[0.2, 0.05], [0.05, 0.3]], [1.0, -0.5]),
+            row([-0.3, 0.5], array![[0.6, -0.4], [-0.4, -0.1]], [0.2, 0.1]),
+            row([1.0, 0.7], array![[0.0, 0.0], [0.0, 0.0]], [3.0, 0.0]),
+        ];
+        let reads = |index: usize| {
+            let mut reads = Array2::<f64>::zeros((2, 3));
+            for (coordinate, (design, range)) in designs.iter().enumerate() {
+                reads.slice_mut(s![coordinate, range.clone()]).assign(&design.row(index));
+            }
+            reads
         };
-        let input = MultiBlockAloInput {
-            n_obs: 1,
-            coordinate_designs: &coordinate_designs,
-            coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            posterior: AloPosterior::Precision(&h),
-            row: &|_| Ok(row.clone()),
-        };
+        let curvature =
+            |index: usize| reads(index).t().dot(&rows[index].observed_hessian).dot(&reads(index));
+        let mut precision = (0..3).fold(Array2::<f64>::eye(3), |sum, index| sum + curvature(index));
+        symmetrize_in_place(&mut precision);
 
-        let det_h = h[[0, 0]] * h[[1, 1]] - h[[0, 1]] * h[[1, 0]];
-        let a = Array2::from_shape_vec(
-            (2, 2),
-            vec![
-                h[[1, 1]] / det_h,
-                -h[[0, 1]] / det_h,
-                -h[[1, 0]] / det_h,
-                h[[0, 0]] / det_h,
-            ],
-        )
-        .unwrap();
-        let m = Array2::<f64>::eye(2) - w.dot(&a);
-        let det_m = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
-        let m_inv = Array2::from_shape_vec(
-            (2, 2),
-            vec![
-                m[[1, 1]] / det_m,
-                -m[[0, 1]] / det_m,
-                -m[[1, 0]] / det_m,
-                m[[0, 0]] / det_m,
-            ],
-        )
-        .unwrap();
-        let delta = a.dot(&m_inv.dot(&row.nll_score));
-        let expected_eta = &row.coordinate_values + &delta;
-        let expected_leverage = (a.dot(&w)).diag().sum();
-        let expected_cook = delta.dot(&row.nll_score).powi(2);
-
-        let result = compute_multiblock_alo(&input).expect("B=2 closed-form ALO");
-        for coordinate in 0..2 {
-            assert!((result.eta_tilde[0][coordinate] - expected_eta[coordinate]).abs() < 2e-12);
-            assert!(
-                (result.predictive_variance[0][coordinate] - a[[coordinate, coordinate]]).abs()
-                    < 2e-12
-            );
+        let found = without_each_row(AloPosterior::Precision(&precision), &designs, &rows)
+            .expect("each row leaves a minimum");
+        let factor = |matrix: &Array2<f64>| matrix.cholesky(Side::Lower).expect("a minimum");
+        for (index, row) in rows.iter().enumerate() {
+            let reads = reads(index);
+            let pull = reads.t().dot(&row.nll_score);
+            let shift = reads.dot(&factor(&(&precision - &curvature(index))).solvevec(&pull));
+            let gram = reads.dot(&factor(&precision).solve_mat(&reads.t().to_owned()));
+            for coordinate in 0..2 {
+                let moved = row.coordinate_values[coordinate] + shift[coordinate];
+                let variance = gram[[coordinate, coordinate]];
+                assert!((found.eta_tilde[index][coordinate] - moved).abs() < 1e-12, "{index}");
+                assert!((found.predictive_variance[index][coordinate] - variance).abs() < 1e-12);
+            }
+            let leverage = gram.dot(&row.observed_hessian).diag().sum();
+            assert!((found.leverage[index] - leverage).abs() < 1e-12, "{index}");
+            let influence = shift.dot(&row.nll_score).powi(2);
+            assert!((found.cook_distance[index] - influence).abs() < 1e-12, "{index}");
         }
-        assert!((result.leverage[0] - expected_leverage).abs() < 2e-12);
-        assert!((result.cook_distance[0] - expected_cook).abs() < 2e-12);
     }
 
     /// The posterior mean of a location that must not be negative, without one of its rows, against
@@ -644,22 +583,10 @@ mod tests {
         let furthest = |found: &Array1<f64>| {
             found.iter().zip(&exact).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()))
         };
-        let designs = [DesignMatrix::from(Array2::ones((n, 1)))];
+        let rows: Vec<_> = y.iter().map(|y| row([mean - y], array![[1.0]], [mean])).collect();
         let error = |posterior: AloPosterior<'_>| {
-            let found = compute_multiblock_alo(&MultiBlockAloInput {
-                n_obs: n,
-                coordinate_designs: &designs,
-                coordinate_coefficient_ranges: &[0..1],
-                posterior,
-                row: &|i| {
-                    Ok(AloRowGeometry {
-                        nll_score: array![mean - y[i]],
-                        observed_hessian: array![[1.0]],
-                        coordinate_values: array![mean],
-                    })
-                },
-            })
-            .expect("the leave-one-out shortcut");
+            let found = without_each_row(posterior, &[(Array2::ones((n, 1)), 0..1)], &rows)
+                .expect("the leave-one-out shortcut");
             furthest(&found.eta_tilde.iter().map(|eta| eta[0]).collect())
         };
         let shift = furthest(&Array1::from_elem(n, mean));
@@ -673,23 +600,12 @@ mod tests {
     /// rounding.
     #[test]
     fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
-        let coordinate_designs = [(); 2].map(|()| DesignMatrix::from(Array2::ones((1, 1))));
-        let penalized_hessian = Array2::eye(2);
+        let designs = [(array![[1.0]], 0..1), (array![[1.0]], 1..2)];
         let leverage_with = |lower: f64| {
-            let found = compute_multiblock_alo(&MultiBlockAloInput {
-                n_obs: 1,
-                coordinate_designs: &coordinate_designs,
-                coordinate_coefficient_ranges: &[0..1, 1..2],
-                posterior: AloPosterior::Precision(&penalized_hessian),
-                row: &|_| {
-                    Ok(AloRowGeometry {
-                        nll_score: Array1::from_vec(vec![0.2, -0.1]),
-                        observed_hessian: ndarray::array![[0.3, 0.1], [lower, 0.2]],
-                        coordinate_values: Array1::zeros(2),
-                    })
-                },
-            });
-            found.map(|found| found.leverage[0])
+            let rows = [row([0.2, -0.1], array![[0.3, 0.1], [lower, 0.2]], [0.0, 0.0])];
+            let precision = Array2::eye(2);
+            without_each_row(AloPosterior::Precision(&precision), &designs, &rows)
+                .map(|found| found.leverage[0])
         };
         for lower in [0.1, 0.1_f64.next_up()] {
             // The precision is the identity, so the leverage is the trace of the Hessian.
@@ -700,71 +616,8 @@ mod tests {
         assert!(error.to_string().contains("the two halves of the Hessian differ"), "{error}");
     }
 
-    #[test]
-    fn multiblock_singular_weight_still_corrects() {
-        // When W_i = 0 (singular), the W_i⁻¹-free formula still works:
-        // (I - W_i A_i)⁻¹ = I, so Δη = A_i s_i.
-        // A_i = x H⁻¹ xᵀ = 1.0² + 0.5² = 1.25 (scalar, B=1).
-        let n = 1;
-        let p = 2;
-        let x = Array2::from_shape_vec((1, p), vec![1.0, 0.5]).unwrap();
-        let h = Array2::eye(p);
-        let coordinate_designs = vec![DesignMatrix::from(x.clone())];
-        let coordinate_coefficient_ranges = vec![0..p];
-        let input = MultiBlockAloInput {
-            n_obs: n,
-            coordinate_designs: &coordinate_designs,
-            coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            posterior: AloPosterior::Precision(&h),
-            row: &|_| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_elem(1, 1.0),
-                    observed_hessian: Array2::zeros((1, 1)),
-                    coordinate_values: Array1::from_elem(1, std::f64::consts::PI),
-                })
-            },
-        };
-        let result = compute_multiblock_alo(&input).unwrap();
-        // Δη = A_i * s_i = 1.25 * 1.0 = 1.25
-        let expected = std::f64::consts::PI + 1.25;
-        assert!(
-            (result.eta_tilde[0][0] - expected).abs() < 1e-12,
-            "expected {}, got {}",
-            expected,
-            result.eta_tilde[0][0]
-        );
-        assert!((result.cook_distance[0] - 1.25 * 1.25).abs() < 1e-12);
-    }
-
-    #[test]
-    fn multiblock_unit_leverage_refuses_instead_of_changing_estimand() {
-        let coordinate_designs = vec![DesignMatrix::from(Array2::from_elem((1, 1), 1.0))];
-        let coordinate_coefficient_ranges = vec![0..1];
-        let h = Array2::from_elem((1, 1), 2.0);
-        let input = MultiBlockAloInput {
-            n_obs: 1,
-            coordinate_designs: &coordinate_designs,
-            coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            posterior: AloPosterior::Precision(&h),
-            row: &|_| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_elem(1, 0.4),
-                    observed_hessian: Array2::from_elem((1, 1), 2.0),
-                    coordinate_values: Array1::from_elem(1, 1.0),
-                })
-            },
-        };
-        let error = compute_multiblock_alo(&input)
-            .expect_err("unit deletion leverage must be reported as singular");
-        assert!(
-            error
-                .to_string()
-                .contains("without row 0 the quadratic approximation of the fit has no minimum")
-        );
-    }
-
     /// The fit without a row keeps a minimum only while every eigenvalue of `W·A` is below one. Its
-    /// trace does not show that, nor does the sign of the determinant.
+    /// trace does not show that, nor does the sign of the determinant. The refusal names the row.
     #[test]
     fn a_deletion_that_leaves_no_minimum_is_refused() {
         let score = array![0.3, -0.2];
@@ -780,6 +633,17 @@ mod tests {
         let (shift, leverage) = served([0.5, -2.0]).expect("a minimum");
         assert!((shift[0] - 0.6).abs() < 1e-15 && (shift[1] + 0.2 / 3.0).abs() < 1e-15);
         assert!((leverage + 1.5).abs() < 1e-15);
+        let (shift, leverage) = served([0.25, 0.75]).expect("a leverage of one is no reason");
+        assert!((shift[0] - 0.4).abs() < 1e-15 && (shift[1] + 0.8).abs() < 1e-15);
+        assert!((leverage - 1.0).abs() < 1e-15);
+
+        let precision = array![[2.0]];
+        let rows = [row([0.4], precision.clone(), [1.0])];
+        let designs = [(array![[1.0]], 0..1)];
+        let error = without_each_row(AloPosterior::Precision(&precision), &designs, &rows)
+            .expect_err("the row holds all of the curvature");
+        let reason = "without row 0 the quadratic approximation of the fit has no minimum";
+        assert!(error.to_string().contains(reason), "{error}");
     }
 
     /// Two coordinates on one design row move together, by what one coordinate with their summed
@@ -793,37 +657,5 @@ mod tests {
         let expected = 0.5 * 0.6 / (1.0 - 0.5 * 0.9);
         assert!(shift.iter().all(|found| (found - expected).abs() < 1e-15), "{shift}");
         assert!((leverage - 0.45).abs() < 1e-15);
-    }
-
-    #[test]
-    fn multiblock_trace_one_but_invertible_deletion_is_not_refused() {
-        // tr(AW)=1 is only a scalar summary. Here I-AW has eigenvalues 3/4 and
-        // 1/4, so a leverage gate would reject a perfectly regular exact solve.
-        let coordinate_designs = vec![
-            DesignMatrix::from(Array2::from_shape_vec((1, 2), vec![1.0, 0.0]).unwrap()),
-            DesignMatrix::from(Array2::from_shape_vec((1, 2), vec![0.0, 1.0]).unwrap()),
-        ];
-        let coordinate_coefficient_ranges = vec![0..2, 0..2];
-        let penalized_hessian = Array2::<f64>::eye(2);
-        let input = MultiBlockAloInput {
-            n_obs: 1,
-            coordinate_designs: &coordinate_designs,
-            coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
-            posterior: AloPosterior::Precision(&penalized_hessian),
-            row: &|_| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_vec(vec![0.75, -0.25]),
-                    observed_hessian: Array2::from_diag(&Array1::from_vec(vec![0.25, 0.75])),
-                    coordinate_values: Array1::zeros(2),
-                })
-            },
-        };
-
-        let result = compute_multiblock_alo(&input)
-            .expect("trace-one but invertible deletion system must be solved exactly");
-        let roundoff = accumulation_growth(16);
-        assert!((result.leverage[0] - 1.0).abs() <= roundoff);
-        assert!((result.eta_tilde[0][0] - 1.0).abs() <= roundoff);
-        assert!((result.eta_tilde[0][1] + 1.0).abs() <= roundoff);
     }
 }

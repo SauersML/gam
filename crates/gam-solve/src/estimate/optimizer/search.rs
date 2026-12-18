@@ -184,18 +184,19 @@ impl SearchProblem<'_> {
         Ok(start)
     }
 
-    /// Search `(ρ, shape)` jointly on the LAML, with no prior on the shape, and
-    /// probe the least-penalized face as [`Self::over_rho`] does.
+    /// Search `(ρ, shape)` jointly on the LAML, the shape from this `start` and with no prior
+    /// on it, and probe the least-penalized face as [`Self::over_rho`] does.
     pub(super) fn over_rho_and_shape(
         &self,
         state: &mut RemlState<'_>,
         shape: &ShapeSearch,
+        start: Vec<f64>,
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let k = self.domain.lower.len();
         let problem = self.outer_problem(state, Some(shape));
         let first = problem
             .clone()
-            .with_initial_rho(joint(&self.start_rho(state, None)?, shape.start()));
+            .with_initial_rho(joint(&self.start_rho(state, None)?, start));
         let certified = self.run_over_rho_and_shape(state, &first, shape)?;
         if k == 0 {
             return Ok((certified, None));
@@ -397,7 +398,35 @@ impl ShapeSearch {
         }
     }
 
-    pub(super) fn start(&self) -> Vec<f64> {
+    /// Where the search starts: at the values of an `earlier` fit's likelihood, if it has them
+    /// ([`FitOptions::start_likelihood`]). One at the edge of its range says only that those rows
+    /// and that basis found no end there.
+    pub(super) fn start(&self, earlier: Option<&LikelihoodSpec>) -> Vec<f64> {
+        let known = earlier.and_then(|earlier| match (self, &earlier.link, &earlier.response) {
+            (Self::Mixture(spec), InverseLink::Mixture(state), _)
+                if state.components == spec.components =>
+            {
+                Some(state.rho.to_vec())
+            }
+            (Self::BetaLogistic(_), InverseLink::BetaLogistic(state), _) => {
+                Some(vec![state.epsilon(), state.log_delta()])
+            }
+            (Self::StudentT(reference), _, ResponseFamily::StudentT { sigma, nu }) => {
+                Some(vec![(sigma / reference).ln(), nu.ln()])
+            }
+            (Self::NegativeBinomial(reference), _, ResponseFamily::NegativeBinomial { theta, .. }) => {
+                Some(vec![(theta / reference).ln()])
+            }
+            _ => None,
+        });
+        let (lower, upper) = precision_box();
+        known
+            .filter(|at| at.iter().all(|&at| lower < at && at < upper))
+            .unwrap_or_else(|| self.neutral())
+    }
+
+    /// The shape of a fit that knows nothing yet. The range of the strengths is measured there.
+    pub(super) fn neutral(&self) -> Vec<f64> {
         match self {
             Self::Mixture(spec) => spec.initial_rho.to_vec(),
             Self::BetaLogistic(state) => vec![state.epsilon(), state.log_delta()],
@@ -477,8 +506,8 @@ pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
 ///
 /// So P-IRLS is solved at ρ = 0, the reference point `canonical_rho_keys` uses too, without a warm
 /// start, and the ordinary capture path freezes ψ at that solve's converged η. If it doesn't
-/// converge, the caller's full-length heuristic ρ, clamped into the design's resolvability
-/// envelope, is the one other anchor tried.
+/// converge, the fit ends here and says so: ψ from a caller's ρ or from a later trial would be one
+/// that depends on the start or the path.
 ///
 /// The warm-start slots are emptied on the way in, so the anchor can't inherit a caller's β. The β
 /// it leaves behind is a function of data and model too and stays, so that a cold and a warm run
@@ -495,7 +524,6 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     reml_state: &RemlState<'_>,
     resolved_likelihood_scale: &gam_problem::ResolvedLikelihoodScale,
     k: usize,
-    heuristic_log_lambdas: Option<&[f64]>,
     external_hyper_count: usize,
 ) -> Result<(), EstimationError> {
     let family = match resolved_likelihood_scale {
@@ -522,62 +550,27 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     reml_state.clear_warm_start_mode();
     reml_state.clear_warm_start_adaptive_signals();
 
-    // The anchors are clamped into the envelope of the design's own #2812
-    // resolvability domain, the domain the λ search then runs on (#2902 row 9).
-    // Past the ρ = 0 anchor they are tried only when its inner solve refused.
-    // They are read at the prior weights: the start working weight carries the
-    // nuisance this freeze is about to fix, so it is not yet defined here.
-    let (domain_lower, domain_upper) =
-        crate::estimate::rho_domain::resolvability_domain_from_design(
-            reml_state.weights,
-            &reml_state.x,
-            &reml_state.canonical_penalties,
-        )
-        .map_err(EstimationError::LayoutError)?;
-    let envelope = OrderedRhoBounds::envelope(
-        domain_lower.iter().copied(),
-        domain_upper.iter().copied(),
-    )?;
-    let mut anchors = vec![Array1::<f64>::zeros(k)];
-    let known = |given: &&[f64]| given.len() == k && given.iter().all(|value| value.is_finite());
-    if let Some(heuristic) = heuristic_log_lambdas.filter(known) {
-        let clamped = Array1::from_iter(heuristic.iter().map(|&value| envelope.clamp(value)));
-        if clamped.iter().any(|value| *value != 0.0) {
-            anchors.push(clamped);
-        }
-    }
-    for anchor in &anchors {
-        if let Err(error) = reml_state.compute_cost_with_ext_count(anchor, external_hyper_count) {
-            log::trace!("[OUTER] nuisance anchor candidate rejected: {error:?}");
-            continue;
-        }
-        let bits = frozen.load(Ordering::Relaxed);
-        if bits != 0 {
-            log::debug!(
-                "[OUTER] {family} λ-search freeze anchored at ρ=[{}] before any warm start (#2363): \
-                 value {:.6e}; the outer criterion is now a function of the data and the model spec alone",
-                anchor
-                    .iter()
-                    .take(4)
-                    .map(|value| format!("{value:.3}"))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                f64::from_bits(bits),
-            );
-            break;
-        }
-    }
-    if frozen.load(Ordering::Relaxed) == 0 {
-        // No deterministic anchor produced a converged inner solve. The search
-        // is about to try the same points and will report its own refusal;
-        // leaving the freeze unset keeps the pre-existing capture path rather
-        // than converting an outer-search failure into a different error here.
+    let anchor = Array1::<f64>::zeros(k);
+    let solved = reml_state.compute_cost_with_ext_count(&anchor, external_hyper_count);
+    let bits = frozen.load(Ordering::Relaxed);
+    if bits != 0 {
         log::debug!(
-            "[OUTER] no deterministic anchor converged for the {family} λ-search freeze; \
-             the outer criterion cannot be pinned before the outer search"
+            "[OUTER] the {family} is held at {:.6e} for the whole λ search, from the solve at ρ = 0 \
+             (#2363)",
+            f64::from_bits(bits),
         );
+        return Ok(());
     }
-    Ok(())
+    match solved {
+        // No other trial cures this one, so it is the fit's refusal and not a trial's.
+        Err(error) if error.is_trial_point_infeasible() => {
+            Err(EstimationError::RemlOptimizationFailed(format!(
+                "the search holds one {family}, estimated where every smoothing parameter is 1, and \
+                 the solve there found no minimum: {error}"
+            )))
+        }
+        other => other.map(drop),
+    }
 }
 
 /// `gᵀH⁻¹g` over the coordinates with a gradient, twice what a Newton step gains. A

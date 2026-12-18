@@ -1,2 +1,10 @@
-mod misc;
-mod survival;
+mod competing_risks;
+mod interval_coverage;
+mod location_scale;
+mod posterior_draws;
+mod saved_surfaces;
+mod several_scores;
+mod slope_of_a_score;
+mod small_tables;
+mod time_block;
+mod weibull_by_factor;

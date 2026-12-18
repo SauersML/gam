@@ -6,7 +6,6 @@ pub(crate) mod coverage;
 pub(crate) mod marginal_slope;
 pub(crate) mod outer_criterion;
 pub(crate) mod recovery;
-#[path = "misc/smooth_truth_scoring.rs"]
 pub(crate) mod smooth_truth_scoring;
 
 use csv::StringRecord;

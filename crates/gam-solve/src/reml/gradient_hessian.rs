@@ -1296,7 +1296,7 @@ impl<'a> RemlState<'a> {
             return;
         }
         match pr.status {
-            pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
+            pirls::PirlsStatus::Converged => {
                 self.update_flat_glm_first_step_gram_from(pr);
                 let beta_original = match pr.coordinate_frame {
                     pirls::PirlsCoordinateFrame::Original => {
@@ -2094,10 +2094,7 @@ impl<'a> RemlState<'a> {
             .is_some();
         if estimated
             && self.frozen_scale.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
+            && pirls_result.status.is_converged()
         {
             // At the converged predictor. The value left on `likelihood` is from the start's,
             // before the mean is fitted: the residuals still hold the spread of `y`, and a Gamma
@@ -2120,8 +2117,8 @@ impl<'a> RemlState<'a> {
         }
         // Check the status returned by the P-IRLS routine.
         match pirls_result.status {
-            pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
-                // Only a claimed minimum is checked. An unfinished solve belongs to the branch
+            pirls::PirlsStatus::Converged => {
+                // Only a minimum is checked. An unfinished solve belongs to the branch
                 // below, which refuses the trial; checked first, it would be a fatal error of the
                 // constraints, and the search could not recover.
                 self.enforce_constraint_kkt(pirls_result.as_ref())?;
@@ -2258,7 +2255,7 @@ mod stateless_pirls_tests {
             self.enforce_constraint_kkt(pirls_result.as_ref())?;
 
             match pirls_result.status {
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
+                pirls::PirlsStatus::Converged => {
                     Ok(pirls_result)
                 }
                 pirls::PirlsStatus::Unstable => Err(EstimationError::PerfectSeparationDetected {

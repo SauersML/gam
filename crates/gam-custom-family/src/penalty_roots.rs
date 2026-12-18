@@ -2,6 +2,7 @@
 //! log-strengths, each with the rounding its sums can carry (#2954).
 
 use super::*;
+use crate::face_model::PenaltyRows;
 use gam_terms::construction::CanonicalPenalty;
 
 /// One additive term `½·λ·‖R·β‖²` of the custom-family penalty (#2954), with
@@ -141,6 +142,22 @@ impl BlockPenaltyRoots {
             stacked.row_mut(row).assign(&(&held.direction * (scale * held.strength).sqrt()));
         }
         stacked
+    }
+
+    /// The whole penalty as one least-squares term over the coefficients of all blocks at
+    /// `ranges`, with `held` as in [`Self::stacked_root`].
+    pub(crate) fn rows(
+        &self,
+        ranges: &[(usize, usize)],
+        total: usize,
+        held: Option<&gam_problem::HeldDirection>,
+    ) -> PenaltyRows {
+        let root = self.stacked_root(ranges, total, 1.0, held);
+        let mut place = Array1::zeros(root.nrows());
+        if let Some(held) = held {
+            place[root.nrows() - 1] = held.place * held.strength.sqrt();
+        }
+        PenaltyRows { root, place }
     }
 
     /// Block `b`'s terms, in the order of its penalties.

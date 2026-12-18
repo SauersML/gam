@@ -1,5 +1,6 @@
 //! The typed error every table reader and encoder returns.
 
+use crate::table::DataSchema;
 use gam_problem::ErrorCategory;
 use std::collections::HashMap;
 use std::fmt;
@@ -210,6 +211,19 @@ impl DataError {
             | Self::InvalidCell { .. }
             | Self::DegenerateColumn { .. } => ErrorCategory::Data,
         }
+    }
+
+    /// This refusal of new rows for a model that was fitted on `schema`. The rows have to bring
+    /// the columns of `schema`, so one that is missing is their fault; a missing column that only
+    /// an option names stays the fault of the call.
+    #[must_use]
+    pub fn for_fitted(self, schema: &DataSchema) -> Self {
+        if let Self::ColumnNotFound { name, .. } = &self
+            && schema.columns.iter().any(|column| column.name == *name)
+        {
+            return Self::SchemaMismatch { reason: self.to_string() };
+        }
+        self
     }
 
     /// `ColumnNotFound` for `name`, with the similar headers and the separator hint, from the

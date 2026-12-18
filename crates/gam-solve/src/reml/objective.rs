@@ -490,6 +490,7 @@ impl<'a> RemlState<'a> {
         inner_kkt_residual: Option<crate::model_types::ProjectedKktResidual>,
         cone_normalizer: Option<std::sync::Arc<super::reml_outer_engine::ConeNormalizerInput>>,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
+        use super::reml_outer_engine::InnerSolution;
         // Null-split consistency (#2454). The reparameterization splits the
         // coefficient space into a λ-invariant penalized subspace and its
         // complement, and rebuilds the penalty the criterion applies as
@@ -510,57 +511,48 @@ impl<'a> RemlState<'a> {
                 logdet_value: penalty_logdet.value,
             });
         });
-        Ok(super::assembly::InnerAssembly {
-            // The dense builder sets it for a Firth fit and for one with a learned link, which
-            // price their log-determinant on another curvature than their inner solve's.
-            mode_response_op: None,
-            log_likelihood: ctx.log_likelihood,
-            penalty_quadratic: pirls_result.stable_penalty_term,
-            beta,
-            // The rows with positive weight. A row of weight 0 adds nothing to any product or to
-            // the deviance. If it counted in the denominator `n − M_p`, φ̂ would come out too
-            // small, λ would move and every interval would be too narrow (#584). mgcv leaves such
-            // rows out as well.
-            n_observations: self.positive_weight_observation_count(),
-            hessian_op,
-            penalty_coords,
-            penalty_logdet,
-            dispersion: ctx.dispersion,
-            rho_curvature_scale: 1.0,
-            // `log|H|₊`, its traces and the `H⁺` solves are projections of the one
-            // operator above, exact on H's identified subspace (#901, #2901 V22).
-            hessian_logdet_correction: 0.0,
-            penalty_subspace_trace: None,
-            free_curvature: None,
-            deriv_provider: Some(ctx.deriv_provider),
-            firth: None,
-            nullspace_dim: Some(nullspace_dim),
-            ext_coords: Vec::new(),
-            ext_coord_pair_fn: None,
-            rho_ext_pair_fn: None,
-            fixed_drift_deriv: None,
-            contracted_psi_second_order: None,
+        // The mode response of a constrained mode lives in the tangent of the active face.
+        // The unified evaluator builds that response from this block and reads the same
+        // geometry for the motion `ġ = M_true β̂̇ + ∂_θ∇F` of the gradient the constrained
+        // Laplace term prices (gam#2765).
+        let active_constraints = cone_normalizer.as_ref().and_then(|_| {
+            let lin = pirls_result.linear_constraints_transformed.as_ref()?;
+            let face =
+                crate::active_set::active_face(pirls_result.beta_transformed.as_ref(), lin)?;
+            if face.active_idx.is_empty() {
+                return None;
+            }
+            Some(Arc::new(crate::model_types::ActiveLinearConstraintBlock {
+                a: Self::rows_in_original_basis(pirls_result, &face.a_active),
+                sources: None,
+            }))
+        });
+        // `log|H|₊`, its traces and the `H⁺` solves are projections of one operator, exact on H's
+        // identified subspace (#901, #2901 V22). The dense builder adds a second one for a Firth
+        // fit and for one with a learned link, whose modes move by another curvature.
+        let solution = InnerSolution {
+            deriv_provider: ctx.deriv_provider,
+            nullspace_dim,
+            gaussian_weight_log_sum_half: self.gaussian_weight_log_sum_half(),
+            dp_floor_scale: self.gaussian_dp_floor_scale(),
             kkt_residual: inner_kkt_residual,
-            // The mode response of a constrained mode lives in the tangent of the active face.
-            // The unified evaluator builds that response from this block and reads the same
-            // geometry for the motion `ġ = M_true β̂̇ + ∂_θ∇F` of the gradient the constrained
-            // Laplace term prices (gam#2765).
-            active_constraints: cone_normalizer.as_ref().and_then(|_| {
-                let lin = pirls_result.linear_constraints_transformed.as_ref()?;
-                let face =
-                    crate::active_set::active_face(pirls_result.beta_transformed.as_ref(), lin)?;
-                if face.active_idx.is_empty() {
-                    return None;
-                }
-                Some(std::sync::Arc::new(
-                    crate::model_types::ActiveLinearConstraintBlock {
-                        a: Self::rows_in_original_basis(pirls_result, &face.a_active),
-                        sources: None,
-                    },
-                ))
-            }),
-            cone_normalizer,
-        })
+            active_constraints,
+            ..InnerSolution::new(
+                ctx.log_likelihood,
+                pirls_result.stable_penalty_term,
+                beta,
+                // The rows with positive weight. A row of weight 0 adds nothing to any product
+                // or to the deviance. If it counted in the denominator `n − M_p`, φ̂ would be too
+                // small, λ would move and every interval would be too narrow (#584). mgcv
+                // leaves such rows out as well.
+                self.positive_weight_observation_count(),
+                hessian_op,
+                penalty_coords,
+                penalty_logdet,
+                ctx.dispersion,
+            )
+        };
+        Ok(super::assembly::InnerAssembly { solution, cone: cone_normalizer })
     }
 
     /// Build an `InnerAssembly` using the sparse-exact backend.
@@ -735,11 +727,13 @@ impl<'a> RemlState<'a> {
             cone_normalizer,
         )?;
         if let Some((laplace, inner_curvature)) = firth {
-            assembly.mode_response_op = Some(Arc::new(inner_curvature));
-            assembly.firth = Some(super::reml_outer_engine::ExactJeffreysTerm::new(laplace));
+            assembly.solution.mode_response_op = Some(Arc::new(inner_curvature));
+            assembly.solution.firth =
+                Some(super::reml_outer_engine::ExactJeffreysTerm::new(laplace));
         }
         if let Some(expected) = &bundle.expected_curvature {
-            self.price_expected_curvature(rho, bundle, expected, penalty_rank, &mut assembly)?;
+            let solution = &mut assembly.solution;
+            self.price_expected_curvature(rho, bundle, expected, penalty_rank, solution)?;
         }
         Ok(assembly)
     }
@@ -937,15 +931,13 @@ impl<'a> RemlState<'a> {
         ),
         EstimationError,
     > {
-        let ext_len = assembly.ext_coords.len();
+        let ext_len = assembly.solution.ext_coords.len();
         // gam#2765: assembling prices the constrained Laplace term, which can refuse this trial
         // point by its typed verdict exactly as evaluating it can.
-        let mut solution = assembly
+        let solution = assembly
             .build()
             .map_err(|error| Self::refused_trial_point(error, mode, "assembly"))?;
-        solution.gaussian_weight_log_sum_half = self.gaussian_weight_log_sum_half();
-        solution.dp_floor_scale = self.gaussian_dp_floor_scale();
-        let result = super::assembly::evaluate_solution(
+        let result = super::reml_outer_engine::reml_laml_evaluate(
             &solution,
             rho.as_slice()
                 .expect("rho is an owned standard-layout 1-D array"),
@@ -1023,8 +1015,8 @@ impl<'a> RemlState<'a> {
         assert!(synthetic_ext_count > 0);
         let mode = super::reml_outer_engine::EvalMode::ValueOnly;
         let mut assembly = self.build_auto_assembly(rho, bundle, mode, true)?;
-        let p_dim = assembly.beta.len();
-        assembly.ext_coords = (0..synthetic_ext_count)
+        let p_dim = assembly.solution.beta.len();
+        assembly.solution.ext_coords = (0..synthetic_ext_count)
             .map(|_| super::reml_outer_engine::HyperCoord {
                 a: 0.0,
                 g: Array1::zeros(p_dim),
@@ -1071,7 +1063,7 @@ impl<'a> RemlState<'a> {
         let tau_build_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let t2 = std::time::Instant::now();
         let mut assembly = self.build_auto_assembly(rho, &bundle, mode, true)?;
-        tau.install(&mut assembly)?;
+        tau.install(&mut assembly.solution)?;
         let result = self.assemble_and_evaluate(rho, &bundle, mode, assembly)?;
         let reml_eval_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
@@ -1322,10 +1314,11 @@ impl<'a> RemlState<'a> {
         // (#1876).
         let mut assembly = self.build_auto_assembly(rho, &bundle, mode, true)?;
         let p_dim = ext_coords.first().map(|coord| coord.g.len()).unwrap_or(0);
-        assembly.ext_coords = ext_coords;
+        let solution = &mut assembly.solution;
+        solution.ext_coords = ext_coords;
         if let Some(expected) = &bundle.expected_curvature {
             let motion = super::expected_curvature::BendMotion::Shape(columns.bend.clone());
-            assembly.deriv_provider = Some(Arc::new(expected.derivatives(self.x(), motion)));
+            solution.deriv_provider = Arc::new(expected.derivatives(self.x(), motion));
         }
         if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
             // ── rho–link block ──
@@ -1335,7 +1328,7 @@ impl<'a> RemlState<'a> {
             // there all the same: with it the evaluator forms the cross terms, which are not zero,
             // from the first-order drifts. This does not carry over to the next block, whose second
             // partials are those of the likelihood (#2665).
-            assembly.rho_ext_pair_fn = Some(Box::new(move |_, _| {
+            solution.rho_ext_pair_fn = Some(Arc::new(move |_, _| {
                 Ok(super::reml_outer_engine::HyperCoordPair {
                     a: 0.0,
                     g: Array1::zeros(p_dim),
@@ -1351,8 +1344,8 @@ impl<'a> RemlState<'a> {
             // drift is the cross term between the explicit movement of a parameter and that of the
             // mode, and the Hessian needs both.
             let objects = self.build_link_ext_pair_objects(columns)?;
-            assembly.fixed_drift_deriv = Some(objects.drift_fn);
-            assembly.ext_coord_pair_fn = Some(objects.pair_fn);
+            solution.fixed_drift_deriv = Some(objects.drift_fn);
+            solution.ext_coord_pair_fn = Some(objects.pair_fn);
         }
         self.assemble_and_evaluate(rho, &bundle, mode, assembly)
     }

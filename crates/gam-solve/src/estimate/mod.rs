@@ -82,7 +82,8 @@ pub use crate::model_types::{
     FittedBlock, FittedLinkState, NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE,
     OuterCriterionCertificate, OuterStationarityCertificate,
     UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry, is_zero_dispersion_boundary,
-    saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_beta_logistic_state_from_fit,
+    saved_beta_logistic_state_from_fit, saved_latent_cloglog_state_from_fit,
+    saved_mixture_state_from_fit,
     validate_dense_hessian_export, validate_explicit_dense_hessian_for_whitening,
 };
 pub use active_face::penalty_root_on_face;
@@ -123,9 +124,9 @@ mod constrained_marginal_truncation_2705_tests;
 #[cfg(test)]
 mod continuous_order_tests;
 #[cfg(test)]
-mod estimate_policy_tests;
+mod criterion_fixture;
 #[cfg(test)]
-mod gaussian_high_edf_scale_tests;
+mod estimate_policy_tests;
 #[cfg(test)]
 mod gaussian_observation_interval_calibration_tests;
 #[cfg(test)]
@@ -135,13 +136,13 @@ mod invert_regularized_rho_hessian_tests;
 #[cfg(test)]
 mod link_ext_hessian_2665_tests;
 #[cfg(test)]
-mod many_smoothing_parameter_correction_tests;
-#[cfg(test)]
 mod row_variance_tests;
 #[cfg(test)]
 mod ridge_continuity_tests;
 #[cfg(test)]
 mod likelihood_parameter_laml_tests;
+#[cfg(test)]
+mod smoothing_correction_tests;
 #[cfg(test)]
 mod wide_design_reml_derivatives_tests;
 

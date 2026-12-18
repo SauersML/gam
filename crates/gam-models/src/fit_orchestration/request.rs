@@ -568,6 +568,9 @@ pub struct FitConfig {
     /// The strengths that loop's last fit ended at
     /// ([`FitOptions::start_log_strengths`]).
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The likelihood of that fit, with the shape of its link
+    /// ([`FitOptions::start_likelihood`]).
+    pub start_likelihood: Option<LikelihoodSpec>,
     /// The length that the kernel of each smooth had in that fit, where it was learned: the
     /// search for it starts there. Empty without such a fit.
     pub start_lengths: Vec<Option<f64>>,
@@ -650,6 +653,7 @@ impl Default for FitConfig {
             adaptive_resolution: None,
             evidence_only: false,
             start_log_strengths: None,
+            start_likelihood: None,
             start_lengths: Vec::new(),
         }
     }

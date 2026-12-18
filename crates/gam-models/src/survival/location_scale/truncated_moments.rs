@@ -480,7 +480,9 @@ mod tests {
                 .expect("the correction is computable on this face")
                 .expect("a centre straddling both walls must retain the face");
         assert_eq!(correction.rows.len(), 2, "the fixture must retain both rows");
-        let sigma_pi = correction.apply_to_covariance(&ambient);
+        let sigma_pi = correction
+            .truncated_covariance_psd(&ambient, &constraints)
+            .expect("the covariance under the cone");
         let beta_pi = correction.posterior_mean(&center);
 
         let make_fit = |geometry: Option<FitGeometry>| -> UnifiedFitResult {

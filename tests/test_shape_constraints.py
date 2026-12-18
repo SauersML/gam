@@ -1,7 +1,7 @@
 """A smooth with ``shape=`` has the shape everywhere, in all that a user reads of it.
 
-The law of the draws, and how well shaped fits do, are in ``tests/regressions/smooths`` and
-``tests/inference/misc/saved_posterior_draws.rs``.
+The law of the draws, and how well shaped fits do, are in ``tests/smooths`` and
+``tests/inference/saved_posterior_draws.rs``.
 """
 
 from collections.abc import Callable

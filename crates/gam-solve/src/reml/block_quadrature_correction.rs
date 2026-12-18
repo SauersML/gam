@@ -3,11 +3,14 @@
 //! axis with the mixed-axis part ([`MixedAxisRule`]), and the channels of its exact gradient.
 
 use super::block_axes::BlockAxes;
-use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
+use super::block_quadrature::{
+    BlockQuadrature, hermite_axis_marginal_correction, reserve_chunk,
+};
 use super::*;
 use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
 use crate::estimate::reml::block_quadrature_contract::{
-    LaplaceMarginalCorrector, select_block_quadrature_orders,
+    LaplaceMarginalCorrector, laplace_trustworthiness_from_skewness,
+    select_block_quadrature_orders,
 };
 use ndarray::ShapeBuilder;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
@@ -235,7 +238,6 @@ impl<'a> RemlState<'a> {
         own_value_band: f64,
         corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        use crate::estimate::reml::block_quadrature_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
         let zero = || CriterionCorrection {
@@ -746,7 +748,7 @@ impl<'a> RemlState<'a> {
                     },
                 });
             };
-            let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0)?;
+            let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0);
             pieces.push(BlockPieceQuadrature { quadrature, channels, composite_nodes });
         }
 
@@ -864,22 +866,20 @@ impl<'a> RemlState<'a> {
         // `Δ_b` is added to the marginal log-likelihood, so it and its gradient enter the REML cost
         // with a negative sign.
         //
-        // ── Exact gradient channels (a)–(d) ─────────────────────────────
+        // ── The exact gradient ──────────────────────────────────────────
         //
-        // `quadrature.rho_gradient` is (a) alone. The fixed nodes `δ_s = D(ρ)·z_s` also move with the
-        // block's axes `D` ((b)+(c), the node rescale and the turning of the frame in one) and with
-        // the mode β̂ ((d)), and without them the gradient does not belong to the value (#752, #748,
-        // #901):
+        // The nodes `δ_s = D(ρ)·z_s` move with the block's axes `D` (the node rescale and the
+        // turning of the frame in one) and with the mode β̂. ρ reaches the row remainder `ΔF` in no
+        // other way, and without both motions the gradient does not belong to the value (#752,
+        // #748, #901):
         //
         //   d(cost)/dρ_j = E_p[dΔF/dρ_j]
-        //                = (a) E_p[∂ΔF/∂ρ_j]
-        //                + (b)+(c) ⟨R, Ḋ_j⟩ = tr(Ḣ_j·Q),   R = E_p[∂ΔF/∂δ·zᵀ]
-        //                + (d) g_dᵀ · dβ̂/dρ_j.
+        //                = ⟨R, Ḋ_j⟩ = tr(Ḣ_j·Q),   R = E_p[∂ΔF/∂δ·zᵀ]
+        //                + g_dᵀ · dβ̂/dρ_j.
         //
-        // ρ reaches the row remainder `ΔF` only through β̂, so (a) is identically zero and its
-        // content lives in (d). The total drift is `Ḣ_j = λ_j S_j − C[v_j]` with
-        // `C[v] = Xᵀ diag(c ⊙ Xv) X`, the mode responds by `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and `Q`
-        // comes from [`BlockAxes::curvature_weight`].
+        // The total drift is `Ḣ_j = λ_j S_j − C[v_j]` with `C[v] = Xᵀ diag(c ⊙ Xv) X`, the mode
+        // responds by `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and `Q` comes from
+        // [`BlockAxes::curvature_weight`].
         //
         // Split by axis, each piece supplies its own column of R and its own g_d, which add. Ψ
         // integrates the whole block's excess at the same nodes, so its channels are the tensor rule's
@@ -888,16 +888,9 @@ impl<'a> RemlState<'a> {
         let n_rows = x.nrows();
         let mut g_d = Array1::<f64>::zeros(p);
         let mut r_mat = Array2::<f64>::zeros((p, m));
-        let mut explicit_gradient = Array1::<f64>::zeros(n_rho);
         for (k, piece) in pieces.iter().enumerate() {
             g_d += &piece.channels.g_d;
             r_mat.column_mut(k).assign(&piece.channels.r_mat.column(0));
-            for (total, &value) in explicit_gradient
-                .iter_mut()
-                .zip(piece.quadrature.rho_gradient.iter())
-            {
-                *total += value;
-            }
         }
         if let Some(term) = mixed.as_ref() {
             g_d += &term.channels.g_d;
@@ -986,7 +979,7 @@ impl<'a> RemlState<'a> {
             }
             let trace_j = lam_j * tr_sq - tr_cq;
             let mode_j = -v_j.dot(&g_d);
-            gradient[j] = -explicit_gradient[j] + trace_j + mode_j;
+            gradient[j] = trace_j + mode_j;
         }
         if let Some(second_order) = cost_hessian.as_ref() {
             log::trace!(
@@ -1107,11 +1100,11 @@ fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) 
 /// One integrated piece of the block marginal: the whole block under a tensor
 /// rule, or one axis of it under the split, with its gradient channels.
 struct BlockPieceQuadrature {
-    quadrature: crate::estimate::reml::block_quadrature_contract::BlockQuadratureMarginal,
+    quadrature: BlockQuadratureMarginal,
     channels: BlockTargetChannels,
     /// A composite piece's nodes, which its second-order pass differentiates;
     /// `None` for a Gauss–Hermite piece, whose rule is its order.
-    composite_nodes: Option<Vec<crate::estimate::reml::block_quadrature_contract::CompositeNode>>,
+    composite_nodes: Option<Vec<CompositeNode>>,
 }
 
 /// The cost-side gradient-channel moments of one block target, over that
@@ -1122,23 +1115,20 @@ struct BlockTargetChannels {
     r_mat: Array2<f64>,
 }
 
-/// Contract a block target's quadrature moments into the channel moments the
-/// exact (b)–(d) assembly consumes. The moments are linear in the node measure,
-/// whose total `mass` is one for a normalized posterior; only the base score,
-/// a constant of the nodes, reads it.
+/// Contract a block target's quadrature moments into those the exact gradient reads.
+/// They are linear in the node measure, whose total `mass` is one for a normalized
+/// posterior; only the base score, a constant of the nodes, reads it.
 fn block_target_channel_moments(
     target: &Gam784BlockTarget<'_>,
-    moments: &crate::estimate::reml::block_quadrature_contract::BlockQuadratureMoments,
+    moments: &BlockQuadratureMoments,
     c_weights: &Array1<f64>,
     mass: f64,
-) -> Result<BlockTargetChannels, EstimationError> {
+) -> BlockTargetChannels {
     let x = target.x_transformed;
     let n_rows = x.nrows();
     let width = target.block_vecs.ncols();
     let xv = &target.block_design.product; // n × width
-    let ngs_base = target
-        .base_neg_score()
-        .map_err(EstimationError::InvalidInput)?;
+    let ngs_base = &target.base_neg_score_at_mode;
 
     // σ²_i = E_p[s_i²] and the shared n × width intermediates.
     let xv_ett = xv.dot(&moments.e_tt); // n × width
@@ -1149,22 +1139,19 @@ fn block_target_channel_moments(
         w_xv_ett.row_mut(i).mapv_inplace(|v| v * w_i);
     }
 
-    // Channel (d) moment: g_d = E_p[∂ΔF/∂β̂] with δ held fixed. `ΔF` is the
+    // The mode's moment: g_d = E_p[∂ΔF/∂β̂] with δ held fixed. `ΔF` is the
     // row Taylor remainder `Σ_i [ψ_i(η̂_i+s_i) − ψ_i(η̂_i) − ψ_i'(η̂_i)s_i − ½W_i s_i²]`
     // (see `Gam784BlockTarget`), and `∂ψ'/∂η = W`, `∂W/∂η = c`, so
     //   g_d = Xᵀ(E_p[ngs_disp] − ngs_base) − Xᵀ W X (V_b E_p[t])
     //         − ½ Xᵀ(c ⊙ E_p[s²]).
-    // On the exact mode this is the penalty-score form's `g_d` minus
-    // `H δ̄`, and `v_j·H δ̄ = λ_j (S_j β̂)·δ̄` is exactly the explicit channel
-    // that form carried, so the total is unchanged there.
     let s_mean = xv.dot(&moments.e_t); // n
-    let mut g_d = x.t().dot(&(&moments.e_neg_score - &(&ngs_base * mass)));
+    let mut g_d = x.t().dot(&(&moments.e_neg_score - &(ngs_base * mass)));
     g_d.scaled_add(-1.0, &x.t().dot(&(&target.weights_obs * &s_mean)));
     g_d.scaled_add(-0.5, &x.t().dot(&(c_weights * &sigma2)));
 
-    // Channel (c) moment: R[:,r] = E_p[t_r · ∂ΔF/∂δ]
+    // The axes' moment: R[:,r] = E_p[t_r · ∂ΔF/∂δ]
     //   = Xᵀ E_p[t_r ngs_disp] − (Xᵀ ngs_base) E_p[t_r] − Xᵀ W X V_b E_p[t tᵀ][:,r].
-    let base_score_coef = x.t().dot(&ngs_base); // p
+    let base_score_coef = x.t().dot(ngs_base); // p
     let mut r_mat = x.t().dot(&moments.e_t_neg_score); // p × width
     for r in 0..width {
         r_mat
@@ -1173,7 +1160,7 @@ fn block_target_channel_moments(
     }
     r_mat -= &x.t().dot(&w_xv_ett);
 
-    Ok(BlockTargetChannels { g_d, r_mat })
+    BlockTargetChannels { g_d, r_mat }
 }
 
 /// The block target restricted to its axis `r`: the same excess `ΔF`, with the
@@ -1550,17 +1537,17 @@ fn log_sum_exp(values: impl Iterator<Item = f64> + Clone) -> f64 {
 
 /// Evaluate the block target at every node of `rule`, in chunks whose working
 /// memory is reserved on the governor first, and hand each chunk to `visit` as
-/// `(first node, the chunk's nodes, their (excess, displaced score) results)`.
-/// `fixed_bytes` is what the caller holds live across the whole sweep.
+/// `(first node, the chunk's nodes, their evaluations)`. `fixed_bytes` is what the
+/// caller holds live across the whole sweep.
 pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
     target: &T,
     rule: &MixedAxisRule,
-    with_scores: bool,
+    wanted: NodeParts,
     fixed_bytes: usize,
     mut visit: impl FnMut(
         usize,
         &[Vec<(usize, f64)>],
-        Vec<(f64, Option<Array1<f64>>)>,
+        Vec<BlockNodeEvaluation>,
     ) -> Result<(), EstimationError>,
 ) -> Result<(), EstimationError> {
     let refusal = |reason: &str| {
@@ -1579,26 +1566,14 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
         .node_working_bytes()
         .and_then(|bytes| bytes.checked_add(m.checked_mul(std::mem::size_of::<f64>())?))
         .ok_or_else(|| refusal("a node's working bytes overflow usize"))?;
-    let governor = gam_runtime::resource::MemoryGovernor::global();
     let mut start = 0;
     let mut chunk = q;
     while start < q {
-        chunk = chunk.min(q - start);
-        let reservation = loop {
-            let admitted = governor.remaining_bytes().saturating_sub(fixed_bytes) / node_bytes;
-            chunk = chunk.min(admitted).max(1);
-            let requested = node_bytes
-                .checked_mul(chunk)
-                .and_then(|bytes| bytes.checked_add(fixed_bytes))
-                .ok_or_else(|| refusal("the chunk's working bytes overflow usize"))?;
-            match governor.try_reserve(requested, "#784 mixed-axis rule chunk") {
-                Ok(reservation) => break reservation,
-                Err(error) if chunk == 1 => return Err(refusal(&error.to_string())),
-                // Another reservation landed between reading the remainder and
-                // reserving; the next width is re-read and strictly narrower.
-                Err(_) => chunk -= 1,
-            }
-        };
+        let wanted_nodes = chunk.min(q - start);
+        let (reservation, admitted) =
+            reserve_chunk(fixed_bytes, node_bytes, wanted_nodes, "#784 mixed-axis rule chunk")
+                .map_err(|reason| refusal(&reason))?;
+        chunk = admitted;
         let nodes = &rule.nodes[start..start + chunk];
         let mut draws = Array2::<f64>::zeros((m, chunk));
         for (mut draw, moved) in draws.columns_mut().into_iter().zip(nodes) {
@@ -1606,18 +1581,10 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
                 draw[r] = z * inv_sqrt[r];
             }
         }
-        let results = if with_scores {
-            target.excess_with_displaced_neg_score_batch(&draws)
-        } else {
-            target
-                .excess_batch(&draws)
-                .into_iter()
-                .map(|excess| (excess, None))
-                .collect()
-        };
+        let results = target.evaluate(&draws, wanted);
         if results.len() != chunk {
             crate::bail_invalid_estim!(
-                "#784 mixed-axis rule: the excess batch returned {} nodes for {chunk}",
+                "#784 mixed-axis rule: the target returned {} nodes for {chunk}",
                 results.len()
             );
         }
@@ -1636,9 +1603,9 @@ pub(super) fn mixed_axis_posterior<T: BlockExcessTarget + ?Sized>(
     rule: &MixedAxisRule,
 ) -> Result<(Vec<f64>, MixedAxisPosterior), EstimationError> {
     let mut excesses = vec![f64::NAN; rule.node_count()];
-    visit_mixed_axis_nodes(target, rule, false, 0, |start, _, results| {
-        for (k, (excess, _)) in results.into_iter().enumerate() {
-            excesses[start + k] = excess;
+    visit_mixed_axis_nodes(target, rule, NodeParts::Excess, 0, |start, _, results| {
+        for (k, node) in results.iter().enumerate() {
+            excesses[start + k] = node.excess;
         }
         Ok(())
     })?;
@@ -1683,14 +1650,14 @@ fn mixed_axis_term(
     let fixed_bytes = n
         .saturating_mul(m + 1)
         .saturating_mul(std::mem::size_of::<f64>());
-    visit_mixed_axis_nodes(target, &rule, true, fixed_bytes, |start, nodes, results| {
+    visit_mixed_axis_nodes(target, &rule, NodeParts::Score, fixed_bytes, |start, nodes, results| {
         let mut displaced = Vec::with_capacity(results.len());
-        for (k, (_, score)) in results.into_iter().enumerate() {
+        for (k, evaluated) in results.into_iter().enumerate() {
             let node = start + k;
             if !excesses[node].is_finite() {
                 continue;
             }
-            let Some(score) = score else {
+            let Some(score) = evaluated.displaced_neg_score else {
                 crate::bail_invalid_estim!(
                     "#784 mixed-axis rule: node {node} is feasible and has no displaced score"
                 );
@@ -1720,13 +1687,13 @@ fn mixed_axis_term(
         });
         Ok(())
     })?;
-    let moments = crate::estimate::reml::block_quadrature_contract::BlockQuadratureMoments {
+    let moments = BlockQuadratureMoments {
         e_t,
         e_tt,
         e_neg_score,
         e_t_neg_score,
     };
-    let channels = block_target_channel_moments(target, &moments, c_weights, posterior.mass)?;
+    let channels = block_target_channel_moments(target, &moments, c_weights, posterior.mass);
     Ok(MixedAxisTerm { rule, posterior, channels })
 }
 
