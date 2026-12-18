@@ -177,7 +177,7 @@ pub(super) fn walk_tails(
         walking.retain(|(k, _)| among.is_none_or(|among| among.contains(k)));
         let mut groups = vec![(walking, 0.0, sizes(&result.final_parts, gradient))];
         while let Some((mut walking, mut passed, mut terms)) = groups.pop() {
-            if !walking.is_empty() && terminal_state_is_reset(obj, config) {
+            if !walking.is_empty() && terminal_state_is_reset(obj) {
                 obj.reset();
             }
             while !walking.is_empty() {

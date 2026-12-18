@@ -274,14 +274,15 @@ fn survival_score_grid_spans_zero_to_the_largest_time_strictly_increasing() {
     assert_eq!(survival_score_grid(&[f64::NAN, -1.0]), vec![0.0, 1.0]);
 }
 
-/// Every score of a prediction is there, alone and beside a null prediction, and the lift of the
-/// Brier score is the share of the null's score that the model takes away.
+/// The lift of the Brier score is the share of the null's score that the model takes away. Curves of a
+/// constant hazard have the log loss of that hazard, also between two grid points and past the last,
+/// and a curve that is zero while its subject is still followed has none that is finite.
 ///
 /// A grid has to start at time zero, where everyone is alive, and to increase. From a later start
 /// the hazard before the first point would be dropped, and an event before it would read a
 /// negative one, so there is no score at all (#3609).
 #[test]
-fn a_prediction_is_scored_alone_and_against_the_null_3609() {
+fn a_prediction_is_scored_against_the_null_3609() {
     let time = [2.0, 8.0, 10.0, 3.0, 6.0, 1.5];
     let event = [1.0, 1.0, 0.0, 1.0, 0.0, 1.0];
     let grid = [0.0, 1.0, 2.0, 3.0, 5.0, 7.0];
@@ -295,23 +296,23 @@ fn a_prediction_is_scored_alone_and_against_the_null_3609() {
         integrated_ipcw_brier_score(survival.view(), &time, &event, &grid, 10.0, &censoring)
             .expect("an integrated Brier score")
     };
-    let scores =
-        survival_prediction_scores(&time, &event, &grid, model.view(), Some(null.view()));
+    let scores = survival_prediction_scores(&time, &event, &grid, model.view(), null.view());
     assert_eq!(scores.brier, Some(brier(&model)));
     let lift = (brier(&null) - brier(&model)) / brier(&null);
     assert!((scores.lifted_brier.expect("lifted Brier") - lift).abs() <= 1e-15);
-    assert!(scores.lifted_hazard_quadratic_score.is_some() && scores.lifted_logloss.is_some());
 
-    let alone = survival_prediction_scores(&time, &event, &grid, model.view(), None);
-    assert!(alone.hazard_quadratic_score.is_some() && alone.logloss.is_some());
-    let without_null = SurvivalPredictionScores {
-        lifted_brier: None,
-        lifted_hazard_quadratic_score: None,
-        lifted_logloss: None,
-        nagelkerke_r2: None,
-        ..scores
+    let hazard = |row: usize| 0.1 + 0.03 * row as f64;
+    let mut constant =
+        Array2::from_shape_fn((6, 6), |(row, column)| (-hazard(row) * grid[column]).exp());
+    let logloss = |curves: &Array2<f64>| {
+        survival_prediction_scores(&time, &event, &grid, curves.view(), null.view())
+            .logloss
+            .expect("a log loss")
     };
-    assert_eq!(alone, without_null);
+    let losses = (0..6).map(|row| hazard(row) * time[row] - event[row] * hazard(row).ln());
+    assert!((logloss(&constant) - losses.sum::<f64>() / 6.0).abs() <= 1e-13);
+    constant.slice_mut(s![4, 4..]).fill(0.0);
+    assert_eq!(logloss(&constant), f64::INFINITY);
 
     for grid in [
         [1.0, 2.0, 3.0, 5.0, 7.0, 9.0],
@@ -319,7 +320,7 @@ fn a_prediction_is_scored_alone_and_against_the_null_3609() {
         [0.0, 1.0, 1.0, 3.0, 5.0, 7.0],
     ] {
         assert_eq!(
-            survival_prediction_scores(&time, &event, &grid, model.view(), None),
+            survival_prediction_scores(&time, &event, &grid, model.view(), null.view()),
             SurvivalPredictionScores::default(),
             "grid {grid:?}"
         );

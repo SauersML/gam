@@ -131,27 +131,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
         .validate()
         .map_err(EstimationError::InvalidInput)?;
 
-    if try_build_spatial_log_kappa_hyper_dirs(data, resolvedspec, &best.design, spatial_terms)?
-        .is_none()
-    {
-        if !constant_curvature_term_indices(resolvedspec).is_empty() {
-            log::debug!(
-                "[#1464-trace] try_exact_joint RETURNED None (hyper_dirs unavailable); \
-                 κ̂ comes from a NON-joint path"
-            );
-        }
-        return Err(EstimationError::RemlOptimizationFailed(
-            "spatial kappa optimization is unavailable for one or more eligible spatial terms"
-                .to_string(),
-        ));
-    }
-    if !constant_curvature_term_indices(resolvedspec).is_empty() {
-        log::debug!(
-            "[#1464-trace] try_exact_joint ENTERED for {} spatial term(s); CC present",
-            spatial_terms.len()
-        );
-    }
-
     let ExactJointSpatialSeed {
         kind,
         family: searched_family,
@@ -161,7 +140,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
         lower,
         upper,
     } = exact_joint_spatial_seed(data, resolvedspec, best, &family, spatial_terms)?;
-    let has_constant_curvature_term = !constant_curvature_term_indices(resolvedspec).is_empty();
 
     // ───────────────────────────────────────────────────────────────────────
     //  Both coordinate kinds drive the SAME exact joint optimizer
@@ -255,7 +233,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // construction rather than checked after the fact. The regression is still
     // a solver defect and must stay visible, so it is logged with both values
     // and the rejected checkpoint rather than silently absorbed.
-    let (theta_star, joint_final_value) = if joint_final_value > joint_seed_value {
+    let theta_star = if joint_final_value > joint_seed_value {
         log::debug!(
             "[spatial-kappa] the exact joint search terminated ABOVE its own seed \
              (seed={joint_seed_value:.12e}, final={joint_final_value:.12e}, \
@@ -267,9 +245,9 @@ fn try_exact_joint_spatial_length_scale_optimization(
             joint_final_value - joint_seed_value,
             theta_star.to_vec(),
         );
-        (theta0.clone(), joint_seed_value)
+        theta0.clone()
     } else {
-        (theta_star, joint_final_value)
+        theta_star
     };
 
     // The refit reads its warm start in log λ (#1340); a physical λ there starts
@@ -282,25 +260,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
     })?;
     let log_kappa_star =
         SpatialLogKappaCoords::from_theta_tail_with_dims(&theta_star, rho_dim, dims_per_term);
-    // #1464 diagnostic (ban-clean): the joint solver's CONVERGED ψ-tail κ for each
-    // CC term — the value BEFORE any spec write-back / freeze / readback. If this
-    // is negative for the hyperbolic dataset but `get_constant_curvature_kappa`
-    // later returns +1.08, the railing is a POST-SOLVE clamp/readback, not the
-    // optimiser. If this is itself +1.08, the joint solver railed past the pin.
-    if has_constant_curvature_term {
-        let star = log_kappa_star.as_array();
-        let dims = log_kappa_star.dims_per_term();
-        for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-            if constant_curvature_term_spec(resolvedspec, term_idx).is_some() {
-                let off: usize = dims[..slot].iter().sum();
-                log::debug!(
-                    "[#1464-trace] term {term_idx}: joint solver CONVERGED ψ-tail κ = {} \
-                     (this is the optimised candidate; joint_final_value={joint_final_value})",
-                    star[off]
-                );
-            }
-        }
-    }
     let optimized_spec = log_kappa_star.apply_tospec(resolvedspec, spatial_terms)?;
     let optimized = fit_term_collection_forspecwith_heuristic_log_lambdas(
         data,
@@ -623,22 +582,18 @@ struct SpatialJointContext<'d> {
     evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
 }
 
-/// Give the value and derivative lanes one typed answer for a failed trial.
+/// The error of a trial whose value or derivatives failed.
 ///
-/// A refusal at this trial travels as an error whose variant answers
-/// `is_trial_point_infeasible()`, so every outer consumer classifies it by
-/// variant and the refusal's reason reaches the outer log (#2735). A bare
-/// `BasisError` — the design cannot be built at this hyperparameter — is a
-/// refusal here but graded fatal by `is_trial_point_infeasible`, so it is carried
-/// as `TrialPointRefused` with its own message. Every other error is returned
-/// unchanged and stays fatal.
+/// A design that cannot be built at the trial's length scales, such as a Duchon kernel whose powers
+/// `r^(2m−d)` overflow, is refused there: the search takes another step (#2735). Every other error
+/// says itself whether it refuses the trial or ends the fit, by its variant and never by its text
+/// (#2531, #2553, #2590, #2593).
 fn classify_spatial_value_probe_failure(error: EstimationError) -> EstimationError {
-    if error.is_trial_point_infeasible() || !is_recoverable_trial_point_error(&error) {
-        error
-    } else {
-        EstimationError::TrialPointRefused {
+    match error {
+        EstimationError::BasisError(_) => EstimationError::TrialPointRefused {
             reason: format!("the design cannot be realized at this trial point: {error}"),
-        }
+        },
+        other => other,
     }
 }
 
@@ -966,7 +921,9 @@ fn run_exact_joint_spatial_optimization(
      -> Result<OuterEval, EstimationError> {
         let since = std::time::Instant::now();
         let raw = ctx.eval_full(theta, order, analytic_outer_hessian_available);
-        clock.record(SearchCall::Eval(order), since, theta, ctx.cache.design_revision());
+        let call =
+            if order == OuterEvalOrder::Value { SearchCall::Cost } else { SearchCall::Eval(order) };
+        clock.record(call, since, theta, ctx.cache.design_revision());
         match raw {
             Ok((cost, grad, hess)) => Ok(OuterEval {
                 cost,
@@ -992,29 +949,9 @@ fn run_exact_joint_spatial_optimization(
         }
     };
 
-    let obj = problem.build_objective_with_eval_order(
-        &mut ctx,
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            let since = std::time::Instant::now();
-            let cost = ctx.eval_cost(theta);
-            clock.record(SearchCall::Cost, since, theta, ctx.cache.design_revision());
-            cost
-        },
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            eval_outer(
-                ctx,
-                theta,
-                // Exact curvature is asked for through the order-aware hook below.
-                OuterEvalOrder::ValueAndGradient,
-            )
-        },
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>, order: OuterEvalOrder| {
-            eval_outer(ctx, theta, order)
-        },
-        Some(|ctx: &mut &mut SpatialJointContext<'_>| {
-            ctx.reset();
-        }),
-    );
+    let obj = problem
+        .objective(&mut ctx, eval_outer)
+        .with_reset(|ctx: &mut &mut SpatialJointContext<'_>| ctx.reset());
 
     // #2676: publish the criterion's EXACT invariance so the outer certificate
     // deflates it instead of judging a chain-rule term against its own absolute
@@ -2437,7 +2374,7 @@ mod exact_joint_refusal_3467_tests {
     fn stalled_on_closable_ray() -> CustomFamilyError {
         CustomFamilyError::InnerSolveNotConverged {
             cycles: 44,
-            terminal: Some(InnerConvergenceTerminalState::JointNewton {
+            terminal: Some(InnerConvergenceTerminalState {
                 cycle: 43,
                 stationarity_residual: 2.667373e3,
                 residual_tol: 3.412203e-3,
@@ -2675,25 +2612,16 @@ mod exact_joint_outer_step_budget_tests {
             None,
         )
         .expect("a valid exact-joint outer problem");
-        let cost_center = center.clone();
-        let grad_center = center.clone();
-        let mut objective = problem.build_objective(
-            (),
-            move |_: &mut (), theta: &Array1<f64>| {
-                let d = theta - &cost_center;
-                Ok(0.5 * d.dot(&d))
-            },
-            move |_: &mut (), theta: &Array1<f64>| {
-                let d = theta - &grad_center;
-                Ok(OuterEval {
-                    cost: 0.5 * d.dot(&d),
-                    gradient: d,
-                    hessian: None,
-                    inner_beta_hint: None,
-                })
-            },
-            None::<fn(&mut ())>,
-        );
+        let target = center.clone();
+        let mut objective = problem.objective((), move |_: &mut (), theta: &Array1<f64>, _| {
+            let d = theta - &target;
+            Ok(OuterEval {
+                cost: 0.5 * d.dot(&d),
+                gradient: d,
+                hessian: None,
+                inner_beta_hint: None,
+            })
+        });
         let result = problem
             .run(&mut objective, "exact-joint step budget")
             .expect("the separable quadratic must optimize");
@@ -3007,12 +2935,8 @@ where
             );
             let call = if value_only { SearchCall::Cost } else { SearchCall::Eval(order) };
             clock.record(call, since, theta, ctx.cache.design_revision());
-            // A refusal from the exact-joint evaluator is a refusal AT THIS theta --
-            // the same class the sibling `SpatialJointContext` objective in this file
-            // already retreats from via `is_recoverable_trial_point_error`. Reported
-            // as `RemlOptimizationFailed`, `is_trial_point_infeasible` answered false
-            // and `into_objective_error` graded it Fatal, aborting the fit instead of
-            // the trial (#2627).
+            // A refusal of the evaluator is a refusal at this theta and keeps its variant: as
+            // `RemlOptimizationFailed` it ended the fit instead of the trial (#2627).
             let ExactJointEvaluation { objective: cost, gradient, hessian, mode } = result?;
             ctx.install_terminal_mode(theta, cost, mode);
             if value_only {
@@ -3031,22 +2955,10 @@ where
             })
         };
 
-        let obj = problem.build_objective_with_eval_order(
-            state,
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                evaluate(ctx, theta, OuterEvalOrder::Value).map(|(cost, ..)| cost)
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                // Search's legacy derivative bridge is first-order. The
-                // order-aware hook below owns the terminal curvature request.
-                eval_outer(ctx, theta, OuterEvalOrder::ValueAndGradient)
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
-             theta: &Array1<f64>,
-             order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
-            Some(walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
+        let obj = problem.objective(state, eval_outer).with_reset(
+            walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
                 ctx.terminal_mode = None;
-            })),
+            }),
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this
@@ -3067,7 +2979,7 @@ where
             // Hessian, and this problem declares one
             // from the same `outer_hessian_available` flag.
             //
-            // The `reset_fn` above drops a mode only where the walk followed it without
+            // The reset above drops a mode only where the walk followed it without
             // solving the other starts. Finalization solves them, so the reset that
             // fires AFTER it keeps the installed mode and does not re-open the hole
             // this closes.

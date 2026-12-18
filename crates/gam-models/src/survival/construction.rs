@@ -58,10 +58,6 @@ pub enum SurvivalConstructionError {
     /// survival times, monotonicity violations, ispline-derivative
     /// underflow.
     DataValidationFailed { reason: String },
-    /// Underlying basis / penalty builder rejected the construction
-    /// request (invalid spline order, ispline keep_cols out of range,
-    /// internal empty ispline time basis).
-    BasisConstructionFailed { reason: String },
     /// User-named distribution / likelihood-mode / baseline target /
     /// time-basis kind is not one we recognise.
     UnsupportedDistribution { reason: String },
@@ -73,7 +69,6 @@ gam_linalg::impl_reason_error_boilerplate! {
         MissingColumn,
         IncompatibleDimensions,
         DataValidationFailed,
-        BasisConstructionFailed,
         UnsupportedDistribution,
     }
 }
@@ -1056,12 +1051,7 @@ where
         .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(lower, upper)
         .with_initial_rho(seed);
-    let mut outer = problem.build_objective(
-        (),
-        |_: &mut (), theta: &Array1<f64>| evaluate(theta).map(|eval| eval.cost),
-        |_: &mut (), theta: &Array1<f64>| evaluate(theta),
-        None::<fn(&mut ())>,
-    );
+    let mut outer = problem.objective((), |_: &mut (), theta: &Array1<f64>, _| evaluate(theta));
     let result = problem
         .run(&mut outer, context)
         .map_err(|e| WorkflowError::from(FitFailure::from(e).context(format!("{context} failed"))))?;

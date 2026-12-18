@@ -70,21 +70,12 @@ fn run_well(
         },
         inner_beta_hint: None,
     };
-    let mut objective = problem.build_objective_with_eval_order(
+    let mut objective = problem.objective(
         Arc::clone(&log),
-        |log: &mut EvaluationLog, rho: &Array1<f64>| {
-            record(log, OuterEvalOrder::Value, rho[0]);
-            Ok(well_value(rho[0]))
-        },
-        move |log: &mut EvaluationLog, rho: &Array1<f64>| {
-            record(log, OuterEvalOrder::ValueGradientHessian, rho[0]);
-            Ok(eval(rho, OuterEvalOrder::ValueGradientHessian))
-        },
-        move |log: &mut EvaluationLog, rho: &Array1<f64>, order: OuterEvalOrder| {
+        |log: &mut EvaluationLog, rho: &Array1<f64>, order: OuterEvalOrder| {
             record(log, order, rho[0]);
             Ok(eval(rho, order))
         },
-        None::<fn(&mut EvaluationLog)>,
     );
     let outcome = problem.run(&mut objective, label);
     let evaluations = log.lock().expect(POISONED).clone();

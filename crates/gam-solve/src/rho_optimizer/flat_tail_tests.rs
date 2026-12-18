@@ -52,30 +52,27 @@ fn on_contrasts<R>(
             .map(|(&rho, &(estimate_sq, variance))| contrast(rho, estimate_sq, variance))
             .collect()
     };
-    let value_terms = terms.clone();
-    let mut obj = problem.build_objective(
-        (0usize, 0.0_f64),
-        move |state: &mut (usize, f64), rho: &Array1<f64>| {
-            Ok(state.1 + value_terms(rho).iter().map(|term| term.0).sum::<f64>())
-        },
-        move |state: &mut (usize, f64), rho: &Array1<f64>| {
+    let mut obj = problem
+        .objective((0usize, 0.0_f64), move |state: &mut (usize, f64), rho: &Array1<f64>, order| {
+            let terms = terms(rho);
+            let value = terms.iter().map(|term| term.0).sum::<f64>();
+            if order == OuterEvalOrder::Value {
+                return Ok(OuterEval::value_only(state.1 + value, rho.len(), None));
+            }
             state.0 += 1;
             if refuses.is_some_and(|refuses| refuses(rho)) {
                 state.1 = 3000.0;
                 return Ok(OuterEval::infeasible(rho.len()));
             }
-            let terms = terms(rho);
+            let bends: Array1<f64> = terms.iter().map(|term| term.2).collect();
             Ok(OuterEval {
-                cost: state.1 + terms.iter().map(|term| term.0).sum::<f64>(),
+                cost: state.1 + value,
                 gradient: terms.iter().map(|term| term.1).collect(),
-                hessian: Some(ndarray::Array2::from_diag(
-                    &terms.iter().map(|term| term.2).collect::<Array1<f64>>(),
-                )),
+                hessian: Some(ndarray::Array2::from_diag(&bends)),
                 inner_beta_hint: None,
             })
-        },
-        Some(|state: &mut (usize, f64)| state.1 = 0.0),
-    );
+        })
+        .with_reset(|state: &mut (usize, f64)| state.1 = 0.0);
     if refuses.is_some() {
         obj = obj.with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
     }
@@ -137,26 +134,21 @@ fn the_certified_point_is_taken_again_in_the_certificates_order() {
         .with_hessian(Derivative::Analytic)
         .with_problem_size(100, 1);
     let mut obj = problem
-        .build_objective(
-            true,
-            |fresh: &mut bool, rho: &Array1<f64>| {
+        .objective(true, |fresh: &mut bool, rho: &Array1<f64>, order| {
+            if order == OuterEvalOrder::Value {
                 *fresh = false;
-                Ok(contrast(rho[0], 4.0, 1.0).0)
-            },
-            |fresh: &mut bool, rho: &Array1<f64>| {
-                if *fresh {
-                    return Err(EstimationError::RemlOptimizationFailed("too far".to_string()));
-                }
-                let (cost, slope, bend) = contrast(rho[0], 4.0, 1.0);
-                Ok(OuterEval {
-                    cost,
-                    gradient: array![slope],
-                    hessian: Some(array![[bend]]),
-                    inner_beta_hint: None,
-                })
-            },
-            Some(|fresh: &mut bool| *fresh = true),
-        )
+            } else if *fresh {
+                return Err(EstimationError::RemlOptimizationFailed("too far".to_string()));
+            }
+            let (cost, slope, bend) = contrast(rho[0], 4.0, 1.0);
+            Ok(OuterEval {
+                cost,
+                gradient: array![slope],
+                hessian: Some(array![[bend]]),
+                inner_beta_hint: None,
+            })
+        })
+        .with_reset(|fresh: &mut bool| *fresh = true)
         .with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
     let plan = plan(&obj.capability());
     let mut point = OuterResult::new(array![-3.0_f64.ln()], 0.0, 0, true, plan);

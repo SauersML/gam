@@ -5,7 +5,7 @@
 //! assembly, nuisance-column policy, contrast orientation, covariance-band
 //! configuration, and final report rows.
 
-use crate::effects::{self, BandOptions, PointwiseBandOptions, SimultaneousBandOptions};
+use crate::effects;
 use crate::interval_reference::IntervalReference;
 use gam_data::{ColumnKindTag, DataSchema};
 use gam_models::fit_orchestration::{FitFailure, WorkflowError};
@@ -23,8 +23,6 @@ pub struct DifferenceSmoothRequest {
     pub n: usize,
     pub level: Option<f64>,
     pub simultaneous: bool,
-    pub n_sim: Option<usize>,
-    pub seed: Option<u64>,
     pub marginalise_random: bool,
     pub group_means: bool,
     /// Where the other columns are held, as the model codes them. A column without a value is
@@ -47,7 +45,14 @@ pub struct DifferenceSmoothRow {
     pub simultaneous: bool,
     pub critical: f64,
     pub covariance_kind: String,
-    pub covariance_corrected: bool,
+}
+
+/// The differences between groups, and why their rows have no band if they don't: `se`, `lower`,
+/// `upper` and `critical` are `NaN` then.
+#[derive(Clone, Debug, Serialize)]
+pub struct DifferenceSmooth {
+    pub rows: Vec<DifferenceSmoothRow>,
+    pub band_missing: Option<String>,
 }
 
 pub struct DifferenceSmoothInputs<'a> {
@@ -56,9 +61,9 @@ pub struct DifferenceSmoothInputs<'a> {
     pub termspec: &'a TermCollectionSpec,
     /// The coefficients of the curves that are compared.
     pub beta: ArrayView1<'a, f64>,
-    /// The centre and the covariance of their posterior, which the bands are of.
-    pub center: ArrayView1<'a, f64>,
-    pub covariance: ArrayView2<'a, f64>,
+    /// The centre and the covariance of their posterior, which the bands are of. Without it no row
+    /// has a band.
+    pub posterior: Option<(ArrayView1<'a, f64>, ArrayView2<'a, f64>)>,
     pub covariance_source: InferenceCovarianceMode,
     /// Law of the standardized band pivot, from [`IntervalReference::of_fit`]:
     /// Student-t on `n − edf` when `covariance` carries an estimated
@@ -190,21 +195,7 @@ pub fn difference_smooth_report(
         .filter(|(name, _)| name == &group)
         .map(|(_, range)| (range.start, range.end))
         .collect();
-    let band_options = if request.simultaneous {
-        BandOptions::Simultaneous(SimultaneousBandOptions {
-            level,
-            simulations: match request.n_sim {
-                Some(simulations) => simulations,
-                None => effects::simultaneous_band_simulations(level)?,
-            },
-            seed: request.seed.unwrap_or(effects::DEFAULT_SIMULATION_SEED),
-        })
-    } else {
-        BandOptions::Pointwise(PointwiseBandOptions { level })
-    };
-    let source = inputs.covariance_source;
-    let covariance_kind = source.as_str().to_string();
-    let covariance_corrected = source == InferenceCovarianceMode::SmoothingCorrected;
+    let covariance_kind = inputs.covariance_source.as_str().to_string();
     let mut output = Vec::with_capacity(pairs.len() * grid.len());
 
     for (level_1, level_2) in pairs {
@@ -238,13 +229,17 @@ pub fn difference_smooth_report(
             zero_ranges(&mut contrast, &group_ranges)?;
         }
         let difference = contrast.dot(&inputs.beta);
-        let report = effects::effect_report(
-            inputs.center,
-            inputs.covariance,
-            contrast.view(),
-            band_options,
-            inputs.reference,
-        )?;
+        let report = match inputs.posterior {
+            Some((center, covariance)) => effects::effect_report(
+                center,
+                covariance,
+                contrast.view(),
+                level,
+                request.simultaneous,
+                inputs.reference,
+            )?,
+            None => effects::EffectReport::missing(grid.len()),
+        };
         for (index, &x) in grid.iter().enumerate() {
             output.push(DifferenceSmoothRow {
                 view_value: BTreeMap::from([(request.view.clone(), x)]),
@@ -259,7 +254,6 @@ pub fn difference_smooth_report(
                 simultaneous: request.simultaneous,
                 critical: report.critical,
                 covariance_kind: covariance_kind.clone(),
-                covariance_corrected,
             });
         }
     }
@@ -377,8 +371,6 @@ mod tests {
             n: 2,
             level: Some(0.95),
             simultaneous: false,
-            n_sim: None,
-            seed: None,
             marginalise_random,
             group_means,
             template: BTreeMap::new(),
@@ -411,8 +403,7 @@ mod tests {
                 training_feature_ranges: ranges,
                 termspec: spec,
                 beta: beta.view(),
-                center: center.view(),
-                covariance: covariance.view(),
+                posterior: Some((center.view(), covariance.view())),
                 covariance_source: InferenceCovarianceMode::Conditional,
                 reference: IntervalReference::Normal,
             },

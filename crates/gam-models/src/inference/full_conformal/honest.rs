@@ -210,8 +210,6 @@ impl ConformalCertificate {
 pub struct HonestConformalCost {
     /// Cholesky factorizations of a `p × p` normal matrix.
     pub factorizations: usize,
-    /// Symmetric `p × p` eigendecompositions.
-    pub eigendecompositions: usize,
     /// Cold REML refits run through the outer engine.
     pub extra_refits: usize,
     /// Candidate-response cells the bound examined.
@@ -1586,20 +1584,15 @@ fn refit_at(
         .with_gradient(Derivative::Analytic)
         .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(Array1::from_elem(1, lower), Array1::from_elem(1, upper));
-    let mut objective = problem.build_objective(
-        (),
-        |_: &mut (), rho: &Array1<f64>| at(rho[0]).map(|(value, ..)| value),
-        |_: &mut (), rho: &Array1<f64>| {
-            let (value, grad, hess, _) = at(rho[0])?;
-            Ok(OuterEval {
-                cost: value,
-                gradient: Array1::from_vec(vec![grad]),
-                hessian: Some(Array2::from_elem((1, 1), hess)),
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-    );
+    let mut objective = problem.objective((), |_: &mut (), rho: &Array1<f64>, _| {
+        let (value, grad, hess, _) = at(rho[0])?;
+        Ok(OuterEval {
+            cost: value,
+            gradient: Array1::from_vec(vec![grad]),
+            hessian: Some(Array2::from_elem((1, 1), hess)),
+            inner_beta_hint: None,
+        })
+    });
     let result = match problem.run(&mut objective, &context) {
         Ok(result) => result,
         // The objective refused every trial point it was offered: the
@@ -1686,7 +1679,6 @@ pub fn honest_full_conformal_with_uniform(
 
     let mut cost = HonestConformalCost {
         factorizations: 1,
-        eigendecompositions: 2,
         ..HonestConformalCost::default()
     };
     let basis = match Basis::build(x, y, s_lambda, x_star)? {
@@ -1715,7 +1707,6 @@ pub fn honest_full_conformal_with_uniform(
         set: FullConformalSet {
             intervals,
             alpha,
-            n_augmented: n + 1,
         },
         certificate: ConformalCertificate::HonestRefit,
         cost,

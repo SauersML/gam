@@ -482,9 +482,11 @@ pub(crate) fn assemble_block_local_s_psi_psi(
     block_penalty_motion(parts, per_block_lambdas, p_block)
 }
 
-/// A block that declares linear inequality rows: how many, and over which joint coefficients.
+/// Inequality rows of one block, or those that read several: how many, and over which joint
+/// coefficients.
 struct ConedBlock {
-    block: usize,
+    /// `None` for the rows that read several blocks.
+    block: Option<usize>,
     rows: usize,
     columns: std::ops::Range<usize>,
 }
@@ -504,7 +506,7 @@ fn stack_cone_rows(
         if let Some(system) = system {
             if system.a.dim() != (coned.rows, coned.columns.len()) {
                 return Err(format!(
-                    "block {} has a {:?} constraint rate for a system of {} rows over {} \
+                    "block {:?} has a {:?} constraint rate for a system of {} rows over {} \
                      coefficients",
                     coned.block,
                     system.a.dim(),
@@ -546,12 +548,16 @@ impl<F> CustomFamilyConeRowMotion<F> {
     /// The rates of all blocks, stacked. `None` when no block moves.
     fn assemble(
         &self,
-        rate: impl Fn(usize) -> Result<Option<ConstraintSet>, String>,
+        of_block: impl Fn(usize) -> Result<Option<ConstraintSet>, String>,
+        joint: impl Fn() -> Result<Option<LinearInequalityConstraints>, String>,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
         let rates = self
             .blocks
             .iter()
-            .map(|coned| rate(coned.block)?.map(|set| set.to_dense()).transpose())
+            .map(|coned| match coned.block {
+                Some(block) => of_block(block)?.map(|set| set.to_dense()).transpose(),
+                None => joint(),
+            })
             .collect::<Result<Vec<_>, String>>()?;
         if rates.iter().all(Option::is_none) {
             return Ok(None);
@@ -569,15 +575,17 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
         &self,
         psi_index: usize,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
-        self.assemble(|block| {
-            self.family.block_linear_constraint_psi_derivative(
-                &self.states,
-                &self.specs,
-                &self.hyper_layout,
-                block,
-                psi_index,
-            )
-        })
+        let (states, specs, layout) = (&self.states, &self.specs, &self.hyper_layout);
+        self.assemble(
+            |block| {
+                self.family
+                    .block_linear_constraint_psi_derivative(states, specs, layout, block, psi_index)
+            },
+            || {
+                self.family
+                    .joint_linear_constraints_psi_derivative(states, specs, layout, psi_index)
+            },
+        )
     }
 
     fn second(
@@ -585,16 +593,28 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
         psi_index_e: usize,
         psi_index_f: usize,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
-        self.assemble(|block| {
-            self.family.block_linear_constraint_psi_second_derivative(
-                &self.states,
-                &self.specs,
-                &self.hyper_layout,
-                block,
-                psi_index_e,
-                psi_index_f,
-            )
-        })
+        let (states, specs, layout) = (&self.states, &self.specs, &self.hyper_layout);
+        self.assemble(
+            |block| {
+                self.family.block_linear_constraint_psi_second_derivative(
+                    states,
+                    specs,
+                    layout,
+                    block,
+                    psi_index_e,
+                    psi_index_f,
+                )
+            },
+            || {
+                self.family.joint_linear_constraints_psi_second_derivative(
+                    states,
+                    specs,
+                    layout,
+                    psi_index_e,
+                    psi_index_f,
+                )
+            },
+        )
     }
 }
 
@@ -618,8 +638,13 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
     for (block, (set, &(start, end))) in sets.iter().zip(&ranges).enumerate() {
         let Some(set) = set else { continue };
         let system = set.to_dense()?;
-        blocks.push(ConedBlock { block, rows: system.a.nrows(), columns: start..end });
+        let rows = system.a.nrows();
+        blocks.push(ConedBlock { block: Some(block), rows, columns: start..end });
         systems.push(Some(system));
+    }
+    if let Some(joint) = family.joint_linear_constraints(states, specs)? {
+        blocks.push(ConedBlock { block: None, rows: joint.a.nrows(), columns: 0..total });
+        systems.push(Some(joint));
     }
     if blocks.is_empty() {
         return Ok(None);

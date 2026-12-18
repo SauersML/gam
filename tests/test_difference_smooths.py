@@ -55,14 +55,13 @@ def test_difference_and_error_are_those_of_the_model(family: str, formula: str) 
     for found in (shown, _difference(model, marginalise_random=False)):
         assert (set(found["level_1"]), set(found["level_2"])) == ({"B"}, {"A"})
         assert set(found["covariance_kind"]) == {"smoothing-corrected"}
-        assert np.all(found["covariance_corrected"])
         np.testing.assert_allclose(found["diff"], difference, atol=1e-10)
         np.testing.assert_allclose(found["se"], error, rtol=1e-9, atol=1e-12)
 
 
 def test_every_pair_of_groups_is_the_default() -> None:
     model = gamfit.fit(_two_groups("gaussian", 200, 7), BY_GROUP)
-    table = _difference(model, pairs=None, n=12, n_sim=128)
+    table = _difference(model, pairs=None, n=12)
     assert len(table["x"]) == 12
     assert {*table["level_1"], *table["level_2"]} == {"A", "B"}
     assert table["critical"][0] >= 1.0

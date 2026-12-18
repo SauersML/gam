@@ -549,7 +549,7 @@ mod tests {
     }
 
     fn link_runtime() -> DeviationRuntime {
-        let seed = padded_deviation_seed(&Array1::linspace(-2.5, 2.5, 101), 1.0, 0.5);
+        let seed = padded_deviation_seed(&Array1::linspace(-2.5, 2.5, 101));
         build_link_deviation_block_from_knots_design_seed_and_weights(
             &seed,
             &seed,

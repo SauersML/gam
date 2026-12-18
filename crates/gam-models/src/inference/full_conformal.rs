@@ -206,8 +206,6 @@ pub struct FullConformalSet {
     pub intervals: Vec<ConformalInterval>,
     /// Miscoverage level the set was built for.
     pub alpha: f64,
-    /// `n + 1` (augmented count) — the denominator of the conformal rank.
-    pub n_augmented: usize,
 }
 
 /// Shapes and unit prior weights, shared by every Gaussian full-conformal
@@ -692,7 +690,6 @@ impl ExactGaussianFullConformal {
         Ok(FullConformalSet {
             intervals,
             alpha,
-            n_augmented: n + 1,
         })
     }
 }
@@ -903,7 +900,7 @@ pub struct ExactFullConformalInterval {
     /// `exact_frozen`, `honest_refit`, or `refused:<reason>` (the frozen-ρ set,
     /// with no finite-sample guarantee).
     pub certificate: ConformalCertificate,
-    /// Factorizations, eigendecompositions, cold refits and cells the row cost.
+    /// Factorizations, cold refits and cells the row cost.
     pub cost: HonestConformalCost,
 }
 

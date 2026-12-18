@@ -2,11 +2,11 @@
 //! integrates, and the definition its bands are asked for.
 
 use crate::predict::InferenceCovarianceMode;
-use crate::predict::linalg::PredictionCovarianceBackend;
-use gam_linalg::matrix::SymmetricMatrix;
+use crate::predict::linalg::{FactorizedCovariance, PredictionCovarianceBackend};
 use gam_problem::EstimationError;
-use gam_solve::model_types::{CovarianceDeclined, UnifiedFitResult};
+use gam_solve::model_types::{CovarianceDeclined, PosteriorCenter, UnifiedFitResult};
 use ndarray::{Array1, Array2, ArrayView2, s};
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// What the posterior-mean point is conditional on when the fit withheld its coefficient covariance
@@ -127,20 +127,14 @@ pub(crate) fn conditional_covariance<'a>(
             .map_err(EstimationError::InvalidInput)?,
         None => None,
     };
-    PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
-        SymmetricMatrix::Dense(hessian.clone()),
-        scale,
-        correction,
-    )
-    .and_then(|backend| match gauge_lift {
-        Some(lift) => backend.with_gauge_lift(lift),
-        None => Ok(backend),
-    })
-    .map_err(|err| {
+    let mut law = FactorizedCovariance::new(hessian.clone(), scale).map_err(|err| {
         EstimationError::InvalidInput(format!(
             "{label}: failed to build the saved penalized-Hessian precision: {err}"
         ))
-    })
+    })?;
+    law.truncation = correction.map(Cow::Borrowed);
+    law.lift = gauge_lift;
+    Ok(PredictionCovarianceBackend::from_factorized(law))
 }
 
 /// The covariance behind a band, in exactly the definition asked for. A fit that withheld its
@@ -193,11 +187,29 @@ pub fn reported_covariance<'a>(
     ))
 }
 
+/// Why `fit` has no posterior mean, `None` where it has one: the data say too little for it.
+pub(crate) fn posterior_mean_missing(fit: &UnifiedFitResult) -> Option<String> {
+    match &fit.artifacts.posterior_center {
+        PosteriorCenter::NotFound(reason) => Some(reason.clone()),
+        PosteriorCenter::AtCoefficients | PosteriorCenter::Shifted { .. } => {
+            fit.posterior_moment_decline().map(|decline| decline.summary())
+        }
+    }
+}
+
+/// Why a curve of `fit` has no band, `None` where it has one: there is no posterior mean that the
+/// band would lie around. The curve is that of the fitted coefficients then.
+pub(crate) fn band_missing(fit: &UnifiedFitResult) -> Option<String> {
+    let reason = posterior_mean_missing(fit)?;
+    Some(format!(
+        "the curve is that of the fitted coefficients, with no standard errors and no band: {reason}"
+    ))
+}
+
 /// The normal law of a fit's coefficients behind every band whose covariance the caller does not
 /// name. Under a curved link neither moment is that of the mode.
 pub(crate) struct PublishedPosterior<'a> {
     pub center: Array1<f64>,
-    pub source: InferenceCovarianceMode,
     covariance: PredictionCovarianceBackend<'a>,
 }
 
@@ -209,7 +221,7 @@ impl<'a> PublishedPosterior<'a> {
         };
         let source = fit.published_covariance_mode();
         let covariance = reported_covariance(fit, center.len(), source, label)?;
-        Ok(Self { center, source, covariance })
+        Ok(Self { center, covariance })
     }
 
     /// The covariance of the coefficients `block`.
@@ -255,49 +267,41 @@ fn smoothing_corrected_factorized_backend<'a>(
         .as_ref()
         .and_then(|geometry| geometry.constrained_posterior.as_ref());
     let scale = fit.coefficient_covariance_scale()?;
-    let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-        SymmetricMatrix::Dense(factors.grown(hessian)),
-        scale * factors.noise,
-    )
-    .and_then(|backend| {
+    let corrected = || -> Result<FactorizedCovariance<'a>, String> {
+        let mut law = FactorizedCovariance::new(factors.grown(hessian), scale * factors.noise)?;
         let shift = posterior
             .map(|posterior| {
                 let slope = posterior.slope_at_mode(hessian, scale)?;
                 let moved = posterior.unconstrained_center()? - &posterior.mode;
-                factors.along(&slope, &moved, scale, |rhs| backend.apply_columns(rhs))
+                factors.along(&slope, &moved, scale, |rhs| law.apply(rhs))
             })
             .transpose()?;
-        backend.with_smoothing_correction(factors.spread, |ambient| match posterior.zip(shift) {
-            Some((posterior, shift)) => {
-                let normals = ambient.apply_columns(&posterior.constraints.a.t().to_owned())?;
-                Ok(posterior.under(normals.view(), &shift)?.correction()?.cloned())
-            }
-            None => Ok(None),
-        })
-    })
-    .and_then(|backend| match gauge_lift {
-        Some(lift) => backend.with_gauge_lift(lift),
-        None => Ok(backend),
-    })
-    .map_err(|reason| {
+        law.smoothing = Some(factors.spread);
+        if let Some((posterior, shift)) = posterior.zip(shift) {
+            let normals = law.apply(&posterior.constraints.a.t().to_owned())?;
+            let truncated = posterior.under(normals.view(), &shift)?;
+            law.truncation = truncated.correction()?.cloned().map(Cow::Owned);
+        }
+        law.lift = gauge_lift;
+        Ok(law)
+    };
+    let law = corrected().map_err(|reason| {
         EstimationError::InvalidInput(format!(
             "{label}: the factorized smoothing-corrected covariance could not be built: {reason}"
         ))
     })?;
-    Ok(Some(backend))
+    Ok(Some(PredictionCovarianceBackend::from_factorized(law)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::predict::test_support::{
-        corrected_half_normal_fit, half_normal_fit, mean_fit, profiled_fit,
+        corrected_half_normal_fit, declined_half_normal_fit, half_normal_fit, mean_fit,
+        profiled_fit,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_linalg::roundoff::accumulation_band;
-    use gam_solve::constrained_posterior::{
-        ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
-    };
     use gam_solve::model_types::{FactorizedSmoothingCorrection, SmoothingFactors};
     use ndarray::array;
 
@@ -410,25 +414,9 @@ mod tests {
     /// centred on.
     #[test]
     fn a_declined_posterior_moment_refuses_every_covariance_3749() {
-        let mut fit = corrected_half_normal_fit(0.5);
-        reported_covariance(&fit, 1, SmoothingCorrected, "band").expect("the certified fit");
-        let geometry = fit.geometry.as_mut().expect("fit geometry");
-        let constraints = geometry
-            .constrained_posterior
-            .take()
-            .expect("a constrained posterior")
-            .constraints;
-        geometry.constrained_posterior = Some(ConstrainedPosteriorGeometry::with_decline(
-            constraints,
-            array![0.0],
-            ConePosteriorMomentDecline {
-                ambient_precision_failure: "a test".to_string(),
-                properness: ConePropernessEvidence::CertificationFailed {
-                    reason: "a test".to_string(),
-                },
-                active_rows: Vec::new(),
-            },
-        ));
+        let certified = corrected_half_normal_fit(0.5);
+        reported_covariance(&certified, 1, SmoothingCorrected, "band").expect("the certified fit");
+        let fit = declined_half_normal_fit();
         for mode in [Conditional, SmoothingCorrected] {
             let reason = refusal(reported_covariance(&fit, 1, mode, "declined band"));
             assert!(

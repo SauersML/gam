@@ -2,6 +2,8 @@
 ``plot_terms`` draws it.
 """
 
+import json
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -12,6 +14,7 @@ import pytest
 from scipy import stats
 
 import gamfit
+from gamfit.errors import GamInferenceWarning
 
 ROWS = 600
 SHIFTS = {"a": 0.0, "b": 0.8, "c": -0.5}
@@ -41,13 +44,13 @@ def gaussian():
     return gamfit.fit(data, "y ~ s(x, by=z, k=8)")
 
 
-def _block(model, term, rows):
-    """The columns of ``term`` at ``rows``, its coefficients, and the centre and covariance of
-    their posterior."""
+def _block(model, term, rows, source="smoothing-corrected"):
+    """The columns of ``term`` at ``rows``, its coefficients, and the centre and the covariance
+    named ``source`` of their posterior."""
     (block,) = [b for b in model.term_blocks if b.name == term]
     part = slice(block.start, block.end)
     design = model.design_matrix(rows)
-    covariance = design.covariance_smoothing_corrected[part, part]
+    covariance = getattr(design, "covariance_" + source.replace("-", "_"))[part, part]
     return design.matrix[:, part], design.coefficients[part], design.posterior_center[part], covariance
 
 
@@ -177,7 +180,7 @@ def test_a_group_without_events_has_the_spread_of_its_posterior():
     y = np.concatenate([np.arange(40) % 2, np.arange(40) % 4 == 0, np.zeros(40)]).astype(float)
     model = gamfit.fit({"g": g, "y": y}, "y ~ g", family="binomial")
     effect = model.partial_dependence("g")
-    columns, *posterior = _block(model, "g", {"g": effect.labels()})
+    columns, *posterior = _block(model, "g", {"g": effect.labels()}, effect.covariance_source)
     _assert_effect(effect, columns, *posterior)
     (block,) = [b for b in model.term_blocks if b.name == "g"]
     part = slice(block.start, block.end)
@@ -187,6 +190,39 @@ def test_a_group_without_events_has_the_spread_of_its_posterior():
     (points,) = [line for line in axis.lines if line.get_label() == "fit"]
     np.testing.assert_array_equal(points.get_ydata(), effect.fit)
     plt.close("all")
+
+
+def test_a_curve_without_a_posterior_mean_stands_alone(data, model):
+    """The data can say too little for the mean that a band lies around. The curve needs none."""
+    saved = json.loads(model.dumps())
+    artifacts = saved["model"]["fit_result"]["artifacts"]
+    artifacts["posterior_center"] = {"NotFound": "too few events"}
+    bare = gamfit.loads(json.dumps(saved).encode())
+    for term in AXES:
+        whole = model.partial_dependence(term, n_points=15)
+        with pytest.warns(GamInferenceWarning, match="no band: too few events"):
+            effect = bare.partial_dependence(term, n_points=15)
+        np.testing.assert_array_equal(effect.fit, whole.fit)
+        assert whole.band_missing is None and "too few events" in effect.band_missing
+        bands = [effect.lower, effect.upper, effect.simultaneous_lower, effect.simultaneous_upper]
+        assert np.isnan([effect.se, *bands]).all()
+        assert np.isnan([effect.pointwise_critical, effect.simultaneous_critical]).all()
+    with pytest.warns(GamInferenceWarning, match="too few events"):
+        axes = bare.plot_terms(list(AXES), n_points=15)
+    assert [len(axis.lines) > 0 for axis in axes] == [True, True, True, False]
+    plt.close("all")
+
+    asked = {"view": "x", "group": "g", "n": 5, "return_type": "dict"}
+    whole = model.difference_smooth(**asked)
+    with pytest.warns(GamInferenceWarning, match="too few events"):
+        table = bare.difference_smooth(**asked)
+    np.testing.assert_array_equal(table["diff"], whole["diff"])
+    assert np.isnan([table[name] for name in ("se", "lower", "upper", "critical")]).all()
+
+    # The report needs no prediction. It says what it leaves out.
+    page = bare.report(data=data)
+    assert "Residual diagnostics omitted" in page and "too few events" in page
+    assert "Plotly.newPlot('smooth_" in page
 
 
 def test_a_smooth_by_a_number_is_linear_in_it_beyond_the_data(gaussian):

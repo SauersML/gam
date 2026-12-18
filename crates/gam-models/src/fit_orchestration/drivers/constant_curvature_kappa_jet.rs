@@ -78,7 +78,7 @@ impl ProfiledRemlPsiJet {
     }
 
     /// The η-PROFILED κ jet: `V_p(κ) = min_η V(κ, η)`, read off the jet at an
-    /// interior η̂ with `V_ηη > 0`.
+    /// interior η̂.
     ///
     /// The envelope theorem `V_p′ = V_κ` holds only where `V_η = 0` exactly, and
     /// the inner solve does not stop there: its certificate bounds the Newton
@@ -103,25 +103,21 @@ impl ProfiledRemlPsiJet {
     /// solve stopped inside its band — and at `V_η = 0` it is the plain envelope
     /// and Schur reduction, the same one this file applies to the ρ̂ response.
     ///
-    /// Refuses rather than substituting a number when `V_ηη` cannot identify the
-    /// reduction: at a non-positive η-curvature the inner problem is not at a
-    /// minimum and neither the Newton minimizer nor the profile's second
-    /// derivative is defined there.
-    fn eta_profiled_kappa_jet(&self) -> Result<(f64, f64, f64), EstimationError> {
-        let v_ee = self.hessian[1][1];
-        if !(v_ee.is_finite() && v_ee > 0.0) {
-            crate::bail_invalid_estim!(
-                "constant-curvature ψ jet cannot profile η out: the range curvature is {v_ee:.3e}, \
-                 so the inner minimum in η is not identified"
-            );
-        }
+    /// `resolution` is the smallest `V_ηη` that the criterion resolves. A smaller
+    /// one, of either sign, is not told apart from it, so it is read as that one.
+    /// Where the criterion has no range, as with a smooth that the penalty has
+    /// switched off, `V_η` and `V_κη` are rounding and both corrections vanish.
+    /// Where κ and η are strongly coupled there, `V_κη² > V_κκ·resolution`, `V_p″`
+    /// comes out negative and the search over κ goes on.
+    fn eta_profiled_kappa_jet(&self, resolution: f64) -> (f64, f64, f64) {
+        let v_ee = self.hessian[1][1].max(resolution);
         let v_e = self.gradient[1];
         let v_ke = self.hessian[0][1];
-        Ok((
+        (
             self.value - 0.5 * v_e * v_e / v_ee,
             self.gradient[0] - v_ke * v_e / v_ee,
             self.hessian[0][0] - v_ke * v_ke / v_ee,
-        ))
+        )
     }
 }
 

@@ -3,42 +3,28 @@ use super::*;
 pub(crate) struct OuterFirstOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
-    /// Inner-PIRLS progress channel (see `InnerProgressFeedback`). The bridge
-    /// reads the last inner solve's convergence report for the stationarity
-    /// certificate. It never truncates the inner solve (#3536), so the
-    /// line-search cost and the gradient are evaluated at the same
-    /// converged-inner objective.
-    pub(crate) inner_progress: Option<InnerProgressFeedback>,
     /// Counts gradient EVALUATIONS, which is not the same thing as outer
     /// iterations and is why this is no longer called `iter_count` (#2613): the
     /// Strong-Wolfe search evaluates the gradient at every trial that clears
     /// Armijo, so on #2392's recovery this reached 18 while `opt::Bfgs` had
     /// completed exactly ZERO iterations — and the refusal message published
     /// "after 18 outer iteration(s)". Accepted outer steps are counted by
-    /// `CostStallGuard::accepted_iters`, fed from `on_step_accepted`; the
-    /// inner-PIRLS schedule reads `InnerProgressFeedback.accepted_iter` from
-    /// the same signal. This counter is for logging and for the
-    /// "no gradient evaluation has ever succeeded on this seed" probe-refusal
-    /// gate, both of which want evaluations.
+    /// `CostStallGuard::accepted_iters`, fed from `on_step_accepted`. This
+    /// counter is for logging and for the "no gradient evaluation has ever
+    /// succeeded on this seed" probe-refusal gate, both of which want evaluations.
     pub(crate) first_order_evals: usize,
     /// Most recent derivative-evaluation point. Value-only line-search probes
     /// log their distance from this reference so hidden backtracking work is
     /// visible in STAGE traces.
     pub(crate) last_value_grad_rho: Option<Array1<f64>>,
-    /// Exact memo for recent line-search value probes. BFGS can re-query the
-    /// same rejected trial when switching Wolfe strategies; the SAE inner solve
-    /// behind a Value probe is deterministic, so serving an identical rho from
-    /// this memo preserves the objective while avoiding duplicate refinement
-    /// work.
-    pub(crate) value_probe_cache: Vec<ValueProbeCacheEntry>,
     /// Gradient-independent cost-stall convergence guard. `opt::Bfgs` only
     /// terminates on a small *projected gradient norm* (its stall exit ANDs
     /// gradient-smallness with cost-smallness), so on a fully-penalized
     /// (double-penalty) REML surface with a shallow, weakly-identified valley —
     /// where the REML score flatlines while `‖∇_ρ V‖` plateaus *above*
     /// tolerance — no opt-side exit ever fires and BFGS burns its entire
-    /// `max_iterations` budget (each iteration spending many line-search +
-    /// coordinate-rescue + jiggle probes) on every seed. That is the #1089
+    /// `max_iterations` budget (each iteration spending many line-search
+    /// probes) on every seed. That is the #1089
     /// pathology: a trivial n≈30..120 Gaussian fit emitting ~850k cost-only
     /// evaluations until a wall-clock budget kills it. This guard adds the
     /// missing mgcv-style score-change stop: it watches the accepted-iterate
@@ -76,8 +62,7 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
     /// costs differ negligibly — of course they do, they are converging — and
     /// the guard read its window of "6 consecutive accepted steps with no
     /// improvement" as a flat valley and halted the solver *inside* one
-    /// iteration, before `opt`'s own rescue ladder (global-best salvage, then
-    /// trust-region dogleg) gets a turn.
+    /// iteration.
     ///
     /// `opt::OptimizerObserver`'s doc names this exact hazard — "which
     /// conflates trial-eval probes with real outer steps" — and gam already
@@ -109,8 +94,6 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
     /// seed loop, which restarts the search there when the run ends above it.
     pub(crate) stratum_probe: Option<Arc<Mutex<Option<StratumProbe>>>>,
 }
-
-pub(crate) const VALUE_PROBE_CACHE_CAPACITY: usize = 256;
 
 /// Sentinel embedded in the fatal [`ObjectiveEvalError`] message the bridge
 /// returns when [`CostStallGuard`] halts BFGS on a cost stall. `opt::Bfgs`
@@ -248,8 +231,8 @@ pub(crate) fn sample_resolution(
 /// One sample the cost-stall guard judges (#3018).
 ///
 /// `resolution` bounds the evaluation error of `value`, `|V̂ − V| ≤ resolution`
-/// ([`sample_resolution`]). `grad_norm` is the bound-projected gradient norm.
-/// `trusted` is the inner solve's convergence flag for this sample (#1426).
+/// ([`sample_resolution`]). `grad_norm` is the bound-projected gradient norm. An evaluation
+/// whose inner solve did not converge is an error and never a sample (#1426, #3536).
 /// `curvature_psd` is its reduced-Hessian verdict, `Some(false)` for a certified
 /// strict saddle.
 pub(crate) use opt::StallSample;
@@ -556,7 +539,6 @@ impl CostStallGuard {
             value,
             resolution,
             grad_norm,
-            trusted: true,
             curvature_psd: hessian_psd,
         });
         self.mirror();
@@ -567,13 +549,6 @@ impl CostStallGuard {
     /// the trust region, the linear model's `−g_bᵀs` for a line search. The rule
     /// is [`opt::StallMonitor::observe`]'s: a step that buys no resolved progress
     /// while its model promised none either stalls, and one stalled step decides.
-    ///
-    /// `sample.trusted` is the inner-PIRLS convergence flag for THIS iterate's
-    /// solve, the load-bearing #1426 input: at the under-penalized (λ→0) ridge the
-    /// inner PIRLS hits its iteration cap, so the cost it reports is a half-fit
-    /// artifact smaller than the honest criterion at the well-penalized optimum. A
-    /// non-converged inner solve is therefore never recorded as best and never
-    /// judged a stall.
     pub(crate) fn observe(
         &mut self,
         sample: StallSample<'_>,
@@ -646,19 +621,6 @@ impl CostStallGuard {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ValueProbeCacheEntry {
-    rho: Array1<f64>,
-    outcome: CachedValueProbeOutcome,
-}
-
-#[derive(Clone)]
-pub(crate) enum CachedValueProbeOutcome {
-    Cost(f64),
-    Recoverable(String),
-    Fatal(String),
-}
-
 /// Compact rendering of an outer θ point for the `[STAGE] outer eval` trace.
 ///
 /// The trace used to report the VERDICT of an outer evaluation (its cost, its
@@ -711,71 +673,6 @@ pub(crate) fn same_outer_point(a: &Array1<f64>, b: &Array1<f64>) -> bool {
         && a.iter()
             .zip(b.iter())
             .all(|(left, right)| left.to_bits() == right.to_bits())
-}
-
-pub(crate) fn cached_value_probe_result(
-    outcome: &CachedValueProbeOutcome,
-) -> Result<f64, ObjectiveEvalError> {
-    match outcome {
-        CachedValueProbeOutcome::Cost(cost) => Ok(*cost),
-        CachedValueProbeOutcome::Recoverable(message) => {
-            Err(ObjectiveEvalError::recoverable(message.clone()))
-        }
-        CachedValueProbeOutcome::Fatal(message) => Err(ObjectiveEvalError::fatal(message.clone())),
-    }
-}
-
-pub(crate) fn cache_value_probe_result(
-    result: &Result<f64, ObjectiveEvalError>,
-) -> CachedValueProbeOutcome {
-    match result {
-        Ok(cost) => CachedValueProbeOutcome::Cost(*cost),
-        Err(err) if err.is_recoverable() => {
-            CachedValueProbeOutcome::Recoverable(err.message().to_string())
-        }
-        Err(err) => CachedValueProbeOutcome::Fatal(err.message().to_string()),
-    }
-}
-
-pub(crate) fn value_probe_outcome_label(outcome: &CachedValueProbeOutcome) -> &'static str {
-    match outcome {
-        CachedValueProbeOutcome::Cost(_) => "cost",
-        CachedValueProbeOutcome::Recoverable(_) => "recoverable",
-        CachedValueProbeOutcome::Fatal(_) => "fatal",
-    }
-}
-
-/// Whether a memoized value probe is a refused trial, kept across value+gradient
-/// evaluations so a re-queried refusal does not pay another inner solve. A
-/// finite cost is never a refusal: refusals arrive as typed
-/// [`ObjectiveEvalError`]s, and `finite_cost_or_error` turns a non-finite cost
-/// into one before it is cached (#3543).
-pub(crate) fn value_probe_reject_outcome(outcome: &CachedValueProbeOutcome) -> bool {
-    match outcome {
-        CachedValueProbeOutcome::Cost(_) => false,
-        CachedValueProbeOutcome::Recoverable(_) | CachedValueProbeOutcome::Fatal(_) => true,
-    }
-}
-
-pub(crate) fn remember_value_probe(
-    cache: &mut Vec<ValueProbeCacheEntry>,
-    rho: &Array1<f64>,
-    outcome: CachedValueProbeOutcome,
-) {
-    if let Some(entry) = cache
-        .iter_mut()
-        .find(|entry| same_outer_point(&entry.rho, rho))
-    {
-        entry.outcome = outcome;
-        return;
-    }
-    if cache.len() == VALUE_PROBE_CACHE_CAPACITY {
-        cache.remove(0);
-    }
-    cache.push(ValueProbeCacheEntry {
-        rho: rho.clone(),
-        outcome,
-    });
 }
 
 /// Classify a failure produced while evaluating one trial-point probe: a BFGS
@@ -903,50 +800,10 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
         // evaluation before doing anything else: a stalled verdict must halt
         // this call rather than pay another inner solve first (#2613).
         self.drain_accepted_steps()?;
-        // Every call that lands here is a real line-search probe: no step
-        // budget shortens or refuses a probe, on this side or in opt.
-        //
         self.layout
             .validate_point_len(x, "outer eval_cost failed")?;
         let trial_rho_distance = trial_rho_distance(self.last_value_grad_rho.as_ref(), x);
         let stage_start = std::time::Instant::now();
-        if let Some(entry) = self
-            .value_probe_cache
-            .iter()
-            .find(|entry| same_outer_point(&entry.rho, x))
-        {
-            let outcome_label = value_probe_outcome_label(&entry.outcome);
-            log::debug!(
-                "[STAGE] outer eval start order=Value dim={} trial_rho_distance={:.3e} (first-order bridge, eval={}, cached=true)",
-                x.len(),
-                trial_rho_distance,
-                self.first_order_evals
-            );
-            match &entry.outcome {
-                CachedValueProbeOutcome::Cost(cost) => log::debug!(
-                    "[STAGE] outer eval end order=Value elapsed={:.3}s cost={:.6e} trial_rho_distance={:.3e} (first-order bridge, eval={}, cached=true)",
-                    stage_start.elapsed().as_secs_f64(),
-                    cost,
-                    trial_rho_distance,
-                    self.first_order_evals
-                ),
-                CachedValueProbeOutcome::Recoverable(_) | CachedValueProbeOutcome::Fatal(_) => {
-                    log::debug!(
-                        "[STAGE] outer eval end order=Value elapsed={:.3}s outcome={} trial_rho_distance={:.3e} (first-order bridge, eval={}, cached=true)",
-                        stage_start.elapsed().as_secs_f64(),
-                        outcome_label,
-                        trial_rho_distance,
-                        self.first_order_evals
-                    );
-                }
-            }
-            if matches!(entry.outcome, CachedValueProbeOutcome::Cost(_))
-                && let Some(guard) = self.cost_stall.as_mut()
-            {
-                guard.observe_feasible_probe();
-            }
-            return cached_value_probe_result(&entry.outcome);
-        }
         log::debug!(
             "[STAGE] outer eval start order=Value dim={} trial_rho_distance={:.3e} (first-order bridge, eval={})",
             x.len(),
@@ -969,8 +826,6 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
                 }
                 None => Ok(cost),
             });
-        let cached_outcome = cache_value_probe_result(&result);
-        remember_value_probe(&mut self.value_probe_cache, x, cached_outcome);
         match &result {
             Ok(cost) => {
                 if let Some(guard) = self.cost_stall.as_mut() {
@@ -1142,19 +997,6 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
         // evaluation before doing anything else: a stalled verdict must halt
         // this call rather than pay another inner solve first (#2613).
         self.drain_accepted_steps()?;
-        // Rescue steps can ask for a gradient without a preceding value probe.
-        // On a rank-constrained search, establish feasibility first: derivatives
-        // across the rank boundary belong to another criterion. Ordinary Wolfe
-        // probes already have a cached value and pay no additional evaluation.
-        let at_incumbent = self.incumbent.as_ref()
-            .is_some_and(|incumbent| same_outer_point(&incumbent.rho, x));
-        let priced_here = self.value_probe_cache.iter().any(|entry| {
-            same_outer_point(&entry.rho, x)
-                && matches!(entry.outcome, CachedValueProbeOutcome::Cost(_))
-        });
-        if self.stratum_rank.is_some() && !at_incumbent && !priced_here {
-            self.eval_cost(x)?;
-        }
         let stage_start = std::time::Instant::now();
         log::debug!(
             "[STAGE] outer eval start order=ValueAndGradient dim={} (first-order bridge, eval={})",
@@ -1202,8 +1044,6 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
         let g_norm = eval.gradient.iter().map(|v| v * v).sum::<f64>().sqrt();
         let gradient = eval.gradient;
         self.last_value_grad_rho = Some(x.clone());
-        self.value_probe_cache
-            .retain(|entry| value_probe_reject_outcome(&entry.outcome));
         log::debug!(
             "[STAGE] outer eval end order=ValueAndGradient elapsed={:.3}s cost={:.6e} |g|={:.3e} (first-order bridge, eval={}) theta={} g={}",
             stage_start.elapsed().as_secs_f64(),
@@ -1224,17 +1064,6 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
         // `drain_accepted_steps` once `opt` reports, through
         // `OuterAcceptObserver`, which one it accepted. See the
         // `accepted_steps` field doc for what the conflation cost.
-        //
-        // #1426: read the inner-PIRLS convergence flag for the solve THIS eval
-        // just ran (the feedback atomics are updated by `execute_pirls_if_needed`
-        // after each inner solve, so the snapshot now reflects this ρ).
-        // A non-finite / non-converged inner solve makes the reported
-        // cost/gradient untrustworthy; the guard must not record it as
-        // best-so-far nor count it toward a stall. `None` (no feedback wired)
-        // defaults to `true` so routes without inner-progress feedback are unchanged.
-        // It is captured HERE rather than at fold time because the snapshot is
-        // only valid immediately after this ρ's solve.
-        let inner_converged = inner_solve_converged(self.inner_progress.as_ref());
         if let Some(guard) = self.cost_stall.as_ref() {
             let resolution = guard.value_resolution(eval.cost, &evidence);
             // The stall guard's stationarity test must use the bound-PROJECTED
@@ -1255,11 +1084,7 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
                 resolution,
                 gradient: gradient.clone(),
                 projected_grad_norm,
-                inner_converged,
             };
-            if self.pending_first_order.len() >= PENDING_FIRST_ORDER_CAPACITY {
-                self.pending_first_order.remove(0);
-            }
             self.pending_first_order.push(sample);
         }
         Ok(FirstOrderSample {
@@ -1345,83 +1170,25 @@ impl OuterFirstOrderBridge<'_> {
             return Ok(());
         }
         for step in &steps {
-            match self.resolve_accepted_iterate(step) {
-                Some(sample) => {
-                    self.incumbent = Some(OuterIncumbent::at(&sample));
-                    self.fold_accepted_iterate(&sample, step.predicted_decrease)?;
-                }
-                None => log::trace!(
-                    "[OUTER] accepted outer step {} (step_norm={:.3e}, actual_decrease={:.3e}) \
-                     matched none of the {} first-order evaluations since the last accept; \
-                     the cost-stall guard skips it rather than fold a point opt did not accept",
-                    step.iter,
-                    step.step_norm,
-                    step.actual_decrease,
-                    self.pending_first_order.len(),
-                ),
+            if let Some(sample) = self.accepted_evaluation(step) {
+                self.incumbent = Some(OuterIncumbent::at(&sample));
+                self.fold_accepted_iterate(&sample, step.predicted_decrease)?;
             }
         }
         self.pending_first_order.clear();
         Ok(())
     }
 
-    /// Decide WHICH pending first-order evaluation is the iterate `opt`
-    /// accepted.
+    /// The evaluation behind a step `opt` accepted.
     ///
-    /// `opt::StepInfo` carries no point: only `actual_decrease = f_k − f_next`
-    /// and `step_norm = ‖x_next − x_k‖`. Both are reconcilable against the
-    /// bridge's own incumbent, and the cost is the sharper of the two (an f64
-    /// criterion value pins an iterate; a step LENGTH does not distinguish two
-    /// trials equidistant from `x_k`). So match on the reconstructed cost
-    /// first, newest candidate wins, and fall back to the step length only when
-    /// no cost matches — which happens when `opt` moved the incumbent through
-    /// one of its rescue paths (global-best salvage, trust-region dogleg), none
-    /// of which fire the observer, leaving this bridge's incumbent stale.
-    fn resolve_accepted_iterate(&self, step: &AcceptedOuterStep) -> Option<PendingOuterEval> {
-        if self.pending_first_order.is_empty() {
-            return None;
-        }
-        let target = self
-            .incumbent
-            .as_ref()
-            .map(|incumbent| incumbent.cost - step.actual_decrease)
-            .filter(|target| target.is_finite());
-        if let Some(target) = target {
-            let slack = ACCEPTED_STEP_COST_MATCH_ULPS * f64::EPSILON * (1.0 + target.abs());
-            if let Some(found) = self
-                .pending_first_order
-                .iter()
-                .rev()
-                .find(|entry| (entry.cost - target).abs() <= slack)
-            {
-                return Some(found.clone());
-            }
-        }
-        // Step-length fallback. Without a usable incumbent ρ there is nothing
-        // to measure a length against, so take the most recent evaluation —
-        // the line search returns the trial it evaluated last on every path
-        // that does not go through a rescue.
-        let Some(incumbent_rho) = self.incumbent.as_ref().map(|incumbent| &incumbent.rho) else {
-            return self.pending_first_order.last().cloned();
-        };
-        if !step.step_norm.is_finite() {
-            return self.pending_first_order.last().cloned();
-        }
-        self.pending_first_order
-            .iter()
-            .rev()
-            .map(|entry| {
-                let moved = entry
-                    .rho
-                    .iter()
-                    .zip(incumbent_rho.iter())
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum::<f64>()
-                    .sqrt();
-                (entry, (moved - step.step_norm).abs())
-            })
-            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(entry, _)| entry.clone())
+    /// `opt` accepts a trial only after asking for its gradient, but it reports how far the value
+    /// fell and not where to. So it is the evaluation whose value lies nearest to that, and the
+    /// newest of several. A step's length would not tell apart two trials on either side.
+    fn accepted_evaluation(&self, step: &AcceptedOuterStep) -> Option<PendingOuterEval> {
+        let value = self.incumbent.as_ref()?.cost - step.actual_decrease;
+        let off = |entry: &PendingOuterEval| (entry.cost - value).abs();
+        let newest_first = self.pending_first_order.iter().rev();
+        newest_first.min_by(|a, b| off(a).total_cmp(&off(b))).cloned()
     }
 
     /// Fold one ACCEPTED outer iterate into the cost-stall guard and act on the
@@ -1450,7 +1217,6 @@ impl OuterFirstOrderBridge<'_> {
                     value: sample.cost,
                     resolution: sample.resolution,
                     grad_norm: sample.projected_grad_norm,
-                    trusted: sample.inner_converged,
                     curvature_psd: None,
                 },
                 predicted_decrease,
@@ -1530,27 +1296,6 @@ impl OuterFirstOrderBridge<'_> {
     }
 }
 
-/// Did the inner PIRLS for the most recent outer eval converge?
-///
-/// Returns the feedback's `last_converged` flag, defaulting to `true` when there
-/// is no feedback wired (`feedback == None`) or no inner solve has reported yet
-/// (`last_iters == 0`, e.g. the very first outer eval). Defaulting to `true`
-/// keeps routes without inner-progress feedback — and the cold-start iterate —
-/// on their existing behavior; the #1426 guard only *withholds trust* from an
-/// iterate KNOWN to have a non-converged inner solve, it never invents distrust.
-///
-/// IMPORTANT: this must be read AFTER the outer eval has run, so the feedback
-/// atomics, set by `execute_pirls_if_needed` post-solve, describe the solve at
-/// the current ρ.
-pub(crate) fn inner_solve_converged(feedback: Option<&InnerProgressFeedback>) -> bool {
-    match feedback {
-        Some(feedback) if feedback.last_iters.load(Ordering::Relaxed) != 0 => {
-            feedback.last_converged.load(Ordering::Relaxed)
-        }
-        _ => true,
-    }
-}
-
 pub(crate) struct OuterSecondOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
@@ -1561,8 +1306,6 @@ pub(crate) struct OuterSecondOrderBridge<'a> {
     /// that gate one optimizer step); skipped on `eval_cost` so linesearch
     /// trial points do not flood the log.
     pub(crate) eval_count: usize,
-    /// Inner-PIRLS progress channel, mirroring `OuterFirstOrderBridge`.
-    pub(crate) inner_progress: Option<InnerProgressFeedback>,
     /// Most recent derivative-evaluation point, used to log value-probe
     /// displacement in line-search / trial-acceptance STAGE traces.
     pub(crate) last_value_grad_rho: Option<Array1<f64>>,
@@ -1742,15 +1485,9 @@ impl OuterSecondOrderBridge<'_> {
             hessian,
             hessian_psd,
             curvature,
-            inner_converged,
             evidence,
         } = trial;
-        let (cost, hessian_psd, inner_converged) = (*cost, *hessian_psd, *inner_converged);
-        // #1426: `inner_converged` is the inner-PIRLS convergence flag for the
-        // solve behind this trial, snapshotted when it was evaluated (see the
-        // matching read in the first-order bridge). A non-converged inner solve
-        // at the λ→0 ridge reports a half-fit cost the guard must not adopt as
-        // best-so-far.
+        let (cost, hessian_psd) = (*cost, *hessian_psd);
         let Some(guard) = self.cost_stall.as_mut() else {
             return None;
         };
@@ -1768,7 +1505,6 @@ impl OuterSecondOrderBridge<'_> {
             value: cost,
             resolution: *resolution,
             grad_norm,
-            trusted: inner_converged,
             curvature_psd: hessian_psd,
         };
         let verdict = guard.observe(sample, predicted_decrease);
@@ -2074,8 +1810,7 @@ impl OuterSecondOrderBridge<'_> {
         // in, so the guard's best is the minimum over the trajectory INCLUDING
         // this point; `cost <= best` therefore says "this point IS the
         // incumbent" and nothing weaker. A trial the guard declined to adopt
-        // (a non-converged inner solve, say) leaves the best where it was and
-        // cannot end the run.
+        // leaves the best where it was and cannot end the run.
         if !(cost <= guard.best_value()) {
             return None;
         }
@@ -2475,7 +2210,6 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
                 hessian: hessian.clone(),
                 hessian_psd,
                 curvature,
-                inner_converged: inner_solve_converged(self.inner_progress.as_ref()),
                 evidence: self.decrement_verdict_config.is_some().then_some(evidence),
             });
         }
@@ -2488,16 +2222,12 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
     }
 }
 
-/// `opt::OptimizerObserver` that increments
-/// `InnerProgressFeedback.accepted_iter` on every accepted outer
-/// step. ARC probes trials it then rejects, so consumers read
-/// `accepted_iter` from the feedback channel instead of inferring it from raw
-/// eval counts.
+/// `opt::OptimizerObserver` that reports every accepted outer step. ARC probes
+/// trials it then rejects, so a count of evaluations is not one of steps.
 pub(crate) struct OuterAcceptObserver {
-    /// Inner-PIRLS progress channel. `None` on routes that carry no inner
-    /// progress feedback; the observer is still installed
-    /// for [`Self::accepted_steps`] and [`Self::census`].
-    pub(crate) feedback: Option<InnerProgressFeedback>,
+    /// The counter that the objective reads, if it asked for one
+    /// (`OuterProblem::with_accepted_step_counter`).
+    pub(crate) counter: Option<Arc<AtomicUsize>>,
     /// Trajectory census (#2735), read by the runner after the solver returns.
     /// `None` on routes whose summary does not report one.
     pub(crate) census: Option<Arc<OuterStepCensus>>,
@@ -2622,12 +2352,10 @@ impl OptimizerObserver for OuterAcceptObserver {
             info.predicted_decrease,
             info.actual_decrease,
         );
-        if let Some(feedback) = self.feedback.as_ref() {
-            feedback.accepted_iter.fetch_add(1, Ordering::Relaxed);
+        if let Some(counter) = self.counter.as_ref() {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
         self.accepted_steps.push(AcceptedOuterStep {
-            iter: info.iter,
-            step_norm: info.step_norm,
             actual_decrease: info.actual_decrease,
             predicted_decrease: info.predicted_decrease,
         });
@@ -2663,15 +2391,10 @@ impl OptimizerObserver for OuterAcceptObserver {
 /// One accepted outer step as `opt` reports it through
 /// [`opt::OptimizerObserver::on_step_accepted`].
 ///
-/// `StepInfo` carries no point, cost or gradient — only the two scalars below
-/// plus the iteration index — so the bridge identifies WHICH of its own
-/// evaluations was accepted by reconciling them against its incumbent. See
-/// [`OuterFirstOrderBridge::drain_accepted_steps`].
+/// `StepInfo` carries no point, cost or gradient, so the bridge finds out which of
+/// its own evaluations was accepted. See [`OuterFirstOrderBridge::accepted_evaluation`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AcceptedOuterStep {
-    pub(crate) iter: usize,
-    /// `‖x_next − x_k‖`.
-    pub(crate) step_norm: f64,
     /// `f_k − f_next`.
     pub(crate) actual_decrease: f64,
     /// The decrease the step's own model predicted (`opt::StepInfo::predicted_decrease`):
@@ -2751,9 +2474,8 @@ impl AcceptedStepLedger {
 ///
 /// Everything the cost-stall guard needs is captured HERE, at evaluation time,
 /// rather than re-derived when the accept arrives: `projected_grad_norm` needs
-/// the rail-relaxed box, `inner_converged` is a snapshot of the inner-progress
-/// feedback that is only valid immediately after this ρ's solve, and
-/// `resolution` is charged from what this evaluation published (#3018).
+/// the rail-relaxed box, and `resolution` is charged from what this evaluation
+/// published (#3018).
 #[derive(Debug, Clone)]
 pub(crate) struct PendingOuterEval {
     pub(crate) rho: Array1<f64>,
@@ -2764,7 +2486,6 @@ pub(crate) struct PendingOuterEval {
     /// can price a refused trial's step should it become the incumbent (#3018).
     pub(crate) gradient: Array1<f64>,
     pub(crate) projected_grad_norm: f64,
-    pub(crate) inner_converged: bool,
 }
 
 /// The last iterate the first-order bridge knows was accepted, with the gradient
@@ -2914,10 +2635,8 @@ impl<S> AcceptedTrialGate<S> {
 }
 
 /// One finite dense-ARC trial as the cost-stall guard needs it, captured at
-/// evaluation time (#3017). `inner_converged` is the inner-progress snapshot,
-/// valid only immediately after this ρ's solve, and `curvature` is the
-/// reduced-Hessian description the guard attaches to the incumbent should this
-/// trial become it.
+/// evaluation time (#3017). `curvature` is the reduced-Hessian description the
+/// guard attaches to the incumbent should this trial become it.
 pub(crate) struct PendingSecondOrderTrial {
     pub(crate) rho: Array1<f64>,
     pub(crate) cost: f64,
@@ -2928,7 +2647,6 @@ pub(crate) struct PendingSecondOrderTrial {
     pub(crate) hessian: Option<Array2<f64>>,
     pub(crate) hessian_psd: Option<bool>,
     pub(crate) curvature: Option<IncumbentCurvature>,
-    pub(crate) inner_converged: bool,
     /// The certificate evidence this trial's evaluation published, when the
     /// route takes the Newton-decrement verdict (#2954).
     pub(crate) evidence: Option<crate::estimate::outer_eval_capture::CertificateEvidence>,
@@ -2973,24 +2691,6 @@ fn better_stratum_probe(
         (None, None) => offered_cost < held.cost,
     }
 }
-
-/// Cap on [`OuterFirstOrderBridge::pending_first_order`]. One BFGS iteration
-/// spends at most a bracketing phase plus a 15-attempt zoom plus a
-/// backtracking fallback plus a coordinate rescue; 256 is far above that and
-/// bounds the memory a pathological direction can pin.
-pub(crate) const PENDING_FIRST_ORDER_CAPACITY: usize = 256;
-
-/// Relative slack when matching a pending evaluation's cost against the cost
-/// reconstructed from `StepInfo.actual_decrease`.
-///
-/// `actual_decrease = f_k − f_next` is one subtraction of two f64s, and the
-/// bridge reconstructs `f_next = incumbent − actual_decrease` with one more.
-/// Each rounds at most a half-ulp of the larger operand, so eight ulps is a
-/// generous two-sided envelope that still cannot collide two genuinely
-/// different iterates: consecutive line-search trials on a criterion flat
-/// enough to sit inside eight ulps of each other are the same point for every
-/// purpose the guard has.
-pub(crate) const ACCEPTED_STEP_COST_MATCH_ULPS: f64 = 8.0;
 
 /// Euclidean norm of the bound-PROJECTED gradient at `x` under box bounds
 /// `(lower, upper)` — the KKT residual of a box-constrained minimization.

@@ -104,13 +104,6 @@ pub struct LatentSurvivalFitRequest<'a> {
     pub options: BlockwiseFitOptions,
 }
 
-pub struct LatentBinaryFitRequest<'a> {
-    pub data: ArrayView2<'a, f64>,
-    pub spec: LatentBinaryTermSpec,
-    pub frailty: FrailtySpec,
-    pub options: BlockwiseFitOptions,
-}
-
 pub struct TransformationNormalFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub response: Array1<f64>,
@@ -131,7 +124,6 @@ pub enum FitRequest<'a> {
     BernoulliMarginalSlope(BernoulliMarginalSlopeFitRequest<'a>),
     SurvivalMarginalSlope(SurvivalMarginalSlopeFitRequest<'a>),
     LatentSurvival(LatentSurvivalFitRequest<'a>),
-    LatentBinary(LatentBinaryFitRequest<'a>),
     TransformationNormal(TransformationNormalFitRequest<'a>),
 }
 
@@ -270,7 +262,6 @@ pub enum FitResult {
     BernoulliMarginalSlope(BernoulliMarginalSlopeFitResult),
     SurvivalMarginalSlope(SurvivalMarginalSlopeFitResult),
     LatentSurvival(LatentSurvivalTermFitResult),
-    LatentBinary(LatentBinaryTermFitResult),
     TransformationNormal(TransformationNormalFitResult),
     /// O(n log n) multiresolution residual-cascade smooth (#1032).
     /// The cascade is NOT the same posterior as the Duchon/Matérn term

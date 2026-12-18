@@ -204,7 +204,7 @@ impl CustomFamilyError {
     pub fn jeffreys_arming_evidence(&self) -> Option<JeffreysArmingEvidence> {
         let Self::InnerSolveNotConverged {
             terminal:
-                Some(InnerConvergenceTerminalState::JointNewton {
+                Some(InnerConvergenceTerminalState {
                     stationarity_residual,
                     resolvable_negative_curvature,
                     termination_reason,
@@ -296,7 +296,7 @@ impl CustomFamilyError {
         }
         if let Self::InnerSolveNotConverged {
             terminal:
-                Some(InnerConvergenceTerminalState::JointNewton {
+                Some(InnerConvergenceTerminalState {
                     termination_reason:
                         JointNewtonTerminalReason::StalledOnDescendingRay { ray, .. },
                     ..
@@ -320,7 +320,7 @@ mod tests {
     ) -> CustomFamilyError {
         CustomFamilyError::InnerSolveNotConverged {
             cycles: 9,
-            terminal: Some(InnerConvergenceTerminalState::JointNewton {
+            terminal: Some(InnerConvergenceTerminalState {
                 cycle: 8,
                 stationarity_residual: 2.5e-2,
                 residual_tol: 1.0e-6,

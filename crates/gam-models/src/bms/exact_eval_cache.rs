@@ -87,7 +87,6 @@ pub(super) struct RowPrimaryHessianCachePlan {
     pub(super) materialize: bool,
     pub(super) bytes: u64,
     pub(super) workspace_pinned_bytes: u64,
-    pub(super) single_cache_budget_bytes: u64,
     pub(super) global_pin_budget_bytes: u64,
     pub(super) reason: RowPrimaryHessianCacheReason,
 }
@@ -136,7 +135,6 @@ pub(super) fn decide_row_primary_hessian_cache(
         materialize: reason == RowPrimaryHessianCacheReason::Fits,
         bytes,
         workspace_pinned_bytes,
-        single_cache_budget_bytes,
         global_pin_budget_bytes,
         reason,
     }

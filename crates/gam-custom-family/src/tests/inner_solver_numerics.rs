@@ -91,6 +91,8 @@ fn the_outer_gradient_is_the_objectives_derivative_also_on_a_face_2366() {
     let blocks = ["first", "second"].map(penalized_coefficient);
     let family = on_a_face(array![[1.0, 0.4], [0.4, 1.0]]);
     assert_outer_gradient("coupled by the likelihood", &family, &blocks, array![0.2, -0.1]);
+    let family = Quadratic { lower: None, total: Some(1.5), ..family };
+    assert_outer_gradient("coupled by a row", &family, &blocks, array![0.2, -0.1]);
 }
 
 /// Coupled blocks are solved together: a quadratic takes one step, where block by block it would
@@ -176,44 +178,44 @@ fn a_constrained_block_refuses_a_non_finite_hessian_by_name_1088() {
     );
 }
 
-/// A tight row that the step points out of gives the fraction zero, which is an answer and no error
-/// (#2719). No shorter step changes it, since the slack is exactly zero, until the drift itself is
-/// within the contract's 1e-8: `4^-k ≤ 1e-8` from `k = 14` on.
+/// `ℓ = 2 ln x − x` from `x = 5`, where the Newton step is `−7.5`. No trial leaves the domain that
+/// the family names.
 #[test]
-fn a_blocked_face_is_an_answer_and_no_error_2719() {
+fn a_step_stays_in_the_domain_the_family_names() {
     #[derive(Clone)]
-    struct Cone(LinearInequalityConstraints);
-    impl CustomFamily for Cone {
+    struct Positive;
+    impl CustomFamily for Positive {
         fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            Ok(flat_evaluation(states))
+            let x = states[0].beta[0];
+            assert!(x > 0.0, "asked at {x}");
+            Ok(FamilyEvaluation {
+                log_likelihood: 2.0 * x.ln() - x,
+                blockworking_sets: vec![exact_newton_block(
+                    array![2.0 / x - 1.0],
+                    array![[2.0 / (x * x)]],
+                )],
+            })
         }
 
-        fn max_feasible_step_size(
+        fn max_feasible_joint_step_size(
             &self,
             states: &[ParameterBlockState],
-            block: usize,
             delta: &Array1<f64>,
         ) -> Result<Option<f64>, String> {
-            self.0
-                .feasible_step_fraction(&states[block].beta, delta)
-                .map(Some)
-                .map_err(|error| error.to_string())
+            let (x, step) = (states[0].beta[0], delta[0]);
+            Ok(if x + step > 0.0 { None } else { Some(-0.5 * x / step) })
         }
     }
-    let cone = LinearInequalityConstraints::new(Array2::eye(2), Array1::zeros(2)).expect("a cone");
-    let family = Cone(cone);
-    let fraction = |beta: [f64; 2], step: [f64; 2]| {
-        let beta = Array1::from(beta.to_vec());
-        let states = [ParameterBlockState { eta: beta.clone(), beta }];
-        let step = Array1::from(step.to_vec());
-        compute_joint_feasibility_alpha(&family, &states, &[(0, 2)], &step).expect("an answer")
-    };
-    for k in 0..24 {
-        let scale = 0.25_f64.powi(k);
-        let expected = if k < 14 { (0.0, Some(0)) } else { (1.0, None) };
-        assert_eq!(fraction([0.0, 1.0], [-scale, 5.0 * scale]), expected, "after {k} shrinks");
-    }
-    assert_eq!(fraction([0.25, 1.0], [-1.0, 0.0]), (0.25, Some(0)), "from inside");
+    let inner = inner_blockwise_fit(
+        &Positive,
+        &[free_block("x", array![5.0])],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions { inner_tol: 1e-11, ..Default::default() },
+        None,
+    )
+    .expect("a mode");
+    let x = inner.block_states[0].beta[0];
+    assert!(inner.converged && (x - 2.0).abs() < 1e-8, "x = {x}");
 }
 
 /// Without a penalty the criterion of a quadratic is half the log-determinant of its Hessian. An
@@ -241,7 +243,12 @@ fn an_indefinite_hessian_is_refused_748() {
     assert!(refusal.to_string().contains("resolvable_negative_curvature=true"), "{refusal}");
 }
 
-/// A family may give the terms of a hyperparameter itself. The criterion takes them as they are.
+/// The hazard `φ(1)/(1 − Φ(1))` of a standard normal.
+const HAZARD_AT_ONE: f64 = 1.525_135_276_160_981_3;
+
+/// A family may give the terms of a hyperparameter itself. The criterion takes them as they are,
+/// and adds what a bound that the parameter moves cuts off: with `x + y ≥ √2 + ψ` over two
+/// standard normals, `(x + y)/√2` is one that starts at `1 + ψ/√2`.
 #[test]
 fn a_family_supplies_the_terms_of_its_hyperparameter() {
     #[derive(Clone)]
@@ -272,8 +279,31 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
             specs: &[ParameterBlockSpec],
             layout: &CustomFamilyHyperLayout,
         ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            assert_eq!((states.len(), specs.len(), layout.len()), (1, 1, 1));
+            assert_eq!((states.len(), specs.len(), layout.len()), (2, 2, 1));
             Ok(Some(Arc::new(Slope)))
+        }
+
+        fn joint_linear_constraints(
+            &self,
+            states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+        ) -> Result<Option<LinearInequalityConstraints>, String> {
+            self.0.joint_linear_constraints(states, specs)
+        }
+
+        fn joint_linear_constraints_psi_derivative(
+            &self,
+            states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            layout: &CustomFamilyHyperLayout,
+            psi: usize,
+        ) -> Result<Option<LinearInequalityConstraints>, String> {
+            assert_eq!((layout.len(), psi), (1, 0));
+            let still = self.0.joint_linear_constraints(states, specs)?;
+            Ok(still.map(|rows| LinearInequalityConstraints {
+                a: Array2::zeros(rows.a.dim()),
+                b: Array1::ones(rows.b.len()),
+            }))
         }
     }
     struct Slope;
@@ -285,7 +315,7 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
             assert_eq!(psi, 0);
             Ok(Some(ExactNewtonJointPsiTerms {
                 objective_psi: 3.5,
-                ..ExactNewtonJointPsiTerms::zeros(1)
+                ..ExactNewtonJointPsiTerms::zeros(2)
             }))
         }
 
@@ -305,20 +335,24 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
             Err(format!("the gradient asked for the drift of {psi} along {direction}"))
         }
     }
-    let parameter = CustomFamilyBlockPsiDerivative::default();
-    let family = Quadratic::new(array![0.0], array![[1.0]]);
-    let result = evaluate_custom_family_joint_hyper(
-        &WithParameter(family),
-        &[free_block("moved", array![0.0])],
-        &BlockwiseFitOptions::default(),
-        &Array1::zeros(0),
-        &test_design_hyper_layout(vec![vec![parameter]]),
-        None,
-        EvalMode::ValueAndGradient,
-    )
-    .expect("an evaluation");
-    assert_eq!(result.gradient.len(), 1);
-    assert!((result.gradient[0] - 3.5).abs() < 1e-12, "{}", result.gradient[0]);
+    let cut = HAZARD_AT_ONE * std::f64::consts::FRAC_1_SQRT_2;
+    for (total, rate) in [(None, 3.5), (Some(std::f64::consts::SQRT_2), 3.5 + cut)] {
+        let family = Quadratic { total, ..Quadratic::new(Array1::zeros(2), Array2::eye(2)) };
+        let parameter = CustomFamilyBlockPsiDerivative::default();
+        let result = evaluate_custom_family_joint_hyper(
+            &WithParameter(family),
+            &["moved", "beside"].map(|name| free_block(name, array![0.0])),
+            &BlockwiseFitOptions { inner_tol: 1e-12, ..Default::default() },
+            &Array1::zeros(0),
+            &test_design_hyper_layout(vec![vec![parameter], Vec::new()]),
+            None,
+            EvalMode::ValueAndGradient,
+        )
+        .expect("an evaluation");
+        assert_eq!(result.gradient.len(), 1);
+        let found = result.gradient[0];
+        assert!((found - rate).abs() < 1e-10, "{total:?}: {found} against {rate}");
+    }
 }
 
 /// A constrained fit reports the mean and the covariance of its truncated posterior and the
@@ -333,7 +367,7 @@ fn a_constrained_fit_reports_its_truncated_posterior_2921() {
         Quadratic { lower: Some(0.0), ..Quadratic::new(array![-1.0], array![[1.0]]) };
     let specs = [free_block("bounded", array![0.0])];
     let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
-    let hazard = 1.525_135_276_160_981_3_f64;
+    let hazard = HAZARD_AT_ONE;
     for (name, fit) in [
         ("fixed", fit_custom_family_fixed_log_lambdas(&family, &specs, &options)),
         ("searched", fit_custom_family(&family, &specs, &options)),

@@ -1,16 +1,5 @@
 use super::*;
 
-/// The ridge on the slopes in the bending penalty of a Duchon spline, as a part of the mean
-/// diagonal of the curvature.
-///
-/// The slopes have a penalty of their own that REML can take to 0. After the spline is made
-/// orthogonal to other terms a slope can be a copy of their columns, and without any penalty the
-/// fit would then be singular.
-///
-/// It is relative because a curvature on few centers or a small support is small. Under a fixed
-/// ridge the slopes would count as charged there, and the spline would lose its trend (gam#880).
-pub(crate) const DUCHON_AFFINE_NATIVE_RIDGE_REL: f64 = 1.490_116_119_384_765_6e-8;
-
 /// The null space and the power of a Duchon spline of `d` variables for which nobody gives a power:
 /// lines and `s = (d − 1)/2`. With `m = p + s = 2 + (d−1)/2` the kernel `r^{2m−d}` is `r³` for
 /// every `d`, and never has a logarithm.
@@ -96,10 +85,11 @@ pub(crate) fn duchon_curvature_factor(
 /// The free functions of the curvature of a Duchon spline, in the coefficients of its penalties
 /// (#2445).
 ///
-/// The curvature is 0 on all of the polynomials, by theory. The matrix can't say so, as it has the
-/// ridge on the slopes (gam#880, #1816). In the coefficients `(kernel | polynomials)` these are the
-/// last `poly_cols`. After a transform `T` they are the null space of the rows of `T` for the
-/// kernel, whose rank is clear, as `T` is orthonormal.
+/// The curvature is 0 on all of the polynomials, by theory. A rank would have to find that among
+/// eigenvalues that are lifted only just above rounding ([`duchon_range_floor`]). In the
+/// coefficients `(kernel | polynomials)` these are the last `poly_cols`. After a transform
+/// `T` they are the null space of the rows of `T` for the kernel, whose rank is clear, as `T` is
+/// orthonormal.
 ///
 /// The constant belongs to it too. `T` takes it out where there is an intercept, and the slopes
 /// alone would in general have nothing in common with `T`.
@@ -163,30 +153,20 @@ impl<'a> NativePenaltyChart<'a> {
         self.z.ncols() + 1..self.columns()
     }
 
-    /// The penalty with this curvature on the kernel columns and `ridge` on the slopes.
-    fn primary(&self, curvature: &Array2<f64>, ridge: f64) -> Array2<f64> {
+    /// The penalty with this curvature on the kernel columns. It leaves the polynomials free.
+    fn primary(&self, curvature: &Array2<f64>) -> Array2<f64> {
         let (kernel, columns) = (self.z.ncols(), self.columns());
         let mut penalty = Array2::<f64>::zeros((columns, columns));
         penalty.slice_mut(s![..kernel, ..kernel]).assign(curvature);
-        for slope in self.slopes() {
-            penalty[[slope, slope]] = ridge;
-        }
         project_penalty_matrix(&penalty, self.identifiability)
     }
 
-    /// [`Self::primary`] with the curvature `AᵀA` of the factor `A`.
-    ///
-    /// The polynomials are declared free. The rank of a matrix that holds the ridge on the slopes
-    /// cannot say so, and the ridge of the null space is rebuilt on this frame (#2445).
+    /// [`Self::primary`] with the curvature `AᵀA` of the factor `A`. The polynomials are declared
+    /// free, and the ridge of the null space is rebuilt on this frame (#2445).
     fn primary_of_factor(&self, curvature: &Array2<f64>) -> Result<PenaltyCandidate, BasisError> {
         let (modes, kernel) = curvature.dim();
-        let slopes = self.slopes();
-        let mut factor = Array2::<f64>::zeros((modes + slopes.len(), self.columns()));
-        factor.slice_mut(s![..modes, ..kernel]).assign(curvature);
-        let size = curvature.iter().map(|a| a * a).sum::<f64>() / kernel.max(1) as f64;
-        for (row, slope) in slopes.enumerate() {
-            factor[[modes + row, slope]] = affine_ridge(size).sqrt();
-        }
+        let mut factor = Array2::<f64>::zeros((modes, self.columns()));
+        factor.slice_mut(s![.., ..kernel]).assign(curvature);
         let mut primary = self.penalty_of_factor(factor, PenaltySource::Primary)?;
         primary.matrix = primary.matrix.with_structural_null_frame(
             duchon_structural_trend_null_frame(kernel, self.columns(), self.identifiability)?,
@@ -221,16 +201,6 @@ impl<'a> NativePenaltyChart<'a> {
         let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon penalty")?;
         normalize_constructive_penalty_candidate(quadratic, source)
     }
-}
-
-fn mean_diagonal(matrix: &Array2<f64>) -> f64 {
-    matrix.diag().mean().unwrap_or(0.0)
-}
-
-/// [`DUCHON_AFFINE_NATIVE_RIDGE_REL`] relative to `size`, the mean diagonal of the curvature. A
-/// curvature of zero has no size, and the slopes still need a positive ridge.
-fn affine_ridge(size: f64) -> f64 {
-    DUCHON_AFFINE_NATIVE_RIDGE_REL * if size > 0.0 { size } else { 1.0 }
 }
 
 /// The penalties of the kernel and of the polynomials' slopes. `bending` is the curvature `Ω` of the
@@ -336,14 +306,10 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
                 &curvature(second),
                 chart.columns(),
             )?;
-            let size = mean_diagonal(&floored.value);
-            let moved_ridge = |curvature: &Array2<f64>| {
-                if size > 0.0 { DUCHON_AFFINE_NATIVE_RIDGE_REL * mean_diagonal(curvature) } else { 0.0 }
-            };
             let (_, primary_first, primary_second, _) = normalize_penaltywith_psi_derivatives(
-                &chart.primary(&floored.value, affine_ridge(size)),
-                &chart.primary(&floored.first, moved_ridge(&floored.first)),
-                &chart.primary(&floored.second, moved_ridge(&floored.second)),
+                &chart.primary(&floored.value),
+                &chart.primary(&floored.first),
+                &chart.primary(&floored.second),
             );
             // The trend's penalty holds the polynomials alone, and the null space it is rebuilt on is
             // declared, not found by a rank test (#2445). Neither moves with the kernel.
@@ -551,12 +517,14 @@ mod native_penalty_tests {
     use super::*;
     use ndarray::{Array2, array};
 
+    /// The curvature is 0 on the polynomials, to the last bit, and the penalty of the trend charges
+    /// all of them but the constant. A slope that is a copy of another term's column is determined
+    /// by that alone (gam#1816).
+    ///
+    /// The curvature once had a ridge of `√ε` on the slopes. The criterion counts them as free and
+    /// left it out, its slope in the length scale did not, and the two had opposite signs (#2461).
     #[test]
-    fn native_primary_keeps_affine_trend_structurally_penalized_gam1816() {
-        // gam#1816: REML may deselect the explicit DoublePenaltyNullspace slope
-        // ridge.  The Primary Duchon component must therefore retain a tiny
-        // native ridge on affine trend columns so those columns never become
-        // realized-unpenalized aliases of the constrained kernel block.
+    fn the_curvature_leaves_the_slopes_to_the_penalty_of_the_trend_gam1816() {
         let centers = array![
             [0.0, 0.0],
             [1.0, 0.0],
@@ -566,25 +534,18 @@ mod native_penalty_tests {
             [0.2, 0.7],
         ];
         let order = DuchonNullspaceOrder::Linear;
-        let poly_cols = polynomial_block_from_order(centers.view(), order).ncols();
-        let z = duchon_side_conditions(centers.view(), order)
-            .expect("kernel constraint nullspace must build");
-        let n_kernel = z.ncols();
+        let z = duchon_side_conditions(centers.view(), order).expect("side conditions");
         let kernel =
             DuchonKernel::new(centers.view(), None, 0.0, order, None).expect("the kernel");
-        let candidates =
-            duchon_native_penalty_candidates(&kernel, &z, None, None)
-                .expect("native Duchon penalties must build");
-        let primary = candidates
-            .iter()
-            .find(|candidate| matches!(candidate.source, PenaltySource::Primary))
-            .expect("Primary candidate must be present");
-        for col in (n_kernel + 1)..(n_kernel + poly_cols) {
-            assert!(
-                primary.matrix[[col, col]] > 0.0,
-                "affine trend column {col} must carry the native ridge floor"
-            );
-        }
+        let penalties =
+            duchon_native_penalty_candidates(&kernel, &z, None, None).expect("the penalties");
+        let [curvature, trend] = &penalties[..] else {
+            panic!("{} penalties", penalties.len());
+        };
+        assert!(curvature.matrix.slice(s![.., z.ncols()..]).iter().all(|&value| value == 0.0));
+        let both = curvature.matrix.dense() + trend.matrix.dense();
+        let spectrum = analyze_penalty_block(&both).expect("a spectrum");
+        assert_eq!((spectrum.rank, spectrum.nullity), (z.ncols() + 2, 1));
     }
 
     /// gam#2372: the Duchon trend block is the COMPLEMENTARY metric ridge

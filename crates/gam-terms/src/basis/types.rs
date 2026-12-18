@@ -1032,8 +1032,8 @@ pub struct ConstructiveQuadratic {
     matrix: Array2<f64>,
     /// An orthonormal frame of the functions the penalty leaves free, if the builder knows them.
     ///
-    /// The matrix cannot tell: that of a Duchon spline holds a ridge of relative size `√ε` on its
-    /// polynomials, which a rank test counts as a penalty (#1561, #2445). A frame without columns
+    /// The matrix cannot always tell: the roughness of a cyclic spline has a little energy on its
+    /// first wave, which a rank test counts as a penalty (#1561, #2445). A frame without columns
     /// says that no function is free.
     structural_null_frame: Option<Array2<f64>>,
 }
@@ -1350,7 +1350,6 @@ pub struct PenaltyCandidate {
 
 #[derive(Clone, Debug)]
 pub struct CanonicalPenaltyBlock {
-    pub sym_penalty: Array2<f64>,
     pub eigenvalues: Array1<f64>,
     pub eigenvectors: Array2<f64>,
     pub rank: usize,

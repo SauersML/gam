@@ -226,7 +226,7 @@ fn solve_spectral_constrained_quadratic(
         .assign(&pencil.data_null_basis.t().dot(&penalty.dot(beta_start)));
     for index in 0..p {
         let curvature = if index < data_rank {
-            1.0 + lambda * pencil.classified_penalty_eigenvalue(index)
+            1.0 + lambda * pencil.penalty_eigenvalues[index]
         } else {
             lambda
         };
@@ -653,8 +653,8 @@ mod tests {
         let root = array![[1.0, -1.0, 0.5]];
         let penalty = root.t().dot(&root);
         // G = I is already its own Cholesky factor. Construct the production
-        // pencil directly so this oracle also covers classification of its raw
-        // penalty spectrum, independently of the affine-profile machinery.
+        // pencil directly so this oracle also covers its penalty spectrum,
+        // independently of the affine-profile machinery.
         let pencil = crate::gaussian_reml::pencil_from_lower(
             gram.clone(), penalty.view(),
         )

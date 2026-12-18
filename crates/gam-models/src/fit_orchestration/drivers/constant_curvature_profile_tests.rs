@@ -183,7 +183,7 @@ mod constant_curvature_profile_tests {
             let exact = [jet(kappa, best).value, curvature * kappa + g - b * f / c, curvature];
             let scale = exact.iter().fold(1.0_f64, |scale, value| scale + value.abs());
             for beside in [-0.3, 0.0, 0.05, 0.8] {
-                let found = jet(kappa, best + beside).eta_profiled_kappa_jet().expect("V_ηη > 0");
+                let found = jet(kappa, best + beside).eta_profiled_kappa_jet(0.01);
                 for (found, exact) in [found.0, found.1, found.2].into_iter().zip(exact) {
                     let gap = (found - exact).abs();
                     assert!(gap <= 16.0 * f64::EPSILON * scale, "κ = {kappa}, {beside}: {found} {exact}");
@@ -207,7 +207,7 @@ mod constant_curvature_profile_tests {
         for i in 0..=8 {
             let kappa = cloud.cap * (0.2 * f64::from(i) - 0.8);
             let (_, jet, outcome) = profile.minimize_over_eta(kappa).expect("a range");
-            // Where the range has no certified minimum inside its box, `evaluate` refuses.
+            // At a wall the profile is the slice, and on a flat stretch not `V_ηη` reduces it.
             let (RangeSolveOutcome::InteriorMinimum, Ok(plus), Ok(minus)) =
                 (outcome, profile.evaluate(kappa + h), profile.evaluate(kappa - h))
             else {
@@ -223,6 +223,31 @@ mod constant_curvature_profile_tests {
             told += usize::from(gap(unreduced, curvature) > 1e-2);
         }
         assert!(compared >= 5 && told >= 1, "{compared} {told}");
+    }
+
+    /// On noise alone the penalty often switches the smooth off. The criterion then has no range, and
+    /// `V_ηη` is rounding of either sign: at −2.7e-9 the profile was refused, and the fit with it.
+    #[test]
+    fn a_response_without_a_signal_has_a_profile() {
+        let mut flat = 0;
+        for seed in 0..8 {
+            let cloud = Cloud::new(240, 0x5EED_0FF0 + seed);
+            let profile = cloud.profile(&cloud.noise, spec_at(0.0, 0.0));
+            let ceiling = profile.value_ceiling().expect("a ceiling");
+            for i in -2..=2 {
+                let kappa = 0.45 * cloud.cap * f64::from(i);
+                let (_, _, outcome) = profile.minimize_over_eta(kappa).expect("a range");
+                flat += usize::from(outcome == RangeSolveOutcome::Flat);
+                let (value, slope, bend) = profile.evaluate(kappa).expect("a profile");
+                let case = format!("seed {seed}, κ = {kappa}: {value} {slope} {bend}, {outcome:?}");
+                assert!(value <= ceiling && slope.is_finite() && bend.is_finite(), "{case}");
+            }
+            let (options, cap) = (FitOptions::default(), cloud.cap);
+            let optimum = solve_constant_curvature_kappa_profile(240, profile, &options, -cap, cap, 0)
+                .expect("an optimum");
+            assert!(optimum.kappa.abs() <= cap, "seed {seed}: {} in ±{cap}", optimum.kappa);
+        }
+        assert!(flat > 0, "the penalty switched no smooth off");
     }
 
     /// The design and the penalty of a smooth, or their derivatives, beside a free intercept.

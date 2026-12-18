@@ -64,7 +64,9 @@ fn a_saddle_is_refused_with_a_point_below_it() {
         assert!(certificate.is_stationary(), "{}", certificate.summary());
         assert_eq!(certificate.hessian_psd(), Some(false), "{}", certificate.summary());
         assert_eq!(certificate.lambdas_railed, held);
-        let below = refused.saddle_escape_reseed.expect("a point below the saddle");
+        let next = refused.reseed.expect("a point below the saddle");
+        assert_eq!(next.kind, CertifyReseedKind::SaddleEscape);
+        let below = next.rho;
         assert!(criterion(&below).cost < criterion(&saddle).cost - 1.0e-12, "{below}");
         assert!(below[0].abs() < 1.0e-9 && reach.contains(&below[1].abs()), "{below}");
         assert!(held.iter().all(|&edge| (below[edge] - 30.0).abs() < 1.0e-12), "{below}");
@@ -93,7 +95,7 @@ fn a_curvature_the_criterion_contradicts_refuses_no_point_2612() {
         let origin = Array1::zeros(2);
         let stands = audit_stationary_point_in(&mut objective, problem.config(), origin, "a bowl")
             .unwrap_or_else(|refusal| panic!("{refusal}"));
-        assert!(stands.saddle_escape_reseed.is_none());
+        assert!(stands.reseed.is_none());
         let certificate = stands.criterion_certificate.expect("its certificate");
         assert!(certificate.certifies(), "{}", certificate.summary());
         assert_eq!(certificate.curvature, CurvatureEvidence::CriterionContradicted);
@@ -161,7 +163,8 @@ fn a_hessian_that_lacks_a_term_decides_nothing() {
     }
     let refused = audited(|rho| wells(&[(0.25, 1.0)], 0.0, rho), lacking);
     let refused = refused.expect_err("the criterion falls along the second axis");
-    assert!(refused.result.saddle_escape_reseed.is_some());
+    let next = refused.result.reseed.expect("a point below the saddle");
+    assert_eq!(next.kind, CertifyReseedKind::SaddleEscape);
 
     let tilted = |rho: &Array1<f64>| wells(&[(0.0, -1.0)], 1.0e-4, rho);
     assert!(audited(tilted, complete).is_ok());
@@ -279,13 +282,13 @@ impl OuterObjective for TwoModes {
         analytic(1, Derivative::Unavailable).capability()
     }
 
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        Ok(0.5 * rho.dot(rho) + if self.in_the_upper { 2.6 } else { 0.0 })
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        let value = self.eval_cost(rho)?;
-        self.in_the_upper = !self.in_the_upper;
+    fn eval_with_order(
+        &mut self,
+        rho: &Array1<f64>,
+        order: OuterEvalOrder,
+    ) -> Result<OuterEval, EstimationError> {
+        let value = 0.5 * rho.dot(rho) + if self.in_the_upper { 2.6 } else { 0.0 };
+        self.in_the_upper ^= order != OuterEvalOrder::Value;
         Ok(evaluation(value, rho.clone(), None))
     }
 

@@ -62,12 +62,11 @@ fn the_exact_curvature_retry_resumes_the_gradient_only_incumbent_3306() {
         .with_bounds(Array1::from_elem(2, -20.0), Array1::from_elem(2, 20.0))
         .with_initial_rho(seed.clone())
         .with_max_iter(2);
-    let mut obj = problem.build_objective(
-        Trace::default(),
-        |trace: &mut Trace, rho: &Array1<f64>| Ok(trace.record(rho).cost),
-        |trace: &mut Trace, rho: &Array1<f64>| Ok(trace.record(rho)),
-        Some(|trace: &mut Trace| trace.attempt += 1),
-    );
+    let mut obj = problem
+        .objective(Trace::default(), |trace: &mut Trace, rho: &Array1<f64>, _| {
+            Ok(trace.record(rho))
+        })
+        .with_reset(|trace: &mut Trace| trace.attempt += 1);
     // The run's own result is not what this pins: under a two-iteration budget the
     // retry may still refuse. What it must not do is start over at the seed.
     let outcome = problem.run(&mut obj, "gradient-only incumbent resume #3306");
@@ -179,12 +178,11 @@ fn a_walled_incumbent_is_resumed_when_the_derived_start_certifies_nothing_3400()
         .with_prefer_gradient_only(true)
         .with_bounds(Array1::from_elem(1, -20.0), Array1::from_elem(1, 20.0))
         .with_initial_rho(seed.clone());
-    let mut obj = problem.build_objective(
-        Trace::default(),
-        |trace: &mut Trace, rho: &Array1<f64>| walled_bowl(trace, rho).map(|eval| eval.cost),
-        walled_bowl,
-        Some(|trace: &mut Trace| trace.attempt += 1),
-    );
+    let mut obj = problem
+        .objective(Trace::default(), |trace: &mut Trace, rho: &Array1<f64>, _| {
+            walled_bowl(trace, rho)
+        })
+        .with_reset(|trace: &mut Trace| trace.attempt += 1);
     let outcome = problem.run(&mut obj, "walled incumbent resume #3400");
     let trace = &obj.state;
     let mut starts: Vec<(usize, Array1<f64>)> = Vec::new();

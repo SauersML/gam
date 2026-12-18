@@ -182,11 +182,15 @@ fn try_build_spatial_log_kappa_hyper_dirs(
     let (width, coordinates) = (design.design.ncols(), designs.len());
     let mut directions = Vec::with_capacity(coordinates);
     for MovingPenalties { places, columns, derivatives, mixed } in penalties {
-        let moved = move |blocks: Vec<PenaltyPsiDerivative>| {
+        let moved = move |blocks: Vec<PenaltyPsiDerivative>| -> Vec<PenaltyDerivativeComponent> {
             let embedded = blocks
                 .into_iter()
                 .map(|block| HyperPenaltyDerivative::from_embedded(block, columns.clone(), width));
-            places.clone().zip(embedded).collect::<Vec<_>>()
+            places
+                .clone()
+                .zip(embedded)
+                .map(|(penalty_index, matrix)| PenaltyDerivativeComponent { penalty_index, matrix })
+                .collect()
         };
         let (first_axis, axes) = (directions.len(), derivatives.len());
         for (axis, [first, second]) in derivatives.into_iter().enumerate() {
@@ -204,33 +208,26 @@ fn try_build_spatial_log_kappa_hyper_dirs(
                 (other.group == own.group)
                     .then(|| moved_design(PsiDerivative::Second(own.axis, other.axis)))
             };
-            let mut penalties_second = vec![None; coordinates];
-            penalties_second[first_axis + axis] = Some(moved(second));
-            let mut direction = DirectionalHyperParam::new_compact(
-                moved_design(PsiDerivative::First(own.axis)),
-                moved(first),
-                Some(designs.iter().map(with_design).collect()),
-                Some(penalties_second),
-            )?;
-            if let Some(mixed) = mixed.clone() {
-                let moved = moved.clone();
-                let with_another = move |place: usize| -> Result<
-                    Option<Vec<PenaltyDerivativeComponent>>,
-                    EstimationError,
-                > {
-                    let other = (0..axes).find(|other| first_axis + other == place);
-                    let Some(other) = other.filter(|&other| other != axis) else {
-                        return Ok(None);
-                    };
-                    let blocks = mixed(axis.min(other), axis.max(other))?;
-                    let components = moved(blocks).into_iter().map(|(penalty_index, matrix)| {
-                        PenaltyDerivativeComponent { penalty_index, matrix }
-                    });
-                    Ok(Some(components.collect()))
-                };
-                direction = direction.with_penaltysecond_component_provider(Arc::new(with_another));
-            }
-            directions.push(direction);
+            let (own_second, mixed, moved_also) = (moved(second), mixed.clone(), moved.clone());
+            let penalties_second = move |place: usize| -> Result<
+                Vec<PenaltyDerivativeComponent>,
+                EstimationError,
+            > {
+                let other = (0..axes).find(|other| first_axis + other == place);
+                match (other, mixed.as_ref()) {
+                    (Some(other), _) if other == axis => Ok(own_second.clone()),
+                    (Some(other), Some(mixed)) => {
+                        Ok(moved_also(mixed(axis.min(other), axis.max(other))?))
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            };
+            directions.push(DirectionalHyperParam {
+                design: moved_design(PsiDerivative::First(own.axis)),
+                penalties: moved(first),
+                design_second: designs.iter().map(with_design).collect(),
+                penalties_second: Arc::new(penalties_second),
+            });
         }
     }
     Ok(Some(directions))

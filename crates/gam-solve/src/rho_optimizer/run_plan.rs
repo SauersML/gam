@@ -667,7 +667,6 @@ pub(crate) fn run_outer_with_plan(
                     layout,
                     hessian_source,
                     eval_count: 0,
-                    inner_progress: config.inner_progress.clone(),
                     last_value_grad_rho: None,
                     cost_stall: Some(cost_stall_guard),
                     cost_stall_bounds: Some((lo.clone(), hi.clone())),
@@ -702,7 +701,7 @@ pub(crate) fn run_outer_with_plan(
                 // crawled or thrashed (#2735).
                 let arc_census = Arc::new(OuterStepCensus::default());
                 optimizer = optimizer.with_observer(OuterAcceptObserver {
-                    feedback: config.inner_progress.clone(),
+                    counter: config.accepted_steps.clone(),
                     accepted_steps: Arc::clone(&accepted_steps),
                     census: Some(Arc::clone(&arc_census)),
                 });
@@ -718,25 +717,7 @@ pub(crate) fn run_outer_with_plan(
                     _ => "at its iteration budget",
                 };
                 let outcome = match ended {
-                    Ok(sol) => {
-                        // `opt` ends on a trial with a small enough gradient before it asks whether
-                        // that trial is lower (#3279). At λ → ∞ the gradient vanishes at any
-                        // height: one search stepped from 7857.5 onto the face at 26383.9 and
-                        // returned that. So the lower iterate the guard kept becomes this attempt's
-                        // checkpoint. Further down the claim loses to it, and the search goes on
-                        // from there (#2596, #2627).
-                        if let Some(best) = best_exit.filter(|best| {
-                            best.value.is_finite()
-                                && (!sol.final_value.is_finite()
-                                    || best.value < sol.final_value)
-                        }) {
-                            retain_best_outer_checkpoint(
-                                &mut best_checkpoint,
-                                best_iterate_checkpoint(best, sol.iterations, *the_plan),
-                            );
-                        }
-                        Ok(solution_into_outer_result(sol, true, *the_plan))
-                    }
+                    Ok(sol) => Ok(solution_into_outer_result(sol, true, *the_plan)),
                     // The budget ran out, or the regularization reached its ceiling without an
                     // accepted step (#2953). The best feasible iterate and not the last one (#1355,
                     // #1371): an indefinite Hessian can lead into a corner of the box, such as
@@ -872,10 +853,8 @@ pub(crate) fn run_outer_with_plan(
                     let mut bridge = OuterFirstOrderBridge {
                             obj,
                             layout,
-                            inner_progress: config.inner_progress.clone(),
                             first_order_evals: 0,
                             last_value_grad_rho: None,
-                            value_probe_cache: Vec::new(),
                             cost_stall: Some(cost_stall_guard),
                             cost_stall_bounds: Some((lo.clone(), hi.clone())),
                             accepted_steps: Arc::clone(&accepted_steps),
@@ -918,7 +897,7 @@ pub(crate) fn run_outer_with_plan(
                     // Always observed: the guard has to tell an accepted iterate from a trial of
                     // the line search (#2613).
                     optimizer = optimizer.with_observer(OuterAcceptObserver {
-                        feedback: config.inner_progress.clone(),
+                        counter: config.accepted_steps.clone(),
                         accepted_steps: Arc::clone(&accepted_steps),
                         // BFGS has no trust radius to report.
                         census: None,
@@ -1151,7 +1130,11 @@ pub(crate) fn run_outer_with_plan(
                             "[OUTER] {context}: solver convergence claim failed analytic \
                              certification: {error}; retaining only a resume checkpoint"
                         );
-                        saddle_escape_reseed_point = checkpoint.saddle_escape_reseed.clone();
+                        saddle_escape_reseed_point = checkpoint
+                            .reseed
+                            .as_ref()
+                            .filter(|reseed| reseed.kind == CertifyReseedKind::SaddleEscape)
+                            .map(|reseed| reseed.rho.clone());
                         retain_best_outer_checkpoint(&mut best_checkpoint, checkpoint);
                         refusal = Some(search_failed(&error));
                     }
@@ -1341,7 +1324,7 @@ pub(crate) fn run_outer_with_plan(
         result.iterations = spent_seed_iterations;
         // Only screened here (#2359). `run_outer` certifies in full, and last, because the
         // evaluation of that certificate is the state the fit is assembled from.
-        if config.inner_progress.is_some() {
+        if terminal_state_is_reset(obj) {
             // Cleared first, or a stored value for this ρ would leave the objective at the last
             // trial's inner mode.
             obj.reset();
@@ -1511,7 +1494,7 @@ pub(crate) fn resume_prior_certificate(
         .map_err(|(_, error)| declined(format!("the analytic certificate refused it: {error}")))?
         .into_result();
     // Install the accepted point as the seed loop's winner is installed.
-    if config.inner_progress.is_some() {
+    if terminal_state_is_reset(obj) {
         obj.reset();
     }
     obj.finalize_outer_result(&result.rho, &the_plan)?;

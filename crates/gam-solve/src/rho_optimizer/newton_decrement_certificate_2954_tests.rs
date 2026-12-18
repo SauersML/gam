@@ -546,23 +546,20 @@ fn a_point_leaves_its_bound_where_the_criterion_falls_inward_2954() {
 /// publishes nothing.
 fn two_routes(start: f64, apart: f64, formula: Formula) -> (NewtonPolishRecord, OuterResult) {
     let problem = summed(ROWS, 1);
-    let mut search = problem.build_objective(
-        Vec::<f64>::new(),
-        move |stored: &mut Vec<f64>, rho: &Array1<f64>| {
-            let known = rho[0] == start || stored.contains(&rho[0]);
-            Ok(N * formula(rho[0])[0] + if known { 0.0 } else { apart })
-        },
-        move |stored: &mut Vec<f64>, rho: &Array1<f64>| {
+    let mut search =
+        problem.objective(Vec::new(), move |stored: &mut Vec<f64>, rho: &Array1<f64>, order| {
             let [value, slope, curvature] = formula(rho[0]).map(|part| N * part);
+            if order == OuterEvalOrder::Value {
+                let known = rho[0] == start || stored.contains(&rho[0]);
+                return Ok(OuterEval::value_only(value + if known { 0.0 } else { apart }, 1, None));
+            }
             let told = evaluation(value, array![slope], Some(array![[curvature]]));
             if !stored.contains(&rho[0]) {
                 stored.push(rho[0]);
                 publish(&told, 0.0);
             }
             Ok(told)
-        },
-        None::<fn(&mut Vec<f64>)>,
-    );
+        });
     let mut end =
         OuterResult::new(array![start], N * formula(start)[0], 1, true, plan(&search.capability()));
     let verdict = certify_outer_optimality(&mut search, &problem.config(), "two routes", &mut end);

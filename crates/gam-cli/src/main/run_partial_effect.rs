@@ -28,6 +28,9 @@ pub(crate) fn run_partial_effect(args: PartialEffectArgs) -> CliResult<()> {
         }
     };
     let effect = partial_effect(&model, &args.term, grid, args.level)?;
+    if let Some(reason) = &effect.band_missing {
+        cli_err!("note: {reason}");
+    }
     let json = || {
         serde_json::to_string_pretty(&effect.record())
             .map_err(|e| format!("failed to serialize partial effect: {e}"))

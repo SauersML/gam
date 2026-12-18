@@ -72,8 +72,7 @@ impl Reference {
         start: Option<&Coefficients>,
     ) -> Result<Self, EstimationError> {
         let state = fit.state;
-        let offset = state.offset.view();
-        let pirls = fit_from(state, fit.config, None, state.y, state.weights, offset, &rho, start)?;
+        let pirls = fit_from(state, fit.config, None, &rho, start)?;
         if !pirls.status.is_converged() {
             return Err(EstimationError::RemlOptimizationFailed(
                 "the fit at the averages of the smoothing parameters did not converge".to_string(),

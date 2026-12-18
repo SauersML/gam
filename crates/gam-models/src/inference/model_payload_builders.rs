@@ -21,6 +21,7 @@ use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, SurvivalLikelihoodMode,
     parse_survival_baseline_config, survival_baseline_targetname, survival_likelihood_modename,
 };
+use crate::survival::latent::{LatentResponse, LatentSurvivalTermFitResult};
 use crate::survival::lognormal_kernel::FrailtySpec;
 use crate::survival::marginal_slope::SurvivalMarginalSlopeFitResult;
 use crate::survival::predict::apply_inverse_link_state_to_fit_result;
@@ -848,6 +849,7 @@ pub(crate) fn payload_for_survival_marginal_slope(
         .map(crate::inference::model::SavedDeclaredLawCompression::from);
     payload.latent_law_consumed = Some(result.latent_law_consumed);
     payload.latent_z_conditional_calibration = conditional;
+    payload.latent_conditioning_spec = result.latent_conditioning_spec;
     payload.baseline_slope = Some(result.baseline_slope);
     payload.score_warp_runtime = result.score_warp_runtime;
     payload.link_deviation_runtime = result.link_dev_runtime;
@@ -882,14 +884,6 @@ fn joint_latent_law_surfaces(
         joint_latent_law_calibration_save_refusal(conditional, &result.latent_z_calibrations, law)
     {
         return Err(reason);
-    }
-    if law.conditional.is_some() && !result.latent_conditioning_reproducible {
-        return Err("survival marginal-slope joint latent law transports its law by a conditional \
-                    covariance fitted on the marginal design frozen before the spatial \
-                    length-scale search, and that search then moved the design: prediction \
-                    would rebuild a different span. Pin the marginal formula's spatial \
-                    length_scale= if this model must be saved"
-            .to_string());
     }
     let (_, parsed_slope) =
         parse_matching_auxiliary_formula(slope_formula, response, "slope_formula")
@@ -1054,39 +1048,19 @@ pub(crate) fn payload_for_latent_survival(
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
     frailty: FrailtySpec,
-    result: crate::survival::latent::LatentSurvivalTermFitResult,
+    result: LatentSurvivalTermFitResult,
     time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
     let frailty = frailty.as_fitted(Some(result.latent_sd));
+    let family = match result.response {
+        LatentResponse::EventTime => FittedFamily::LatentSurvival { frailty },
+        LatentResponse::EventByExit => FittedFamily::LatentBinary { frailty },
+    };
     let terms = frozen(&result.resolvedspec, &result.design, "covariate")?;
     let mut payload = new_survival_payload(
         formula,
-        FittedFamily::LatentSurvival { frailty },
-        "latent-survival",
-        result.fit,
-        dataset,
-        fit_config,
-        &result.baseline_config,
-        &time_basis,
-    )?;
-    payload.resolved_termspec = Some(terms);
-    Ok(payload)
-}
-
-/// The saved model of a latent binary fit.
-pub(crate) fn payload_for_latent_binary(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-    frailty: FrailtySpec,
-    result: crate::survival::latent::LatentBinaryTermFitResult,
-    time_basis: SavedSurvivalTimeBasis,
-) -> Result<FittedModelPayload, String> {
-    let terms = frozen(&result.resolvedspec, &result.design, "covariate")?;
-    let mut payload = new_survival_payload(
-        formula,
-        FittedFamily::LatentBinary { frailty },
-        "latent-binary",
+        family,
+        result.response.name(),
         result.fit,
         dataset,
         fit_config,

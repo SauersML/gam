@@ -514,53 +514,6 @@ pub(crate) fn shrunk_trust_radius(radius: f64, refused_step_norm: f64) -> f64 {
         .clamp(JOINT_TRUST_RADIUS_FLOOR, JOINT_TRUST_RADIUS_CEILING)
 }
 
-/// The largest fraction `α ∈ [0, 1]` of `trial_delta` every family barrier
-/// admits, and the block that sets it (`None` for a joint barrier).
-///
-/// The caller scales the whole step by it. A fraction applied to one block alone would
-/// leave a step that is no Newton direction and need not descend. `α = 0` is an answer and
-/// not an error: a row is tight at the iterate and the direction points out of it, which no
-/// shorter step changes (gam#2719). `Err` is a malformed fraction, or the family's own report
-/// that the iterate is infeasible.
-pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
-    family: &F,
-    states: &[ParameterBlockState],
-    ranges: &[(usize, usize)],
-    trial_delta: &Array1<f64>,
-) -> Result<(f64, Option<usize>), CustomFamilyError> {
-    let mut joint_alpha = 1.0_f64;
-    let mut limiting_block: Option<usize> = None;
-    for (block_idx, (start, end)) in ranges.iter().copied().enumerate() {
-        let block_delta = trial_delta.slice(s![start..end]).to_owned();
-        if let Some(alpha_max) = family.max_feasible_step_size(states, block_idx, &block_delta)? {
-            if !alpha_max.is_finite() || !(0.0..=1.0).contains(&alpha_max) {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "joint Newton block {block_idx} reported a feasible step fraction of \
-                     {alpha_max:.6e}, which is not a fraction in [0, 1]"
-                )));
-            }
-            if alpha_max < joint_alpha {
-                joint_alpha = alpha_max;
-                limiting_block = Some(block_idx);
-            }
-        }
-    }
-    // A domain whose argument reads several blocks cannot be stated per block (gam#2765).
-    if let Some(alpha_max) = family.max_feasible_joint_step_size(states, trial_delta)? {
-        if !alpha_max.is_finite() || !(0.0..=1.0).contains(&alpha_max) {
-            return Err(CustomFamilyError::trial_point(format!(
-                "joint Newton reported a JOINT feasible step fraction of {alpha_max:.6e}, \
-                 which is not a fraction in [0, 1]"
-            )));
-        }
-        if alpha_max < joint_alpha {
-            joint_alpha = alpha_max;
-            limiting_block = None;
-        }
-    }
-    Ok((joint_alpha, limiting_block))
-}
-
 /// The log-likelihood and its gradient at one point, with the working sets where the family gives
 /// its gradient only through them.
 pub(crate) struct JointScore {

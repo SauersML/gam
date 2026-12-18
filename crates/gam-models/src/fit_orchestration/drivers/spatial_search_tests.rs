@@ -45,6 +45,26 @@ mod spatial_search_tests {
         }
     }
 
+    /// A Duchon spline of the first two columns with a length scale.
+    fn duchon(num_centers: usize, length: f64) -> SmoothBasisSpec {
+        SmoothBasisSpec::Duchon {
+            feature_cols: vec![0, 1],
+            spec: DuchonBasisSpec {
+                radial_reparam: None,
+                periodic: None,
+                center_strategy: CenterStrategy::FarthestPoint { num_centers },
+                length_scale: Some(MaternLengthScale::auto_resolved(length)),
+                power: 1.0,
+                nullspace_order: DuchonNullspaceOrder::Linear,
+                identifiability: SpatialIdentifiability::default(),
+                aniso_log_scales: None,
+                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
+                boundary: OneDimensionalBoundary::Open,
+            },
+            input_scale: None,
+        }
+    }
+
     /// Penalties come in the order of the terms, linear before random before smooth. A term
     /// without a penalty takes no place, and a smooth takes one for each of its own. A search that
     /// counts otherwise gives a smooth the strength of its neighbour (#2287).
@@ -217,23 +237,8 @@ mod spatial_search_tests {
     #[test]
     fn a_length_scale_that_cannot_be_placed_refuses_the_trial_and_not_the_fit_2959() {
         let data = array![[0.0, 0.1], [0.2, 0.0], [0.4, 0.3], [0.6, 0.5], [0.8, 0.7], [1.0, 0.9]];
-        let surface = SmoothBasisSpec::Duchon {
-            feature_cols: vec![0, 1],
-            spec: DuchonBasisSpec {
-                radial_reparam: None,
-                periodic: None,
-                center_strategy: CenterStrategy::FarthestPoint { num_centers: 4 },
-                length_scale: Some(MaternLengthScale::auto_resolved(0.9)),
-                power: 1.0,
-                nullspace_order: DuchonNullspaceOrder::Linear,
-                identifiability: SpatialIdentifiability::default(),
-                aniso_log_scales: None,
-                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
-                boundary: OneDimensionalBoundary::Open,
-            },
-            input_scale: None,
-        };
-        let mut search = Search::of(&data, &model(vec![], vec![smooth("surface", surface)]));
+        let surface = smooth("surface", duchon(4, 0.9));
+        let mut search = Search::of(&data, &model(vec![], vec![surface]));
         assert!(search.design.smooth.terms[0].collection_gauge.is_some(), "there is a gauge");
         let mut theta = search.theta.clone();
         search.cache.ensure_theta(&theta).expect("the first length scale has its place");
@@ -426,6 +431,30 @@ mod spatial_search_tests {
             let exact = search.at(&theta, &mut new, OuterEvalOrder::ValueGradientHessian);
             assert!(found.2.is_some(), "a Hessian was asked for");
             assert_same_criterion(&format!("moved by {shift}"), &found, &exact, 1e-9);
+        }
+    }
+
+    /// Every length scale is built from the model alone, so the ones that were tried before it
+    /// don't show in its columns or penalties, to the last bit.
+    #[test]
+    fn a_trial_does_not_depend_on_the_trials_before_it() {
+        let (data, _) = wave();
+        for (kind, basis) in [("Matérn", matern(&[0, 1], 9, 0.7)), ("Duchon", duchon(9, 0.7))] {
+            let spec = model(vec![], vec![smooth("surface", basis)]);
+            let after = |shifts: &[f64]| {
+                let mut search = Search::of(&data, &spec);
+                for shift in shifts {
+                    let mut theta = search.theta.clone();
+                    theta[search.rho_dim] += shift;
+                    search.cache.ensure_theta(&theta).expect("another length scale");
+                }
+                let design = search.cache.design();
+                let penalties = design.penalties.iter().map(|penalty| penalty.local.clone());
+                (design.design.to_dense(), penalties.collect::<Vec<_>>())
+            };
+            let direct = after(&[0.2]);
+            assert_ne!(direct, after(&[]), "{kind}: the length scale moves the smooth");
+            assert_eq!(after(&[0.4, -0.3, 0.2]), direct, "{kind}");
         }
     }
 

@@ -12,7 +12,7 @@ use crate::inference::model_payload_builders::{
     StandardPayloadInputs, apply_request_metadata, assemble_residual_cascade_payload,
     assemble_standard_payload, payload_for_bernoulli_marginal_slope,
     payload_for_binomial_location_scale, payload_for_dispersion_location_scale,
-    payload_for_gaussian_location_scale, payload_for_joint_expectile, payload_for_latent_binary,
+    payload_for_gaussian_location_scale, payload_for_joint_expectile,
     payload_for_latent_survival, payload_for_survival_location_scale,
     payload_for_survival_marginal_slope, payload_for_survival_transformation,
     payload_for_transformation_normal,
@@ -86,7 +86,6 @@ impl RequestFacts {
                 facts.frailty = Some(request.spec.frailty.clone());
             }
             FitRequest::LatentSurvival(request) => facts.frailty = Some(request.frailty.clone()),
-            FitRequest::LatentBinary(request) => facts.frailty = Some(request.frailty.clone()),
             FitRequest::GaussianLocationScale(_)
             | FitRequest::DispersionLocationScale(_)
             | FitRequest::SurvivalLocationScale(_)
@@ -467,14 +466,6 @@ impl FormulaFitResult {
                 recorded(saved.survival_time_basis, "survival time basis")?,
             )?,
             FitResult::LatentSurvival(result) => payload_for_latent_survival(
-                formula,
-                data,
-                config,
-                recorded(saved.frailty, "frailty")?,
-                result,
-                recorded(saved.survival_time_basis, "survival time basis")?,
-            )?,
-            FitResult::LatentBinary(result) => payload_for_latent_binary(
                 formula,
                 data,
                 config,

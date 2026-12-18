@@ -7,12 +7,10 @@ use crate::estimate::reml::reml_outer_engine::EvalMode;
 use crate::estimate::rho_domain::{PenaltyRangeGrams, ResolvabilityDomain, precision_box};
 use crate::model_types::FaceProbe;
 use crate::rho_optimizer::{
-    InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
-    probe_face_for_a_lower_basin,
+    OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome, probe_face_for_a_lower_basin,
 };
 use crate::seeding::OrderedRhoBounds;
 use gam_problem::{Derivative, OuterEval};
-use std::sync::atomic::AtomicUsize;
 
 /// What every search of one fit reads.
 pub(super) struct SearchProblem<'a> {
@@ -50,11 +48,6 @@ impl SearchProblem<'_> {
             .with_gradient(Derivative::Analytic)
             .with_hessian(Derivative::Analytic)
             .with_tolerance(self.cfg.reml_convergence_tolerance)
-            .with_inner_progress_feedback(InnerProgressFeedback {
-                accepted_iter: Arc::new(AtomicUsize::new(0)),
-                last_iters: Arc::clone(&state.last_inner_iters),
-                last_converged: Arc::clone(&state.last_inner_converged),
-            })
             .with_problem_size(self.weights.len(), self.columns)
             .with_information_count(outer_information_count(self.scale, self.weights))
             .with_bounds(joint(&domain.lower, lower), joint(&domain.upper, upper))
@@ -243,12 +236,13 @@ impl SearchProblem<'_> {
             Ok::<_, EstimationError>(rho.to_owned())
         };
         let mut objective = search
-            .build_objective(
+            .objective(
                 state,
-                |state: &mut &mut RemlState<'_>, theta: &Array1<f64>| {
-                    self.criterion_at_shape(state, shape, theta)
-                },
-                |state: &mut &mut RemlState<'_>, theta: &Array1<f64>| {
+                |state: &mut &mut RemlState<'_>, theta: &Array1<f64>, order: OuterEvalOrder| {
+                    if order == OuterEvalOrder::Value {
+                        let cost = self.criterion_at_shape(state, shape, theta)?;
+                        return Ok(OuterEval::value_only(cost, dim, None));
+                    }
                     let rho = at(state, theta)?;
                     let mode = EvalMode::ValueGradientHessian;
                     let mut result = state.evaluate_unified_with_link_ext(&rho, mode)?;
@@ -270,15 +264,16 @@ impl SearchProblem<'_> {
                         inner_beta_hint: state.current_original_basis_beta(),
                     })
                 },
-                Some(|state: &mut &mut RemlState<'_>| {
-                    state.reset_outer_seed_state();
-                    state.install_shape(&self.cfg);
-                }),
             )
+            .with_reset(|state: &mut &mut RemlState<'_>| {
+                state.reset_outer_seed_state();
+                state.install_shape(&self.cfg);
+            })
             .with_criterion_invariance(|state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
                 state.criterion_invariant_directions(rho)
             })
-            .with_seed_inner_state(seed_inner_beta);
+            .with_seed_inner_state(seed_inner_beta)
+            .with_terminal_eval_order(OuterEvalOrder::ValueGradientHessian);
         search.run(&mut objective, shape.context())
     }
 }
@@ -294,17 +289,13 @@ fn run_over_rho(
     search: &OuterProblem,
 ) -> Result<OuterResult, EstimationError> {
     let mut objective = search
-        .build_objective_with_eval_order(
+        .objective(
             state,
-            |state: &mut &mut RemlState<'_>, rho: &Array1<f64>| state.compute_cost(rho),
-            |state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
-                state.compute_outer_eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
-            },
             |state: &mut &mut RemlState<'_>, rho: &Array1<f64>, order: OuterEvalOrder| {
                 state.compute_outer_eval_with_order(rho, order)
             },
-            Some(|state: &mut &mut RemlState<'_>| state.reset_outer_seed_state()),
         )
+        .with_reset(|state: &mut &mut RemlState<'_>| state.reset_outer_seed_state())
         // Both ends of λ have exact limits, so a certificate can prove a rail
         // there instead of measuring a tail beside the box (#2348).
         .with_rail_face_limit(
@@ -321,7 +312,8 @@ fn run_over_rho(
         .with_criterion_invariance(|state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
             state.criterion_invariant_directions(rho)
         })
-        .with_seed_inner_state(seed_inner_beta);
+        .with_seed_inner_state(seed_inner_beta)
+        .with_terminal_eval_order(OuterEvalOrder::ValueGradientHessian);
     search.run(&mut objective, "standard REML")
 }
 
@@ -543,7 +535,6 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     // The anchor must see the same starting predictor on every machine, so an
     // externally supplied seed is not admissible input to it.
     reml_state.clear_warm_start_mode();
-    reml_state.clear_warm_start_adaptive_signals();
 
     let anchor = Array1::<f64>::zeros(k);
     let solved = reml_state.compute_cost_with_ext_count(&anchor, external_hyper_count);

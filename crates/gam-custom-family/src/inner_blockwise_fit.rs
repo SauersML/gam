@@ -98,47 +98,63 @@ mod accepted_face_tests {
 /// within the solver's own feasibility contract keeps its exact bits, but a row beyond its
 /// bound goes onto it ([`onto_bounds`]). A start beyond the contract is projected strictly
 /// inside. A set without a certified interior point refuses the trial point.
-fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sync + 'static>(
+fn seat_inner_start_inside_constraints<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
     states: &mut [ParameterBlockState],
 ) -> Result<(), CustomFamilyError> {
     for b in 0..specs.len() {
-        let Some(constraints) = family.block_linear_constraints(states, b, &specs[b])? else {
-            continue;
-        };
-        let beta = &states[b].beta;
-        let Err(infeasible) = check_linear_feasibility(beta, &constraints) else {
-            let (still, plain) = (Array1::zeros(beta.len()), Array2::eye(beta.len()));
-            let back = onto_bounds(still, beta, &constraints, &[], &plain)?;
-            if back.iter().any(|&way| way != 0.0) {
-                states[b].beta += &back;
-                refresh_all_block_etas(family, specs, states)?;
-            }
-            continue;
-        };
-        let seated = gam_solve::active_set::project_point_strictly_into_feasible_constraint_set(
-            &states[b].beta,
-            &constraints,
-        )
-        .map_err(|error| {
-            CustomFamilyError::trial_point(format!(
-                "inner start of block '{}' lies outside this evaluation's constraints ({infeasible}) \
-                 and the constraint set has no certified interior point: {error}",
-                specs[b].name
-            ))
-        })?;
-        log::debug!(
-            "[PIRLS/inner start] block '{}' seed lies outside this evaluation's constraints \
-             ({infeasible}); seated strictly inside them before the first evaluation (#2714)",
-            specs[b].name
-        );
-        states[b].beta.assign(&seated);
-        // A later block's constraints may read this block's predictor, and a block whose
-        // design moves with this one has a new predictor too.
+        if let Some(constraints) = family.block_linear_constraints(states, b, &specs[b])?
+            && let Some(seat) = seat_of(&states[b].beta, &constraints, &specs[b].name)?
+        {
+            states[b].beta.assign(&seat);
+            // A later block's constraints may read this block's predictor, and a block whose
+            // design moves with this one has a new predictor too.
+            refresh_all_block_etas(family, specs, states)?;
+        }
+    }
+    // The rows that read several blocks come last, and every block's own rows with them: the way
+    // onto the one must not leave the other.
+    if family.joint_linear_constraints(states, specs)?.is_some()
+        && let Some(constraints) = joint_constraint_set(family, states, specs)?
+        && let Some(seat) =
+            seat_of(&flatten_state_betas(states, specs), &constraints, "all blocks")?
+    {
+        for (state, (start, end)) in states.iter_mut().zip(block_param_ranges(specs)) {
+            state.beta.assign(&seat.slice(s![start..end]));
+        }
         refresh_all_block_etas(family, specs, states)?;
     }
     Ok(())
+}
+
+/// Where a start at `beta` begins under `constraints`, `None` where it stays. `name` says whose
+/// coefficients these are.
+fn seat_of(
+    beta: &Array1<f64>,
+    constraints: &ConstraintSet,
+    name: &str,
+) -> Result<Option<Array1<f64>>, CustomFamilyError> {
+    let Err(infeasible) = check_linear_feasibility(beta, constraints) else {
+        let (still, plain) = (Array1::zeros(beta.len()), Array2::eye(beta.len()));
+        let back = onto_bounds(still, beta, constraints, &[], &plain)?;
+        return Ok(back.iter().any(|&way| way != 0.0).then(|| beta + &back));
+    };
+    let seat = gam_solve::active_set::project_point_strictly_into_feasible_constraint_set(
+        beta,
+        constraints,
+    )
+    .map_err(|error| {
+        CustomFamilyError::trial_point(format!(
+            "inner start of '{name}' lies outside this evaluation's constraints ({infeasible}) \
+             and the constraint set has no certified interior point: {error}"
+        ))
+    })?;
+    log::debug!(
+        "[PIRLS/inner start] '{name}' starts outside this evaluation's constraints \
+         ({infeasible}); seated strictly inside them before the first evaluation (#2714)"
+    );
+    Ok(Some(seat))
 }
 
 /// Solve the coefficient mode at the given penalty strengths.
@@ -197,7 +213,7 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
         }
         refresh_all_block_etas(family, specs, &mut states)?;
     }
-    seat_inner_start_inside_block_constraints(family, specs, &mut states)?;
+    seat_inner_start_inside_constraints(family, specs, &mut states)?;
     fit_exact_joint(family, specs, options, states, penalty_roots)
 }
 

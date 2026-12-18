@@ -127,19 +127,6 @@ pub enum BasisError {
         tolerance: f64,
     },
 
-    #[error(
-        "Radial basis derivative is undefined at center collision (r = 0) for {kernel} \
-         with dim = {dim}, m = {m}: {message}. The first/second derivative of the \
-         underlying φ(r) does not have a finite limit as r → 0+, so the design-row \
-         gradient and Hessian have no well-defined value at coincident points."
-    )]
-    DegenerateAtCollision {
-        kernel: &'static str,
-        dim: usize,
-        m: f64,
-        message: &'static str,
-    },
-
     /// The radial kernel of a Duchon spline has values at the origin only when its spectral order
     /// `2(p+s)` exceeds the covariate dimension.
     #[error(
@@ -267,7 +254,6 @@ impl BasisError {
             | Self::IndefinitePenalty { .. }
             | Self::InvalidInput(_)
             | Self::CollectionGaugeNotOrthogonal { .. }
-            | Self::DegenerateAtCollision { .. }
             | Self::Other(_) => None,
         }
     }

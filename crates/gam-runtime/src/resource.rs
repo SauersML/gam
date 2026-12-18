@@ -668,16 +668,13 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Byte-limited LRU cache with an optional entry cap.
+/// Byte-limited LRU cache.
 ///
 /// It evicts the least recently used entries until the resident bytes ([`ResidentBytes`]) fit
-/// `max_bytes`. One entry (an n×K distance matrix) can be gigabytes, so a cap on entries alone
-/// would not bound memory; it is useful for payloads of known shape, such as PC data matrices
-/// shared across model blocks.
+/// `max_bytes`. One entry (an n×K distance matrix) can be gigabytes, so the number of entries
+/// says nothing about the memory.
 pub struct ByteLruCache<K: Eq + Hash + Clone, V> {
     inner: Mutex<ByteLruInner<K, V>>,
-    /// Entry cap, if any (`0` disables caching).
-    max_entries: Option<usize>,
     max_bytes: usize,
     governor: MemoryGovernor,
 }
@@ -691,21 +688,16 @@ struct ByteLruInner<K, V> {
 
 impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
     pub fn new(max_bytes: usize) -> Self {
-        Self::build(max_bytes, None, MemoryGovernor::global().clone())
+        Self::build(max_bytes, MemoryGovernor::global().clone())
     }
 
-    pub fn with_max_entries(max_bytes: usize, max_entries: usize) -> Self {
-        Self::build(max_bytes, Some(max_entries), MemoryGovernor::global().clone())
-    }
-
-    fn build(max_bytes: usize, max_entries: Option<usize>, governor: MemoryGovernor) -> Self {
+    fn build(max_bytes: usize, governor: MemoryGovernor) -> Self {
         Self {
             inner: Mutex::new(ByteLruInner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
                 resident_bytes: 0,
             }),
-            max_entries,
             max_bytes,
             governor,
         }
@@ -744,21 +736,6 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
 
         if charge > self.max_bytes {
             return;
-        }
-
-        if let Some(max_entries) = self.max_entries {
-            if max_entries == 0 {
-                return;
-            }
-            while g.map.len() >= max_entries {
-                if let Some(evict_key) = g.order.pop_front() {
-                    if let Some((_v, c, _reservation)) = g.map.remove(&evict_key) {
-                        g.resident_bytes = g.resident_bytes.saturating_sub(c);
-                    }
-                } else {
-                    break;
-                }
-            }
         }
 
         while g.resident_bytes + charge > self.max_bytes {
@@ -811,7 +788,6 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> std::fmt::Debug for ByteLru
         f.debug_struct("ByteLruCache")
             .field("resident_bytes", &self.resident_bytes())
             .field("max_bytes", &self.max_bytes)
-            .field("max_entries", &self.max_entries)
             .finish()
     }
 }
@@ -931,7 +907,7 @@ mod byte_lru_tests {
     fn round_trips_and_evicts_by_bytes() {
         // 3 entries' worth of budget.
         let cache: ByteLruCache<u64, Payload> =
-            ByteLruCache::build(24, None, cache_test_governor(24));
+            ByteLruCache::build(24, cache_test_governor(24));
         for k in 0..3 {
             cache.insert(k, Payload(k));
         }
@@ -945,13 +921,6 @@ mod byte_lru_tests {
         assert_eq!(cache.get(&1), None);
         assert_eq!(cache.get(&0), Some(Payload(0)));
         assert_eq!(cache.get(&3), Some(Payload(3)));
-    }
-
-    #[test]
-    fn zero_entry_budget_disables_caching() {
-        let single: ByteLruCache<u64, Payload> = ByteLruCache::with_max_entries(1 << 20, 0);
-        single.insert(7, Payload(7));
-        assert_eq!(single.get(&7), None);
     }
 }
 

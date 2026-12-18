@@ -10,7 +10,7 @@ use crate::common::{dataset, marginal_slope::settings, prediction_input, saved};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::inference::model::FittedModel;
-use gam::test_support::rng::{Distributions, TestRng};
+use gam::test_support::rng::TestRng;
 use gam_inference::predict::{PredictOptions, predict_table};
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
 use ndarray::Array1;
@@ -122,6 +122,8 @@ fn mean_square(one: &Array1<f64>, other: &Array1<f64>) -> f64 {
 /// by less than a twentieth of what the columns tell, in mean squares, where the score is normal
 /// and where its own skewed law is asked for.
 ///
+/// Its index is linear in the columns, for people far outside the sample too.
+///
 /// And the risk stays the first formula's: the mean of the probabilities over the scores and the
 /// columns is `Φ` of that formula at each value of the covariate.
 #[test]
@@ -144,10 +146,25 @@ fn columns_beside_the_score_tell_more_and_leave_the_risk_2924() {
             assert!((found - wanted).abs() < 0.12, "{law:?}: the coefficients are {beta}");
         }
 
-        for level in [0, 8] {
+        let everybody_at = |name: &str, value: f64| {
             let mut rows = train.data.clone();
-            let x = rows.column_map()["x"];
-            rows.values.column_mut(x).fill(covariate(level));
+            let column = rows.column_map()[name];
+            rows.values.column_mut(column).fill(value);
+            rows
+        };
+        // The largest columns of the sample are near 4.
+        for (name, beta) in ["r1", "r2"].into_iter().zip(beta) {
+            let [none, far] = [0.0, 8.0].map(|value| {
+                let input = prediction_input(&beside, &everybody_at(name, value));
+                predictor.final_eta_from_theta(&input, &predictor.theta()).expect("an index")
+            });
+            for moved in far - none {
+                assert!((moved - 8.0 * beta).abs() < 1e-9, "{law:?}: {name} moves by {moved}");
+            }
+        }
+
+        for level in [0, 8] {
+            let rows = everybody_at("x", covariate(level));
             let design = prediction_input(&beside, &rows).design;
             let index = design.dot(&predictor.beta_marginal)[0] + predictor.baseline_marginal;
             let mean = probabilities(&beside, &rows).mean().expect("rows");

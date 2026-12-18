@@ -4,9 +4,8 @@
 
 use super::block_specs::{
     BmsSurfaces, GAUGE_PRIORITY_MARGINAL, GAUGE_PRIORITY_SLOPE, ReducedSlopeReparam,
-    bernoulli_marginal_slope_runaway_error, build_reduced_slope_reparam,
-    learned_frailty_identification, push_deviation_aux_blockspecs, reduced_slope_saved_frame,
-    reparameterize_slope_design_reduced,
+    build_reduced_slope_reparam, learned_frailty_identification, push_deviation_aux_blockspecs,
+    reduced_slope_saved_frame, reparameterize_slope_design_reduced,
 };
 use super::empirical_measure_sensitivity::{
     EmpiricalGeneratedRegressorChannel, EmpiricalZGridBuild, ScoreZetaChannels,
@@ -672,9 +671,6 @@ impl<'a> FitProblem<'a> {
         let walk_signals = OuterWalkSignals::default();
         let mut mode_branch = ExactCoefficientModeBranch::new(walk_signals.clone());
         let mut last_layout = None::<(Array1<f64>, SharedCustomFamilyHyperLayout)>;
-        // A separation-scale runaway: the data leave the marginal/slope coupling without a finite
-        // optimum, at every later point too.
-        let runaway = RefCell::new(None::<String>);
         let spatial_terms =
             [&self.specs[0], &self.specs[1]].map(spatial_length_scale_term_indices);
         let solved = optimize_spatial_length_scale_exact_joint_typed(
@@ -685,10 +681,7 @@ impl<'a> FitProblem<'a> {
             &setup,
             outer_hessian_available,
             walk_signals,
-            |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
-                if let Some(reason) = runaway.borrow().clone() {
-                    return Err(FitFailure::input(reason));
-                }
+            |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
                 let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
                 let sigma = sigma_at(theta);
                 let (blocks, family) = self
@@ -715,17 +708,6 @@ impl<'a> FitProblem<'a> {
                         )?
                     }
                 };
-                if let Some(block) = fit.block_states.first()
-                    && let Some(reason) = bernoulli_marginal_slope_runaway_error(
-                        block.beta.view(),
-                        &designs[0],
-                        &specs[0],
-                        true,
-                        "final fit",
-                    )
-                {
-                    return Err(FitFailure::input(reason));
-                }
                 Ok((fit, sigma))
             },
             |theta,
@@ -736,9 +718,6 @@ impl<'a> FitProblem<'a> {
                 // Each evaluation replaces the search's last refusal: the search steps away from
                 // every earlier one (#2943).
                 search_refusal.replace(None);
-                if let Some(reason) = runaway.borrow().clone() {
-                    return Err(reason.into());
-                }
                 let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
                 let (blocks, family) =
                     self.blocks_and_family(&rho, designs, start, sigma_at(theta))?;
@@ -759,25 +738,12 @@ impl<'a> FitProblem<'a> {
                 };
                 let options =
                     joint_hyper_options_for_outer_tolerance(self.options, kappa_options.rel_tol);
-                let evaluation = JointPoint::new(&family, &blocks, &options, &rho, layout)
+                JointPoint::new(&family, &blocks, &options, &rho, layout)
                     .and_then(|point| mode_branch.evaluate(&point, theta, eval_mode, value_mode))
                     .map_err(|error| {
                         search_refusal.replace(error.jeffreys_arming_evidence());
                         ExactJointRefusal::from(error)
-                    })?;
-                if let Some(beta) = evaluation.mode.result.warm_start.block_beta_view(0)
-                    && let Some(reason) = bernoulli_marginal_slope_runaway_error(
-                        beta,
-                        &designs[0],
-                        &specs[0],
-                        true,
-                        "exact outer evaluation",
-                    )
-                {
-                    runaway.replace(Some(reason.clone()));
-                    return Err(reason.into());
-                }
-                Ok(evaluation)
+                    })
             },
         )?;
         let (fit, sigma) = solved.fit;
@@ -1408,7 +1374,7 @@ fn deviation_blocks(
         }
         let argument = pilot.link_argument();
         let mut prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-            &padded_deviation_seed(argument, 1.0, 0.5),
+            &padded_deviation_seed(argument),
             argument,
             config,
         )

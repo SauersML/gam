@@ -16,7 +16,10 @@ use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::ConstrainedProjectionLaw;
 use gam_solve::model_types::UnifiedFitResult;
-use gam_solve::quadrature::{GhqValue, QuadratureContext, normal_expectation_2d_projected_result};
+use gam_solve::quadrature::{
+    GhqValue, QuadratureContext, normal_expectation_2d_projected_result,
+    normal_expectation_nd_adaptive_result,
+};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
@@ -281,6 +284,31 @@ pub(crate) fn bivariate_expectations<R: GhqValue + Send>(
     })
 }
 
+/// [`bivariate_expectations`] where the expectation over the first predictor is known in closed
+/// form: `given(row, b, m, sd)` is `E[f(a, b) | b]` with `a | b ~ N(m, sd²)`.
+pub(crate) fn expectations_given_second(
+    covariance: &PredictionCovarianceBackend<'_>,
+    centres: [&Array1<f64>; 2],
+    gradients: impl Fn(Range<usize>) -> Result<[Array2<f64>; 2], EstimationError> + Sync,
+    given: impl Fn(usize, f64, f64, f64) -> Result<f64, EstimationError> + Sync,
+) -> Result<Vec<f64>, EstimationError> {
+    let [first, second] = centres;
+    let joint = rowwise_covariances(&[covariance], first.len(), gradients)?.swap_remove(0);
+    over_rows(first.len(), |row| {
+        let (cross, spread) = (joint[0][1][row], joint[1][1][row]);
+        // A second predictor that is certain says nothing about the first.
+        let slope = if spread > 0.0 { cross / spread } else { 0.0 };
+        let sd = (joint[0][0][row] - slope * cross).max(0.0).sqrt();
+        normal_expectation_nd_adaptive_result(
+            &QUADRATURE,
+            [second[row]],
+            [[spread]],
+            51,
+            |[b]| given(row, b, first[row] + slope * (b - second[row]), sd),
+        )
+    })
+}
+
 /// The bands asked for beside a posterior-mean point.
 #[derive(Clone, Copy, Debug)]
 pub struct BandRequest {
@@ -352,7 +380,8 @@ struct Bands {
     domain: EtaDomain,
 }
 
-/// Prepares the posterior of `fit` for its `predictor` and hands it to `read`.
+/// Prepares the posterior of `fit` for its `predictor` and hands it to `read`. A fit whose
+/// coefficients are a mode for want of a posterior mean is refused.
 pub fn with_posterior<T>(
     predictor: &dyn Predictor,
     fit: &UnifiedFitResult,
@@ -362,6 +391,7 @@ pub fn with_posterior<T>(
     let law = predictor.law();
     let (spec, width) = (&law.spec, predictor.coefficients());
     let label = format!("{} prediction", spec.name());
+    fit.require_posterior_mean(&label)?;
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
     let conditional = InferenceCovarianceMode::Conditional;
@@ -685,7 +715,8 @@ fn design_input(design: impl Into<DesignMatrix>, offset: ArrayView1<'_, f64>) ->
 mod tests {
     use super::*;
     use crate::predict::test_support::{
-        corrected_half_normal_fit, half_normal_fit, half_normal_fit_beside, mean_fit, profiled_fit,
+        corrected_half_normal_fit, declined_half_normal_fit, half_normal_fit,
+        half_normal_fit_beside, mean_fit, profiled_fit,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_math::probability::standard_normal_quantile;
@@ -720,6 +751,19 @@ mod tests {
 
     fn refusal(result: Result<PosteriorPrediction, EstimationError>) -> String {
         result.expect_err("the prediction was served").to_string()
+    }
+
+    /// The coefficients of such a fit are its mode, which `mean` never holds.
+    #[test]
+    fn a_fit_without_a_posterior_mean_is_refused_with_and_without_bands() {
+        let fit = declined_half_normal_fit();
+        for family in [LikelihoodSpec::gaussian_identity(), LikelihoodSpec::poisson_log()] {
+            for bands in [None, Some(&BAND)] {
+                let served = predict(array![[1.0]], &family, &fit, bands, RowTerms::default());
+                let reason = refusal(served);
+                assert!(reason.contains("requires posterior-mean coefficients"), "{reason}");
+            }
+        }
     }
 
     #[test]
