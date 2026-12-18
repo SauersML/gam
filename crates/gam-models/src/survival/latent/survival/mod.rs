@@ -2697,7 +2697,7 @@ mod custom_family;
 mod row_likelihood;
 mod row_passes;
 
-use baseline_chart_pairs::LatentChartPasses;
+use baseline_chart_pairs::{LatentChartMotion, LatentChartPasses};
 use row_likelihood::{LatentOutcome, LatentRowPoint, LatentSeed};
 use row_passes::{LatentRowFamily, LatentTerms, RowResult};
 

@@ -344,21 +344,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 psi,
             )?
         } else {
-            match motion.workspace.as_ref() {
-                Some(workspace) => {
-                    workspace.hessian_second_directional_derivative_all_beta_axes(psi, v)?
-                }
-                None => self
-                    .family
-                    .exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
-                        &self.states,
-                        &self.specs,
-                        &motion.layout,
-                        psi,
-                        v,
-                    )?,
-            }
-            .ok_or_else(absent)?
+            let workspace = motion.workspace.as_ref().ok_or_else(absent)?;
+            workspace
+                .hessian_second_directional_derivative_all_beta_axes(psi, v)?
+                .ok_or_else(absent)?
         };
         Ok(self.base.rotate_axes(&axes)?)
     }
@@ -382,15 +371,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 i,
             );
         }
-        let terms = second_order_terms(
-            &self.family,
-            &self.states,
-            &self.specs,
-            &motion.layout,
-            motion.workspace.as_ref(),
-            i,
-            j,
-        )?;
+        let terms = second_order_terms(&motion.layout, motion.workspace.as_ref(), i, j)?;
         Ok(terms.map_or_else(
             || Array2::zeros((self.total, self.total)),
             |terms| dense_hessian(&terms.hessian_psi_psi, terms.hessian_psi_psi_operator.as_ref()),
@@ -412,25 +393,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 i,
             );
         }
-        match motion.workspace.as_ref() {
-            Some(workspace) => {
-                workspace.second_order_hessian_directional_derivative_all_beta_axes(i, j)?
-            }
-            None => self
-                .family
-                .exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
-                    &self.states,
-                    &self.specs,
-                    &motion.layout,
-                    i,
-                    j,
-                )?,
-        }
-        .ok_or_else(|| missing("third information derivatives"))
+        let absent = || missing("third information derivatives");
+        let workspace = motion.workspace.as_ref().ok_or_else(absent)?;
+        workspace
+            .second_order_hessian_directional_derivative_all_beta_axes(i, j)?
+            .ok_or_else(absent)
     }
 
-    /// `{∂_ψ D I[e_a]}`, from the workspace that supplied `∂_ψ I` so that one row measure serves
-    /// both, and from the family only when there is none.
+    /// `{∂_ψ D I[e_a]}`.
     fn psi_axes(
         &self,
         motion: &PsiInformation,
@@ -448,20 +418,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 psi,
             )?
         } else {
-            match motion.workspace.as_ref() {
-                Some(workspace) => workspace
-                    .hessian_directional_derivatives_all_beta_axes(psi, total)?
-                    .map(|axes| axes.iter().map(dense_drift).collect()),
-                None => self
-                    .family
-                    .exact_newton_joint_psihessian_directional_derivatives_all_beta_axes(
-                        &self.states,
-                        &self.specs,
-                        &motion.layout,
-                        psi,
-                    )?,
-            }
-            .ok_or_else(|| missing("mixed psi-coefficient information derivatives"))?
+            let absent = || missing("mixed psi-coefficient information derivatives");
+            let workspace = motion.workspace.as_ref().ok_or_else(absent)?;
+            let axes = workspace.hessian_directional_derivatives_all_beta_axes(psi, total)?;
+            axes.ok_or_else(absent)?.iter().map(dense_drift).collect()
         };
         if axes.len() != total || axes.iter().any(|axis| axis.dim() != (total, total)) {
             return Err(CustomFamilyError::trial_point(format!(
