@@ -396,7 +396,7 @@ pub(crate) fn ln_gamma_shift_gap_with_error(mut x: f64, shift: f64) -> (f64, f64
         inverse * tail,
         -recurrence,
     ];
-    let mut sum = crate::sparse_grid::CompensatedSum::default();
+    let mut sum = crate::roundoff::CompensatedSum::default();
     for term in terms {
         sum.add(term);
     }

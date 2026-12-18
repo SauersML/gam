@@ -71,7 +71,7 @@ where
     V: ndarray::AsArray<'a, f64, D>,
     D: Dimension,
 {
-    let mut sum = gam_math::sparse_grid::CompensatedSum::default();
+    let mut sum = gam_math::roundoff::CompensatedSum::default();
     for &value in values.into().iter() {
         sum.add(value * value);
     }

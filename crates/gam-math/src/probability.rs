@@ -1,5 +1,5 @@
 use crate::double_double::SMALLEST_SUBNORMAL;
-use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
+use crate::roundoff::{CompensatedSum, UNIT_ROUNDOFF, accumulation_growth, inflated};
 use libm::erfc;
 
 mod normal_table;
@@ -14,7 +14,8 @@ pub use weighted_chi_square::{
 };
 
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
-const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
+/// `√(2/π)`, the double nearest.
+pub(crate) const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
 
 /// Quantile of a Beta(`a`, `b`) distribution: the `x in [0, 1]` with `I_x(a, b) = p`,
 /// where `I` is the regularized incomplete beta and `a, b > 0`.
@@ -1424,11 +1425,10 @@ fn signed_log_sum_exp_by(log_mags: &[f64], sign: impl Fn(usize) -> f64) -> (f64,
         return (f64::NEG_INFINITY, 0.0);
     }
 
-    // `head` plus `tail` is a twofold sum: TwoSum recovers every addition's exact residual,
-    // so cancellation keeps the low part of either same-sign subtotal.
+    // The sum carries every addition's exact rounding error, so cancellation keeps the low part of
+    // either same-sign subtotal.
     let common_max = pos_max.max(neg_max);
-    let mut signed_head = 0.0_f64;
-    let mut signed_tail = 0.0_f64;
+    let mut signed_sum = CompensatedSum::default();
     let mut absolute_scaled_sum = 0.0_f64;
     let mut finite_term_count = 0usize;
     for (idx, &lm) in log_mags.iter().enumerate() {
@@ -1441,15 +1441,11 @@ fn signed_log_sum_exp_by(log_mags: &[f64], sign: impl Fn(usize) -> f64) -> (f64,
         } else {
             -magnitude
         };
-        let combined = signed_head + term;
-        let shifted = combined - signed_head;
-        let residual = (signed_head - (combined - shifted)) + (term - shifted);
-        signed_head = combined;
-        signed_tail += residual;
+        signed_sum.add(term);
         absolute_scaled_sum += magnitude;
         finite_term_count += 1;
     }
-    let signed_scaled_sum = signed_head + signed_tail;
+    let signed_scaled_sum = signed_sum.value();
 
     // Each scaled exponential and each accumulated residual contributes at most one
     // rounding. This Wilkinson-style bound, from the operation count, decides whether the
@@ -1463,31 +1459,21 @@ fn signed_log_sum_exp_by(log_mags: &[f64], sign: impl Fn(usize) -> f64) -> (f64,
     }
 
     // Exponentiation cannot resolve the signed residual: reduce the positive and the
-    // negative group separately, each twofold-compensated, and difference their logarithms.
-    let mut pos_sum = 0.0_f64;
-    let mut pos_tail = 0.0_f64;
-    let mut neg_sum = 0.0_f64;
-    let mut neg_tail = 0.0_f64;
+    // negative group separately and difference their logarithms.
+    let mut pos_sum = CompensatedSum::default();
+    let mut neg_sum = CompensatedSum::default();
     for (idx, &lm) in log_mags.iter().enumerate() {
         if !lm.is_finite() {
             continue;
         }
         if sign(idx) > 0.0 {
-            let term = (lm - pos_max).exp();
-            let combined = pos_sum + term;
-            let shifted = combined - pos_sum;
-            pos_tail += (pos_sum - (combined - shifted)) + (term - shifted);
-            pos_sum = combined;
+            pos_sum.add((lm - pos_max).exp());
         } else if sign(idx) < 0.0 {
-            let term = (lm - neg_max).exp();
-            let combined = neg_sum + term;
-            let shifted = combined - neg_sum;
-            neg_tail += (neg_sum - (combined - shifted)) + (term - shifted);
-            neg_sum = combined;
+            neg_sum.add((lm - neg_max).exp());
         }
     }
-    pos_sum += pos_tail;
-    neg_sum += neg_tail;
+    let pos_sum = pos_sum.value();
+    let neg_sum = neg_sum.value();
 
     let log_pos = if pos_sum > 0.0 {
         pos_max + pos_sum.ln()
