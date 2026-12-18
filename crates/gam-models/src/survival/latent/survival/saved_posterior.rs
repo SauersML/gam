@@ -11,15 +11,10 @@ use crate::survival::predict::{
 use gam_custom_family::FittedJeffreysPrior;
 use ndarray::{Axis, concatenate};
 
-enum Family {
-    Survival(LatentSurvivalFamily),
-    Binary(LatentBinaryFamily),
-}
-
 /// The log posterior in the saved coefficients: those of the time transform, of the mean of the
 /// frailty and, where the fit learned it, of the log of the frailty's spread, in this order.
 pub struct LatentSurvivalPosterior {
-    family: Family,
+    family: LatentSurvivalFamily,
     time: EntryExitBlock,
     mean: DesignMatrix,
     mean_offset: Array1<f64>,
@@ -54,13 +49,16 @@ impl LatentSurvivalPosterior {
         let frailty = frailty.ok_or("the saved latent survival model has no frailty")?;
         let (latent_sd, hazard_loading) =
             fixed_latent_hazard_frailty(frailty, "a latent survival posterior")?;
-        let binary = require_saved_survival_likelihood_mode(model)
-            .map_err(|error| error.to_string())?
-            == SurvivalLikelihoodMode::LatentBinary;
+        let mode =
+            require_saved_survival_likelihood_mode(model).map_err(|error| error.to_string())?;
+        let response = match mode {
+            SurvivalLikelihoodMode::LatentBinary => LatentResponse::EventByExit,
+            _ => LatentResponse::EventTime,
+        };
 
         let widths = [time.exit.ncols(), mean.ncols()];
         let fixed: usize = widths.iter().sum();
-        let learned = !binary && fit.beta.len() == fixed + 1;
+        let learned = response == LatentResponse::EventTime && fit.beta.len() == fixed + 1;
         if !learned && fit.beta.len() != fixed {
             return Err(format!(
                 "the saved fit has {} coefficients, its rebuilt designs {fixed}",
@@ -71,58 +69,38 @@ impl LatentSurvivalPosterior {
         let n = events.len();
         let dense = |design: &DesignMatrix| design.try_to_dense_arc("saved time transform");
         let [x_time_entry, x_time_exit] = [dense(&time.entry)?, dense(&time.exit)?];
-        let jeffreys_armed = fit.artifacts.jeffreys_arming_evidence.is_some();
-        let kernels = Arc::new(KernelStore::new(n));
-        let family = if binary {
-            Family::Binary(LatentBinaryFamily {
-                event_target: events,
-                weights: prior_weights,
-                latent_sd,
-                hazard_loading,
-                entry_at_origin,
-                unloaded_mass_entry,
-                unloaded_mass_exit,
-                x_time_entry,
-                x_time_exit,
-                x_mean: mean.clone(),
-                time_derivative_guard_rows: None,
-                kernels,
-                baseline_theta_rows: None,
-                jeffreys_armed,
-            })
-        } else {
-            let event_target = match &right {
-                Some(_) => events.mapv(|event| match event {
-                    1 => LATENT_SURVIVAL_EVENT_INTERVAL,
-                    event => event,
-                }),
-                None => events,
-            };
-            let (x_time_right, time_offset_right, unloaded_mass_right) = match right {
-                Some(right) => (dense(&right.design)?, right.offset, right.unloaded_mass),
-                None => (x_time_exit.clone(), Array1::zeros(n), Array1::zeros(n)),
-            };
-            Family::Survival(LatentSurvivalFamily {
-                event_target,
-                weights: prior_weights,
-                latent_sd_fixed: (!learned).then_some(latent_sd),
-                hazard_loading,
-                entry_at_origin,
-                unloaded_mass_entry,
-                unloaded_mass_exit,
-                unloaded_hazard_exit,
-                x_time_entry,
-                x_time_exit,
-                x_time_derivative_exit: dense(&time.exit_rate)?,
-                x_time_right,
-                time_offset_right,
-                unloaded_mass_right,
-                x_mean: mean.clone(),
-                time_derivative_guard_rows: None,
-                kernels,
-                baseline_theta_rows: None,
-                jeffreys_armed,
-            })
+        let event_target = match &right {
+            Some(_) => events.mapv(|event| match event {
+                1 => LATENT_SURVIVAL_EVENT_INTERVAL,
+                event => event,
+            }),
+            None => events,
+        };
+        let (x_time_right, time_offset_right, unloaded_mass_right) = match right {
+            Some(right) => (dense(&right.design)?, right.offset, right.unloaded_mass),
+            None => (x_time_exit.clone(), Array1::zeros(n), Array1::zeros(n)),
+        };
+        let family = LatentSurvivalFamily {
+            response,
+            event_target,
+            weights: prior_weights,
+            latent_sd_fixed: (!learned).then_some(latent_sd),
+            hazard_loading,
+            entry_at_origin,
+            unloaded_mass_entry,
+            unloaded_mass_exit,
+            unloaded_hazard_exit,
+            x_time_entry,
+            x_time_exit,
+            x_time_derivative_exit: dense(&time.exit_rate)?,
+            x_time_right,
+            time_offset_right,
+            unloaded_mass_right,
+            x_mean: mean.clone(),
+            time_derivative_guard_rows: None,
+            kernels: Arc::new(KernelStore::new(n)),
+            baseline_theta_rows: None,
+            jeffreys_armed: fit.artifacts.jeffreys_arming_evidence.is_some(),
         };
         let mut blocks = vec![time.exit.clone(), mean.clone()];
         if learned {
@@ -167,15 +145,10 @@ impl LatentSurvivalPosterior {
                 eta: Array1::from_elem(self.mean_offset.len(), log_sd),
             });
         }
-        match &self.family {
-            Family::Survival(family) => {
-                self.jeffreys.add_to(family, &states, family.log_likelihood_and_gradient(&states)?)
-            }
-            Family::Binary(family) => {
-                self.jeffreys.add_to(family, &states, family.log_likelihood_and_gradient(&states)?)
-            }
-        }
-        .map_err(|error| error.to_string())
+        let likelihood = self.family.log_likelihood_and_gradient(&states)?;
+        self.jeffreys
+            .add_to(&self.family, &states, likelihood)
+            .map_err(|error| error.to_string())
     }
 }
 

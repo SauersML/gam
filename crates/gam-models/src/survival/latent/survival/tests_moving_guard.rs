@@ -120,7 +120,8 @@ fn mean_design() -> Array2<f64> {
 /// The criterion's slope and curvature at [`POINT`] against central differences
 /// of its value and slope, along every outer axis. `on_guard` says whether the
 /// mode sits on a guard row.
-fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &Problem, on_guard: bool) {
+fn assert_derivatives_match(family: &LatentSurvivalFamily, problem: &Problem, on_guard: bool) {
+    const TIME: usize = LatentSurvivalFamily::BLOCK_TIME;
     let theta = Array1::from_iter(POINT);
     let options = BlockwiseFitOptions { inner_tol: 1e-11, ..BlockwiseFitOptions::default() };
     let evaluate = |theta: &Array1<f64>, mode: EvalMode| {
@@ -140,8 +141,8 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
             .and_then(|point| point.lowest_mode(&[None], mode))
             .expect("outer evaluation");
         assert!(found.result.inner_converged);
-        let beta = found.result.warm_start.block_beta_view(F::TIME_BLOCK).expect("time block").to_owned();
-        let guard = &blocks[F::TIME_BLOCK];
+        let beta = found.result.warm_start.block_beta_view(TIME).expect("time block").to_owned();
+        let guard = &blocks[TIME];
         let rate = problem.prepared.design_derivative_exit.dot(&beta)
             + guard.stacked_offset.as_ref().expect("stacked offsets").slice(s![2 * ROWS..]);
         assert_eq!(rate.iter().any(|&rate| rate < 10.0 * GUARD), on_guard, "rates at the mode: {rate}");
@@ -176,28 +177,15 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
     }
 }
 
-fn binary_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentBinaryFamily {
-    LatentBinaryFamily {
-        entry_at_origin: Array1::from_elem(ROWS, false),
-        event_target,
-        weights: Array1::from_elem(ROWS, weight),
-        latent_sd: 0.5,
-        hazard_loading: HazardLoading::Full,
-        unloaded_mass_entry: Array1::zeros(ROWS),
-        unloaded_mass_exit: Array1::zeros(ROWS),
-        x_time_entry: problem.prepared.design_entry.clone(),
-        x_time_exit: problem.prepared.design_exit.clone(),
-        x_mean: problem.blocks[1].design.clone(),
-        time_derivative_guard_rows: problem.prepared.derivative_guard_rows.clone(),
-        kernels: Arc::new(KernelStore::new(ROWS)),
-        baseline_theta_rows: None,
-        jeffreys_armed: false,
-    }
-}
-
-fn survival_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentSurvivalFamily {
+fn family(
+    problem: &Problem,
+    response: LatentResponse,
+    event_target: Array1<u8>,
+    weight: f64,
+) -> LatentSurvivalFamily {
     let zeros = Array1::<f64>::zeros(ROWS);
     LatentSurvivalFamily {
+        response,
         entry_at_origin: Array1::from_elem(ROWS, false),
         event_target,
         weights: Array1::from_elem(ROWS, weight),
@@ -235,7 +223,7 @@ fn latent_binary_criterion_differentiates_the_moving_guard() {
     let problem = problem();
     // Events spread over all exit ages, which keeps the rate off its guard.
     let events = Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0));
-    assert_derivatives_match(&binary_family(&problem, events, 1.0), &problem, false);
+    assert_derivatives_match(&family(&problem, LatentResponse::EventByExit, events, 1.0), &problem, false);
 }
 
 #[test]
@@ -243,19 +231,21 @@ fn latent_survival_criterion_differentiates_the_moving_guard() {
     let problem = problem();
     // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
     let events = Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1));
-    assert_derivatives_match(&survival_family(&problem, events, 1.0), &problem, false);
+    assert_derivatives_match(&family(&problem, LatentResponse::EventTime, events, 1.0), &problem, false);
 }
 
 #[test]
 fn latent_binary_criterion_differentiates_a_mode_on_the_moving_guard() {
     let problem = problem();
-    assert_derivatives_match(&binary_family(&problem, early_events(), ON_GUARD_WEIGHT), &problem, true);
+    let family = family(&problem, LatentResponse::EventByExit, early_events(), ON_GUARD_WEIGHT);
+    assert_derivatives_match(&family, &problem, true);
 }
 
 #[test]
 fn latent_survival_criterion_differentiates_a_mode_on_the_moving_guard() {
     let problem = problem();
-    assert_derivatives_match(&survival_family(&problem, early_events(), ON_GUARD_WEIGHT), &problem, true);
+    let family = family(&problem, LatentResponse::EventTime, early_events(), ON_GUARD_WEIGHT);
+    assert_derivatives_match(&family, &problem, true);
 }
 
 /// A start whose rate is positive at every exit falls between the last exits and

@@ -9,6 +9,7 @@ use crate::fit_orchestration::{
 };
 use crate::multinomial::{MultinomialFitRequest, penalized_multinomial_formula_parts};
 use crate::survival::construction::SurvivalLikelihoodMode;
+use crate::survival::latent::LatentResponse;
 use gam_data::EncodedDataset;
 use gam_problem::types::inverse_link_to_binomial_spec;
 use gam_terms::inference::formula_dsl::formula_response_column;
@@ -100,8 +101,13 @@ fn fitted_names(
         FitRequest::SurvivalMarginalSlope(_) => {
             survival_names(SurvivalLikelihoodMode::MarginalSlope, 1)
         }
-        FitRequest::LatentSurvival(_) => survival_names(SurvivalLikelihoodMode::Latent, 1),
-        FitRequest::LatentBinary(_) => survival_names(SurvivalLikelihoodMode::LatentBinary, 1),
+        FitRequest::LatentSurvival(request) => {
+            let mode = match request.spec.response {
+                LatentResponse::EventTime => SurvivalLikelihoodMode::Latent,
+                LatentResponse::EventByExit => SurvivalLikelihoodMode::LatentBinary,
+            };
+            survival_names(mode, 1)
+        }
         FitRequest::TransformationNormal(_) => {
             ("Transformation-normal", "transformation-normal")
         }

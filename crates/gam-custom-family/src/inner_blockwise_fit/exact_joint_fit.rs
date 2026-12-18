@@ -1267,7 +1267,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             best_residual = residual;
             best_residual_cycle = cycle;
         }
-        terminal = Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+        terminal = Some(gam_problem::InnerConvergenceTerminalState {
             cycle,
             stationarity_residual: residual,
             residual_tol,
@@ -1416,14 +1416,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         at = next;
     }
 
-    if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
-        resolvable_negative_curvature,
-        termination_reason,
-        ..
-    }) = terminal.as_mut()
-    {
-        *resolvable_negative_curvature = saddle;
-        *termination_reason = reason;
+    if let Some(terminal) = terminal.as_mut() {
+        terminal.resolvable_negative_curvature = saddle;
+        terminal.termination_reason = reason;
     }
     log::debug!(
         "[joint-newton] terminal converged={} cycles={cycles}/{inner_max_cycles} \

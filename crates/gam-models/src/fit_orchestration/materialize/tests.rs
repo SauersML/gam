@@ -422,7 +422,6 @@ fn a_refusal_inside_a_survival_fit_keeps_its_category() {
         match &mut request {
             FitRequest::SurvivalMarginalSlope(request) => request.spec.weights[0] = -1.0,
             FitRequest::LatentSurvival(request) => request.spec.weights[0] = -1.0,
-            FitRequest::LatentBinary(request) => request.spec.weights[0] = -1.0,
             // A link that its wiggle cannot bend.
             FitRequest::SurvivalLocationScale(request) => {
                 request.spec.inverse_link =

@@ -92,7 +92,7 @@ fn a_saddle_is_left_or_refused_and_never_certified_2627() {
         assert!(
             matches!(
                 state,
-                Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+                Some(gam_problem::InnerConvergenceTerminalState {
                     resolvable_negative_curvature: true,
                     ..
                 })
