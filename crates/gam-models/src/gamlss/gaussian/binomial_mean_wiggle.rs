@@ -786,8 +786,8 @@ mod learned_link_tests {
         }
     }
 
-    /// One walk over the rows gives each pair the trace that its two operators give, for the whole
-    /// rows, for those of the criterion, and with rows outside the sample.
+    /// The derivatives of the trace give each pair of directions the trace that its two operators
+    /// give, for the whole rows, for those of the criterion, and with rows outside the sample.
     #[test]
     fn one_walk_over_the_rows_answers_the_traces_of_every_pair() {
         use crate::gamlss::channel_rows::Channels;
@@ -803,34 +803,25 @@ mod learned_link_tests {
             let channels = Channels::new(&[block], &wiggle);
             let (factor, second_modes, directions) = (matrix(7, 5), matrix(7, 6), matrix(7, 3));
             let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
-            let traces = channels
-                .second_correction_traces::<5, MeanWiggleRow>(
-                    &factor,
-                    &second_modes,
-                    &directions,
-                    &pairs,
-                    &rows,
-                )
-                .expect("the traces of all pairs");
-            let modes: Vec<Array1<f64>> =
-                second_modes.columns().into_iter().map(|mode| mode.to_owned()).collect();
-            let both = pairs
-                .map(|(a, b)| (directions.column(a).to_owned(), directions.column(b).to_owned()));
-            let first = channels
-                .hessians_along::<5, MeanWiggleRow>(&modes, &rows)
-                .expect("the drifts along the second modes");
-            let second = channels
-                .hessians_along_both::<5, MeanWiggleRow>(&both, &rows)
-                .expect("the drifts along both directions");
-            for (index, (first, second)) in first.iter().zip(&second).enumerate() {
-                let parts = [first, second].map(|part| part.trace_projected_factor(&factor));
+            let (gradient, curvature) = channels
+                .trace_derivatives::<5, MeanWiggleRow>(&factor, &rows)
+                .expect("the derivatives of the trace");
+            let curvature = curvature.projected_matrix(&directions);
+            let trace_along = |along: &[&Array1<f64>]| {
+                let drift = channels.drift::<5, MeanWiggleRow>(along, &rows);
+                drift.expect("the drift along these directions").trace_projected_factor(&factor)
+            };
+            for (index, &(a, b)) in pairs.iter().enumerate() {
+                let mode = second_modes.column(index).to_owned();
+                let both = [a, b].map(|column| directions.column(column).to_owned());
+                let trace = gradient.dot(&mode) + curvature[[a, b]];
+                let parts = [trace_along(&[&mode]), trace_along(&[&both[0], &both[1]])];
                 let expected: f64 = parts.iter().sum();
                 let scale = parts[0].abs() + parts[1].abs();
                 assert!(scale > 0.0, "pair {index} compares nothing");
                 assert!(
-                    (traces[index] - expected).abs() <= 1e-10 * scale,
-                    "straight {straight}, pair {index}: {:e} for {expected:e}",
-                    traces[index]
+                    (trace - expected).abs() <= 1e-10 * scale,
+                    "straight {straight}, pair {index}: {trace:e} for {expected:e}"
                 );
             }
         }

@@ -6,8 +6,9 @@
 use super::channel_rows::{Channels, RowLoss};
 use super::*;
 use gam_linalg::roundoff::GradientAccumulation;
-use gam_problem::{EvalMode, HyperOperator};
+use gam_problem::{EvalMode, HyperOperator, ProjectedFactorCache, ProjectedFactorKey};
 use gam_runtime::resource::RayonSafeOnce;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The likelihood rows at one set of block states, and the bases
 /// `B(q0), B′(q0), …` that their wiggle channels read; none without a wiggle.
@@ -72,22 +73,18 @@ pub(crate) trait PointDerivatives: Send + Sync {
     /// The sizes of the terms that `s` sums.
     fn gradient_accumulation(&self) -> Result<GradientAccumulation, String>;
 
-    /// `H`.
-    fn hessian(&self) -> Result<Array2<f64>, String>;
+    /// The derivative of `H` along each of `along`: `H` itself, `D_u H`, `D_v D_u H`.
+    fn drift(&self, along: &[&Array1<f64>]) -> Result<RowCoeffOperator, String>;
 
-    /// `D_u H` for every `u` of `directions`.
-    fn hessians_along(&self, directions: &[Array1<f64>]) -> Result<Vec<RowCoeffOperator>, String>;
+    /// `H`.
+    fn hessian(&self) -> Result<Array2<f64>, String> {
+        Ok(self.drift(&[])?.to_dense())
+    }
 
     /// `D_u H`.
     fn hessian_along(&self, u: &Array1<f64>) -> Result<Array2<f64>, String> {
-        Ok(self.hessians_along(std::slice::from_ref(u))?.remove(0).to_dense())
+        Ok(self.drift(&[u])?.to_dense())
     }
-
-    /// `D_v D_u H` for every pair `(u, v)`.
-    fn hessians_along_both(
-        &self,
-        pairs: &[(Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<RowCoeffOperator>, String>;
 
     /// `D_v D_u H`.
     fn hessian_along_both(
@@ -95,18 +92,17 @@ pub(crate) trait PointDerivatives: Send + Sync {
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
-        Ok(self.hessians_along_both(&[(u.clone(), v.clone())])?.remove(0).to_dense())
+        Ok(self.drift(&[u, v])?.to_dense())
     }
 
-    /// `tr(Fᵀ (D_u H + D_b D_a H) F)` for every pair `(a, b)` of columns of `directions`, where
-    /// `u` is the pair's column of `second_modes`.
-    fn second_correction_traces(
+    /// The gradient of `tr(Fᵀ H F)` for a fixed `F`.
+    fn trace_gradient(&self, factor: &Array2<f64>) -> Result<Array1<f64>, String>;
+
+    /// That gradient and the second derivative of the same trace.
+    fn trace_derivatives(
         &self,
         factor: &Array2<f64>,
-        second_modes: &Array2<f64>,
-        directions: &Array2<f64>,
-        pairs: &[(usize, usize)],
-    ) -> Result<Array1<f64>, String>;
+    ) -> Result<(Array1<f64>, RowCoeffOperator), String>;
 
     /// The second derivative of `tr(W H)` for a fixed `W`.
     fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String>;
@@ -146,35 +142,19 @@ impl<const K: usize, R: RowLoss<K> + Send + Sync> PointDerivatives for PointRows
         self.channels.gradient_accumulation::<K, R>(&self.rows)
     }
 
-    fn hessian(&self) -> Result<Array2<f64>, String> {
-        Ok(self.channels.hessian::<K, R>(&self.rows)?.to_dense())
+    fn drift(&self, along: &[&Array1<f64>]) -> Result<RowCoeffOperator, String> {
+        self.channels.drift::<K, R>(along, &self.rows)
     }
 
-    fn hessians_along(&self, directions: &[Array1<f64>]) -> Result<Vec<RowCoeffOperator>, String> {
-        self.channels.hessians_along::<K, R>(directions, &self.rows)
+    fn trace_gradient(&self, factor: &Array2<f64>) -> Result<Array1<f64>, String> {
+        self.channels.trace_gradient::<K, R>(factor, &self.rows)
     }
 
-    fn hessians_along_both(
-        &self,
-        pairs: &[(Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<RowCoeffOperator>, String> {
-        self.channels.hessians_along_both::<K, R>(pairs, &self.rows)
-    }
-
-    fn second_correction_traces(
+    fn trace_derivatives(
         &self,
         factor: &Array2<f64>,
-        second_modes: &Array2<f64>,
-        directions: &Array2<f64>,
-        pairs: &[(usize, usize)],
-    ) -> Result<Array1<f64>, String> {
-        self.channels.second_correction_traces::<K, R>(
-            factor,
-            second_modes,
-            directions,
-            pairs,
-            &self.rows,
-        )
+    ) -> Result<(Array1<f64>, RowCoeffOperator), String> {
+        self.channels.trace_derivatives::<K, R>(factor, &self.rows)
     }
 
     fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String> {
@@ -352,7 +332,9 @@ pub(crate) struct RowWorkspace {
     hessian: RayonSafeOnce<Result<Array2<f64>, String>>,
     /// The losses for one and for two directions, built on the first request: a value-only
     /// evaluation never builds them (#2940).
-    derivatives: [RayonSafeOnce<Result<Box<dyn PointDerivatives>, String>>; 2],
+    derivatives: [RayonSafeOnce<Result<Arc<dyn PointDerivatives>, String>>; 2],
+    /// Names this workspace in a cache that the drifts of several states share.
+    name: u64,
 }
 
 impl RowWorkspace {
@@ -362,6 +344,7 @@ impl RowWorkspace {
         log_likelihood: impl Fn() -> Result<f64, String> + Send + Sync + 'static,
         deeper: impl Fn(usize) -> Result<Box<dyn PointDerivatives>, String> + Send + Sync + 'static,
     ) -> Self {
+        static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
         Self {
             value,
             score_depth,
@@ -370,6 +353,7 @@ impl RowWorkspace {
             deeper: Box::new(deeper),
             hessian: RayonSafeOnce::new(),
             derivatives: [const { RayonSafeOnce::new() }; 2],
+            name: NEXT_NAME.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -378,16 +362,112 @@ impl RowWorkspace {
     }
 
     /// The loss for derivatives along `directions` directions. Deeper rows serve as well.
-    fn along(&self, directions: usize) -> Result<&dyn PointDerivatives, String> {
+    fn along(&self, directions: usize) -> Result<&Arc<dyn PointDerivatives>, String> {
         let kept = &self.derivatives[directions - 1..];
         let built = kept.iter().find_map(RayonSafeOnce::get);
-        let built = built.unwrap_or_else(|| kept[0].get_or_compute(|| (self.deeper)(directions)));
-        built.as_deref().map_err(Clone::clone)
+        let built = built.unwrap_or_else(|| {
+            kept[0].get_or_compute(|| (self.deeper)(directions).map(Arc::from))
+        });
+        built.as_ref().map_err(Clone::clone)
+    }
+
+    /// The derivative of the joint Hessian along each of `along`, one or two.
+    fn drift(&self, along: Vec<Array1<f64>>) -> Result<Option<Arc<dyn HyperOperator>>, String> {
+        let loss = Arc::clone(self.along(along.len())?);
+        let operator = RayonSafeOnce::new();
+        Ok(Some(Arc::new(Drift { loss, name: self.name, along, operator })))
     }
 }
 
-fn shared(operator: RowCoeffOperator) -> Option<Arc<dyn HyperOperator>> {
-    Some(Arc::new(operator))
+/// `D_u H` or `D_v D_u H` of a loss.
+///
+/// With `t(β) = tr(Fᵀ H F)`, the trace `tr(Fᵀ D_u H F)` is `u·∇t`, and `tr(Fᵀ D_v D_u H F)` is
+/// `uᵀ ∇²t v`. So all directions share the derivatives of `t`, which take one walk over the rows
+/// and no numbers per row afterwards. A product with the operator forms its row coefficients on
+/// the first request.
+///
+/// The operator's interface returns plain numbers. Where a row has no finite derivative they are
+/// NaN, and the reason goes to the log.
+struct Drift {
+    loss: Arc<dyn PointDerivatives>,
+    name: u64,
+    along: Vec<Array1<f64>>,
+    operator: RayonSafeOnce<Option<RowCoeffOperator>>,
+}
+
+fn logged<T>(result: Result<T, String>) -> Option<T> {
+    result.map_err(|error| log::warn!("a derivative of the joint Hessian: {error}")).ok()
+}
+
+impl Drift {
+    fn formed(&self) -> Option<RowCoeffOperator> {
+        logged(self.loss.drift(&self.along.iter().collect::<Vec<_>>()))
+    }
+
+    fn operator(&self) -> Option<&RowCoeffOperator> {
+        self.operator.get_or_compute(|| self.formed()).as_ref()
+    }
+
+    /// `∇t` as one column for one direction, `∇²t` for two.
+    fn trace_derivative(&self, factor: &Array2<f64>) -> Array2<f64> {
+        let p = self.dim();
+        let (columns, derivative) = if self.along.len() == 1 {
+            let gradient = self.loss.trace_gradient(factor);
+            (1, gradient.map(|gradient| gradient.insert_axis(Axis(1))))
+        } else {
+            (p, self.loss.trace_derivatives(factor).map(|(_, curvature)| curvature.to_dense()))
+        };
+        logged(derivative).unwrap_or_else(|| Array2::from_elem((p, columns), f64::NAN))
+    }
+
+    fn trace(&self, derivative: &Array2<f64>) -> f64 {
+        let first = derivative.t().dot(&self.along[0]);
+        self.along.get(1).map_or_else(|| first.sum(), |second| first.dot(second))
+    }
+}
+
+impl HyperOperator for Drift {
+    fn dim(&self) -> usize {
+        self.along[0].len()
+    }
+
+    fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64> {
+        let product = self.operator().map(|operator| operator.mul_vec(v));
+        product.unwrap_or_else(|| Array1::from_elem(self.dim(), f64::NAN))
+    }
+
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        let product = self.operator().map(|operator| operator.mul_mat(factor));
+        product.unwrap_or_else(|| Array2::from_elem(factor.dim(), f64::NAN))
+    }
+
+    fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
+        self.trace(&self.trace_derivative(factor))
+    }
+
+    fn trace_projected_factor_cached(
+        &self,
+        factor: &Array2<f64>,
+        cache: &ProjectedFactorCache,
+    ) -> f64 {
+        let mut name = DefaultHasher::new();
+        ("the trace of a joint Hessian", self.name, self.along.len()).hash(&mut name);
+        let key = ProjectedFactorKey::from_factor_view(name.finish() as usize, factor.view());
+        self.trace(&cache.get_or_insert_with(key, || self.trace_derivative(factor)))
+    }
+
+    /// The row coefficients of a drift that is only read as a matrix are not kept.
+    fn to_dense(&self) -> Array2<f64> {
+        let matrix = match self.operator.get() {
+            Some(kept) => kept.as_ref().map(HyperOperator::to_dense),
+            None => self.formed().map(|operator| operator.to_dense()),
+        };
+        matrix.unwrap_or_else(|| Array2::from_elem((self.dim(), self.dim()), f64::NAN))
+    }
+
+    fn is_implicit(&self) -> bool {
+        true
+    }
 }
 
 impl ExactNewtonJointHessianWorkspace for RowWorkspace {
@@ -445,15 +525,7 @@ impl ExactNewtonJointHessianWorkspace for RowWorkspace {
         &self,
         u: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        Ok(self.directional_derivative_operators(std::slice::from_ref(u))?.remove(0))
-    }
-
-    fn directional_derivative_operators(
-        &self,
-        directions: &[Array1<f64>],
-    ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        let operators = self.along(1)?.hessians_along(directions)?;
-        Ok(operators.into_iter().map(shared).collect())
+        self.drift(vec![u.clone()])
     }
 
     fn second_directional_derivative(
@@ -469,16 +541,7 @@ impl ExactNewtonJointHessianWorkspace for RowWorkspace {
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
-        let pair = (u.clone(), v.clone());
-        Ok(self.second_directional_derivative_operators(&[pair])?.remove(0))
-    }
-
-    fn second_directional_derivative_operators(
-        &self,
-        pairs: &[(Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        let operators = self.along(2)?.hessians_along_both(pairs)?;
-        Ok(operators.into_iter().map(shared).collect())
+        self.drift(vec![u.clone(), v.clone()])
     }
 
     fn projected_second_correction_traces(
@@ -488,8 +551,10 @@ impl ExactNewtonJointHessianWorkspace for RowWorkspace {
         directions: &Array2<f64>,
         pairs: &[(usize, usize)],
     ) -> Result<Option<Array1<f64>>, String> {
-        let loss = self.along(2)?;
-        loss.second_correction_traces(factor, second_modes, directions, pairs).map(Some)
+        let (gradient, curvature) = self.along(2)?.trace_derivatives(factor)?;
+        let curvature = curvature.projected_matrix(directions);
+        let traces = pairs.iter().zip(second_modes.columns());
+        Ok(Some(traces.map(|(&(a, b), mode)| gradient.dot(&mode) + curvature[[a, b]]).collect()))
     }
 }
 

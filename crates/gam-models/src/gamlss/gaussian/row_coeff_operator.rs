@@ -8,39 +8,36 @@ use gam_linalg::matrix::LinearOperator;
 use ndarray::{CowArray, Ix2};
 use std::ops::Range;
 
+/// The most rows that a product with a matrix of coefficients holds at once.
+const PRODUCT_CHUNK_ROWS: usize = 8192;
+
+/// The rows it holds when each takes `numbers` of them.
+fn product_chunk_rows(numbers: usize) -> usize {
+    const TARGET_BYTES: usize = 32 << 20;
+    const LEAST_ROWS: usize = 64;
+    let row_bytes = numbers.max(1).saturating_mul(std::mem::size_of::<f64>());
+    (TARGET_BYTES / row_bytes).clamp(LEAST_ROWS, PRODUCT_CHUNK_ROWS)
+}
+
 /// A design and the coefficients of the joint vector that it reads.
 pub(crate) struct RowCoeffChannel {
     range: Range<usize>,
     design: SharedDesign,
 }
 
-/// An immutable row design shared by every operator its owner builds, under an identity the
-/// owner mints once. The pair-gram cache keys on that identity, never on the allocation's
-/// address: an address is reused once its design is freed, so a table keyed on it can be read
-/// back for a different design. Two owners holding identical content mint different identities
-/// and miss each other's tables, which is the safe direction (#2940, #2515).
-///
-/// A design that is not a dense array stays as it is. It is applied through its own products or
-/// one chunk of rows at a time, and never formed as a whole.
+/// A row design as the walks over the rows read it. One that is not a dense array stays as it is:
+/// it is applied through its own products or one chunk of rows at a time, and never formed as a
+/// whole.
 #[derive(Clone)]
 pub(crate) struct SharedDesign {
     matrix: DesignMatrix,
-    identity: u64,
 }
 
 impl SharedDesign {
-    /// Give `matrix` a fresh identity. An owner calls this once and hands the result to every
-    /// operator it builds.
     pub(crate) fn new(matrix: impl Into<DesignMatrix>) -> Self {
-        static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self {
-            matrix: matrix.into(),
-            identity: NEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        }
+        Self { matrix: matrix.into() }
     }
 
-    /// The design. There is no mutable access: a changed design is a new `SharedDesign` with a
-    /// new identity, so an identity always names one content.
     pub(crate) fn matrix(&self) -> &DesignMatrix {
         &self.matrix
     }
@@ -204,83 +201,6 @@ impl RowCoeffOperator {
             .collect()
     }
 
-    pub(crate) fn projected_trace(&self, factor: &Array2<f64>) -> f64 {
-        let grams = self.projected_pair_gram_table(factor);
-        self.trace_from_pair_gram_table(grams.view())
-    }
-
-    pub(crate) fn projected_pair_gram_cache_id(&self) -> usize {
-        let mut hasher = DefaultHasher::new();
-        "RowCoeffOperator::projected_pair_gram_table".hash(&mut hasher);
-        self.nrows.hash(&mut hasher);
-        self.dim.hash(&mut hasher);
-        self.channels.len().hash(&mut hasher);
-        self.pair_coeffs.len().hash(&mut hasher);
-        for (idx, ch) in self.channels.iter().enumerate() {
-            idx.hash(&mut hasher);
-            ch.design.identity.hash(&mut hasher);
-            ch.range.hash(&mut hasher);
-        }
-        for (idx, pair) in self.pair_coeffs.iter().enumerate() {
-            idx.hash(&mut hasher);
-            pair.a.hash(&mut hasher);
-            pair.b.hash(&mut hasher);
-        }
-        hasher.finish() as usize
-    }
-
-    pub(crate) fn projected_pair_gram_table(&self, factor: &Array2<f64>) -> Array2<f64> {
-        assert_eq!(
-            factor.nrows(),
-            self.dim,
-            "row-coefficient cached projected trace factor row mismatch: factor rows={} but dim={}",
-            factor.nrows(),
-            self.dim
-        );
-        let rank = factor.ncols();
-        let pair_count = self.pair_coeffs.len();
-        if self.nrows == 0 || rank == 0 || pair_count == 0 {
-            return Array2::<f64>::zeros((self.nrows, pair_count));
-        }
-        let rows_per_chunk =
-            gamlss_projected_trace_chunk_rows(rank, self.channels.len(), pair_count)
-                .min(self.nrows.max(1));
-        let mut grams = Array2::<f64>::zeros((self.nrows, pair_count));
-        let fill_chunk = |start: usize, mut out_chunk: ndarray::ArrayViewMut2<'_, f64>| {
-            let end = (start + rows_per_chunk).min(self.nrows);
-            let projected = self.projected_channels(&self.design_rows(start..end), factor);
-            for (pair_idx, pair) in self.pair_coeffs.iter().enumerate() {
-                let u_a = &projected[pair.a];
-                let u_b = &projected[pair.b];
-                for local_i in 0..u_a.nrows() {
-                    let mut value = 0.0;
-                    for col in 0..rank {
-                        value += u_a[[local_i, col]] * u_b[[local_i, col]];
-                    }
-                    out_chunk[[local_i, pair_idx]] = value;
-                }
-            }
-        };
-        if gam_runtime::parallel::at_top_level() && self.nrows > rows_per_chunk {
-            gam_runtime::parallel::fan_out(|| {
-                grams
-                    .axis_chunks_iter_mut(Axis(0), rows_per_chunk)
-                    .into_par_iter()
-                    .enumerate()
-                    .for_each(|(chunk_idx, out_chunk)| {
-                        fill_chunk(chunk_idx * rows_per_chunk, out_chunk)
-                    })
-            });
-        } else {
-            for start in (0..self.nrows).step_by(rows_per_chunk) {
-                let end = (start + rows_per_chunk).min(self.nrows);
-                let out_chunk = grams.slice_mut(s![start..end, ..]);
-                fill_chunk(start, out_chunk);
-            }
-        }
-        grams
-    }
-
     /// The dense matrix of two dense designs that read their own coefficients, one after the
     /// other, or `None` for any other shape. A graphics card takes it as one operation.
     fn two_full_blocks(&self) -> Option<Array2<f64>> {
@@ -372,19 +292,6 @@ impl RowCoeffOperator {
             }
         }
         half
-    }
-
-    pub(crate) fn trace_from_pair_gram_table(&self, grams: ArrayView2<'_, f64>) -> f64 {
-        assert_eq!(grams.nrows(), self.nrows);
-        assert_eq!(grams.ncols(), self.pair_coeffs.len());
-        let mut trace = 0.0;
-        for i in 0..self.nrows {
-            for (pair_idx, pair) in self.pair_coeffs.iter().enumerate() {
-                let multiplier = if pair.a == pair.b { 1.0 } else { 2.0 };
-                trace += multiplier * pair.coeff[i] * grams[[i, pair_idx]];
-            }
-        }
-        trace
     }
 }
 
@@ -479,8 +386,7 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         assert_eq!(factor.nrows(), self.dim);
         let columns = factor.ncols();
         let mut out = Array2::<f64>::zeros((self.dim, columns));
-        let rows_per_chunk =
-            gamlss_projected_trace_chunk_rows(2 * columns, self.channels.len(), 0);
+        let rows_per_chunk = product_chunk_rows(2 * columns * self.channels.len());
         for start in (0..self.nrows).step_by(rows_per_chunk) {
             let rows = start..(start + rows_per_chunk).min(self.nrows);
             let designs = self.design_rows(rows.clone());
@@ -556,87 +462,8 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         out
     }
 
-    fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
-        self.projected_trace(factor)
-    }
-
-    fn trace_projected_factor_cached(
-        &self,
-        factor: &Array2<f64>,
-        cache: &gam_problem::ProjectedFactorCache,
-    ) -> f64 {
-        let key = gam_problem::ProjectedFactorKey::from_factor_view(
-            self.projected_pair_gram_cache_id(),
-            factor.view(),
-        );
-        let grams = cache.get_or_insert_with(key, || self.projected_pair_gram_table(factor));
-        self.trace_from_pair_gram_table(grams.view())
-    }
-
     fn is_implicit(&self) -> bool {
         true
-    }
-}
-
-#[cfg(test)]
-mod pair_gram_identity_tests {
-    use super::*;
-
-    fn design(n: usize, p: usize, salt: usize) -> Array2<f64> {
-        Array2::from_shape_fn((n, p), |(i, j)| ((i * 7 + j * 3 + salt * 5) % 11) as f64 - 5.0)
-    }
-
-    fn operator(x_a: SharedDesign, x_b: SharedDesign, n: usize, scale: f64) -> RowCoeffOperator {
-        let (pa, pb) = (x_a.matrix.ncols(), x_b.matrix.ncols());
-        RowCoeffOperator::new(
-            pa + pb,
-            vec![(0..pa, x_a), (pa..pa + pb, x_b)],
-            vec![
-                (0, 0, Array1::from_elem(n, scale)),
-                (0, 1, Array1::from_elem(n, 0.5 * scale)),
-                (1, 1, Array1::from_elem(n, 2.0 * scale)),
-            ],
-            n,
-        )
-    }
-
-    /// The pin an allocation-address key fails deterministically: trace through a cache that
-    /// outlives the operator, then change the design in place at the same address. The rebuilt
-    /// operator's cached trace must be the fresh trace, never the stale table's (#2940).
-    #[test]
-    fn a_design_changed_at_the_same_address_never_reads_the_old_pair_gram_table() {
-        use gam_problem::HyperOperator;
-        let n = 9;
-        let cache = gam_problem::ProjectedFactorCache::default();
-        let factor = Array2::from_shape_fn((5, 2), |(i, j)| ((i + 2 * j) % 5) as f64 - 2.0);
-        let x_b = SharedDesign::new(design(n, 2, 2));
-        let mut x_a = Arc::new(design(n, 3, 1));
-        let original = operator(SharedDesign::new(x_a.clone()), x_b.clone(), n, 1.0);
-        let before = original.trace_projected_factor_cached(&factor, &cache);
-        drop(original);
-        let address = Arc::as_ptr(&x_a);
-        Arc::get_mut(&mut x_a)
-            .expect("dropping the operator leaves the design uniquely owned")
-            .mapv_inplace(|value| 2.0 * value + 1.0);
-        assert_eq!(
-            Arc::as_ptr(&x_a),
-            address,
-            "the control must change the design at the same address"
-        );
-        let rebuilt = operator(SharedDesign::new(x_a.clone()), x_b.clone(), n, 1.0);
-        let fresh = rebuilt.trace_projected_factor(&factor);
-        let cached = rebuilt.trace_projected_factor_cached(&factor, &cache);
-        assert_ne!(
-            before.to_bits(),
-            fresh.to_bits(),
-            "the control needs the changed design to change the trace"
-        );
-        assert_eq!(
-            cached.to_bits(),
-            fresh.to_bits(),
-            "the rebuilt operator read a stale pair-gram table: cached {cached}, fresh {fresh}, \
-             before {before}"
-        );
     }
 }
 
@@ -681,7 +508,7 @@ mod to_dense_direct_1720_tests {
     /// More rows than one chunk holds, so the shares of the chunks have to add up.
     #[test]
     fn the_product_with_a_matrix_is_the_product_with_each_column() {
-        let op = build_op(GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS + 57, 5, 4);
+        let op = build_op(PRODUCT_CHUNK_ROWS + 57, 5, 4);
         let factor = Array2::from_shape_fn((op.dim(), 3), |(i, j)| pseudo(i, j, 6));
         let product = op.mul_mat(&factor);
         assert_eq!(product.dim(), factor.dim());
