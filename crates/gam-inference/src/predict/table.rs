@@ -623,8 +623,58 @@ fn residual_cascade_prediction(
 
 #[cfg(test)]
 mod tests {
-    use super::{Prediction, chunk_rows};
+    use super::{PredictOptions, Prediction, chunk_rows, predict_table};
+    use crate::predict::test_support::init_parallelism;
+    use gam_models::fit_orchestration::FitConfig;
+    use gam_models::inference::model::FittedModel;
+    use gam_models::inference::model_payload_builders::fit_formula_to_payload;
     use gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES;
+    use ndarray::Array2;
+
+    /// Rows are predicted in chunks. A row has the same bands wherever it stands in a table, and
+    /// its own weight stays with it.
+    #[test]
+    fn a_predicted_row_does_not_depend_on_its_chunk() {
+        init_parallelism();
+        let records = (0..120)
+            .map(|row| {
+                let (x, w) = (row as f64 / 120.0, [1.0_f64, 100.0][row % 2]);
+                let y = 1.0 + (6.0 * x).sin() + 0.3 * (1.7 * row as f64).cos() / w.sqrt();
+                [x, y, w].map(|cell| cell.to_string()).to_vec().into()
+            })
+            .collect();
+        let names = ["x", "y", "w"].map(String::from).to_vec();
+        let small = gam_data::encode_recordswith_inferred_schema(names, records).expect("a table");
+        let config = FitConfig { weight_column: Some("w".to_string()), ..FitConfig::default() };
+        let payload =
+            fit_formula_to_payload("y ~ s(x)".to_string(), &small, &config).expect("a fit");
+        let model = FittedModel::from_payload(payload);
+        let coefficients = model.fit_result.as_ref().expect("the saved fit").beta.len();
+
+        let rows = chunk_rows(coefficients) + 77;
+        let mut tiled = small.clone();
+        tiled.values = Array2::from_shape_fn((rows, 3), |(row, column)| {
+            small.values[[row % 120, column]]
+        });
+        let options = PredictOptions {
+            level: Some(0.9),
+            observation_interval: true,
+            ..PredictOptions::default()
+        };
+        let expected = predict_table(&model, &small, &options).expect("the small table");
+        let found = predict_table(&model, &tiled, &options).expect("the tiled table");
+        assert_eq!(found.columns.len(), expected.columns.len());
+        for ((name, values), (_, reference)) in found.columns.iter().zip(&expected.columns) {
+            assert_eq!(values.len(), rows, "{name}");
+            for (row, value) in values.iter().enumerate() {
+                let wanted = reference[row % 120];
+                assert!(
+                    (value - wanted).abs() <= 1e-10 * wanted.abs().max(1.0),
+                    "{name}[{row}] is {value}, and {wanted} in the small table"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_missing_mean_is_noted_and_a_whole_column_is_not() {
