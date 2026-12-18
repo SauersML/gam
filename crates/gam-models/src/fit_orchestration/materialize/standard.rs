@@ -31,7 +31,7 @@ pub(crate) fn materialize_standard<'a>(
         linkwiggle,
     } = resolve_response_model(parsed, data, col_map, config, &mut inference_notes)?;
 
-    let policy = resolved_resource_policy(config, gam_runtime::resource::ProblemHints::default());
+    let policy = resolved_resource_policy(config);
     // A row's weight counts that many observations only where the family reads
     // weights as frequencies; otherwise each positive-weight row counts once.
     let observations = if family.prior_weights_are_frequencies() {
@@ -129,29 +129,23 @@ pub(crate) fn materialize_standard<'a>(
         })
     });
     let optimize_mixture = mixture_link.is_some();
-    // Likewise the SAS and beta-logistic shape pair. Without it and `optimize_sas`
-    // the link would stay at its base link (#2094).
-    let sas_link = link_choice.as_ref().and_then(|choice| {
-        if choice.mixture_components.is_none()
-            && matches!(choice.link, LinkFunction::Sas | LinkFunction::BetaLogistic)
-        {
-            Some(SasLinkSpec {
-                initial_epsilon: 0.0,
-                initial_log_delta: 0.0,
-            })
-        } else {
-            None
-        }
-    });
-    let optimize_sas = sas_link.is_some();
+    // Likewise the beta-logistic shape pair. Without it and `optimize_beta_logistic` the link
+    // would stay the logit (#2094).
+    let beta_logistic = link_choice
+        .as_ref()
+        .filter(|choice| {
+            choice.mixture_components.is_none() && choice.link == LinkFunction::BetaLogistic
+        })
+        .map(|_| BetaLogisticState::default());
+    let optimize_beta_logistic = beta_logistic.is_some();
     let mut options = crate::fit_orchestration::canonical_standard_fit_options(
         config,
         crate::fit_orchestration::StandardFitOptionsInputs {
             latent_cloglog,
             mixture_link,
             optimize_mixture,
-            sas_link,
-            optimize_sas,
+            beta_logistic,
+            optimize_beta_logistic,
             firth_bias_reduction: config.firth,
             ..Default::default()
         },
@@ -175,10 +169,8 @@ pub(crate) fn materialize_standard<'a>(
             let link_kind = match link_choice.as_ref() {
                 Some(c) => match StandardLink::try_from(c.link) {
                     Ok(std_link) => InverseLink::Standard(std_link),
-                    // The parse gate `linkname_supports_joint_wiggle` covers only a
-                    // flexible link. An explicit `linkwiggle(...)` term beside a
-                    // strict sas / beta-logistic link has no joint solve, so it is
-                    // refused rather than dropped from the fit.
+                    // The parser refuses `flexible(beta-logistic)`. A `linkwiggle(...)` beside
+                    // that link has no joint solve either, and is refused and not dropped.
                     Err(_) => {
                         return Err(WorkflowError::InvalidConfig {
                             reason: format!(
@@ -268,19 +260,13 @@ mod linkwiggle_link_tests {
     }
 
     #[test]
-    fn an_explicit_linkwiggle_beside_a_strict_sas_or_beta_logistic_link_is_refused() {
-        let data = binary_dataset();
-        for link in ["sas", "beta-logistic"] {
-            let formula = format!("b ~ x + linkwiggle(internal_knots=4) + link(type={link})");
-            let message = match materialize(&formula, &data, &binomial()) {
-                Ok(_) => panic!("`{formula}` must refuse the link wiggle, not drop it"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                message.contains("linkwiggle(...) is not supported with link"),
-                "`{formula}`: unexpected refusal: {message}"
-            );
-        }
+    fn an_explicit_linkwiggle_beside_a_strict_beta_logistic_link_is_refused() {
+        let formula = "b ~ x + linkwiggle(internal_knots=4) + link(type=beta-logistic)";
+        let message = match materialize(formula, &binary_dataset(), &binomial()) {
+            Ok(_) => panic!("the link wiggle must be refused, not dropped"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains("linkwiggle(...) is not supported with link"), "{message}");
     }
 
     #[test]

@@ -272,17 +272,17 @@ fn a_smooth_separates_by_its_linear_part_only() {
 /// is estimated has no such prior, and its separation stays a refusal (#2654).
 #[test]
 fn separation_arms_the_jeffreys_prior_before_any_solve_3129() {
-    let sas = SasLinkSpec { initial_epsilon: 0.0, initial_log_delta: 0.0 };
-    let shaped = InverseLink::Sas(state_from_sasspec(sas).expect("a SAS link"));
+    let logit = BetaLogisticState::default();
+    let shaped = InverseLink::BetaLogistic(logit);
     let (y, ones) = (array![0.0_f64, 0.0, 1.0, 1.0], Array1::<f64>::ones(4));
     let separated = array![[1.0_f64, -2.0], [1.0, -1.0], [1.0, 1.0], [1.0, 2.0]];
     let overlapping = array![[1.0_f64, -2.0], [1.0, 1.0], [1.0, -1.0], [1.0, 2.0]];
-    let decide = |link: InverseLink, sas_link: Option<SasLinkSpec>, x: &Array2<f64>| {
+    let decide = |link: InverseLink, beta_logistic: Option<BetaLogisticState>, x: &Array2<f64>| {
         let options = ExternalOptimOptions {
             family: LikelihoodSpec::new(ResponseFamily::Binomial, link),
             fit: FitOptions {
-                optimize_sas: sas_link.is_some(),
-                sas_link,
+                optimize_beta_logistic: beta_logistic.is_some(),
+                beta_logistic,
                 compute_inference: false,
                 ..FitOptions::default()
             },
@@ -305,7 +305,7 @@ fn separation_arms_the_jeffreys_prior_before_any_solve_3129() {
         let (evidence, armed) = decide(InverseLink::Standard(link), None, &overlapping);
         assert!(matches!(evidence, Ok(None)) && !armed, "{link:?}: {evidence:?}");
     }
-    let (refusal, armed) = decide(shaped, Some(sas), &separated);
+    let (refusal, armed) = decide(shaped, Some(logit), &separated);
     let named = matches!(
         refusal,
         Err(EstimationError::PrefitPerfectSeparationDetected { column_index: 1, .. })
@@ -661,7 +661,7 @@ fn a_solve_beside_the_search_holds_its_precision_2632() {
     let (y, w, x, cfg) = shares();
     let state = state(&y, &w, &x, &cfg);
     let held = 11.0_f64;
-    state.frozen_beta_phi.store(held.to_bits(), Ordering::Relaxed);
+    state.frozen_scale.store(held.to_bits(), Ordering::Relaxed);
     let result = state.execute_pirls_stateless_for_test(&array![0.0]).expect("a Beta fit");
     match result.likelihood.resolved_scale().expect("a Beta scale") {
         gam_problem::ResolvedLikelihoodScale::BetaPrecision { precision, estimated: false } => {
@@ -688,7 +688,7 @@ fn the_held_precision_does_not_depend_on_a_start_2363() {
         freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, log_lambda, 0)
             .expect("a precision at the anchor");
         let beta = state.current_original_basis_beta().expect("a start for the search");
-        (f64::from_bits(state.frozen_beta_phi.load(Ordering::Relaxed)), beta.to_vec())
+        (f64::from_bits(state.frozen_scale.load(Ordering::Relaxed)), beta.to_vec())
     };
     let cold = held(None, None);
     assert!(cold.0.is_finite() && cold.0 > 0.0, "precision {}", cold.0);

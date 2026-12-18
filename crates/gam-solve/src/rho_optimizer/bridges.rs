@@ -3321,10 +3321,6 @@ pub(crate) fn incumbent_curvature(
 }
 
 #[cfg(test)]
-#[path = "projected_gradient_tests.rs"]
-mod projected_gradient_tests;
-
-#[cfg(test)]
 #[path = "resolvable_curvature_1082_tests.rs"]
 mod resolvable_curvature_1082_tests;
 #[cfg(test)]

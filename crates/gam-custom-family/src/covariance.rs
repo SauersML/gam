@@ -260,7 +260,7 @@ pub(crate) fn exact_newton_joint_kkt_residual_for_ift(
 /// precision cannot be rescued by projecting onto the optimizer's active face:
 /// that projection changes an inequality into an equality and manufactures
 /// zero variance in every constraint-normal direction.
-fn spd_covariance_from_precision(
+pub(crate) fn spd_covariance_from_precision(
     precision: &Array2<f64>,
     face: &str,
 ) -> Result<Array2<f64>, CustomFamilyError> {
@@ -543,7 +543,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             ),
             penalized_hessian: precision.into(),
             constrained_posterior,
-            working: inner.working.clone(),
+            working: None,
         },
         reported_beta,
         improper_penalty_null_posterior: improper_posterior,

@@ -3,6 +3,7 @@
 //! derivatives are generated from the expression (#932).
 
 use super::channel_rows::Tied;
+use super::far_tail::End;
 use super::*;
 use crate::gamlss::channel_rows::ChannelRow;
 use gam_row_macros::row_program;
@@ -11,7 +12,7 @@ use gam_row_macros::row_program;
 /// rate factor `1 + B′(x)·β` asks for one more, `0..=3` at entry.
 pub(super) const EXIT_ORDERS: usize = 5;
 pub(super) const ENTRY_ORDERS: usize = 4;
-/// The nine primaries of [`sls_row_nll`] and those Taylor coefficients of both wiggles, in
+/// The nine primaries of a row ([`SLS_ROW_K`]) and those Taylor coefficients of both wiggles, in
 /// the order of the coefficients that they read: the time transform and its wiggle, the
 /// location, log σ, the link's wiggle.
 pub(crate) const SLS_WIGGLE_K: usize = SLS_ROW_K + 2 * (EXIT_ORDERS + ENTRY_ORDERS);
@@ -216,29 +217,26 @@ pub(crate) struct SurvivalLsWiggleRow {
     pub(super) tied: Tied,
 }
 
-/// Call a lowering of [`sls_wiggle_program`] at a row and the directions it is
-/// contracted with; `None` where the row has no likelihood.
+/// Call a lowering of [`sls_wiggle_program`] with a row's primaries, its bends, its parts and
+/// the directions it is contracted with.
 macro_rules! at_wiggle_row {
-    ($lowering:ident, $row:expr $(, $direction:expr)*) => {{
-        let row = $row;
-        row.likelihood.as_ref().map(|(primary, kernel)| {
-            let [h0, h1, h_rate, t1, t0, t_rate, ls1, ls0, ls_rate] = *primary;
-            let Bend { exit: [b1, b2, b3, b4, b5], entry: [a1, a2, a3, a4] } = row.time;
-            let Bend { exit: [d1, d2, d3, d4, d5], entry: [c1, c2, c3, c4] } = row.link;
-            let SurvivalExactRowKernel { u0, u1, g, log_scale, .. } = kernel;
-            $lowering(
-                0.0, 0.0, h_rate,
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                t1, t0, t_rate, ls1, ls0, ls_rate,
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                h0, h1, (-ls0).exp(), (-ls1).exp(),
-                a1, a2, a3, a4, b1, b2, b3, b4, b5,
-                c1, c2, c3, c4, d1, d2, d3, d4, d5,
-                u0[1], u0[2], u0[3], u0[4], u1[1], u1[2], u1[3], u1[4], g[1], g[2], g[3], g[4],
-                *log_scale,
-                $($direction,)*
-            )
-        })
+    ($lowering:ident, $row:expr, $primary:expr, $kernel:expr $(, $direction:expr)*) => {{
+        let [h0, h1, h_rate, t1, t0, t_rate, ls1, ls0, ls_rate] = *$primary;
+        let Bend { exit: [b1, b2, b3, b4, b5], entry: [a1, a2, a3, a4] } = $row.time;
+        let Bend { exit: [d1, d2, d3, d4, d5], entry: [c1, c2, c3, c4] } = $row.link;
+        let SurvivalExactRowKernel { u0, u1, g, log_scale, .. } = $kernel;
+        $lowering(
+            0.0, 0.0, h_rate,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            t1, t0, t_rate, ls1, ls0, ls_rate,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            h0, h1, (-ls0).exp(), (-ls1).exp(),
+            a1, a2, a3, a4, b1, b2, b3, b4, b5,
+            c1, c2, c3, c4, d1, d2, d3, d4, d5,
+            u0[1], u0[2], u0[3], u0[4], u1[1], u1[2], u1[3], u1[4], g[1], g[2], g[3], g[4],
+            *log_scale,
+            $($direction,)*
+        )
     }};
 }
 
@@ -255,17 +253,23 @@ impl ChannelRow<SLS_WIGGLE_K> for SurvivalLsWiggleRow {
     ];
 
     fn gradient_hessian(&self) -> ([f64; SLS_WIGGLE_K], [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K]) {
-        let Some((_, gradient, hessian, _)) = at_wiggle_row!(sls_wiggle_program_order2, self)
-        else {
+        let Some((primary, kernel)) = &self.likelihood else {
             return ([0.0; SLS_WIGGLE_K], NO_CURVATURE);
         };
-        (self.tied.gather(gradient), self.tied.gather_both(hessian))
+        let at = |kernel: &SurvivalExactRowKernel| {
+            let (_, gradient, hessian, []) =
+                at_wiggle_row!(sls_wiggle_program_order2, self, primary, kernel);
+            (self.tied.gather(gradient), self.tied.gather_both(hessian))
+        };
+        far_tail::added(kernel, self.tied, || End::both(primary, &self.link), at)
     }
 
     fn third(&self, z: &[f64; SLS_WIGGLE_K]) -> [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K] {
+        let Some((primary, kernel)) = &self.likelihood else { return NO_CURVATURE };
         let z = self.tied.spread(z);
-        at_wiggle_row!(sls_wiggle_program_third_contracted, self, &z)
-            .map_or(NO_CURVATURE, |third| self.tied.gather_both(third))
+        self.tied.gather_both(at_wiggle_row!(
+            sls_wiggle_program_third_contracted, self, primary, kernel, &z
+        ))
     }
 
     fn fourth(
@@ -273,8 +277,10 @@ impl ChannelRow<SLS_WIGGLE_K> for SurvivalLsWiggleRow {
         z: &[f64; SLS_WIGGLE_K],
         w: &[f64; SLS_WIGGLE_K],
     ) -> [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K] {
+        let Some((primary, kernel)) = &self.likelihood else { return NO_CURVATURE };
         let [z, w] = [z, w].map(|direction| self.tied.spread(direction));
-        at_wiggle_row!(sls_wiggle_program_fourth_contracted, self, &z, &w)
-            .map_or(NO_CURVATURE, |fourth| self.tied.gather_both(fourth))
+        self.tied.gather_both(at_wiggle_row!(
+            sls_wiggle_program_fourth_contracted, self, primary, kernel, &z, &w
+        ))
     }
 }

@@ -11,11 +11,10 @@ pub(crate) use gam::sample::SamplingConfig;
 
 pub(crate) use gam::data::{
     EncodedDataset as Dataset, UnseenCategoryPolicy,
-    load_dataset_projected_with_categorical_roles as load_dataset_auto_projected_with_categorical_roles,
     load_datasetwith_schema_projected as load_dataset_auto_with_schema_projected,
 };
 
-pub(crate) use gam::inference::formula_dsl::{ParsedFormula, ParsedTerm, parse_formula};
+pub(crate) use gam::inference::formula_dsl::parse_formula;
 
 pub(crate) use gam::inference::model::{FittedModel as SavedModel, PredictModelClass};
 
@@ -41,8 +40,8 @@ pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for
 pub(crate) use gam::term_builder::resolve_role_col;
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, WorkflowError, fit_required_columns, formula_columns,
-    resolve_offset_column,
+    FitConfig, WorkflowError, fit_factor_columns, fit_required_columns, formula_columns,
+    resolve_offset_column, schema_factor_columns,
 };
 
 pub(crate) use ndarray::{Array1, Array2};

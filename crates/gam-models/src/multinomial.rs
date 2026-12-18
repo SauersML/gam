@@ -19,19 +19,17 @@ use crate::model_types::EstimationError;
 use crate::multinomial_predictive::{
     MultinomialPredictiveModel, MultinomialPredictiveMoments, predictive_standard_deviation,
 };
-use crate::multinomial_reml::{MultinomialFamily, multinomial_logit_probabilities_into};
+use crate::multinomial_reml::{MultinomialFamily, centered_class_metric, row_forms, stacked};
 use crate::vector_response::MultinomialLogitLikelihood;
 use gam_data::{
-    ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
+    DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
     project_encoded_to_schema,
 };
+use gam_problem::penalty_matrix::kronecker_product;
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_problem::ResponseColumnKind;
 use gam_solve::estimate::PValueUnavailable;
 use gam_solve::pirls::dense_block_xtwx;
-/// The covariance-definition axis, re-exported so a caller of this module's
-/// predict surface names the same enum `gam-predict` and the CLI do rather than
-/// reaching across crates for it.
 pub use gam_solve::model_types::InferenceCovarianceMode;
 use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names};
 use gam_terms::inference::smooth_score_test::SmoothTestResult;
@@ -252,7 +250,6 @@ fn multinomial_formula_penalized_separation_evidence(
     block_states: &[ParameterBlockState],
     identifiable_span: ArrayView2<'_, f64>,
     joint_specs: &[gam_problem::JointPenaltySpec],
-    n_penalty_components: usize,
     joint_log_lambdas: Option<&Array1<f64>>,
 ) -> Result<Option<MultinomialSeparationCertificate>, String> {
     if let Some(evidence) = multinomial_formula_separation_evidence(block_states) {
@@ -277,17 +274,8 @@ fn multinomial_formula_penalized_separation_evidence(
             information.ncols()
         ));
     }
-    // The curvature the certified mode actually sits in. `multinomial_joint_
-    // penalty_operator` is the fit's ONE assembly of `S_λ` — the same matrix the
-    // influence reconstruction and the published payload read — so the arming
-    // decision and the published penalty cannot describe different priors.
-    let s_lambda = multinomial_joint_penalty_operator(
-        joint_specs,
-        joint_log_lambdas,
-        n_penalty_components,
-        coefficient_dim,
-    )
-    .map_err(|error| {
+    // The curvature the certified mode actually sits in.
+    let s_lambda = selected_joint_penalty(joint_specs, joint_log_lambdas, coefficient_dim).map_err(|error| {
         format!(
             "multinomial separation certificate could not assemble the selected joint \
              penalty: {error}"
@@ -505,28 +493,10 @@ impl std::fmt::Display for MultinomialSeparationCertificate {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Formula-driven multinomial pipeline
-// ---------------------------------------------------------------------------
-//
-// Slice A of the multinomial integration: a single public entry that takes
-// a parsed `EncodedDataset`, a Wilkinson-style formula, and a uniform initial
-// smoothing parameter, then runs the full
-//
-//     parse → termspec → design (X, S blocks) → one-hot Y → REML λ-selection
-//
-// pipeline. `fit_penalized_multinomial_formula` drives the outer REML/LAML
-// loop (via the custom-family path) to select an independent λ per (class,
-// term); `init_lambda` (default 1.0) is only the warm-start seed for every
-// block. The reference class is the last level of the categorical response
-// column as recorded in the dataset schema.
-
-/// Saved-model payload for a multinomial fit driven by a Wilkinson formula.
+/// A fitted multinomial model: what its predictions, tests and summary read, without a refit.
 ///
-/// This is what the FFI returns to Python. It carries everything the Python
-/// `MultinomialModel.predict` path needs to evaluate `softmax(X_new · β)` on
-/// fresh data using the *training* basis / penalty structure (no refit on
-/// predict, no re-derivation of class levels).
+/// Coefficients, covariances and penalties over all classes are stacked class after class,
+/// `θ[a·P + i] = β[i, a]`, and every matrix is stored row by row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultinomialSavedModel {
@@ -534,53 +504,35 @@ pub struct MultinomialSavedModel {
     pub formula: String,
     /// Where the fitted model differs from the literal request.
     pub inference_notes: Vec<String>,
-    /// Names of the *training* response levels in canonical order. The last
-    /// entry is the reference class (η = 0); the first `K - 1` carry the
-    /// active linear-predictor blocks. Class permutations are forbidden:
-    /// this list is fixed at fit time and predictions emit columns in the
-    /// same order.
+    /// The levels of the response. The last is the reference, `η = 0`; the others have the
+    /// coefficient columns, in this order, and predictions have a column for each level, in this
+    /// order.
     pub class_levels: Vec<String>,
-    /// Index of the reference class within `class_levels` — currently always
-    /// `class_levels.len() - 1`, exposed as a field so future "user-pinned
-    /// reference" gauges (e.g. `family='multinomial', reference='setosa'`)
-    /// can land without changing the on-disk shape.
+    /// The place of the reference in `class_levels`: the last.
     pub reference_class_index: usize,
-    /// Resolved term-collection spec used to build `X` at fit time. Replayed
-    /// on predict via [`gam_terms::smooth::build_term_collection_design`].
+    /// The terms with their fitted bases, from which a prediction builds its design
+    /// ([`gam_terms::smooth::build_term_collection_design`]).
     pub resolved_termspec: TermCollectionSpec,
-    /// Active-class coefficient block, shape `(P, K-1)`. Column `a` is the
-    /// coefficient vector for class `class_levels[a]`. Stored flat in
-    /// row-major order to keep the serde payload self-describing.
+    /// `β`, `(P, K − 1)`.
     pub coefficients_flat: Vec<f64>,
-    /// `P` — coefficient count per active class. Matches the column count of
-    /// the design matrix the saved `resolved_termspec` produces.
+    /// `P`, the columns of the design.
     pub p_per_class: usize,
-    /// Number of active classes (`K - 1`).
+    /// `K − 1`.
     pub n_active_classes: usize,
     /// The training table's columns, in dataset-column order. The term spec refers
     /// to a column by its index here and to a factor level by its code here, and a
     /// new table numbers both in its own way.
     pub training_schema: DataSchema,
-    /// Container type of the training table. `"unknown"` is the explicit value
-    /// for Rust/CLI callers without a typed table container; the field is always
-    /// present so persistence never invents presentation state while loading.
+    /// What kind of table the training data came in, `"unknown"` where the caller has no such
+    /// thing.
     pub training_table_kind: String,
-    /// REML/LAML-selected smoothing parameters, one per `(active class, smooth
-    /// term)`, flattened in block-major order: all of class 0's per-term λ,
-    /// then class 1's, and so on. Per-term penalties (#561) mean each active
-    /// class block selects an *independent* λ for every smooth term, so this
-    /// vector has length `Σ_a (#terms in class a)` = `(K − 1) · #terms`. Use
-    /// [`MultinomialSavedModel::lambdas_per_block`] to segment it by class. An
-    /// unpenalized model (no smooth terms) yields an empty vector.
+    /// The selected smoothing parameters, those of the first class, then those of the second. Every
+    /// class has one for each penalty ([`Self::lambda_labels`]), since classes and smooths differ
+    /// in roughness (#561).
     pub lambdas: Vec<f64>,
-    /// Number of smoothing parameters (smooth terms) in each active class
-    /// block, parallel to `class_levels[0..K-1]`. Segments the flat `lambdas`
-    /// vector: class `a`'s λ are `lambdas[Σ_{b<a} lambdas_per_block[b] ..][..
-    /// lambdas_per_block[a]]`. Every entry is identical in the shared-design
-    /// architecture (all classes share the same term structure), but it is
-    /// stored explicitly so consumers never have to assume that.
+    /// How many of [`Self::lambdas`] belong to each active class.
     pub lambdas_per_block: Vec<usize>,
-    /// Newton iterations executed; recorded for the summary report.
+    /// Newton iterations of the fit.
     pub iterations: usize,
     /// The separation evidence that armed the Jeffreys/Firth proper prior on
     /// this fit, or `None` when the unbiased penalized-REML criterion was
@@ -604,144 +556,58 @@ pub struct MultinomialSavedModel {
     pub penalized_neg_log_likelihood: f64,
     /// Unpenalized deviance `−2 log L(β̂)`.
     pub deviance: f64,
-    /// Per-active-class effective degrees of freedom (hat-matrix trace),
-    /// length `K - 1`. Populated when the REML driver reports an
-    /// inference block; falls back to `None` for the legacy fixed-λ path.
-    pub edf_per_class: Option<Vec<f64>>,
-    /// Per-PENALTY effective degrees of freedom, one entry per smoothing
-    /// parameter (length `== lambdas.len()`), aligned block-major with the flat
-    /// [`Self::lambdas`] / [`Self::lambdas_per_block`] layout. Each entry is the
-    /// penalty-block trace EDF `rank(S_k) − λ_k·tr(H⁻¹ S_k)`, clamped to
-    /// `[0, rank(S_k)]`. This is the per-(class, term, penalty) resolution that
-    /// the per-class [`Self::edf_per_class`] SUM deliberately hides: only the
-    /// per-penalty vector reveals whether an individual smooth collapsed onto its
-    /// polynomial null space (its wiggliness λ driven to the λ-cap), which a
-    /// per-class total cannot show. Populated whenever the REML driver reports an
-    /// inference block; `None` on the legacy fixed-λ path or when the trace
-    /// channel is mis-shaped. Unlike `edf_per_class`, the entries do NOT sum to
-    /// the model EDF when several penalties share one coefficient range (a
-    /// double-penalty smooth has `Σ_k rank(S_k) > p_per_class`).
-    pub edf_per_penalty: Option<Vec<f64>>,
-    /// Joint posterior coefficient covariance `H⁻¹` (#1101), block-ordered to
-    /// match the stacked active-class coefficient vector `β = [β_0; …; β_{K-2}]`
-    /// (class `a`'s `P` coefficients occupy rows/cols `a·P .. (a+1)·P`). This is
-    /// the Laplace covariance the REML driver already computes from the factored
-    /// penalized Hessian; storing it makes posterior-mean prediction and its
-    /// integrated uncertainty well-defined. Flattened row-major over the
-    /// `(P·M)×(P·M)` matrix. This is required by the versioned persistence
-    /// schema: a payload without covariance is not a usable multinomial model.
+    /// The trace of the influence matrix over each active class' coefficients. The classes share
+    /// none, so the sum is the model's.
+    pub edf_per_class: Vec<f64>,
+    /// `rank(S_k) − λ_k·tr(H⁻¹S_k)`, within `[0, rank(S_k)]`, for each of [`Self::lambdas`]: which
+    /// part of a smooth has shrunk to nothing. Penalties of one smooth share its coefficients, so
+    /// these don't sum to the model's.
+    pub edf_per_penalty: Vec<f64>,
+    /// The covariance `H⁻¹` of the stacked coefficients at the selected smoothing.
     pub coefficient_covariance_flat: Vec<f64>,
-    /// The first-order smoothing-parameter-uncertainty correction
-    /// `C = J·Var(ρ̂)·Jᵀ` (#2346), in the SAME raw units and block order as
-    /// [`Self::coefficient_covariance_flat`], flattened row-major over the
-    /// `(P·M)×(P·M)` matrix.
-    ///
-    /// `Self::coefficient_covariance_flat` is `V_cond = Var(β | λ̂)`: it answers
-    /// "how wide is the posterior once the smoothing parameters are known
-    /// exactly", and λ̂ is an estimate, not a known. Every other family in this
-    /// library publishes the pair — `InferenceCovarianceMode::{Conditional,
-    /// SmoothingCorrected}` in `gam-predict`, `beta_covariance` /
-    /// `beta_covariance_corrected` on `FitInference` — and the multinomial is
-    /// the one that never got it, so its bands were conditional-only
-    /// (gam#2612, and the #1871 defect one family over).
-    ///
-    /// `C` is stored rather than `V_c = V_cond + C` deliberately: the sum is
-    /// recoverable exactly by addition (`Self::coefficient_covariance` plus
-    /// `Self::smoothing_correction`) while the difference is not
-    /// — subtracting two nearly-equal covariances would lose every digit of a
-    /// correction that is small relative to `V_cond`, which is the regime this
-    /// matrix is most often in.
-    ///
-    /// `None` is a TYPED ABSENCE, never a silent substitution: the outer solve
-    /// retained no ρ curvature, or every ρ coordinate is railed and so has no
-    /// finite variance to propagate (#2337 Thm 2.3).
+    /// What the estimated smoothing parameters add to it, `C = J·Var(ρ̂)·Jᵀ` to first order
+    /// (#2346). `C` is stored and not the sum: it is often so small that a difference of two
+    /// covariances would have no digit of it. `None` where no smoothing parameter has a finite
+    /// variance.
     pub smoothing_correction_flat: Option<Vec<f64>>,
-    /// Joint coefficient-space influence matrix `F = H⁻¹ X'WX` (#1101),
-    /// block-ordered identically to [`Self::coefficient_covariance_flat`].
-    /// Its per-term diagonal block trace is the term's effective degrees of
-    /// freedom and its `tr(F_jj)²/tr(F_jj²)` the Wood reference d.f., feeding
-    /// the rank-truncated Wald smooth-term test in `summary()`. Flattened
-    /// row-major over the `(P·M)×(P·M)` matrix. `None` when unavailable.
-    pub coefficient_influence_flat: Option<Vec<f64>>,
-    /// Per-smooth-term coefficient column range within the `P`-wide class
-    /// block and the term's structural penalties (#1101, #3569). Parallel to
-    /// the smooth terms the design produced; replicated across classes by the
-    /// shared-design architecture. Drives the score-test smooth-term table of
-    /// [`Self::smooth_significance`]. Empty for a wholly parametric (no-smooth)
-    /// model.
+    /// `F = H⁻¹XᵀWX`. The trace of a term's block is its effective degrees of freedom (#1101).
+    pub coefficient_influence_flat: Vec<f64>,
+    /// The smooth terms, whose columns are the same in every class.
     pub smooth_term_spans: Vec<MultinomialSmoothTermSpan>,
-    /// Training design in the RAW basis, flattened row-major over `(n, P)`.
-    ///
-    /// # Why a saved multinomial model carries its own rows (#2612)
-    ///
-    /// The published prediction is the posterior MEAN probability
-    /// `E[softmax(x'β)]`, and a Laplace summary — `β̂` plus
-    /// [`Self::coefficient_covariance_flat`] — cannot produce it. That summary
-    /// IS the quadratic model of the log-posterior, and the quadratic model is
-    /// exactly what fails: integrating `softmax` against `N(β̂, H⁻¹)` keeps the
-    /// curvature half of the `O(n⁻¹)` correction to a posterior mean and drops
-    /// the skewness half, which on a (quasi-)separated fit is neither small nor
-    /// the same sign. Computing the estimand honestly means evaluating the
-    /// posterior away from the mode, which means the likelihood, which means the
-    /// rows. See [`crate::multinomial_predictive`].
-    ///
-    /// This is the same choice `mgcv` makes when it stores the model frame with
-    /// the fitted object, and it is required rather than optional: a payload
-    /// without it cannot answer the question `predict` is asked.
+    /// The training design, `(n, P)`. A prediction is the posterior mean of a probability, and mode
+    /// and covariance don't give it: near separation the skewness of the posterior matters as much
+    /// as its curvature. So the posterior is evaluated away from the mode, and that needs the rows
+    /// ([`crate::multinomial_predictive`], #2612).
     pub training_design_flat: Vec<f64>,
-    /// Number of training rows `n`; segments [`Self::training_design_flat`].
+    /// `n`.
     pub training_rows: usize,
-    /// Training class index per row, values in `0..K`, aligned to
-    /// [`Self::class_levels`].
+    /// The class of every training row, as its place in [`Self::class_levels`].
     pub training_class_index: Vec<u32>,
-    /// Training row weights, length `n`.
+    /// The weight of every training row.
     pub training_weights: Vec<f64>,
-    /// How many observations the Jeffreys prior counts for on each training row, length `n`, by
-    /// which the posterior mean carries it ([`crate::multinomial_predictive`]). Zero throughout
-    /// where the fit has no such prior.
+    /// How many observations the Jeffreys prior counts for on each training row, by which the
+    /// posterior mean carries it ([`crate::multinomial_predictive`]). Zero where the fit has no
+    /// such prior.
     pub prior_row_weights: Vec<f64>,
-    /// The joint penalty `S_λ` at the selected smoothing parameters, flattened
-    /// row-major over `(P·M, P·M)` in the same stacked class-major order as
-    /// [`Self::coefficient_covariance_flat`].
-    ///
-    /// Stored rather than rebuilt because the coupled `Σ_t λ_t (M ⊗ S_t)`
-    /// carrier (#1587) is assembled from the family's equivariant specs, which
-    /// the saved payload does not otherwise carry — and because reconstructing
-    /// it as `Σ⁻¹(I − F)` would put an inverse of the very matrix whose
-    /// conditioning is the problem on the prediction path.
+    /// The penalty of the stacked coefficients at the selected smoothing. To recover it from the
+    /// covariance would take the inverse of a matrix that can be nearly singular.
     pub joint_penalty_flat: Vec<f64>,
-    /// One descriptive label per *penalty component* within a single active-class
-    /// block, parallel to that block's λ slice (i.e. length
-    /// `lambdas_per_block[0]`). The Marra–Wood double penalty (and tensor /
-    /// operator smooths) emit **more than one** penalty component — hence more
-    /// than one λ — per smooth term, so this is NOT 1:1 with
-    /// [`Self::smooth_term_spans`]: a single `s(x)` term contributes a primary
-    /// wiggliness λ labelled `s(x)` and a null-space shrinkage λ labelled
-    /// `s(x) [null space]`. The summary renderer pairs `lambdas` with these
-    /// labels component-for-component so no λ is ever dropped (#1544). Built from
-    /// the per-component term name + penalty role at fit time; empty only for a
-    /// wholly parametric model.
+    /// One label for each penalty of a class, `s(x)` for the wiggliness of a smooth and `s(x) [null
+    /// space]` for the shrinkage of what that leaves free, so a smooth can have several (#1544).
     pub lambda_labels: Vec<String>,
 }
 
-/// One smooth term's coefficient span within a class block, its structural
-/// penalties and a display label (#1101). The score test of
-/// [`MultinomialSavedModel::smooth_significance`] tests active class `a`'s
-/// copy of the term at `a·P + col_start .. a·P + col_end`, and all classes'
-/// copies together for the joint row (#3569).
+/// A smooth term as its tests need it ([`MultinomialSavedModel::smooth_significance`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultinomialSmoothTermSpan {
-    /// Human-readable term label (the smooth's formula token), for the table.
+    /// The term as the formula writes it.
     pub label: String,
-    /// Start column of the term within the per-class `P`-wide coefficient block.
+    /// Its first column in the design.
     pub col_start: usize,
-    /// End column (exclusive) of the term within the per-class block.
+    /// The column after its last.
     pub col_end: usize,
-    /// The term's structural penalties `S_l`, one per penalty component the
-    /// design placed on exactly this span, each `w × w` row-major with
-    /// `w = col_end − col_start`, at the scale the basis built them. They are
-    /// the variance-component directions the score test refers the term's
-    /// score to; the fitted `λ` are not part of them.
+    /// The penalties on exactly these columns, `w × w`, as the basis built them and without their
+    /// fitted `λ`: the directions of the variance component that the score test asks for.
     pub structural_penalties: Vec<Vec<f64>>,
 }
 
@@ -768,16 +634,8 @@ impl MultinomialSmoothTermSpan {
     }
 }
 
-/// Descriptive label for one penalty *component* (one λ) within a class block,
-/// for the `summary()` per-class λ rollup (#1544). A smooth term can emit
-/// several penalty components — the Marra–Wood double penalty splits `s(x)`
-/// into a primary wiggliness penalty and a null-space shrinkage penalty, and
-/// tensor / operator smooths emit a component per margin / differential
-/// operator — each with its own independently-selected λ. The label is the
-/// term name (from `PenaltyBlockInfo::termname`) plus a role suffix derived
-/// from the penalty's [`PenaltySource`], so each λ in the summary names both
-/// the term it smooths and the role it plays. `pen_idx` is the global penalty
-/// index, used only as a last-resort fallback label.
+/// The label of one penalty in [`MultinomialSavedModel::lambda_labels`]: its term and what it
+/// penalizes there. `pen_idx` stands in where the term is not recorded.
 fn penalty_component_label(info: Option<&PenaltyBlockInfo>, pen_idx: usize) -> String {
     use gam_terms::basis::PenaltySource;
     let term = info
@@ -813,185 +671,85 @@ fn penalty_component_label(info: Option<&PenaltyBlockInfo>, pen_idx: usize) -> S
 }
 
 impl MultinomialSavedModel {
+    /// Every size and index of a saved model, which may come from a damaged file.
     pub fn validate(&self) -> Result<(), EstimationError> {
-        if self.p_per_class == 0 || self.n_active_classes == 0 {
+        let (p, m, n) = (self.p_per_class, self.n_active_classes, self.training_rows);
+        if p == 0 || m == 0 || self.reference_class_index != m {
             crate::bail_invalid_estim!(
-                "multinomial saved model dimensions must be nonzero, got P={} and K-1={}",
-                self.p_per_class,
-                self.n_active_classes,
-            );
-        }
-        if self.class_levels.len() != self.n_active_classes + 1 {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} class levels but K-1={}",
-                self.class_levels.len(),
-                self.n_active_classes,
-            );
-        }
-        if self.reference_class_index != self.n_active_classes {
-            crate::bail_invalid_estim!(
-                "multinomial saved reference index {} does not equal the final class index {}",
+                "a saved multinomial model has {p} coefficients for each of {m} classes and class {} as \
+                 the reference; both must be positive and the reference the last class",
                 self.reference_class_index,
-                self.n_active_classes,
             );
         }
-        let d = self
-            .p_per_class
-            .checked_mul(self.n_active_classes)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved coefficient dimension overflowed usize".to_string(),
-                )
-            })?;
-        if self.coefficients_flat.len() != d {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} coefficient values, expected {d}",
-                self.coefficients_flat.len(),
-            );
-        }
-        if self.training_table_kind.trim().is_empty() {
-            crate::bail_invalid_estim!(
-                "multinomial saved model training_table_kind must be non-empty"
-            );
-        }
-        if self.lambdas_per_block.len() != self.n_active_classes {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} lambda blocks, expected {}",
-                self.lambdas_per_block.len(),
-                self.n_active_classes,
-            );
-        }
-        let lambda_count = self
-            .lambdas_per_block
-            .iter()
-            .try_fold(0usize, |total, &count| total.checked_add(count))
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved lambda count overflowed usize".to_string(),
-                )
-            })?;
-        if lambda_count != self.lambdas.len() {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} lambdas but its blocks require {lambda_count}",
-                self.lambdas.len(),
-            );
-        }
-        if self
-            .lambdas_per_block
-            .iter()
-            .any(|&count| count != self.lambda_labels.len())
-        {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} lambda labels but block sizes {:?}",
-                self.lambda_labels.len(),
-                self.lambdas_per_block,
-            );
-        }
-        if self
-            .lambda_labels
-            .iter()
-            .any(|label| label.trim().is_empty())
-        {
-            crate::bail_invalid_estim!("multinomial saved model lambda labels must be non-empty");
-        }
-        let covariance_len = d.checked_mul(d).ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "multinomial saved covariance dimension overflowed usize".to_string(),
-            )
-        })?;
-        if self.coefficient_covariance_flat.len() != covariance_len {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} covariance values, expected {covariance_len}",
-                self.coefficient_covariance_flat.len(),
-            );
-        }
-        if let Some(correction) = self.smoothing_correction_flat.as_ref() {
-            // A correction that is present but mis-shaped is worse than one that
-            // is absent: absence is typed and the consumers fall back to the
-            // conditional definition, while a wrong shape would silently pair a
-            // ρ-uncertainty term with the wrong coefficients.
-            if correction.len() != covariance_len {
+        let size = |rows: usize, columns: usize| {
+            rows.checked_mul(columns).ok_or_else(|| {
+                EstimationError::InvalidInput(format!(
+                    "a saved multinomial model cannot hold {rows} x {columns} values"
+                ))
+            })
+        };
+        let (d, penalties) = (size(p, m)?, self.lambda_labels.len());
+        let square = size(d, d)?;
+        for (what, found, expected) in [
+            ("class levels", self.class_levels.len(), m + 1),
+            ("blocks of smoothing parameters", self.lambdas_per_block.len(), m),
+            ("smoothing parameters", self.lambdas.len(), size(m, penalties)?),
+            ("degrees of freedom of a class", self.edf_per_class.len(), m),
+            ("degrees of freedom of a penalty", self.edf_per_penalty.len(), self.lambdas.len()),
+            ("training labels", self.training_class_index.len(), n),
+        ] {
+            if found != expected {
                 crate::bail_invalid_estim!(
-                    "multinomial saved model has {} smoothing-correction values, expected \
-                     {covariance_len}",
-                    correction.len(),
+                    "a saved multinomial model has {found} {what}, expected {expected}"
                 );
             }
         }
-        if let Some((index, value)) = self
-            .coefficients_flat
-            .iter()
-            .chain(self.coefficient_covariance_flat.iter())
-            .chain(self.smoothing_correction_flat.iter().flat_map(|c| c.iter()))
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
+        let numbers: [(&str, &[f64], usize); 8] = [
+            ("coefficients", &self.coefficients_flat, d),
+            ("covariance values", &self.coefficient_covariance_flat, square),
+            ("influence values", &self.coefficient_influence_flat, square),
+            ("joint-penalty values", &self.joint_penalty_flat, square),
+            ("training design values", &self.training_design_flat, size(n, p)?),
+            ("training weights", &self.training_weights, n),
+            ("prior weights", &self.prior_row_weights, n),
+            // Its absence is stated by the type.
+            (
+                "smoothing-correction values",
+                self.smoothing_correction_flat.as_deref().unwrap_or_default(),
+                self.smoothing_correction_flat.as_ref().map_or(0, |_| square),
+            ),
+        ];
+        for (what, values, expected) in numbers {
+            if values.len() != expected {
+                crate::bail_invalid_estim!(
+                    "a saved multinomial model has {} {what}, expected {expected}",
+                    values.len()
+                );
+            }
+            if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+                crate::bail_invalid_estim!(
+                    "number {index} of a saved multinomial model's {what} is {}",
+                    values[index]
+                );
+            }
+        }
+        if self.lambdas_per_block.iter().any(|&count| count != penalties) {
             crate::bail_invalid_estim!(
-                "multinomial saved numeric payload is non-finite at combined index {index}: {value}"
+                "a saved multinomial model names {penalties} penalties of a class, but its blocks \
+                 have {:?}",
+                self.lambdas_per_block,
             );
         }
-        // #2612: the training frame is what makes the published posterior mean
-        // computable at all, so its shape is a contract, not a hint.
-        let design_len = self
-            .training_rows
-            .checked_mul(self.p_per_class)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved training design size overflowed usize".to_string(),
-                )
-            })?;
-        if self.training_design_flat.len() != design_len {
+        let mut names = self.lambda_labels.iter().chain([&self.training_table_kind]);
+        if names.any(|name| name.trim().is_empty()) {
             crate::bail_invalid_estim!(
-                "multinomial saved model has {} training design values, expected \
-                 {design_len} = {} rows x {} columns",
-                self.training_design_flat.len(),
-                self.training_rows,
-                self.p_per_class,
+                "a saved multinomial model has a penalty or a kind of table without a name"
             );
         }
-        if self.training_class_index.len() != self.training_rows
-            || self.training_weights.len() != self.training_rows
-            || self.prior_row_weights.len() != self.training_rows
-        {
+        if let Some(label) = self.training_class_index.iter().find(|&&label| label as usize > m) {
             crate::bail_invalid_estim!(
-                "multinomial saved model has {} training rows, {} labels, {} weights and {} \
-                 prior weights",
-                self.training_rows,
-                self.training_class_index.len(),
-                self.training_weights.len(),
-                self.prior_row_weights.len(),
-            );
-        }
-        let n_classes = self.class_levels.len();
-        if let Some(label) = self
-            .training_class_index
-            .iter()
-            .find(|&&label| label as usize >= n_classes)
-        {
-            crate::bail_invalid_estim!(
-                "multinomial saved training label {label} is outside 0..{n_classes}"
-            );
-        }
-        if self.joint_penalty_flat.len() != covariance_len {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} joint-penalty values, expected {covariance_len}",
-                self.joint_penalty_flat.len(),
-            );
-        }
-        if let Some((index, value)) = self
-            .training_design_flat
-            .iter()
-            .chain(self.training_weights.iter())
-            .chain(self.prior_row_weights.iter())
-            .chain(self.joint_penalty_flat.iter())
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            crate::bail_invalid_estim!(
-                "multinomial saved training payload is non-finite at combined index \
-                 {index}: {value}"
+                "a saved multinomial model has the training label {label}, but {} classes",
+                m + 1
             );
         }
         for span in &self.smooth_term_spans {
@@ -1022,7 +780,7 @@ impl MultinomialSavedModel {
         Ok(())
     }
 
-    /// Training design as an `(n, P)` `ndarray`.
+    /// [`Self::training_design_flat`] as a matrix.
     pub fn training_design(&self) -> Result<Array2<f64>, EstimationError> {
         Array2::from_shape_vec(
             (self.training_rows, self.p_per_class),
@@ -1035,24 +793,22 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// Joint penalty `S_λ` as a `(P·M, P·M)` `ndarray`.
-    pub fn joint_penalty(&self) -> Result<Array2<f64>, EstimationError> {
-        let d = self
-            .p_per_class
-            .checked_mul(self.n_active_classes)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved joint-penalty dimension overflowed usize".to_string(),
-                )
-            })?;
-        Array2::from_shape_vec((d, d), self.joint_penalty_flat.clone()).map_err(|error| {
+    /// A saved matrix over the stacked coefficients `θ[a·P + i] = β[i, a]`.
+    fn joint_matrix(&self, name: &str, flat: &[f64]) -> Result<Array2<f64>, EstimationError> {
+        let d = self.p_per_class * self.n_active_classes;
+        Array2::from_shape_vec((d, d), flat.to_vec()).map_err(|error| {
             EstimationError::InvalidInput(format!(
-                "multinomial saved joint penalty is inconsistent with (P·M)x(P·M): {error}"
+                "the multinomial's saved {name} is not {d}x{d}: {error}"
             ))
         })
     }
 
-    /// Active-class coefficient block as an `(P, K-1)` `ndarray` view.
+    /// [`Self::joint_penalty_flat`] as a matrix.
+    pub fn joint_penalty(&self) -> Result<Array2<f64>, EstimationError> {
+        self.joint_matrix("joint penalty", &self.joint_penalty_flat)
+    }
+
+    /// [`Self::coefficients_flat`] as a matrix, a column for each active class.
     pub fn coefficients_active(&self) -> Result<Array2<f64>, EstimationError> {
         Array2::from_shape_vec(
             (self.p_per_class, self.n_active_classes),
@@ -1065,93 +821,38 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// Reconstruct the joint posterior covariance `H⁻¹` as a `(P·M)×(P·M)`
-    /// `ndarray`, block-ordered to match the stacked coefficient vector
-    /// `θ[a·P + i] = β[i, a]` (#1101).
+    /// [`Self::coefficient_covariance_flat`] as a matrix.
     pub fn coefficient_covariance(&self) -> Result<Array2<f64>, EstimationError> {
-        let d = self
-            .p_per_class
-            .checked_mul(self.n_active_classes)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved covariance dimension overflowed usize".to_string(),
-                )
-            })?;
-        Array2::from_shape_vec((d, d), self.coefficient_covariance_flat.clone()).map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "multinomial saved covariance payload is inconsistent with (P*(K-1)) squared: {error}"
-            ))
-        })
+        self.joint_matrix("covariance", &self.coefficient_covariance_flat)
     }
 
-    /// Reconstruct the first-order smoothing correction `C = J·Var(ρ̂)·Jᵀ` as a
-    /// `(P·M)×(P·M)` `ndarray`, block-ordered like
-    /// [`Self::coefficient_covariance`] (#2346, gam#2612). `None` is the typed
-    /// absence documented on [`Self::smoothing_correction_flat`].
-    pub fn smoothing_correction(&self) -> Option<Array2<f64>> {
-        let d = self.p_per_class.checked_mul(self.n_active_classes)?;
-        let flat = self.smoothing_correction_flat.as_ref()?;
-        Array2::from_shape_vec((d, d), flat.clone()).ok()
+    /// [`Self::smoothing_correction_flat`] as a matrix.
+    pub fn smoothing_correction(&self) -> Result<Option<Array2<f64>>, EstimationError> {
+        let flat = self.smoothing_correction_flat.as_ref();
+        flat.map(|flat| self.joint_matrix("smoothing correction", flat)).transpose()
     }
 
-    /// Reconstruct the joint influence matrix `F = H⁻¹ X'WX` as a
-    /// `(P·M)×(P·M)` `ndarray`, block-ordered like
-    /// [`Self::coefficient_covariance`] (#1101). `None` when unavailable.
-    pub fn coefficient_influence(&self) -> Option<Array2<f64>> {
-        let d = self.p_per_class.checked_mul(self.n_active_classes)?;
-        let flat = self.coefficient_influence_flat.as_ref()?;
-        Array2::from_shape_vec((d, d), flat.clone()).ok()
+    /// [`Self::coefficient_influence_flat`] as a matrix.
+    pub fn coefficient_influence(&self) -> Result<Array2<f64>, EstimationError> {
+        self.joint_matrix("influence", &self.coefficient_influence_flat)
     }
 
-    /// Posterior-mean class probabilities and their marginal standard
-    /// deviations under an explicitly named covariance definition.
+    /// The posterior mean of every class probability at new rows and its standard error under
+    /// `mode`.
     ///
-    /// # What the two modes are
-    ///
-    /// [`InferenceCovarianceMode::Conditional`] is `sd(p_c | λ̂)`, computed by
-    /// [`crate::multinomial_predictive`] as `√(E[p_c²] − E[p_c]²)` from two
-    /// ratios of normalising constants at the selected smoothing. It is the
-    /// exact posterior spread of the probability GIVEN that `λ̂` is the truth.
-    ///
-    /// [`InferenceCovarianceMode::SmoothingCorrected`] additionally propagates
-    /// the uncertainty in `λ̂` itself, by the law of total variance:
+    /// `Conditional` is the posterior deviation at the selected smoothing
+    /// ([`crate::multinomial_predictive`]). `SmoothingCorrected` adds what the estimated smoothing
+    /// parameters contribute, by the law of total variance:
     ///
     /// ```text
-    ///     Var(p_c) = E_ρ[ Var(p_c | ρ) ]  +  Var_ρ( E[p_c | ρ] )
-    ///              ≈ Var(p_c | ρ̂)         +  (∂E[p_c|ρ]/∂ρ)ᵀ V_ρ (∂E[p_c|ρ]/∂ρ)
+    /// Var(p_c) = E_ρ[Var(p_c | ρ)] + Var_ρ(E[p_c | ρ]) ≈ Var(p_c | ρ̂) + gᵀ C g,   g = ∂p_c/∂θ,
     /// ```
     ///
-    /// and the second term needs no new object. To the order the correction is
-    /// itself computed at, `E[p_c | ρ]` moves with `ρ` through the mode
-    /// `θ̂(ρ)`, so `∂E[p_c|ρ]/∂ρ = gᵀ ∂θ̂/∂ρ` with `g = ∂p_c/∂θ` the softmax
-    /// Jacobian at the mode, and
+    /// with `C` the [`Self::smoothing_correction`]. The mean moves with `ρ` through the mode, and
+    /// `g` is taken there: the posterior mean differs from it by `O(1/n)`, which is beyond the
+    /// order of the term. A model without a correction is refused in this mode.
     ///
-    /// ```text
-    ///     Var_ρ( E[p_c|ρ] ) = gᵀ (J V_ρ Jᵀ) g = gᵀ C g
-    /// ```
-    ///
-    /// with `C` to first order the matrix [`Self::smoothing_correction`] carries,
-    /// which is averaged over `ρ`. That
-    /// is the response-scale statement of `V_c = V_cond + C`: the same
-    /// correction, contracted through the same delta-method Jacobian the rest of
-    /// the library uses on the response scale, with no new constant and no new
-    /// approximation order.
-    ///
-    /// `g` is evaluated at the PLUG-IN probabilities `softmax(x'β̂)` rather than
-    /// at the published posterior mean. Those differ by `O(n⁻¹)`, and `g`
-    /// multiplies a term that is itself the first-order correction, so the
-    /// difference enters at an order neither term is accurate to; the plug-in
-    /// Jacobian is the exact derivative of the leading term.
-    ///
-    /// # Errors
-    ///
-    /// Asking for `SmoothingCorrected` on a model that carries no correction is
-    /// an ERROR, not a silent downgrade — the same contract
-    /// `gam-predict`'s `SmoothingCorrected` mode holds.
-    ///
-    /// Each row's standard errors come back on their own: `Ok` over the `K`
-    /// classes, or `Err` carrying why that row has none. One declined row never
-    /// withholds another row's standard errors (#1082).
+    /// A row whose spread can't be computed says why and leaves the others theirs (#1082).
     pub fn predict_probabilities_with_se_in_mode(
         &self,
         x_new: ArrayView2<'_, f64>,
@@ -1162,8 +863,7 @@ impl MultinomialSavedModel {
         Ok((spread.mean, spread.standard_error))
     }
 
-    /// The posterior spread at fresh design rows under `mode`, with the typed
-    /// reason at each row that has none (#1082).
+    /// [`Self::predict_probabilities_with_se_in_mode`] with the mass that the means miss.
     fn predictive_spread_in_mode(
         &self,
         x_new: ArrayView2<'_, f64>,
@@ -1174,7 +874,7 @@ impl MultinomialSavedModel {
         let standard_error = match mode {
             InferenceCovarianceMode::Conditional => conditional,
             InferenceCovarianceMode::SmoothingCorrected => {
-                let correction = self.smoothing_correction().ok_or_else(|| {
+                let correction = self.smoothing_correction()?.ok_or_else(|| {
                     EstimationError::InvalidInput(
                         "multinomial predict: the smoothing-corrected covariance was requested \
                          but this fit retained no ρ-uncertainty correction (no outer ρ curvature, \
@@ -1206,115 +906,48 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// `gᵀ C g` per (row, class): the response-scale variance the smoothing
-    /// parameters' own uncertainty contributes to the mean class probability.
-    ///
-    /// The softmax Jacobian factorises as `g_c = u_c ⊗ x` with
-    /// `u_c[a] = p_c(δ_{ca} − p_a)` over the `M` ACTIVE logits (the reference
-    /// class `c = K−1` is included and simply has `δ_{ca} = 0` for every active
-    /// `a`), so the whole `(row, class)` table costs one `M×M` Gram
-    /// `Q[a,b] = xᵀ C_{ab} x` per row and then `K` quadratic forms of size `M`
-    /// against it — never a `d`-dimensional contraction per class.
+    /// `gᵀ C g` for every row and class. The Jacobian is `g_c = u_c ⊗ x` with `u_c[a] = p_c(δ_ca −
+    /// p_a)`, so a row costs one matrix `xᵀ C_ab x` over the active classes and a quadratic form in
+    /// it for each class.
     fn smoothing_variance_of_class_probability(
         &self,
         x_new: ArrayView2<'_, f64>,
         correction: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, EstimationError> {
-        let p = self.p_per_class;
-        let m = self.n_active_classes;
-        let k = self.class_levels.len();
-        let d = p * m;
-        if correction.dim() != (d, d) {
+        let (m, k) = (self.n_active_classes, self.class_levels.len());
+        if x_new.ncols() != self.p_per_class {
             crate::bail_invalid_estim!(
-                "multinomial predict: smoothing correction is {}x{}, expected {d}x{d}",
-                correction.nrows(),
-                correction.ncols(),
-            );
-        }
-        if x_new.ncols() != p {
-            crate::bail_invalid_estim!(
-                "multinomial predict: design has {} columns, expected {p}",
+                "multinomial predict: design has {} columns, expected {}",
                 x_new.ncols(),
+                self.p_per_class,
             );
         }
-        let coefficients = self.coefficients_active()?;
-        let rows = x_new.nrows();
-        let mut out = Array2::<f64>::zeros((rows, k));
-        let mut gram = Array2::<f64>::zeros((m, m));
-        // `C x_b` for each active block `b`, reused across `a` and across classes.
-        let mut correction_times_x = Array2::<f64>::zeros((m, d));
-        let mut probabilities = vec![0.0_f64; k];
-        for row in 0..rows {
-            let x = x_new.row(row);
-            for b in 0..m {
-                for i in 0..d {
-                    let mut acc = 0.0;
-                    for j in 0..p {
-                        acc += correction[[i, b * p + j]] * x[j];
-                    }
-                    correction_times_x[[b, i]] = acc;
-                }
-            }
-            for a in 0..m {
-                for b in 0..m {
-                    let mut acc = 0.0;
-                    for j in 0..p {
-                        acc += correction_times_x[[b, a * p + j]] * x[j];
-                    }
-                    gram[[a, b]] = acc;
-                }
-            }
-            let eta: Vec<f64> = (0..m)
-                .map(|a| (0..p).map(|i| x[i] * coefficients[[i, a]]).sum::<f64>())
-                .collect();
-            multinomial_logit_probabilities_into(&eta, &mut probabilities);
-            for class in 0..k {
-                let jacobian: Vec<f64> = (0..m)
-                    .map(|a| {
-                        let delta = if class == a { 1.0 } else { 0.0 };
-                        probabilities[class] * (delta - probabilities[a])
-                    })
-                    .collect();
-                let mut variance = 0.0;
-                for a in 0..m {
-                    for b in 0..m {
-                        variance += jacobian[a] * gram[[a, b]] * jacobian[b];
-                    }
-                }
-                if !variance.is_finite() {
-                    crate::bail_invalid_estim!(
-                        "the smoothing correction of class {class} is not finite at prediction row {row}"
-                    );
-                }
-                // `C` is PSD by construction (`J V_ρ Jᵀ` with `V_ρ` PSD), so a
-                // negative quadratic form here is round-off on a direction the
-                // correction does not reach, not a measurement. Clamping at zero
-                // is exact for that case and the alternative — a NaN from
-                // `sqrt` — would destroy an otherwise valid band.
-                out[[row, class]] = variance.max(0.0);
-            }
+        let forms = row_forms(x_new, correction, m);
+        let logits = x_new.dot(&self.coefficients_active()?);
+        let probabilities = MultinomialLogitLikelihood::with_classes(k)?.probabilities(logits.view());
+        let variance = Array2::from_shape_fn((x_new.nrows(), k), |(row, class)| {
+            let own = probabilities.row(row);
+            let jacobian =
+                Array1::from_shape_fn(m, |a| own[class] * (f64::from(class == a) - own[a]));
+            jacobian.dot(&forms.index_axis(ndarray::Axis(0), row).dot(&jacobian))
+        });
+        if let Some(((row, class), _)) = variance.indexed_iter().find(|(_, value)| !value.is_finite()) {
+            crate::bail_invalid_estim!(
+                "the smoothing correction of class {class} is not finite at prediction row {row}"
+            );
         }
-        Ok(out)
+        // `C = J V_ρ Jᵀ` is positive semidefinite, so what is below zero is the rounding of a
+        // direction the correction doesn't reach.
+        Ok(variance.mapv(|value| value.max(0.0)))
     }
 
-    /// The posterior mode in the stacked class-major order the joint covariance,
-    /// the joint penalty and [`crate::multinomial_predictive`] all use:
-    /// `θ[a·P + i] = β[i, a]`.
+    /// The coefficients, class after class.
     pub(crate) fn stacked_mode(&self) -> Result<Array1<f64>, EstimationError> {
-        let coefficients = self.coefficients_active()?;
-        let p = self.p_per_class;
-        let m = self.n_active_classes;
-        let mut theta = Array1::<f64>::zeros(p * m);
-        for a in 0..m {
-            for i in 0..p {
-                theta[a * p + i] = coefficients[[i, a]];
-            }
-        }
-        Ok(theta)
+        Ok(stacked(&self.coefficients_active()?))
     }
 
-    /// Posterior-predictive moments at fresh design rows, by the ratio of
-    /// normalising constants (#2612, [`crate::multinomial_predictive`]).
+    /// The posterior moments of the class probabilities at new rows
+    /// ([`crate::multinomial_predictive`]).
     fn predictive_moments(
         &self,
         x_new: ArrayView2<'_, f64>,
@@ -1330,40 +963,21 @@ impl MultinomialSavedModel {
         .predictive_moments(x_new, want_second_moments)
     }
 
-    /// The variance-component score test of every smooth term (#1101, #3569).
+    /// The score test of every smooth term (#1101, #3569): one row for each active class, whether
+    /// the term moves that class' log-odds against the reference, and with three classes or more
+    /// one for all of them together, whether it moves any probability. Everything else is nuisance.
     ///
-    /// A term enters the model once per active class, `f_a = X_j·β_{j,a}`
-    /// against the reference class, and the table has two kinds of row:
+    /// It is Lin's test ([`gam_terms::inference::smooth_score_test`]) on the stacked score. It
+    /// never reads the `λ` of the term it tests, so a term smoothed to nothing gives an ordinary
+    /// p-value. The dispersion is known, so the reference law is the exact weighted sum of `χ²₁`.
     ///
-    /// - one per `(active class a, term)`, testing `f_a ≡ 0` (the term does not
-    ///   move class `a`'s log-odds against the reference), with the term's other
-    ///   class copies and every other coefficient as nuisance;
-    /// - one joint row per term when `K ≥ 3`, testing `f_a ≡ 0` for every `a`
-    ///   together (the covariate moves no class probability). At `K = 2` the
-    ///   single class row is that test.
+    /// The score is formed at the mode `θ̂` from `XᵀWz = Gθ̂ + ∇ℓ(θ̂)`, `G = XᵀWX`. `Hθ̂` would be
+    /// the same only without the Jeffreys prior, whose mode is not stationary for `ℓ − ½θᵀS_λθ`
+    /// (#2612).
     ///
-    /// Each row is Lin's `sᵀKs` score test of
-    /// [`gam_terms::inference::smooth_score_test`] on the stacked softmax score.
-    /// It never reads the tested term's own `λ`, so it has no `λ → ∞` atom at
-    /// `p = 1`, and the coupled `Σλ‖f_c − f̄‖²` penalty (#1587) enters only
-    /// through the nuisance fit at `β_j = 0`, which is the null the row tests.
-    ///
-    /// The score is formed at the published mode `θ̂` from the working score
-    /// `b = Gθ̂ + ∇ℓ(θ̂) = XᵀWz`, with `G = XᵀW(θ̂)X` the softmax information and
-    /// `H = G + S_λ`. Reading `b` as `Hθ̂` would be wrong for a fit that armed
-    /// the Jeffreys/Firth prior (#2612), whose mode is not stationary for
-    /// `ℓ − ½θᵀS_λθ`.
-    ///
-    /// The joint row's variance component is `(I_M − 11ᵀ/K) ⊗ S_l`, the
-    /// structure of the fitted penalty itself, whose inverse `(I_M + 11ᵀ) ⊗ S_l⁻`
-    /// is the covariance of the reference contrasts `f_a − f_K` of `K` iid class
-    /// effects. Relabelling the reference class maps that covariance to itself,
-    /// so the joint statistic and its null law do not depend on which class is
-    /// the reference.
-    ///
-    /// The softmax is a known-dispersion family, so every reference law is the
-    /// exact weighted `χ²₁` sum. A row the test cannot be formed for carries the
-    /// typed [`PValueUnavailable`] reason.
+    /// The joint row's variance component is `(I − 11ᵀ/K) ⊗ S_l`, as in the fitted penalty. Its
+    /// inverse is the covariance of the contrasts of `K` independent class effects with the
+    /// reference, so the test doesn't depend on which class that is.
     pub fn smooth_significance(
         &self,
     ) -> Result<Vec<MultinomialSmoothSignificance>, EstimationError> {
@@ -1381,24 +995,18 @@ impl MultinomialSavedModel {
         let design = self.training_design()?;
         let penalty = self.joint_penalty()?;
         let theta = self.stacked_mode()?;
-        let mut observed = Array2::<f64>::zeros((self.training_rows, k));
-        for (row, &class) in self.training_class_index.iter().enumerate() {
-            observed[[row, class as usize]] = 1.0;
-        }
+        let observed = one_hot(&self.training_class_index, k);
         let logits = design.dot(&self.coefficients_active()?);
         let (_, residual, curvature) = MultinomialLogitLikelihood::with_classes(k)?
             .with_row_weights(Array1::from(self.training_weights.clone()))?
             .value_gradient_hessian(logits.view(), observed.view())?;
         let information = dense_block_xtwx(design.view(), curvature.view(), None)?;
-        let scores = design.t().dot(&residual);
-        let gradient = Array1::from_shape_fn(d, |i| scores[[i % p, i / p]]);
+        let gradient = stacked(&design.t().dot(&residual));
         let hessian = &information + &penalty;
         let working_moment = information.dot(&theta) + &gradient;
-        let influence = self.coefficient_influence();
+        let influence = self.coefficient_influence()?;
         let edf_over = |indices: &mut dyn Iterator<Item = usize>| {
-            influence
-                .as_ref()
-                .map(|f| indices.map(|i| f[[i, i]]).sum::<f64>())
+            indices.map(|i| influence[[i, i]]).sum::<f64>()
         };
         let test = |hessian: &Array2<f64>,
                     information: &Array2<f64>,
@@ -1458,12 +1066,10 @@ impl MultinomialSavedModel {
             let permute_matrix = |matrix: &Array2<f64>| {
                 Array2::from_shape_fn((d, d), |(r, c)| matrix[[order[r], order[c]]])
             };
-            let class_contrast = Array2::from_shape_fn((m, m), |(a, b)| {
-                f64::from(u8::from(a == b)) - 1.0 / k as f64
-            });
+            let class_contrast = centered_class_metric(m, k);
             let joint_structural: Vec<Array2<f64>> = structural
                 .iter()
-                .map(|local| gam_problem::penalty_matrix::kronecker_product(&class_contrast, local))
+                .map(|local| kronecker_product(&class_contrast, local))
                 .collect();
             let joint_moment = permute_vector(&working_moment);
             out.push(MultinomialSmoothSignificance {
@@ -1538,9 +1144,7 @@ impl MultinomialSavedModel {
                 lambda_offset += n_lambda;
                 bits.push(format!("λ = [{}]", lambdas.join(", ")));
             }
-            if let Some(edf) = self.edf_per_class.as_ref().and_then(|edf| edf.get(a)) {
-                bits.push(format!("edf = {}", format_g(*edf, 4)));
-            }
+            bits.push(format!("edf = {}", format_g(self.edf_per_class[a], 4)));
             lines.push(format!(
                 "    class {:?} vs ref: {}",
                 self.class_levels[a],
@@ -1560,9 +1164,7 @@ impl MultinomialSavedModel {
                     MultinomialSmoothContrast::Joint => "(all classes)".to_string(),
                 };
                 let term: String = row.term_label.chars().take(14).collect();
-                let edf = row
-                    .edf
-                    .map_or_else(|| "-".to_string(), |edf| format_g(edf, 3));
+                let edf = format_g(row.edf, 3);
                 match &row.test {
                     Ok(test) => lines.push(format!(
                         "    {class:<20} {term:<14} {edf:>6} {:>7} {:>9} {:>9}",
@@ -1584,10 +1186,7 @@ impl MultinomialSavedModel {
     }
 }
 
-/// `value` rendered like Python's `format(value, f".{significant}g")`. The
-/// exponent is read after rounding to `significant` digits; notation is fixed
-/// when `-4 <= exponent < significant` and scientific otherwise, with trailing
-/// zeros stripped.
+/// `value` as Python's `format(value, f".{significant}g")` writes it.
 fn format_g(value: f64, significant: usize) -> String {
     if value.is_nan() {
         return "nan".to_string();
@@ -1621,7 +1220,7 @@ fn format_g(value: f64, significant: usize) -> String {
 /// The kind of a saved multinomial model.
 pub const SAVED_MULTINOMIAL_KIND: &str = "multinomial";
 /// The version of its saved form. Every change of [`MultinomialSavedModel`] raises it.
-const SAVED_MULTINOMIAL_VERSION: u64 = 6;
+const SAVED_MULTINOMIAL_VERSION: u64 = 7;
 
 impl MultinomialSavedModel {
     /// The columns a prediction reads.
@@ -1676,79 +1275,53 @@ mod format_g_tests {
 /// Which class effects a [`MultinomialSmoothSignificance`] row tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultinomialSmoothContrast {
-    /// The term's effect on this active class's log-odds against the
-    /// reference class.
+    /// Its effect on the log-odds of this class against the reference.
     Class(String),
-    /// The term's effect on every class at once: the reference-invariant test
-    /// that the covariate moves no class probability.
+    /// Its effect on every class at once, whichever is the reference.
     Joint,
 }
 
-/// One row of the multinomial smooth-significance table (#1101, #3569): the
-/// variance-component score test of one smooth term for one contrast.
+/// One row of [`MultinomialSavedModel::smooth_significance`].
 #[derive(Debug, Clone)]
 pub struct MultinomialSmoothSignificance {
     pub contrast: MultinomialSmoothContrast,
     pub term_label: String,
-    /// `tr(F)` over the tested coefficients, `F = H⁻¹XᵀWX` the fit's influence
-    /// matrix; `None` when the saved fit carries no influence matrix. Display
-    /// only: the test does not use it.
-    pub edf: Option<f64>,
+    /// The trace of the influence matrix over the tested coefficients, for display.
+    pub edf: f64,
     /// The score test, or why this row has none.
     pub test: Result<SmoothTestResult, PValueUnavailable>,
 }
 
-/// One-hot-encode the categorical response column and return both the
-/// encoding and the captured level names. The level order matches the order
-/// recorded in the dataset schema, which is the canonical (lexicographically
-/// sorted) factor order produced by inferred-schema construction (#1319) — so
-/// it is a deterministic function of the label *set*, independent of training
-/// row order (no silent class permutation under a row shuffle), and matches the
-/// R `factor()` / pandas `Categorical` convention.
-fn one_hot_categorical_response(
+/// The class of every row: its level in the order of the schema, which is a function of the set of
+/// levels and not of the order of the rows (#1319).
+fn response_classes(
     data: &EncodedDataset,
     y_col: usize,
     response_name: &str,
-) -> Result<(Array2<f64>, Vec<String>), EstimationError> {
-    let levels: Vec<String> = data
-        .schema
-        .columns
-        .get(y_col)
-        .map(|sc| sc.levels.clone())
-        .unwrap_or_default();
-    if levels.len() < 2 {
-        crate::bail_invalid_estim!(
-            "multinomial response '{response_name}' must have at least 2 categorical levels (got {})",
-            levels.len()
-        );
-    }
-    let n = data.values.nrows();
-    let k = levels.len();
-    let mut y_one_hot = Array2::<f64>::zeros((n, k));
-    for row in 0..n {
-        let encoded = data.values[[row, y_col]];
-        if !encoded.is_finite() {
-            crate::bail_invalid_estim!(
-                "multinomial response '{response_name}' row {row} is non-finite ({encoded})"
-            );
+    classes: usize,
+) -> Result<Vec<u32>, EstimationError> {
+    let class = |(row, code): (usize, &f64)| {
+        let level = code.round();
+        if level >= 0.0 && level < classes as f64 {
+            return Ok(level as u32);
         }
-        let class_idx = encoded.round() as i64;
-        if class_idx < 0 || (class_idx as usize) >= k {
-            crate::bail_invalid_estim!(
-                "multinomial response '{response_name}' row {row} encoded as {encoded} \
-                 is outside the level range 0..{k}"
-            );
-        }
-        y_one_hot[[row, class_idx as usize]] = 1.0;
-    }
-    Ok((y_one_hot, levels))
+        Err(EstimationError::InvalidInput(format!(
+            "multinomial response '{response_name}' row {row} is {code}, which is none of its \
+             {classes} classes"
+        )))
+    };
+    data.values.column(y_col).iter().enumerate().map(class).collect()
 }
 
-/// Build `(TermCollectionSpec, TermCollectionDesign)` from a formula against
-/// a categorical-response dataset. Mirrors the early scaffolding inside
-/// `materialize_standard` (response role resolution, geometry-aware spec
-/// build) without touching the scalar-family resolution path — multinomial
-/// owns its own response kind check.
+/// The responses `Y` of [`MultinomialFamily`]: row `i` is one in the column of its class.
+fn one_hot(classes: &[u32], k: usize) -> Array2<f64> {
+    Array2::from_shape_fn((classes.len(), k), |(row, class)| {
+        f64::from(classes[row] as usize == class)
+    })
+}
+
+/// The terms of `formula` and their design on `data`, with the column, name and kind of the
+/// response. What the softmax has no place for is refused here, for every frontend.
 fn build_formula_design_for_multinomial(
     formula: &str,
     data: &EncodedDataset,
@@ -1859,38 +1432,26 @@ fn scale_multinomial_formula_penalty(penalty: PenaltyMatrix, scale: f64) -> Pena
     }
 }
 
-/// Canonical typed inputs for the formula-driven multinomial fit
-/// ([`fit_penalized_multinomial_formula`]).
-///
-/// Every frontend (Rust, CLI, Python FFI) builds this one request, so the
-/// warm-start / outer-search defaults live here rather than being duplicated
-/// per caller. `config` is the same canonical [`FitConfig`] the scalar formula
-/// families consume: `weight_column` is resolved against the dataset and
-/// honored as per-row case weights, and fields the softmax family cannot
-/// consume (offsets, noise/slope formulas, manual Firth, frailty, ...) are
-/// rejected with a typed error instead of being silently dropped.
+/// What [`fit_penalized_multinomial_formula`] fits. Every frontend builds it, so the defaults are
+/// in [`Self::new`] alone. Of `config` the weights are used; what the softmax cannot use, such as
+/// an offset or a noise formula, is refused.
 #[derive(Clone, Copy)]
 pub struct MultinomialFitRequest<'a> {
     pub data: &'a EncodedDataset,
     pub formula: &'a str,
     pub config: &'a FitConfig,
-    /// Warm-start seed for every per-(class, term) smoothing parameter; λ is
-    /// REML/LAML-selected, so this only seeds the outer search.
+    /// Where the search for every smoothing parameter starts.
     pub init_lambda: f64,
-    /// OUTER REML/LAML smoothing-parameter iteration cap. The search ends on its own progress and
-    /// stationarity certificates (#2817); [`Self::new`] sets no cap
-    /// ([`crate::custom_family::DEFAULT_CUSTOM_FAMILY_OUTER_MAX_ITER`]), and a finite value is a
-    /// caller's resource limit that ends the search without a certificate.
+    /// The most steps of that search. It ends on its own (#2817), and [`Self::new`] sets no limit;
+    /// one set by the caller ends it without a fit.
     pub max_iter: usize,
-    /// Requested accuracy, finite and positive: the convergence target of both
-    /// the inner joint-Newton KKT solve and the outer ρ-stationarity test, each
-    /// floored only by its own certificate's resolution (see the convergence
-    /// note inside the fit).
+    /// How closely the inner solve and the search meet their conditions, positive and finite. Each
+    /// stops at the resolution of its own condition.
     pub tol: f64,
 }
 
 impl<'a> MultinomialFitRequest<'a> {
-    /// The canonical production controls shared by the CLI and the Python FFI.
+    /// The defaults of every frontend.
     pub fn new(data: &'a EncodedDataset, formula: &'a str, config: &'a FitConfig) -> Self {
         Self {
             data,
@@ -1903,10 +1464,8 @@ impl<'a> MultinomialFitRequest<'a> {
     }
 }
 
-/// Reject canonical-config fields the softmax multinomial family cannot
-/// consume. Silently dropping a requested offset / noise model / manual Firth
-/// toggle would quietly change the estimand the caller asked for (SPEC 3), so
-/// every unsupported field is a typed error shared by all frontends.
+/// A setting that the softmax cannot use is refused: to drop it would answer another question than
+/// the one asked.
 fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), EstimationError> {
     if config.offset_column.is_some() || config.noise_offset_column.is_some() {
         crate::bail_invalid_estim!(
@@ -1949,9 +1508,8 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
     Ok(())
 }
 
-/// Resolve the canonical `weight_column` into per-row case weights (`None` ⇒
-/// uniform 1.0). Finiteness / non-negativity are enforced by
-/// [`MultinomialFamily::new`], which owns the weight contract.
+/// The weights of the rows, one each without a weight column. [`MultinomialFamily::new`] checks
+/// them.
 fn resolve_multinomial_row_weights(
     data: &EncodedDataset,
     config: &FitConfig,
@@ -1967,40 +1525,8 @@ fn resolve_multinomial_row_weights(
     Ok(data.values.column(column).to_owned())
 }
 
-/// Top-level formula-driven multinomial fit.
-///
-/// Routes through [`fit_custom_family_with_rho_prior`] so the per-active-class
-/// smoothing parameters `λ_a` (one per class block, shared-penalty
-/// architecture) are selected by the outer REML/LAML loop rather than pinned
-/// by the caller. `init_lambda` survives as a warm-start hint that seeds
-/// every block's `initial_log_lambdas`. `max_iter` / `tol` drive the OUTER
-/// REML/LAML smoothing-parameter search (`outer_max_iter` / `outer_tol`); the
-/// inner joint-Newton solve runs on the framework's principled production cycle
-/// budget at the default KKT tolerance so an ill-conditioned, LM-damped
-/// near-simplex-boundary solve can certify a stationary point instead of being
-/// declared non-converged after only `max_iter` cycles (#715).
-///
-/// The Jeffreys/Firth proper prior is engaged CONDITIONALLY: attempt 1 runs
-/// the unbiased penalized-REML criterion; only on separation evidence (a failed
-/// solve, a non-finite logit, or an exact full-span PENALIZED-curvature conditioning
-/// certificate; see [`multinomial_formula_penalized_separation_evidence`]) is the
-/// fit re-solved once with the full-span Firth prior armed, which bounds the
-/// penalty-null directions no smoothing parameter can (`S v = 0` ⇒
-/// `(H + S_λ) v = H v → 0` when the softmax likelihood has no identified finite
-/// mode).
-///
-/// The categorical response column is recognised via the dataset schema
-/// (`ColumnKindTag::Categorical`); reference class = last level. Returns a
-/// [`MultinomialSavedModel`] that can be serialised to bytes for the Python
-/// wrapper or used in-process for prediction.
-/// Everything [`fit_penalized_multinomial_formula`] constructs BEFORE the REML
-/// solve: the family (unbiased criterion, Jeffreys disarmed), the per-class
-/// block specs with seeded `initial_log_lambdas`, the calibrated solver
-/// options, and the design artifacts the post-solve repack consumes. Exposed
-/// at crate level so diagnostics can drive the EXACT production objective at
-/// fixed smoothing parameters (finite-difference gates on the outer ρ-gradient
-/// of the coalesced joint penalty family, #2349) instead of replicating the
-/// construction and diverging from it.
+/// What [`fit_penalized_multinomial_formula`] builds before it solves. Diagnostics reach the same
+/// objective at fixed smoothing parameters through it (#2349).
 pub(crate) struct PenalizedMultinomialFormulaParts {
     pub(crate) family: MultinomialFamily,
     pub(crate) blocks: Vec<ParameterBlockSpec>,
@@ -2008,16 +1534,48 @@ pub(crate) struct PenalizedMultinomialFormulaParts {
     pub(crate) spec: TermCollectionSpec,
     pub(crate) design: TermCollectionDesign,
     pub(crate) class_levels: Vec<String>,
+    /// See [`standardize_parametric_columns`].
     pub(crate) parametric_standardization: Vec<(usize, f64, f64)>,
-    pub(crate) penalties_arc: Arc<Vec<PenaltyMatrix>>,
-    /// The design BEFORE the parametric standardization — the basis the saved
-    /// coefficients and the predict-time rebuild share, and therefore the one
-    /// the posterior-predictive ratio evaluates the likelihood in (#2612).
+    /// The design before that, in the units of the saved coefficients and of a prediction (#2612).
     pub(crate) raw_training_design: Array2<f64>,
-    /// Training class index per row, values in `0..K` (#2612).
+    /// The class of every row, in `0..K`.
     pub(crate) training_class_index: Vec<u32>,
-    /// Resolved per-row case weights (#2612).
-    pub(crate) training_weights: Array1<f64>,
+}
+
+/// Centres and scales the unpenalized linear columns of `x` in place, and returns the column, centre
+/// and scale of each.
+///
+/// A covariate in raw units, such as a body mass of 4,000 g, multiplies the condition number of the
+/// Newton matrix by the square of its size, and the solve crawls (#715). No penalty reaches these
+/// columns, so the change moves neither the criterion nor the predictor, and the coefficients are
+/// taken back afterwards. A penalized column keeps its unit.
+fn standardize_parametric_columns(
+    design: &TermCollectionDesign,
+    x: &mut Array2<f64>,
+) -> Vec<(usize, f64, f64)> {
+    let rows = x.nrows();
+    let mut standardized = Vec::new();
+    for col in design.linear_ranges.iter().flat_map(|(_, range)| range.clone()) {
+        if design.penalties.iter().any(|penalty| penalty.col_range.contains(&col)) {
+            continue;
+        }
+        let mut column = x.column_mut(col);
+        let mean = column.sum() / rows as f64;
+        let square = column.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>();
+        let scale = (square / rows as f64).sqrt();
+        // A spread inside the rounding of the mean is that of a constant: there is nothing to gain,
+        // and the way back would divide by rounding.
+        let largest = column.iter().fold(0.0_f64, |largest, v| largest.max(v.abs()));
+        let rounding = gam_linalg::roundoff::accumulation_growth(rows + 1) * largest;
+        if !(scale.is_finite() && scale > rounding) {
+            continue;
+        }
+        // The intercept takes what a centre holds. Without one only the scale can move.
+        let center = if design.intercept_range.is_empty() { 0.0 } else { mean };
+        column.mapv_inplace(|v| (v - center) / scale);
+        standardized.push((col, center, scale));
+    }
+    standardized
 }
 
 pub(crate) fn penalized_multinomial_formula_parts(
@@ -2042,18 +1600,8 @@ pub(crate) fn penalized_multinomial_formula_parts(
     reject_unsupported_multinomial_config(config)?;
     let (raw_spec, design, y_col, response_name, y_kind) =
         build_formula_design_for_multinomial(formula, data, config)?;
-    // Freeze the data-derived basis state (B-spline knot vectors, by-factor
-    // level sets, spatial centers, residualization charts) from the fit design back onto the spec. The raw geometry spec
-    // records only *which* columns and *what kind* of basis each smooth uses;
-    // the actual column count and basis evaluation depend on quantities the
-    // builder derives from the training data (knot placement, the distinct
-    // by-factor levels, etc.). Saving the raw spec made predict re-derive those
-    // from the (smaller, differently-distributed) predict frame, so the rebuilt
-    // design had a different column count than the fitted one — the panic
-    // "predict design has 42 cols, saved model expects 191" for an `s(x,
-    // by=group)` smooth-by-factor model. Every other family's persistence path
-    // freezes the spec the same way (see `freeze_term_collection_from_design`
-    // call sites in `main_parts`); multinomial was the lone exception.
+    // The knots, factor levels and centres of a basis come from the training rows. Without them a
+    // prediction would rebuild another basis from its own rows.
     let spec = freeze_term_collection_from_design(&raw_spec, &design)?;
     let class_levels = match y_kind {
         ResponseColumnKind::Categorical { levels } => levels,
@@ -2065,162 +1613,48 @@ pub(crate) fn penalized_multinomial_formula_parts(
             );
         }
     };
-    // A Binary response is promoted to a 2-level categorical for the
-    // multinomial driver: the caller explicitly asked for multinomial, so we
-    // route through the K-1 = 1 active-class softmax (equivalent math to
-    // logistic). Anything that is neither Binary nor Categorical has no class
-    // set to softmax over.
-    let y_column_kind = data.column_kinds.get(y_col);
-    if y_column_kind != Some(&ColumnKindTag::Binary)
-        && y_column_kind != Some(&ColumnKindTag::Categorical)
-    {
+    let k = class_levels.len();
+    if k < 2 {
         crate::bail_invalid_estim!(
-            "multinomial fit: response '{response_name}' must be a categorical column \
-             (got column kind {:?})",
-            y_column_kind
+            "multinomial response '{response_name}' must have at least 2 categorical levels (got {k})"
         );
     }
-    let (y_one_hot, _) = one_hot_categorical_response(data, y_col, &response_name)?;
-    // Build the global X dense (the design is a DesignMatrix abstraction).
-    let mut x_dense = design
+    // A formula's front door reads a response of numbers as classes. A measurement then has a
+    // class for every row, and nothing to learn about any of them.
+    if k == data.values.nrows() {
+        crate::bail_invalid_estim!(
+            "multinomial fit: every row has a value of '{response_name}' of its own, so it is a \
+             measurement and not a class; use family='gaussian' or another family for numbers"
+        );
+    }
+    let training_class_index = response_classes(data, y_col, &response_name, k)?;
+    let raw_training_design = design
         .design
         .try_to_dense_by_chunks("multinomial fit design")
         .map_err(EstimationError::InvalidInput)?;
-
-    // ── #715 real-data conditioning: standardize unpenalized parametric
-    // columns. Raw-unit linear covariates (penguins `body_mass_g` ~ 4e3 grams)
-    // inflate the joint Newton information by the squared column scale (a κ(H)
-    // multiplier of ~s² ≈ 1e7 against the intercept), which is what turns the
-    // near-separable LM-damped inner solve into a geometric grind that
-    // exhausts its cycle budgets — the adapter-level face of "all REML startup
-    // seeds rejected". Because these columns are UNPENALIZED (parametric terms
-    // carry no default ridge, #749), the affine reparameterization
-    // `x_j ↦ (x_j − m_j)/s_j` is EXACT for the whole criterion: the optimized
-    // REML/LAML objective, the fitted η, the selected λ, and the separation
-    // diagnostics are all invariant — only the conditioning of `H` changes.
-    // Fitted coefficients are mapped back to raw units at repack below, so the
-    // saved model and the (raw-design) predict path are untouched. Penalized
-    // columns are left alone (a penalty makes the rescaling non-equivalent).
-    // #2612: the RAW design, before the parametric standardization below, is the
-    // basis the saved coefficients and the predict-time rebuild both live in, so
-    // it is the one the posterior-predictive ratio must evaluate the likelihood
-    // in. Snapshot it here rather than un-standardizing later: an inverse map
-    // applied to a matrix is a second source of truth for the same rows.
-    let raw_training_design = x_dense.clone();
-    let parametric_standardization: Vec<(usize, f64, f64)> = {
-        let p_total = x_dense.ncols();
-        let mut penalized = vec![false; p_total];
-        for bp in &design.penalties {
-            for col in bp.col_range.clone() {
-                if col < p_total {
-                    penalized[col] = true;
-                }
-            }
-        }
-        let has_intercept = !design.intercept_range.is_empty();
-        let n_rows = x_dense.nrows().max(1) as f64;
-        let mut standardized = Vec::new();
-        for (_, range) in &design.linear_ranges {
-            for col in range.clone() {
-                if col >= p_total || penalized[col] {
-                    continue;
-                }
-                let column = x_dense.column(col);
-                let mean = column.sum() / n_rows;
-                let var = column.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n_rows;
-                let scale = var.sqrt();
-                // Skip numerically constant columns. A spread inside the column
-                // mean's own rounding band `γ_{n+1}·max|x|` is arithmetic, not
-                // variation: there is no conditioning to gain, and the back-map
-                // would divide by rounding.
-                let magnitude = column.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-                let spread_resolution =
-                    gam_linalg::roundoff::accumulation_growth(x_dense.nrows() + 1) * magnitude;
-                if !(scale.is_finite() && scale > spread_resolution) {
-                    continue;
-                }
-                // Centering shifts mass onto the intercept; without one the
-                // shift is not representable, so scale only.
-                let center = if has_intercept { mean } else { 0.0 };
-                for v in x_dense.column_mut(col).iter_mut() {
-                    *v = (*v - center) / scale;
-                }
-                standardized.push((col, center, scale));
-            }
-        }
-        standardized
-    };
-    // Preserve the per-smooth-term penalty block structure (#561): each smooth
-    // term `t` contributes its own `P × P` penalty component (`Blockwise` with
-    // `total_dim = P`, the term's local `S_t` embedded at its `col_range`), and
-    // every active class block receives the FULL list. The outer REML/LAML loop
-    // then selects an independent smoothing parameter λ_{a,t} per (class, term),
-    // matching mgcv/VGAM. Pre-summing the terms into one fused `S` (the prior
-    // behaviour) forced a single λ per class that scales `Σ_t S_t`, so one
-    // shared λ had to over-smooth a rough term while under-smoothing a smooth
-    // one — biasing any multi-term class-probability surface.
-    let k = y_one_hot.ncols();
-    let n_obs = y_one_hot.nrows();
+    let mut x = raw_training_design.clone();
+    let parametric_standardization = standardize_parametric_columns(&design, &mut x);
     let penalty_scale = multinomial_formula_penalty_scale(k);
-    let per_term_penalties: Vec<PenaltyMatrix> = design
+    let penalties = design
         .penalties_as_penalty_matrix()
         .into_iter()
         .map(|penalty| scale_multinomial_formula_penalty(penalty, penalty_scale))
         .collect();
-
-    // ── Custom-family driven REML/LAML path ───────────────────────────────
-    // Each active class becomes one ParameterBlockSpec, all sharing X and the
-    // per-term penalty list. `initial_log_lambdas` is seeded from the caller's
-    // `init_lambda` (one entry per term).
-    let design_arc = Arc::new(x_dense);
-    let penalties_arc = Arc::new(per_term_penalties);
-    let weights = resolve_multinomial_row_weights(data, config)?;
-    if weights.len() != n_obs {
-        crate::bail_invalid_estim!(
-            "multinomial fit: weight column length {} != N = {n_obs}",
-            weights.len()
-        );
-    }
-    // #2612: the class index the posterior-predictive ratio appends its extra
-    // row's label from. Read off the one-hot the fit itself validated, so the
-    // two cannot disagree about which class a row is.
-    let training_class_index: Vec<u32> = (0..n_obs)
-        .map(|row| {
-            let mut best = 0usize;
-            for class in 1..k {
-                if y_one_hot[[row, class]] > y_one_hot[[row, best]] {
-                    best = class;
-                }
-            }
-            best as u32
-        })
-        .collect();
-    let training_weights = weights.clone();
     // First attempt runs the UNBIASED penalized-REML criterion (no Firth
     // shrinkage toward the uniform simplex); the Jeffreys/Firth proper prior is
     // armed conditionally below, only on separation evidence (#715/#753 — see
     // `multinomial_formula_separation_evidence`).
-    let log_init = init_lambda.ln();
     let family = MultinomialFamily::new(
-        y_one_hot.clone(),
-        weights,
+        one_hot(&training_class_index, k),
+        resolve_multinomial_row_weights(data, config)?,
         k,
-        design_arc.clone(),
-        penalties_arc.clone(),
+        Arc::new(x),
+        Arc::new(penalties),
     )
     .map_err(EstimationError::InvalidInput)?
     .with_joint_jeffreys_term(false)
-    // gam#1587: the per-block smooth penalties are emptied (the centered `M⊗S_t`
-    // joint penalty is the sole smoothing carrier), so the `init_lambda` warm
-    // start must seed the JOINT penalty's `initial_log_lambda` — the per-block
-    // `initial_log_lambdas` loop below is now a no-op (empty per-block list).
-    .with_initial_log_lambda(log_init);
-    let mut blocks = family.build_block_specs();
-    for spec_block in blocks.iter_mut() {
-        for v in spec_block.initial_log_lambdas.iter_mut() {
-            *v = log_init;
-        }
-    }
+    .with_initial_log_lambda(init_lambda.ln());
+    let blocks = family.build_block_specs();
 
     // ── Convergence controls (#715, #1082, #4053) ─────────────────────────────
     // The inner joint-Newton gets the framework's production cycle budget
@@ -2274,104 +1708,41 @@ pub(crate) fn penalized_multinomial_formula_parts(
         design,
         class_levels,
         parametric_standardization,
-        penalties_arc,
         raw_training_design,
         training_class_index,
-        training_weights,
     })
 }
 
-/// The coupled joint penalty `S_λ = Σ_s λ_s M_s` at the selected smoothing
-/// parameters, in the stacked class-major coordinates the joint covariance, the
-/// influence matrix and the posterior-mean predictive all share.
+/// `S_λ = Σ_s λ_s M_s` at the selected smoothing parameters. A model without a penalty selects none
+/// and has the zero matrix.
 ///
-/// # Why the penalty is measured on its own (#2612)
-///
-/// `S_λ` used to be a by-product of the influence-matrix reconstruction
-/// (`F = I − H⁻¹S_λ`), which needs two things the penalty does not:
-///
-/// * **at least one penalty component.** A wholly parametric multinomial —
-///   `y ~ x1 + x2`, the shape both `quality_vs_statsmodels_multinomial` arms
-///   fit — has none, so `S_λ` is the **zero operator**: a value, not an
-///   absence. Reading it off a reconstruction that returns `None` on
-///   `n_components == 0` turned "this model is unpenalized" into "this model
-///   has no penalty operator", and the predictive then refused to publish any
-///   parametric multinomial fit at all;
-/// * **the joint posterior covariance `H⁻¹`.** That is a different measurement
-///   of a different object. Conditioning the penalty's availability on it makes
-///   a covariance failure surface as a missing penalty, naming the wrong one of
-///   the two.
-///
-/// So the operator is assembled here from the family's own equivariant specs
-/// and the selected `λ`, and every consumer reads THIS matrix — the influence
-/// matrix and the published payload cannot describe different penalties.
-///
-/// # Basis
-///
-/// The specs live in the FITTED (standardized-parametric) basis, which is also
-/// the basis of `training_design`'s penalized columns: the standardization
-/// affine rescales parametric columns only and leaves every penalized column
-/// identity-mapped, and `S_λ` is exactly zero outside the penalized columns. So
-/// `A⁻ᵀS_λA⁻¹ = S_λ` and the published operator pairs with the raw design
-/// without a change of variables. A penalty that ever reached a standardized
-/// column would break that identity, which is why the zero-outside-penalized
-/// structure is a property of the specs and not an assumption made here.
-///
-/// # Refusals
-///
-/// Only genuine inconsistencies: a selected-λ vector that does not match the
-/// spec list, a spec of the wrong dimension, or λ reported for a model with
-/// nothing to apply them to. Each of those is a disagreement between two parts
-/// of the same fit, not a capability the fit lacks.
-fn multinomial_joint_penalty_operator(
+/// The specs are in the basis of the fit, whose linear columns are standardized. No penalty reaches
+/// those, so the matrix belongs to the raw design as well.
+fn selected_joint_penalty(
     joint_specs: &[gam_problem::JointPenaltySpec],
     joint_log_lambdas: Option<&Array1<f64>>,
-    n_components: usize,
-    expected_joint: usize,
+    dimension: usize,
 ) -> Result<Array2<f64>, EstimationError> {
-    let mut s_lambda = Array2::<f64>::zeros((expected_joint, expected_joint));
-    if n_components == 0 {
-        let reported = joint_log_lambdas.map_or(0, |jll| jll.len());
-        if reported != 0 || !joint_specs.is_empty() {
-            crate::bail_invalid_estim!(
-                "multinomial REML reported {reported} selected smoothing parameter(s) and {} \
-                 coupled penalty spec(s) for a model carrying no penalty component; there is \
-                 nothing for them to multiply",
-                joint_specs.len(),
-            );
-        }
-        // No penalized component exists, so the penalized log-posterior IS the
-        // log-likelihood and the penalty is exactly zero.
-        return Ok(s_lambda);
-    }
-    let jll = joint_log_lambdas.ok_or_else(|| {
-        EstimationError::InvalidInput(format!(
-            "multinomial REML converged with {n_components} penalty component(s) but surfaced no \
-             selected joint smoothing parameters"
-        ))
-    })?;
-    if jll.len() != joint_specs.len() || joint_specs.len() % n_components != 0 {
+    let selected = joint_log_lambdas.map_or(0, |values| values.len());
+    if selected != joint_specs.len() {
         crate::bail_invalid_estim!(
-            "multinomial REML selected {} smoothing parameter(s) against {} coupled penalty \
-             spec(s) over {n_components} component(s)",
-            jll.len(),
+            "multinomial REML selected {selected} smoothing parameters for {} penalties",
             joint_specs.len(),
         );
     }
-    for (spec, &log_lambda) in joint_specs.iter().zip(jll.iter()) {
-        if spec.matrix.nrows() != expected_joint || spec.matrix.ncols() != expected_joint {
-            crate::bail_invalid_estim!(
-                "multinomial REML coupled penalty spec is {}x{}, expected \
-                 {expected_joint}x{expected_joint}",
-                spec.matrix.nrows(),
-                spec.matrix.ncols(),
-            );
-        }
-        s_lambda.scaled_add(log_lambda.exp(), &spec.matrix);
+    let mut total = Array2::<f64>::zeros((dimension, dimension));
+    for (spec, log_lambda) in joint_specs.iter().zip(joint_log_lambdas.into_iter().flatten()) {
+        total.scaled_add(log_lambda.exp(), &spec.matrix);
     }
-    Ok(s_lambda)
+    Ok(total)
 }
 
+/// Fits the formula and returns the model that predicts, saves and summarises.
+///
+/// The penalized-REML criterion is solved without the Jeffreys prior first. Only evidence of
+/// separation (a refused solve that carries it, a logit that is not finite, or curvature that leaves
+/// a direction open; see [`multinomial_formula_penalized_separation_evidence`]) solves it once more
+/// with the prior, which bounds the directions that no smoothing parameter reaches (#715).
 pub fn fit_penalized_multinomial_formula(
     request: &MultinomialFitRequest<'_>,
 ) -> Result<MultinomialSavedModel, EstimationError> {
@@ -2399,10 +1770,8 @@ pub fn fit_penalized_multinomial_formula(
         design,
         class_levels,
         parametric_standardization,
-        penalties_arc,
         raw_training_design,
         training_class_index,
-        training_weights,
     } = penalized_multinomial_formula_parts(request)?;
     let MultinomialFitRequest {
         data,
@@ -2465,16 +1834,8 @@ pub fn fit_penalized_multinomial_formula(
     // term structure, not on λ, so the same list serves the separation
     // certificate below (at the probe's selected λ) and the published `S_λ` at
     // the shipped fit's λ — the two cannot describe different penalty families.
-    let n_penalty_components = penalties_arc.len();
-    let joint_specs = if n_penalty_components == 0 {
-        Vec::new()
-    } else {
-        family.equivariant_class_penalty_specs().map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "multinomial REML could not rebuild the coupled joint penalty: {error}"
-            ))
-        })?
-    };
+    let n_penalty_components = family.penalties.len();
+    let joint_specs = family.class_penalty_specs().map_err(EstimationError::InvalidInput)?;
 
     let run_firth_refit =
         |evidence: String,
@@ -2595,7 +1956,6 @@ pub fn fit_penalized_multinomial_formula(
                 &probe_fit.block_states,
                 identifiable_span,
                 &joint_specs,
-                n_penalty_components,
                 joint_log_lambdas,
             )
             .map_err(|error| {
@@ -2611,7 +1971,7 @@ pub fn fit_penalized_multinomial_formula(
                         "multinomial REML: unbiased criterion accepted (no separation evidence; \
                          Jeffreys/Firth prior disarmed)"
                     );
-                    ((probe_fit, Array1::zeros(training_weights.len())), None)
+                    ((probe_fit, Array1::zeros(family.weights.len())), None)
                 }
                 Some(certificate) => {
                     let MultinomialSeparationCertificate {
@@ -2668,7 +2028,7 @@ pub fn fit_penalized_multinomial_formula(
         );
     }
     let p_per_class = fit.blocks[0].beta.len();
-    let mut coefficients_active = Array2::<f64>::zeros((p_per_class, m));
+    let mut standardized = Array2::<f64>::zeros((p_per_class, m));
     for (a, block) in fit.blocks.iter().enumerate() {
         if block.beta.len() != p_per_class {
             crate::bail_invalid_estim!(
@@ -2676,393 +2036,89 @@ pub fn fit_penalized_multinomial_formula(
                 block.beta.len()
             );
         }
-        for i in 0..p_per_class {
-            coefficients_active[[i, a]] = block.beta[i];
+        standardized.column_mut(a).assign(&block.beta);
+    }
+    // The fit ran on parametric columns `(x − center)/scale`, and the prediction reads the columns
+    // `x`. So a slope is divided by its scale and the intercept takes what the centres held: with
+    // `A` below, `β_raw = A·β` in each class and `Cov_raw = (I ⊗ A)·Cov·(I ⊗ A)ᵀ`. `A` is the
+    // identity in every penalized column.
+    let mut to_raw = Array2::<f64>::eye(p_per_class);
+    for &(col, center, scale) in &parametric_standardization {
+        to_raw[[col, col]] = 1.0 / scale;
+        if let Some(intercept) = design.intercept_range.clone().next() {
+            to_raw[[intercept, col]] = -center / scale;
         }
     }
-    // Map the standardized-column coefficients back to raw units (the exact
-    // inverse of the conditioning reparameterization above): β_raw = b/s, with
-    // the centering mass `Σ_j b_j·m_j/s_j` returned to the intercept.
-    if !parametric_standardization.is_empty() {
-        let intercept_col = design.intercept_range.clone().next();
-        for a in 0..m {
-            let mut intercept_adjust = 0.0;
-            for &(col, center, scale) in &parametric_standardization {
-                if col < p_per_class {
-                    let raw = coefficients_active[[col, a]] / scale;
-                    coefficients_active[[col, a]] = raw;
-                    intercept_adjust += raw * center;
-                }
-            }
-            if let Some(i0) = intercept_col
-                && i0 < p_per_class
-            {
-                coefficients_active[[i0, a]] -= intercept_adjust;
-            }
-        }
-    }
-    // Flatten every (class, term) smoothing parameter in block-major order
-    // (class 0's terms, then class 1's, …). With per-term penalties each block
-    // now carries one λ per smooth term, so a single λ per class would discard
-    // the independent per-term selection that fixes #561. `lambdas_per_block`
-    // segments the flat vector by class so callers can recover per-term λ.
-    let expected_joint = p_per_class.checked_mul(m).ok_or_else(|| {
-        EstimationError::InvalidInput(
-            "multinomial posterior covariance dimension overflowed usize".to_string(),
-        )
-    })?;
-    // ── The penalty operator, measured once (#2612) ──────────────────────────
-    // `S_λ` is a fact about the fit in its own right: the influence-matrix
-    // reconstruction below and the published predictive payload both read THIS
-    // matrix, so they cannot describe different penalties, and a model with no
-    // penalized term publishes the zero operator it has instead of being refused
-    // for not having one. See `multinomial_joint_penalty_operator`.
-    //
-    // `joint_specs` was built once above the probe (it is λ-independent) and is
-    // the same list the separation certificate formed `H + S_λ` from, so the
-    // arming decision, the influence matrix and the published payload all read
-    // one penalty family. Under the equivariant carrier this is K per-class specs
-    // per term, grouped term-major (`s = t·K + c`); the K = 2 degenerate arm
-    // returns one shared centered spec per term.
-    let joint_penalty = multinomial_joint_penalty_operator(
-        &joint_specs,
-        fit.artifacts.joint_log_lambdas.as_ref(),
-        n_penalty_components,
-        expected_joint,
-    )?;
-    // ── gam#1587/#561 joint-penalty reconstruction ───────────────────────────
-    // Under the #1587 centered-metric architecture every active class block
-    // leaves its per-block penalty list EMPTY — the entire fit's smoothing rides
-    // on a single full-width JOINT penalty `S_λ = Σ_t λ_t (M ⊗ S_t)` whose one
-    // shared `λ_t` per smooth component is selected by the outer REML loop and
-    // surfaced on `fit.artifacts.joint_log_lambdas`. So `fit.blocks[a].lambdas`
-    // is `[]`, the inference layer's per-block trace channel is empty, and the
-    // older per-block reporting (`lambdas_per_block = [0, 0]`, `edf_per_class =
-    // None`, …) collapsed (#561 reopen).
-    //
-    // Reconstruct the per-(class, component) λ and the influence-matrix EDF
-    // directly from the selected joint `λ_t` and the COUPLED penalty
-    // `S_λ = Σ_t λ_t (M ⊗ S_t)` (NOT a block-diagonal `Σ_t λ_{a,t} S_t`: the
-    // centered metric `M` couples classes off the block diagonal, so a
-    // block-diagonal `S_λ` would mis-state both the influence matrix and every
-    // trace). With `H⁻¹ = fit.covariance_conditional` now assembled WITH the
-    // joint penalty (the `compute_joint_covariance` fix), the influence matrix is
-    // exactly `F = I − H⁻¹ S_λ`, its per-class diagonal-block trace is the honest
-    // per-class EDF, and `Σ_a edf_a = tr(F) = edf_total`.
-    let joint_recon = fit.artifacts.joint_log_lambdas.as_ref().and_then(|jll| {
-        let n_components = n_penalty_components;
-        if n_components == 0 {
-            return None;
-        }
-        // `joint_specs` is the list `joint_penalty` was assembled from, so the
-        // influence matrix and the published operator cannot describe different
-        // penalties.
-        if jll.len() != joint_specs.len() || joint_specs.len() % n_components != 0 {
-            return None;
-        }
-        let specs_per_term = joint_specs.len() / n_components;
-        let hinv = fit
-            .covariance_conditional
-            .as_ref()
-            .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)?;
-        let lam: Vec<f64> = jll.iter().map(|&l| l.exp()).collect();
-        // Per-spec `H⁻¹ M_s` (full mp×mp), reused for both the joint influence
-        // matrix and the per-(class, component) trace decomposition.
-        let mut hinv_st: Vec<Array2<f64>> = Vec::with_capacity(joint_specs.len());
-        for spec in &joint_specs {
-            if spec.matrix.nrows() != expected_joint || spec.matrix.ncols() != expected_joint {
-                return None;
-            }
-            hinv_st.push(hinv.dot(&spec.matrix));
-        }
-        // F = I − H⁻¹ S_λ = I − Σ_s λ_s H⁻¹ M_s.
-        let mut f = Array2::<f64>::eye(expected_joint);
-        for (s, hs) in hinv_st.iter().enumerate() {
-            f.scaled_add(-lam[s], hs);
-        }
-        // Per-class diagonal-block trace of F (the honest per-class EDF), and
-        // the per-(class, component) penalty trace
-        // `tr_{a,t} = Σ_{c∈term t} λ_{t,c} · Σ_{i∈class a} (H⁻¹ M_{t,c})[i,i]`
-        // for the per-penalty EDF rollup.
-        let mut edf_per_class = Vec::with_capacity(m);
-        // class-major per-penalty EDF (class 0's components, then class 1's, …),
-        // aligned 1:1 with the flat per-(class, component) λ report below.
-        let mut edf_per_penalty = Vec::with_capacity(m * n_components);
-        for a in 0..m {
-            let base = a * p_per_class;
-            let mut class_trace = 0.0_f64;
-            for t in 0..n_components {
-                let mut tr_at = 0.0_f64;
-                for c in 0..specs_per_term {
-                    let s = t * specs_per_term + c;
-                    let mut tr = 0.0_f64;
-                    for i in 0..p_per_class {
-                        tr += hinv_st[s][[base + i, base + i]];
-                    }
-                    tr_at += lam[s] * tr;
-                }
-                class_trace += tr_at;
-                // A single component's per-class trace EDF `rank(S_t) − tr_{a,t}`,
-                // bounded by its local rank (≤ p_per_class). Derive rank(S_t)
-                // from the spec's MEASURED nullity (per-class spec: rank =
-                // m·p − nullspace_dim; shared centered spec: m·rank), so the
-                // reporting rank matches the pseudo-logdet rank exactly.
-                let spec0 = &joint_specs[t * specs_per_term];
-                let joint_rank = expected_joint - spec0.nullspace_dim;
-                let rank_t = if specs_per_term > 1 {
-                    joint_rank as f64
-                } else {
-                    (joint_rank as f64) / (m as f64)
-                };
-                edf_per_penalty.push((rank_t - tr_at).clamp(0.0, p_per_class as f64));
-            }
-            edf_per_class.push((p_per_class as f64 - class_trace).clamp(0.0, p_per_class as f64));
-        }
-        // Per-(class, component) λ report, class-major. Under the equivariant
-        // carrier the smoothing applied to active class `a`'s centered function
-        // for term `t` is its own `λ_{t,c=a}` (spec index `t·K + a`); under the
-        // K = 2 shared arm every class reports the one `λ_t`.
-        let mut lam_flat = Vec::with_capacity(m * n_components);
-        for a in 0..m {
-            for t in 0..n_components {
-                let s = if specs_per_term > 1 {
-                    t * specs_per_term + a
-                } else {
-                    t
-                };
-                lam_flat.push(lam[s]);
-            }
-        }
-        Some((f, edf_per_class, edf_per_penalty, n_components, lam_flat))
-    });
-
-    // Flatten every (class, component) smoothing parameter in class-major order.
-    // Under the equivariant joint-penalty architecture each active class `a`
-    // reports its own `λ_{t,a}` per term (the per-class centered penalties;
-    // the K = 2 degenerate arm replicates the shared `λ_t`), so the flat vector
-    // is class-major with `lambdas_per_block = [n_components; K-1]`. When the
-    // joint reconstruction is unavailable (legacy fixed-λ path or absent
-    // covariance) fall back to the raw — now empty — per-block λ lists.
-    let (lambdas_per_block, lambdas_flat): (Vec<usize>, Vec<f64>) = match joint_recon.as_ref() {
-        Some((_, _, _, n_components, lam_flat)) => {
-            let per_block = vec![*n_components; m];
-            (per_block, lam_flat.clone())
-        }
-        None => {
-            let per_block: Vec<usize> = fit.blocks.iter().map(|b| b.lambdas.len()).collect();
-            let flat: Vec<f64> = fit
-                .blocks
-                .iter()
-                .flat_map(|b| b.lambdas.iter().copied())
-                .collect();
-            (per_block, flat)
-        }
-    };
-    // Per-active-class effective degrees of freedom, length `K-1`, summing to
-    // the model `edf_total`. The REML inference block reports `edf_by_block` as
-    // ONE entry per *penalty block* (per (class, term, penalty)), each computed
-    // as `rank(S_kk) − tr(H⁻¹ λ_kk S_kk)`. That per-block sum OVER-COUNTS the
-    // model EDF whenever several penalties share one coefficient range — a
-    // double-penalty / te / ti / adaptive smooth has ≥2 penalty blocks over the
-    // same columns, so `Σ_kk rank(S_kk) > p` and `Σ_kk edf_by_block > edf_total`
-    // (the observed ~79 for a ~24-coefficient model). Handing that raw per-block
-    // vector out as the documented length-(K-1) per-class EDF is therefore both
-    // the wrong LENGTH (it is `Σ_a n_blocks_a`, not `K-1`) and an over-count.
-    //
-    // The honest per-class EDF is the influence-matrix trace over each class's
-    // coefficient block. Classes occupy DISJOINT `p_per_class`-wide coefficient
-    // ranges, and the per-block traces `tr_kk = tr(H⁻¹ λ_kk S_kk)` are additive
-    // (no rank double-counting), so class `a`'s EDF is
-    // `p_per_class − Σ_{kk ∈ class a} tr_kk`, and `Σ_a edf_a = m·p_per_class −
-    // Σ_kk tr_kk = p − Σ tr_kk = edf_total` exactly. Segment the block-major
-    // `penalty_block_trace` by `lambdas_per_block` (the same per-class λ-count
-    // segmentation `lambdas_flat` uses). Fall back to `None` when the trace
-    // channel is unavailable or mis-shaped (legacy fixed-λ path), exactly as the
-    // raw `edf_by_block` map did before.
-    let edf_per_class = joint_recon
-        .as_ref()
-        .map(|(_, epc, _, _, _)| epc.clone())
-        .or_else(|| {
-            // Legacy per-block trace path (fixed-λ / pre-#1587 fits whose
-            // smoothing is still carried per block). Segment the block-major
-            // `penalty_block_trace` by `lambdas_per_block`, exactly as before.
-            fit.inference.as_ref().and_then(|info| {
-                let traces = &info.penalty_block_trace;
-                if traces.len() != lambdas_per_block.iter().sum::<usize>() {
-                    return None;
-                }
-                let mut per_class = Vec::with_capacity(m);
-                let mut cursor = 0usize;
-                for &n_blocks in &lambdas_per_block {
-                    let class_trace: f64 = traces[cursor..cursor + n_blocks].iter().sum();
-                    per_class
-                        .push((p_per_class as f64 - class_trace).clamp(0.0, p_per_class as f64));
-                    cursor += n_blocks;
-                }
-                Some(per_class)
-            })
-        });
-    // Per-PENALTY EDF: the inference layer's `edf_by_block` is already the
-    // clamped per-penalty-block trace EDF `rank(S_k) − λ_k·tr(H⁻¹ S_k)`, one
-    // entry per smoothing parameter and block-major aligned 1:1 with the flat
-    // `lambdas`. Surface it verbatim (guarding only on the length contract) so
-    // consumers can inspect per-(class, term, penalty) collapse onto the null
-    // space — a signal the per-class EDF SUM hides. This is NOT a per-class
-    // total: with double-penalty smooths `Σ_k rank(S_k) > p_per_class`, so the
-    // entries deliberately need not sum to the model EDF (the per-class field
-    // carries that contract instead).
-    let edf_per_penalty = joint_recon
-        .as_ref()
-        .map(|(_, _, epp, _, _)| epp.clone())
-        .or_else(|| {
-            // Legacy per-block path: the inference layer's `edf_by_block` is
-            // already the clamped per-penalty-block trace EDF, aligned 1:1 with
-            // the flat `lambdas`.
-            fit.inference.as_ref().and_then(|info| {
-                if info.edf_by_block.len() != lambdas_flat.len() {
-                    return None;
-                }
-                Some(
-                    info.edf_by_block
-                        .iter()
-                        .map(|&e| e.max(0.0))
-                        .collect::<Vec<f64>>(),
-                )
-            })
-        });
-    let coefficients_flat: Vec<f64> = coefficients_active.iter().copied().collect();
-
-    // #1101: surface the joint Laplace posterior covariance `H⁻¹` (block-ordered
-    // [β_0; …; β_{K-2}]) and the influence matrix `F = H⁻¹ X'WX` the REML driver
-    // computed at the converged mode. These power the predict path's delta-method
-    // per-class probability standard errors and the summary's Wald smooth-term
-    // tests. The joint matrices are `(P·M)×(P·M)`. The covariance is mapped back
-    // to RAW units (see below) so it pairs with the raw predict design; the
-    // influence is kept in the fitted basis (the Wald table only slices penalized
-    // columns, which the standardization affine leaves identity-mapped).
-    // The joint Hessian (and thus `H⁻¹`) was assembled in the STANDARDIZED
-    // parametric basis used during fitting, while the saved coefficients and the
-    // raw predict design are in raw units. Map the covariance to raw units with
-    // the same exact affine reparameterization `β_raw = A β_std`: for each
-    // standardized parametric column `col`, `β_raw[col] = β_std[col]/scale` and
-    // the intercept absorbs `−Σ_col (center/scale)·β_std[col]`. So `A = I` except
-    // `A[col,col] = 1/scale` and `A[i0,col] = −center/scale`, replicated
-    // block-diagonally per active class, and `Cov_raw = A Cov_std Aᵀ`. With no
-    // standardization (`parametric_standardization` empty) `A = I` and this is a
-    // no-op. The smooth-term (penalized) columns are untouched by `A`, so the
-    // Wald table's per-term blocks are identical in both bases.
-    let intercept_col0 = design.intercept_range.clone().next();
-    let build_per_class_affine = |amat: &mut Array2<f64>| {
-        for &(col, center, scale) in &parametric_standardization {
-            if col >= p_per_class {
-                continue;
-            }
-            amat[[col, col]] = 1.0 / scale;
-            if let Some(i0) = intercept_col0
-                && i0 < p_per_class
-            {
-                amat[[i0, col]] = -center / scale;
-            }
-        }
-    };
-    // One raw-unit map, used by BOTH joint covariance-frame matrices. `C` lives
-    // in the same lifted frame as `V_cond` (it is assembled against it), so it must take the same
-    // congruence; mapping only one of the pair would publish `V_cond + C` in two
-    // different parameterizations.
-    let to_raw_units = |matrix_std: &Array2<f64>| -> Vec<f64> {
-        if parametric_standardization.is_empty() {
-            return matrix_std.iter().copied().collect::<Vec<f64>>();
-        }
-        // Block-diagonal joint A (same per active class).
-        let mut a_joint = Array2::<f64>::eye(expected_joint);
-        let mut a_class = Array2::<f64>::eye(p_per_class);
-        build_per_class_affine(&mut a_class);
-        for a in 0..m {
-            let base = a * p_per_class;
-            for i in 0..p_per_class {
-                for j in 0..p_per_class {
-                    a_joint[[base + i, base + j]] = a_class[[i, j]];
-                }
-            }
-        }
-        let raw = a_joint.dot(matrix_std).dot(&a_joint.t());
-        raw.iter().copied().collect::<Vec<f64>>()
-    };
-    let coefficient_covariance_flat = fit
+    let coefficients_active = to_raw.dot(&standardized);
+    let expected_joint = p_per_class * m;
+    let selected_log_lambdas = fit.artifacts.joint_log_lambdas.as_ref();
+    let joint_penalty =
+        selected_joint_penalty(&joint_specs, selected_log_lambdas, expected_joint)?;
+    // The influence matrix is `F = I − H⁻¹S_λ` with the covariance of the fit for `H⁻¹`, and its
+    // trace over a class's coefficients is the class's degrees of freedom. The smoothing couples the
+    // classes (#1587): the specs stand term after term, each with one per class or, for two
+    // classes, one for both.
+    let covariance = fit
         .covariance_conditional
         .as_ref()
-        .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)
-        .map(|cov_std| to_raw_units(cov_std))
+        .filter(|c| c.dim() == (expected_joint, expected_joint))
         .ok_or_else(|| {
             EstimationError::InvalidInput(format!(
-                "multinomial REML converged without the required {expected_joint}x{expected_joint} joint posterior covariance"
+                "multinomial REML converged without the required {expected_joint}x{expected_joint} \
+                 joint posterior covariance"
             ))
         })?;
-    // gam#2612: the same fit already computed the first-order ρ-uncertainty
-    // correction `C = J·Var(ρ̂)·Jᵀ` (#2346) and published it on the inference
-    // block; every other family in the library carries it onto its predict
-    // surface and this one dropped it at the read boundary, which is what made
-    // every multinomial band conditional-on-λ̂ and the standing coverage gate
-    // for the mean-probability band anti-conservative. A mis-shaped correction
-    // is a typed absence rather than an error: the conditional definition is
-    // still a correct answer to a narrower question, and the consumers say which
-    // one they used.
+    let selected: Vec<f64> =
+        selected_log_lambdas.into_iter().flatten().map(|value| value.exp()).collect();
+    let shrinkage: Vec<Array2<f64>> =
+        joint_specs.iter().map(|spec| covariance.dot(&spec.matrix)).collect();
+    let mut influence = Array2::<f64>::eye(expected_joint);
+    for (&lambda, shrunk) in selected.iter().zip(&shrinkage) {
+        influence.scaled_add(-lambda, shrunk);
+    }
+    let mut lambdas = Vec::with_capacity(m * n_penalty_components);
+    let mut edf_per_penalty = Vec::with_capacity(m * n_penalty_components);
+    let mut edf_per_class = Vec::with_capacity(m);
+    let range = |edf: f64| edf.clamp(0.0, p_per_class as f64);
+    for a in 0..m {
+        let mut of_class = 0.0;
+        for t in 0..n_penalty_components {
+            let per_term = joint_specs.len() / n_penalty_components;
+            let mut of_term = 0.0;
+            for s in t * per_term..(t + 1) * per_term {
+                let own = (a * p_per_class..(a + 1) * p_per_class).map(|i| shrinkage[s][[i, i]]);
+                of_term += selected[s] * own.sum::<f64>();
+            }
+            of_class += of_term;
+            // The rank comes from the nullity the spec measured, so it is that of
+            // the penalty's log-determinant. One spec for both classes has the
+            // term's rank in each.
+            let first = &joint_specs[t * per_term];
+            let copies = if per_term > 1 { 1 } else { m };
+            let rank = (expected_joint - first.nullspace_dim) as f64 / copies as f64;
+            edf_per_penalty.push(range(rank - of_term));
+            lambdas.push(selected[t * per_term + if per_term > 1 { a } else { 0 }]);
+        }
+        edf_per_class.push(range(p_per_class as f64 - of_class));
+    }
+    let coefficients_flat: Vec<f64> = coefficients_active.iter().copied().collect();
+
+    // The covariance and the smoothing correction beside it are published in raw units, so that they
+    // add up and belong to the raw coefficients. The influence matrix stays in the basis of the fit,
+    // since its penalized columns are the same in both.
+    let joint_to_raw = kronecker_product(&Array2::eye(m), &to_raw);
+    let to_raw_units = |matrix: &Array2<f64>| -> Vec<f64> {
+        joint_to_raw.dot(matrix).dot(&joint_to_raw.t()).iter().copied().collect()
+    };
+    let coefficient_covariance_flat = to_raw_units(covariance);
+    // `C = J·Var(ρ̂)·Jᵀ` for the estimated smoothing parameters (#2346). Where the fit has none the
+    // intervals say that they are conditional.
     let smoothing_correction_flat = fit.inference.as_ref().and_then(|info| {
         info.smoothing_correction
             .as_ref()
             .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)
             .map(|c| to_raw_units(c))
     });
-    // The influence matrix `F = H⁻¹ X'WX = H⁻¹(H − S_λ) = I − H⁻¹ S_λ`. The
-    // exact-Newton multinomial blocks carry no IRLS pseudo-data, so the generic
-    // inference path does not export `coefficient_influence`; reconstruct it
-    // exactly here. Under the #1587 joint-penalty architecture the penalty is the
-    // COUPLED centered metric `S_λ = Σ_t λ_t (M ⊗ S_t)` (off the class-block
-    // diagonal), already assembled in `joint_recon` above, so reuse that exact
-    // `F`. Only fall back to the legacy block-diagonal `Σ_t λ_{a,t} S_t`
-    // reconstruction when the joint reconstruction is unavailable (pre-#1587
-    // per-block fits whose class blocks still carry their own penalties).
-    let coefficient_influence_flat = match joint_recon.as_ref() {
-        Some((f, _, _, _, _)) => Some(f.iter().copied().collect::<Vec<f64>>()),
-        None => fit
-            .covariance_conditional
-            .as_ref()
-            .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)
-            .and_then(|hinv| {
-                if fit.blocks.len() != m {
-                    return None;
-                }
-                // Joint S_λ (block-diagonal across active classes).
-                let mut s_lambda = Array2::<f64>::zeros((expected_joint, expected_joint));
-                for (a, block) in fit.blocks.iter().enumerate() {
-                    if block.lambdas.len() != penalties_arc.len() {
-                        return None;
-                    }
-                    let base = a * p_per_class;
-                    for (t, pen) in penalties_arc.iter().enumerate() {
-                        let lam = block.lambdas[t];
-                        if lam == 0.0 {
-                            continue;
-                        }
-                        let dense = pen.to_dense();
-                        if dense.nrows() != p_per_class || dense.ncols() != p_per_class {
-                            return None;
-                        }
-                        for i in 0..p_per_class {
-                            for j in 0..p_per_class {
-                                s_lambda[[base + i, base + j]] += lam * dense[[i, j]];
-                            }
-                        }
-                    }
-                }
-                // F = I − H⁻¹ S_λ.
-                let hinv_s = hinv.dot(&s_lambda);
-                let mut f = Array2::<f64>::eye(expected_joint);
-                f -= &hinv_s;
-                Some(f.iter().copied().collect::<Vec<f64>>())
-            }),
-    };
-
     // Per-(smooth term) coefficient span within a single class block, deduped by
     // col_range: the #561 double-penalty migration emits two penalty blocks per
     // term sharing one col_range, and both are the term's structural penalties,
@@ -3102,16 +2158,8 @@ pub fn fit_penalized_multinomial_formula(
         });
     }
 
-    // One descriptive label per penalty *component* within a single class block,
-    // parallel to that block's λ slice (#1544). `design.penalties` is index-
-    // parallel to every active class's `block.lambdas` (each block carries the
-    // full per-component penalty list, validated above by
-    // `block.lambdas.len() == penalties_arc.len()`), so iterating it in order
-    // yields exactly `lambdas_per_block[0]` labels aligned with the per-block λ.
-    // This is deliberately NOT deduped by col_range (unlike `smooth_term_spans`):
-    // the double penalty's primary and null-space components share one col_range
-    // but select independent λ, and each must keep its own label so the summary
-    // renderer never collapses or drops a λ.
+    // One label per penalty and not per term: the two penalties of a term have a strength each
+    // (#1544).
     let lambda_labels: Vec<String> = design
         .penalties
         .iter()
@@ -3119,64 +2167,39 @@ pub fn fit_penalized_multinomial_formula(
         .map(|(pen_idx, _)| penalty_component_label(design.penaltyinfo.get(pen_idx), pen_idx))
         .collect();
 
-    // Unpenalized deviance read directly from the converged unpenalized
-    // log-likelihood the rho-prior driver already computed (issue #348):
-    // MultinomialFamily::evaluate sets FamilyEvaluation.log_likelihood =
-    // log_lik(η, y) with no penalty term, and that value flows unchanged into
-    // UnifiedFitResult.log_likelihood. This reproduces the legacy fixed-λ
-    // path's `deviance = -2 · log_lik` contract bit-for-bit, so the previous
-    // row-by-row η = Xβ rebuild and softmax recompute were pure dead work.
-    let deviance = -2.0 * fit.log_likelihood;
-
-    // #2612: the training frame and the penalty operator the posterior-mean
-    // predictive needs. `joint_penalty` was measured above from the family's own
-    // equivariant specs and the selected λ — the same matrix the influence
-    // reconstruction consumed — so the payload and `F` cannot describe different
-    // penalties, and an unpenalized model publishes the zero operator it has
-    // rather than being refused for not having one.
-    let joint_penalty_flat: Vec<f64> = joint_penalty.iter().copied().collect();
-    if raw_training_design.ncols() != p_per_class {
-        crate::bail_invalid_estim!(
-            "multinomial REML: raw training design has {} columns but the fit reports \
-             p_per_class = {p_per_class}",
-            raw_training_design.ncols(),
-        );
-    }
-    let training_rows = raw_training_design.nrows();
-    let training_design_flat: Vec<f64> = raw_training_design.iter().copied().collect();
-    let training_weights_flat: Vec<f64> = training_weights.iter().copied().collect();
-
-    Ok(MultinomialSavedModel {
+    let model = MultinomialSavedModel {
         formula: formula.to_string(),
         inference_notes: automatic.notes,
-        class_levels: class_levels.clone(),
         reference_class_index: class_levels.len() - 1,
+        class_levels,
         resolved_termspec: spec,
         coefficients_flat,
         p_per_class,
         n_active_classes: m,
         training_schema: data.schema.clone(),
         training_table_kind: config.training_table_kind.clone(),
-        lambdas: lambdas_flat,
-        lambdas_per_block,
+        lambdas,
+        lambdas_per_block: vec![n_penalty_components; m],
         iterations: fit.inner_cycles,
         separation_evidence,
         penalized_neg_log_likelihood: -fit.log_likelihood + 0.5 * fit.stable_penalty_term,
-        deviance,
+        deviance: -2.0 * fit.log_likelihood,
         edf_per_class,
         edf_per_penalty,
         coefficient_covariance_flat,
         smoothing_correction_flat,
-        coefficient_influence_flat,
+        coefficient_influence_flat: influence.iter().copied().collect(),
         smooth_term_spans,
-        training_design_flat,
-        training_rows,
+        training_rows: raw_training_design.nrows(),
+        training_design_flat: raw_training_design.iter().copied().collect(),
         training_class_index,
-        training_weights: training_weights_flat,
+        training_weights: family.weights.to_vec(),
         prior_row_weights: prior_row_weights.to_vec(),
-        joint_penalty_flat,
+        joint_penalty_flat: joint_penalty.iter().copied().collect(),
         lambda_labels,
-    })
+    };
+    model.validate()?;
+    Ok(model)
 }
 
 /// Visits the predict-time design of `data` in blocks of rows, so a long table holds one block of
@@ -3278,17 +2301,9 @@ fn for_each_predict_design_block(
     Ok(())
 }
 
-/// Replay the saved termspec to build the predict-time design on a fresh
-/// dataset, then evaluate the POSTERIOR-MEAN class probabilities
-/// `E[softmax(x'β) | data]`. The predict dataset must carry the same feature
-/// columns the training data did, matched **by name** — it need not reproduce
-/// the training column order, and in particular need not carry the response
-/// column (prediction is for label-free new data).
-///
-/// The posterior mean is computed as a ratio of normalising constants rather
-/// than by integrating `softmax` over the Laplace Gaussian; see
-/// [`crate::multinomial_predictive`] for why the latter is not an approximation
-/// of this estimand (#2612).
+/// The posterior mean of every class probability for the rows of `data`, `(N, K)`. It needs the
+/// columns that the terms read, by name and in any order, and no response. The mean is not the
+/// softmax averaged over the Laplace normal ([`crate::multinomial_predictive`], #2612).
 pub fn predict_multinomial_formula(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -3337,12 +2352,9 @@ pub fn posterior_predict_multinomial_formula(
     Ok(draws)
 }
 
-/// Why one prediction row has no publishable posterior standard deviation (#1082).
-///
-/// `E[p_c²] − E[p_c]²` at `class` is more negative than the row's own
-/// backward-error envelope: the two expansions disagree by more than the spread
-/// being reported, so a clamped `sd = 0` would be a lie. The decision is the
-/// row's own, and every other row publishes its standard errors.
+/// Why a row has no standard errors (#1082): at `class` the variance `E[p²] − E[p]²` is negative by
+/// more than its own rounding, so the two moments disagree by more than the spread, and a zero
+/// would be false. Other rows keep theirs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MultinomialSpreadDecline {
     pub class: usize,
@@ -3361,17 +2373,13 @@ impl std::fmt::Display for MultinomialSpreadDecline {
     }
 }
 
-/// Why one prediction row's `(1 − α)` interval was not published (#1082).
-///
-/// Decisions about the predictive's accuracy are per row: a row that declines
-/// costs only its own interval, and its mean is published either way.
+/// Why a row has no interval (#1082). Its mean and the other rows stand.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MultinomialIntervalDecline {
-    /// The row's missing predictive mass `|Σ_c E[p_c(x)] − 1|` exceeds `α`. That
-    /// much of the row's posterior is unaccounted for by the expansion, so no
-    /// `(1 − α)` statement about where its probabilities lie can be certified.
+    /// The means of the row miss one by more than `α`, so nothing can be said about `1 − α` of its
+    /// posterior.
     MassDefectExceedsAlpha { mass_defect: f64, alpha: f64 },
-    /// The row has no publishable standard deviation to build an interval on.
+    /// It has no standard errors.
     SpreadDeclined(MultinomialSpreadDecline),
 }
 
@@ -3388,8 +2396,7 @@ impl std::fmt::Display for MultinomialIntervalDecline {
     }
 }
 
-/// The posterior spread at a block of rows: each row's standard errors, or the
-/// typed reason that row has none.
+/// Means and standard errors of a block of rows.
 struct PredictiveSpread {
     mean: Array2<f64>,
     standard_error: Vec<Result<Array1<f64>, MultinomialSpreadDecline>>,
@@ -3403,44 +2410,21 @@ pub struct MultinomialPredictionIntervals {
     pub mean_lower: Array2<f64>,
     pub mean_upper: Array2<f64>,
     pub level: f64,
-    /// Exactly which posterior covariance definition the spread — and therefore
-    /// the band — was built from; see
-    /// [`MultinomialSavedModel::predict_probabilities_with_se_in_mode`].
+    /// What the spread covers ([`MultinomialSavedModel::predict_probabilities_with_se_in_mode`]).
     pub covariance_source: InferenceCovarianceMode,
-    /// Per-row `|Σ_c E[p_c(x)] − 1|` before renormalisation, the predictive's
-    /// measured error at that row (see
-    /// [`crate::multinomial_predictive::MultinomialPredictiveMoments::mass_defect`]).
+    /// By how much the means of each row missed one before they were scaled, which measures their
+    /// error ([`crate::multinomial_predictive::MultinomialPredictiveMoments::mass_defect`]).
     pub mass_defect: Array1<f64>,
-    /// `Some` exactly at the rows whose interval is not published, carrying the
-    /// reason. `standard_error`, `mean_lower` and `mean_upper` are NaN on those
-    /// rows; `mean` is published on every row.
+    /// The reason at every row without an interval. Its standard errors and limits are NaN.
     pub declined: Vec<Option<MultinomialIntervalDecline>>,
 }
 
-/// Build a central posterior interval around the posterior mean class
-/// probability. Centre and spread come from the same posterior
-/// ([`crate::multinomial_predictive`]); no plug-in quantity enters the centre.
+/// Central posterior intervals about the posterior mean of every class probability. They cover the
+/// uncertainty of the smoothing parameters where the fit has it.
 ///
-/// # The band is built on the log-odds scale, not on the probability scale
-///
-/// The endpoints are `expit(logit(m) ± z·sd/(m(1−m)))`, the construction
-/// every `gam_predict` mean band uses for a nonlinear link: build the
-/// symmetric interval where the posterior is closest to Gaussian, then carry
-/// it through a MONOTONE map.
-///
-/// A symmetric `m ± z·sd` band on the probability scale, clamped into `[0, 1]`,
-/// is wrong in two ways that both bite exactly where a class probability lives.
-/// It is symmetric about `m` when the posterior of a bounded quantity is not —
-/// the skew grows without bound as `m` approaches an endpoint — and the clamp
-/// silently DELETES the part of the interval that fell outside, so a nominally
-/// 95% band can carry materially less than 95% of the posterior while still
-/// reporting `level = 0.95`. Transforming a log-odds interval has neither
-/// property: `expit` is a bijection onto `(0, 1)`, so no mass is ever clipped
-/// and the asymmetry is produced by the map rather than approximated away.
-///
-/// At `m = ½` the two constructions agree to first order (`d logit/dp = 4` and
-/// the transform is locally affine), so this is not a re-scaling of well-posed
-/// bands — it is a repair of the ones near the boundary.
+/// The limits are `expit(logit(m) ± z·sd/(m(1 − m)))`, as in every mean band of a nonlinear link. A
+/// symmetric band `m ± z·sd` cut at zero and one would be wrong where a probability is near its
+/// end: the posterior is skewed there, and what the cut takes away is missing from the level.
 pub fn predict_multinomial_formula_with_intervals(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -3454,8 +2438,7 @@ pub fn predict_multinomial_formula_with_intervals(
     predict_multinomial_formula_with_intervals_in_mode(model, data, level, source)
 }
 
-/// The same band under an EXPLICITLY named covariance definition; see
-/// [`MultinomialSavedModel::predict_probabilities_with_se_in_mode`].
+/// [`predict_multinomial_formula_with_intervals`] with a named covariance.
 pub fn predict_multinomial_formula_with_intervals_in_mode(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -3470,8 +2453,6 @@ pub fn predict_multinomial_formula_with_intervals_in_mode(
     model.validate()?;
     let z = gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level)
         .map_err(EstimationError::InvalidInput)?;
-    // A `(1 − α)` interval cannot be certified on a row whose missing predictive
-    // mass exceeds `α`; that row declines alone, and every other row publishes.
     let alpha = 1.0 - level;
     let rows = data.values.nrows();
     let unpublished = Array2::<f64>::from_elem((rows, model.class_levels.len()), f64::NAN);
@@ -3513,17 +2494,8 @@ pub fn predict_multinomial_formula_with_intervals_in_mode(
     Ok(out)
 }
 
-/// `expit(logit(m) ± z·sd/(m(1−m)))`, the monotone-transform central interval
-/// for a probability with posterior mean `m` and posterior standard deviation
-/// `sd`.
-///
-/// The delta-method log-odds spread is `sd / (m(1−m))`; `m(1−m)` is the
-/// Jacobian `dp/dlogit p` at `m`. The degenerate ends are handled where they
-/// arise rather than by a clamp afterwards: at `m ∈ {0, 1}` the log-odds scale
-/// does not exist, and a mean that has reached a vertex of the simplex with
-/// spread `sd` has no interval this transform can express, so the symmetric
-/// probability-scale band is the honest answer THERE and only there. `sd = 0`
-/// is a point interval on either scale.
+/// `expit(logit(m) ± z·sd/(m(1 − m)))`, where `m(1 − m)` is the slope of `expit` at the mean `m`. A
+/// mean that is zero or one has no log-odds, and gets the band `m ± z·sd` within `[0, 1]`.
 fn log_odds_interval(mean: f64, standard_error: f64, z: f64) -> (f64, f64) {
     if !(mean.is_finite() && standard_error.is_finite()) || standard_error <= 0.0 {
         return (mean, mean);
@@ -3734,7 +2706,6 @@ mod formula_fit_tests {
             &separated_states,
             separated_span.view(),
             &[],
-            0,
             None,
         )
         .expect("exact Fisher certification")
@@ -3757,7 +2728,6 @@ mod formula_fit_tests {
                 &identified_states,
                 identified_span.view(),
                 &[],
-                0,
                 None,
             )
             .expect("exact Fisher certification")
@@ -3823,7 +2793,6 @@ mod formula_fit_tests {
             &states,
             span.view(),
             &[],
-            0,
             None,
         )
         .expect("certification")
@@ -3857,7 +2826,6 @@ mod formula_fit_tests {
             &states,
             span.view(),
             std::slice::from_ref(&spec),
-            1,
             Some(&selected),
         )
         .expect("certification");

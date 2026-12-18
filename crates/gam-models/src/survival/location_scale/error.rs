@@ -122,12 +122,9 @@ impl From<SurvivalLocationScaleError> for crate::fit_orchestration::drivers::Exa
 //     d_eta/dt = d_raw + qdot is formed with a compensated sum that
 //     carries an explicit roundoff bound into the monotonicity gate.
 //
-//   Layer 4 – `safe_product` / `safe_sum2` plus `exact_row_kernel`: the generic
-//     arithmetic guards still clamp inf products to MAX/MIN and map
-//     inf + (-inf) → 0 as defense in depth, and the row kernel splits the old
-//     `!g.is_finite()` hard error
-//     into NaN (hard error for genuinely bad data) and ±inf (clamped to MAX
-//     so the monotonicity guard can apply).
+//   Layer 4 – that sum maps inf + (-inf) to 0 with a slack as large as its
+//     operands, and `exact_row_kernel` refuses a NaN rate as genuinely bad
+//     data and clamps ±inf to ±MAX, so the monotonicity guard can apply.
 //
 // The invariant: no NaN ever reaches the solver; all overflow paths saturate
 // to large finite values that the monotonicity floor and penalty then control.

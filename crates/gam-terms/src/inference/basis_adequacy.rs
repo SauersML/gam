@@ -74,6 +74,19 @@
 //! the Poisson p-values that remain are conservative (3.0% at the 5% level). Prior weights
 //! are read as counts. Designs with hundreds of columns have not been measured.
 //!
+//! # Finer columns on cells
+//!
+//! The test holds for every `Z` that does not depend on the response, so also for one with a single
+//! value, times a factor of the row, on each of `m` cells of the rows. That is `Z = P·V` with `m`
+//! rows in `V`, and all the statistic reads of it are the sums `PᵀW_H X`, `PᵀW_F P` and `Pᵀs` over
+//! the cells. A row is then read once for each column of the design, and not for each pair of
+//! columns of the enrichment.
+//!
+//! The columns of the smooth have no steps, so the design cannot represent those of `Z`, and a step
+//! is no lack of fit. The alternative is therefore what `V` has beside the averages of the smooth's
+//! own columns over the cells. Any choice of `V` is allowed, and in equal weights a `P·V` with
+//! `V` orthogonal to these averages is orthogonal to the columns themselves.
+//!
 //! # What a rejection says
 //!
 //! There is signal in the smooth's covariates outside the span of its basis. It does not say
@@ -89,8 +102,9 @@ use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::triangular::forward_substitution_lower_matrix;
 use gam_math::probability::{chi_square_sf, fisher_snedecor_sf};
 use gam_runtime::parallel::fan_out;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use std::ops::Range;
 
 /// The outcome of [`NullModel::test`].
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +190,69 @@ enum Reference {
     Conditional { third: Array1<f64>, fourth: Array1<f64> },
 }
 
+impl Reference {
+    /// The statistic of a whitened score and its tail probability, for a law that reads nothing
+    /// else.
+    fn tail(&self, score: &Array1<f64>) -> Option<(f64, f64)> {
+        let (quadratic, rank) = (score.dot(score), score.len() as f64);
+        match self {
+            Self::Known { dispersion } => {
+                let statistic = quadratic / dispersion;
+                Some((statistic, chi_square_sf(statistic, rank)))
+            }
+            Self::Estimated { sum, df } => {
+                let (sum, df) = (sum - quadratic, df - rank);
+                let statistic = quadratic / (sum / df);
+                (sum > 0.0 && df > 0.0)
+                    .then(|| (statistic, fisher_snedecor_sf(statistic / rank, rank, df)))
+            }
+            Self::Conditional { .. } => None,
+        }
+    }
+}
+
+/// Columns with one value, times a factor of the row, on each cell of the rows.
+pub struct CellColumns {
+    /// Rows and their factors, one cell after the other. A row is in one cell at most.
+    pub members: Vec<(usize, f64)>,
+    /// Where each cell ends in `members`.
+    pub ends: Vec<usize>,
+    /// A row for each cell.
+    pub values: Array2<f64>,
+}
+
+impl CellColumns {
+    /// A row of `width` sums for each cell, to which `add` adds each of its rows with its factor.
+    fn sums(
+        &self,
+        width: usize,
+        add: impl Fn(&mut ArrayViewMut1<'_, f64>, usize, f64) + Sync,
+    ) -> Array2<f64> {
+        let mut sums = Array2::<f64>::zeros((self.ends.len(), width));
+        fan_out(|| {
+            sums.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(cell, mut sum)| {
+                let start = if cell == 0 { 0 } else { self.ends[cell - 1] };
+                for &(row, factor) in &self.members[start..self.ends[cell]] {
+                    add(&mut sum, row, factor);
+                }
+            });
+        });
+        sums
+    }
+
+    fn on_rows(&self, rows: usize) -> Array2<f64> {
+        let mut columns = Array2::<f64>::zeros((rows, self.values.ncols()));
+        let mut start = 0;
+        for (values, &end) in self.values.rows().into_iter().zip(&self.ends) {
+            for &(row, factor) in &self.members[start..end] {
+                columns.row_mut(row).scaled_add(factor, &values);
+            }
+            start = end;
+        }
+        columns
+    }
+}
+
 /// The design on the rows of the test.
 pub enum DesignRows {
     Dense(Array2<f64>),
@@ -203,16 +280,27 @@ impl DesignRows {
 /// What the design represents on the rows of the test, in the metric of `W_H`. Every product with
 /// `G⁻ = R·Rᵀ` goes through it.
 enum Span {
-    /// `X̄ = X·R` with `X̄ᵀW_H X̄ = I`.
-    Whitened(Array2<f64>),
+    /// `X̄ = X·R` with `X̄ᵀW_H X̄ = I`, and `X = X̄·coordinates`.
+    Whitened { design: Array2<f64>, coordinates: Array2<f64> },
     /// `X` and `R` apart: of `X̄` no entry is zero.
     Sparse { design: SparseDesignMatrix, root: Array2<f64> },
 }
 
 impl Span {
+    /// `None` for a design without columns too. The second pass removes the rounding of a nearly
+    /// singular Gram matrix.
+    fn of_dense(design: Array2<f64>, weights: &Array1<f64>) -> Option<Self> {
+        if design.ncols() == 0 {
+            return None;
+        }
+        let (design, first) = whiten(design, weights)?;
+        let (design, second) = whiten(design, weights)?;
+        Some(Self::Whitened { design, coordinates: fast_ab(&second, &first) })
+    }
+
     fn rank(&self) -> usize {
         match self {
-            Self::Whitened(design) => design.ncols(),
+            Self::Whitened { design, .. } => design.ncols(),
             Self::Sparse { root, .. } => root.ncols(),
         }
     }
@@ -220,12 +308,65 @@ impl Span {
     /// `Z ← Z − X G⁻ XᵀW_H Z`, for `W_H = weights`.
     fn remove_from(&self, columns: &mut Array2<f64>, weights: &Array1<f64>) -> Option<()> {
         match self {
-            Self::Whitened(design) => {
+            Self::Whitened { design, .. } => {
                 let represented = fast_xt_diag_y(design, weights, columns);
                 add_product(columns, -1.0, design, &represented);
                 Some(())
             }
             Self::Sparse { design, root } => remove_sparse_span(design, root, columns, weights),
+        }
+    }
+
+    /// `PᵀW·X̄`, or `PᵀW·X` where the two are apart, for `W = weights`.
+    fn cell_sums(&self, cells: &CellColumns, weights: &Array1<f64>) -> Array2<f64> {
+        match self {
+            Self::Whitened { design, .. } => cells.sums(design.ncols(), |sum, row, factor| {
+                sum.scaled_add(weights[row] * factor, &design.row(row));
+            }),
+            Self::Sparse { design, .. } => cells.sums(design.ncols(), |sum, row, factor| {
+                let (columns, values) = design.stored_row(row);
+                for (&column, &value) in columns.iter().zip(values) {
+                    sum[column] += weights[row] * factor * value;
+                }
+            }),
+        }
+    }
+
+    /// The columns `own` of `PᵀW·X`, from [`Span::cell_sums`].
+    fn own_sums(&self, sums: &Array2<f64>, own: Range<usize>) -> Array2<f64> {
+        match self {
+            Self::Whitened { coordinates, .. } => fast_ab(sums, &coordinates.slice(s![.., own])),
+            Self::Sparse { .. } => sums.slice(s![.., own]).to_owned(),
+        }
+    }
+
+    /// `X̄ᵀW·P·V`, from [`Span::cell_sums`].
+    fn along(&self, sums: &Array2<f64>, values: &Array2<f64>) -> Array2<f64> {
+        let products = fast_atb(sums, values);
+        match self {
+            Self::Whitened { .. } => products,
+            Self::Sparse { root, .. } => fast_atb(root, &products),
+        }
+    }
+
+    /// `X̄ᵀ·v`.
+    fn explained(&self, vector: &Array1<f64>) -> Array1<f64> {
+        match self {
+            Self::Whitened { design, .. } => fast_atv(design, vector),
+            Self::Sparse { design, root } => {
+                fast_atv(root, &DesignMatrix::Sparse(design.clone()).apply_transpose(vector))
+            }
+        }
+    }
+
+    /// `X̄ᵀW·X̄`.
+    fn gram(&self, weights: &Array1<f64>) -> Option<Array2<f64>> {
+        match self {
+            Self::Whitened { design, .. } => Some(fast_xt_diag_x(design, weights)),
+            Self::Sparse { design, root } => {
+                let gram = DesignMatrix::Sparse(design.clone()).diag_xtw_x(weights).ok()?;
+                Some(fast_atb(root, &fast_ab(&gram, root)))
+            }
         }
     }
 }
@@ -268,10 +409,26 @@ pub struct NullModel {
     /// `W_F`.
     variance: Array1<f64>,
     score: Array1<f64>,
+    /// `X̄ᵀs`.
+    explained: Array1<f64>,
+    /// `X̄ᵀW_F X̄`, or `None` where it is `I` because `W_F = W_H`.
+    spread: Option<Array2<f64>>,
     reference: Reference,
 }
 
 impl NullModel {
+    fn new(
+        span: Span,
+        curvature: Array1<f64>,
+        variance: Array1<f64>,
+        score: Array1<f64>,
+        reference: Reference,
+    ) -> Option<Self> {
+        let spread = if curvature == variance { None } else { Some(span.gram(&variance)?) };
+        let explained = span.explained(&score);
+        Some(Self { span, curvature, variance, score, explained, spread, reference })
+    }
+
     /// The model at its penalized fit, for a score that is Gaussian or nearly so. The
     /// dispersion is estimated if it is `None`. Returns `None` if the design is zero in its
     /// weights, or if it leaves no residual to estimate the dispersion from.
@@ -283,8 +440,7 @@ impl NullModel {
         dispersion: Option<f64>,
     ) -> Option<Self> {
         let span = match design {
-            // The second pass removes the rounding of a nearly singular Gram matrix.
-            DesignRows::Dense(design) => Span::Whitened(whiten(whiten(design, &curvature)?, &curvature)?),
+            DesignRows::Dense(design) => Span::of_dense(design, &curvature)?,
             DesignRows::Sparse(design) => {
                 let root = sparse_whitening(&design, &curvature)?;
                 Span::Sparse { design, root }
@@ -294,7 +450,7 @@ impl NullModel {
             Some(dispersion) => Reference::Known { dispersion },
             None => unpenalized_residual(&span, &curvature, &variance, &score)?,
         };
-        Some(Self { span, curvature, variance, score, reference })
+        Self::new(span, curvature, variance, score, reference)
     }
 
     /// The unpenalized maximum likelihood fit of a canonical model, by Newton's method in
@@ -342,16 +498,12 @@ impl NullModel {
             let gradient = fast_atv(&root, &fast_atv(&design, &score));
             let decrement = gradient.dot(&gradient);
             if decrement <= 2.0 * rounding * size {
-                return Some(Self {
-                    span: Span::Whitened(whiten(whiten(design, &variance)?, &variance)?),
-                    curvature: variance.clone(),
-                    variance,
-                    score,
-                    reference: Reference::Conditional {
-                        third: of_rows(|unit| unit.third),
-                        fourth: of_rows(|unit| unit.fourth),
-                    },
-                });
+                let reference = Reference::Conditional {
+                    third: of_rows(|unit| unit.third),
+                    fourth: of_rows(|unit| unit.fourth),
+                };
+                let span = Span::of_dense(design, &variance)?;
+                return Self::new(span, variance.clone(), variance, score, reference);
             }
             let mut step = fast_av(&design, &fast_av(&root, &gradient));
             loop {
@@ -380,35 +532,87 @@ impl NullModel {
         let directions = new_directions(&whole, &rest, self.span.rank()).ok_or(Refusal::NoTest)?;
         // The score has to meet `Z̃`, not `Z`: `(Z − Z̃)ᵀs` is what the penalty shrinks.
         let score = fast_atv(&directions, &fast_atv(&enrichment, &self.score));
-        let rank = score.len() as f64;
-        let quadratic = score.dot(&score);
-        let (statistic, p_value) = match &self.reference {
-            Reference::Known { dispersion } => {
-                let statistic = quadratic / dispersion;
-                (statistic, chi_square_sf(statistic, rank))
-            }
-            Reference::Estimated { sum, df } => {
-                let (sum, df) = (sum - quadratic, df - rank);
-                if !(sum > 0.0 && df > 0.0) {
-                    return Err(Refusal::NoTest);
-                }
-                let statistic = quadratic / (sum / df);
-                (statistic, fisher_snedecor_sf(statistic / rank, rank, df))
-            }
-            Reference::Conditional { third, fourth } => {
-                // [`NullModel::canonical`] whitens the design: this law reads all of `X̄`.
-                let Span::Whitened(design) = &self.span else { return Err(Refusal::NoTest) };
+        let law = match (&self.reference, &self.span) {
+            // [`NullModel::canonical`] whitens the design: this law reads all of `X̄`.
+            (Reference::Conditional { third, fourth }, Span::Whitened { design, .. }) => {
                 let mut rows = Array2::zeros((enrichment.nrows(), directions.ncols()));
                 add_product(&mut rows, 1.0, &enrichment, &directions);
-                conditional_law(design, &rows, &score, third, fourth)
-                    .ok_or(Refusal::OutsideExpansion)?
+                let law = conditional_law(design, &rows, &score, third, fourth);
+                Some(law.ok_or(Refusal::OutsideExpansion)?)
+            }
+            (reference, _) => reference.tail(&score),
+        };
+        verdict(law, score.len())
+    }
+
+    /// [`NullModel::test`] for the smooth with the columns `own` of the design, against `finer`
+    /// columns on cells of the rows.
+    pub fn test_on_cells(
+        &self,
+        own: Range<usize>,
+        finer: &CellColumns,
+    ) -> Result<BasisAdequacyResult, Refusal> {
+        if let Reference::Conditional { .. } = self.reference {
+            // This law reads every row.
+            return self.test(finer.on_rows(self.score.len()));
+        }
+        let score = self.score_on_cells(own, finer).ok_or(Refusal::NoTest)?;
+        verdict(self.reference.tail(&score), score.len())
+    }
+
+    /// The score along what `finer` has beside the smooth's columns `own` and the whole design, in
+    /// directions with the variance `φ` each.
+    fn score_on_cells(&self, own: Range<usize>, finer: &CellColumns) -> Option<Array1<f64>> {
+        let sums = finer.sums(2, |sum, row, factor| {
+            sum[0] += self.variance[row] * factor * factor;
+            sum[1] += self.score[row] * factor;
+        });
+        let (mass, score) = (sums.column(0).to_owned(), sums.column(1));
+        let sums = self.span.cell_sums(finer, &self.variance);
+
+        // What `finer` has beside the averages of the smooth's own columns.
+        let mut averages = self.span.own_sums(&sums, own);
+        for (mut average, &mass) in averages.rows_mut().into_iter().zip(&mass) {
+            average.mapv_inplace(|sum| if mass > 0.0 { sum / mass } else { 0.0 });
+        }
+        let whole = fast_xt_diag_x(&finer.values, &mass);
+        let width = averages.ncols();
+        let mut values = finer.values.clone();
+        if let Some(averages) = Span::of_dense(averages, &mass) {
+            averages.remove_from(&mut values, &mass)?;
+        }
+        let rest = fast_xt_diag_x(&values, &mass);
+        let values = fast_ab(&values, &new_directions(&whole, &rest, width)?);
+
+        // What the design represents of it, whose length in `W_F` is one in every direction.
+        let one = Array2::<f64>::eye(values.ncols());
+        let (represented, rest) = match &self.spread {
+            None => {
+                let represented = self.span.along(&sums, &values);
+                let rest = one - fast_ata(&represented);
+                (represented, rest)
+            }
+            Some(spread) => {
+                let by_curvature = self.span.cell_sums(finer, &self.curvature);
+                let represented = self.span.along(&by_curvature, &values);
+                let crossed = fast_atb(&represented, &self.span.along(&sums, &values));
+                let squared = fast_atb(&represented, &fast_ab(spread, &represented));
+                (represented, one - &crossed - crossed.t() + squared)
             }
         };
-        if !(statistic.is_finite() && p_value.is_finite()) {
-            return Err(Refusal::NoTest);
-        }
-        Ok(BasisAdequacyResult { statistic, rank: score.len(), p_value })
+        // A rest is a difference of numbers near one. One that has lost half of its digits is no
+        // direction of its own.
+        let (shares, rotation) = eigen(&rest)?;
+        let root = scaled_vectors(&shares, &rotation, f64::EPSILON.sqrt())?;
+        let score = fast_atv(&values, &score) - fast_atv(&represented, &self.explained);
+        Some(fast_atv(&root, &score))
     }
+}
+
+fn verdict(law: Option<(f64, f64)>, rank: usize) -> Result<BasisAdequacyResult, Refusal> {
+    law.filter(|(statistic, p_value)| statistic.is_finite() && p_value.is_finite())
+        .map(|(statistic, p_value)| BasisAdequacyResult { statistic, rank, p_value })
+        .ok_or(Refusal::NoTest)
 }
 
 /// `T` and its tail probability in the conditional law of the module's header, for
@@ -542,7 +746,7 @@ fn unpenalized_residual(
     }
     let weights = curvature * &ratio;
     let (sum, rank) = match span {
-        Span::Whitened(design) => {
+        Span::Whitened { design, .. } => {
             let root = whitening(design, &weights)?;
             let explained = fast_atv(&root, &fast_atv(design, &(&ratio * score)));
             (total - explained.dot(&explained), root.ncols())
@@ -574,31 +778,44 @@ fn unpenalized_residual(
     (sum > 0.0 && df > 0.0).then_some(Reference::Estimated { sum, df })
 }
 
-/// `X·R` for the [`whitening`] `R`, written over `X` a block of rows at a time: the design on
-/// the rows of the test is in memory once.
-fn whiten(mut design: Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>> {
+/// `X̄ = X·R` for the [`whitening`] `R`, written over `X` a block of rows at a time: the design on
+/// the rows of the test is in memory once. With it `C = RᵀXᵀWX`, for which `X = X̄·C`.
+fn whiten(mut design: Array2<f64>, weights: &Array1<f64>) -> Option<(Array2<f64>, Array2<f64>)> {
     const ROW_BLOCK: usize = 1024;
-    let root = whitening(&design, weights)?;
+    let gram = fast_xt_diag_x(&design, weights);
+    let root = whitening_of(&gram)?;
     for mut rows in design.axis_chunks_iter_mut(Axis(0), ROW_BLOCK) {
         let whitened = fast_ab(&rows, &root);
         rows.slice_mut(s![.., ..root.ncols()]).assign(&whitened);
     }
     design.slice_collapse(s![.., ..root.ncols()]);
-    design.iter().all(|value| value.is_finite()).then_some(design)
+    design.iter().all(|value| value.is_finite()).then(|| (design, fast_atb(&root, &gram)))
 }
 
 /// `R` with `RᵀGR = I` for `G = XᵀWX`: as many columns as `G` has rank.
 fn whitening(design: &Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>> {
-    whitening_of(fast_xt_diag_x(design, weights))
+    whitening_of(&fast_xt_diag_x(design, weights))
 }
 
+/// [`whitening`] of a design with few nonzeros. The rounding of a singular Gram matrix can pass for
+/// a direction of its own. `R` then has a column that `X` sends to rounding and not to unit
+/// length, and it is no degree of freedom.
 fn sparse_whitening(design: &SparseDesignMatrix, weights: &Array1<f64>) -> Option<Array2<f64>> {
-    whitening_of(DesignMatrix::Sparse(design.clone()).diag_xtw_x(weights).ok()?)
+    const COLUMN_BLOCK: usize = 64;
+    let root = whitening_of(&DesignMatrix::Sparse(design.clone()).diag_xtw_x(weights).ok()?)?;
+    let mut seen = Vec::with_capacity(root.ncols());
+    for block in root.axis_chunks_iter(Axis(1), COLUMN_BLOCK) {
+        let mut rows = Array2::zeros((design.nrows(), block.ncols()));
+        design.subtract_product(&block.to_owned(), &mut rows).ok()?;
+        seen.extend(weights.dot(&(&rows * &rows)).iter().map(|&length| length > 0.5));
+    }
+    let seen: Vec<usize> = (0..root.ncols()).filter(|&column| seen[column]).collect();
+    (!seen.is_empty()).then(|| root.select(Axis(1), &seen))
 }
 
-fn whitening_of(gram: Array2<f64>) -> Option<Array2<f64>> {
-    let scale = unit_scale(&gram);
-    let gram = rescaled(&gram, &scale);
+fn whitening_of(gram: &Array2<f64>) -> Option<Array2<f64>> {
+    let scale = unit_scale(gram);
+    let gram = rescaled(gram, &scale);
     let rounding = gram.nrows() as f64 * f64::EPSILON;
     let lower = gram
         .cholesky(Side::Lower)
@@ -656,7 +873,11 @@ fn rescaled(gram: &Array2<f64>, scale: &Array1<f64>) -> Array2<f64> {
 fn inverse_root(matrix: &Array2<f64>) -> Option<Array2<f64>> {
     let (values, vectors) = eigen(matrix)?;
     let largest = values.iter().copied().fold(0.0, f64::max);
-    let floor = largest * values.len() as f64 * f64::EPSILON;
+    scaled_vectors(&values, &vectors, largest * values.len() as f64 * f64::EPSILON)
+}
+
+/// The eigenvectors with a value above `floor`, each divided by the root of its value.
+fn scaled_vectors(values: &Array1<f64>, vectors: &Array2<f64>, floor: f64) -> Option<Array2<f64>> {
     let kept: Vec<usize> = (0..values.len()).filter(|&index| values[index] > floor).collect();
     let mut root = vectors.select(Axis(1), &kept);
     for (mut column, &index) in root.columns_mut().into_iter().zip(&kept) {
@@ -870,8 +1091,8 @@ mod tests {
         let e = noisy(n, |_| 0.0, 1.0, &mut rng);
         let score = &e * &root;
         let residual = |variance: &Array1<f64>| {
-            let whitened = whiten(design.clone(), &curvature).expect("a design of full rank");
-            unpenalized_residual(&Span::Whitened(whitened), &curvature, variance, &score)
+            let span = Span::of_dense(design.clone(), &curvature).expect("a design of full rank");
+            unpenalized_residual(&span, &curvature, variance, &score)
         };
         let Some(Reference::Estimated { sum, df }) = residual(&variance) else {
             panic!("the residual exists");
@@ -890,12 +1111,9 @@ mod tests {
     }
 
     /// A slope and thirty curves of their own that represent it too, so that the Gram matrix is
-    /// singular: a design with few nonzeros gives the same test as the same design stored densely,
-    /// with equal weights, with different ones, and for a known scale.
-    #[test]
-    fn a_sparse_design_gives_the_test_of_the_dense_one() {
-        let (n, curves) = (1200, 30);
-        let mut rng = StdRng::seed_from_u64(0x4655);
+    /// singular: stored densely, and by its few nonzeros.
+    fn slope_and_curves(n: usize) -> (Array2<f64>, [DesignMatrix; 2]) {
+        let curves = 30;
         let x = |row: usize| grid(row, n);
         let design = Array2::from_shape_fn((n, 1 + 3 * curves), |(row, column)| {
             match column.checked_sub(1) {
@@ -904,9 +1122,6 @@ mod tests {
                 Some(_) => 0.0,
             }
         });
-        let stored = DesignMatrix::from(design.clone());
-        let rows: Vec<usize> = (0..n).collect();
-        assert!(matches!(DesignRows::of(&stored, &rows), Some(DesignRows::Dense(_))));
         let entries: Vec<_> = design
             .indexed_iter()
             .filter(|&(_, &value)| value != 0.0)
@@ -914,7 +1129,19 @@ mod tests {
             .collect();
         let sparse = SparseColMat::try_new_from_triplets(n, design.ncols(), &entries)
             .expect("entries inside the matrix");
-        let sparse = DesignMatrix::from(sparse);
+        (design.clone(), [DesignMatrix::from(design), DesignMatrix::from(sparse)])
+    }
+
+    /// A design with few nonzeros gives the same test as the same design stored densely, with equal
+    /// weights, with different ones, and for a known scale.
+    #[test]
+    fn a_sparse_design_gives_the_test_of_the_dense_one() {
+        let n = 1200;
+        let mut rng = StdRng::seed_from_u64(0x4655);
+        let x = |row: usize| grid(row, n);
+        let (design, [stored, sparse]) = slope_and_curves(n);
+        let rows: Vec<usize> = (0..n).collect();
+        assert!(matches!(DesignRows::of(&stored, &rows), Some(DesignRows::Dense(_))));
         let finer = columns(n, &[|x| (4.0 * x).sin(), |x| (9.0 * x).cos(), |x| x]);
         let y = noisy(n, |x| 1.0 + x + 0.2 * (4.0 * x).sin(), 0.5, &mut rng);
         let score = &y - &design.dot(&ridge_fit(&design, &y, 3.0));
@@ -936,17 +1163,129 @@ mod tests {
         }
     }
 
+    /// Sums over cells give the test of the same columns on the rows, whatever the storage and the
+    /// weights: for cells of many rows with a factor each, and for rows that are cells of their own,
+    /// where the smooth's own columns lie in the span of the finer ones.
+    #[test]
+    fn cells_give_the_test_of_their_rows() {
+        let n = 1200;
+        let mut rng = StdRng::seed_from_u64(0x4567);
+        let (design, stored) = slope_and_curves(n);
+        let rows: Vec<usize> = (0..n).collect();
+        let mut shared = CellColumns {
+            members: Vec::new(),
+            ends: Vec::new(),
+            values: Array2::from_shape_fn((60, 5), |_| standard_normal(&mut rng)),
+        };
+        for cell in 0..60 {
+            // The last hundred rows are in no cell.
+            let own = (0..n - 100).filter(|row| (row / 7) % 60 == cell);
+            shared.members.extend(own.map(|row| (row, 0.5 + grid(row, n))));
+            shared.ends.push(shared.members.len());
+        }
+        let waves = columns(n, &[|x| (4.0 * x).sin(), |x| (9.0 * x).cos(), |x| 1.0 + x]);
+        let backwards: Vec<usize> = (0..n).rev().collect();
+        let single = CellColumns {
+            members: backwards.iter().map(|&row| (row, 1.0)).collect(),
+            ends: (1..=n).collect(),
+            values: waves.select(Axis(0), &backwards),
+        };
+        assert_eq!(single.on_rows(n), waves);
+
+        let y = noisy(n, |x| 1.0 + x + 0.2 * (4.0 * x).sin(), 0.5, &mut rng);
+        let score = &y - &design.dot(&ridge_fit(&design, &y, 3.0));
+        let ones = Array1::<f64>::ones(n);
+        let uneven = Array1::from_shape_fn(n, |row| {
+            if row == 7 { 0.0 } else { 0.8 + grid(row, n).powi(2) }
+        });
+        for (curvature, dispersion) in [(&ones, None), (&uneven, None), (&uneven, Some(0.25))] {
+            for design in &stored {
+                let design = DesignRows::of(design, &rows).expect("finite rows");
+                let model = NullModel::at_fit(design, curvature.clone(), ones.clone(), score.clone(), dispersion);
+                let model = model.expect("a residual");
+                for (own, finer, rank) in [(0..0, &shared, 5), (1..91, &single, 2)] {
+                    let by_rows = model.test(finer.on_rows(n)).expect("new directions");
+                    let by_cells = model.test_on_cells(own, finer).expect("new directions");
+                    assert_eq!((by_rows.rank, by_cells.rank), (rank, rank));
+                    let gap = by_cells.statistic / by_rows.statistic - 1.0;
+                    assert!(gap.abs() < 1e-8, "{by_cells:?} against {by_rows:?}");
+                }
+            }
+        }
+    }
+
+    /// With finer columns on cells the p-values of a shrunken fit are uniform too, beside a second
+    /// covariate that follows the first, and a missing wave is found.
+    #[test]
+    fn a_test_on_cells_has_uniform_p_values() {
+        let (n, cells) = (384, 48);
+        let mut rng = StdRng::seed_from_u64(0x2774_4567);
+        let other: Array1<f64> =
+            (0..n).map(|row| grid(row, n) + 0.3 * standard_normal(&mut rng)).collect();
+        let design = Array2::from_shape_fn((n, 7), |(row, column)| match column {
+            0..4 => grid(row, n).powi(column as i32),
+            _ => other[row].powi(column as i32 - 3),
+        });
+        let finer = CellColumns {
+            members: (0..n).map(|row| (row, 1.0)).collect(),
+            ends: (1..=cells).map(|cell| cell * (n / cells)).collect(),
+            values: Array2::from_shape_fn((cells, 12), |(cell, center)| {
+                (grid(cell, cells) - grid(center, 12)).abs().powi(3)
+            }),
+        };
+        let mut p_value = |wave: f64| {
+            let y: Array1<f64> = (0..n)
+                .map(|row| {
+                    let x = grid(row, n);
+                    let mean = 5.0 + 9.0 * x - 12.0 * x * x + 2.0 * other[row];
+                    mean + wave * (6.0 * PI * x).sin() + standard_normal(&mut rng)
+                })
+                .collect();
+            let model = gaussian(&design, &y, 5.0, None).expect("a residual");
+            model.test_on_cells(1..4, &finer).expect("new directions").p_value
+        };
+        assert_uniform("on cells", (0..2000).map(|_| p_value(0.0)).collect());
+        let missed = p_value(0.8);
+        assert!(missed < 1e-6, "p = {missed}");
+    }
+
+    /// The design cannot represent the steps of the finer columns. They are not counted as directions
+    /// that it lacks, and the shortest mode beside them is: here `1e-6` as long as the longest.
+    #[test]
+    fn steps_between_cells_are_no_new_directions() {
+        let (n, cells, own, width) = (4096, 256, 20, 40);
+        let mut rng = StdRng::seed_from_u64(0x2789_4567);
+        let mode = |place: f64, j: usize| (PI * place * j as f64).cos();
+        let design = Array2::from_shape_fn((n, own + 1), |(row, j)| mode(grid(row, n), j));
+        let y = noisy(n, |_| 1.0, 0.1, &mut rng);
+        let mut finer = CellColumns {
+            members: (0..n).map(|row| (row, 1.0)).collect(),
+            ends: (1..=cells).map(|cell| cell * (n / cells)).collect(),
+            values: Array2::from_shape_fn((cells, width), |(cell, j)| {
+                0.7_f64.powi(j as i32) * mode(grid(cell, cells), j + 1)
+            }),
+        };
+        // A reflection, after which every column holds every mode.
+        let share = finer.values.sum_axis(Axis(1)) * (2.0 / width as f64);
+        finer.values -= &share.insert_axis(Axis(1));
+        let model = gaussian(&design, &y, 0.0, Some(0.01)).expect("a model");
+        let result = model.test_on_cells(1..own + 1, &finer).expect("new modes");
+        assert_eq!(result.rank, width - own);
+    }
+
     /// Units do not decide the rank of a design: a raw covariate of size 1e9 beside an
     /// intercept leaves both. An exact copy adds nothing.
     #[test]
     fn the_rank_of_a_design_does_not_depend_on_units() {
         let ones = Array1::<f64>::ones(50);
         let design = columns(50, &[|_| 1.0, |x| 1e9 * x, |x| x * x]);
-        let whitened = whiten(design.clone(), &ones).expect("three columns");
+        let (whitened, coordinates) = whiten(design.clone(), &ones).expect("three columns");
         let error = whitened.t().dot(&whitened) - Array2::<f64>::eye(3);
         assert!(error.iter().all(|value| value.abs() < 1e-10), "{error:?}");
+        let back = whitened.dot(&coordinates) / &design - 1.0;
+        assert!(back.iter().all(|value| value.abs() < 1e-10), "{back:?}");
         let copied = concatenate![Axis(1), design, design.slice(s![.., 1..])];
-        assert_eq!(whiten(copied, &ones).expect("three directions").ncols(), 3);
+        assert_eq!(whiten(copied, &ones).expect("three directions").0.ncols(), 3);
     }
 
     #[test]

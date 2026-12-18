@@ -10,6 +10,113 @@ use statrs::function::gamma::ln_gamma;
 
 use super::channel_rows::ChannelRow;
 use super::dispersion_family::{DispersionFamilyKind, DispersionRow};
+use crate::custom_family::{CustomFamily, ParameterBlockSpec, ParameterBlockState};
+use gam_problem::custom_family::jeffreys_rotated_axis_rows;
+use ndarray::{Array1, Array2};
+
+/// The derivatives of the Jeffreys information that `family` forms along every coefficient in one
+/// walk over its rows, against its derivatives along one direction at a time.
+pub(crate) fn assert_jeffreys_walks(
+    family: &impl CustomFamily,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    u: &Array1<f64>,
+) {
+    let p = u.len();
+    let basis = Array2::from_shape_fn((p, p.min(3)), |(i, j)| {
+        (0.7 + 1.9 * i as f64 - 0.8 * j as f64).sin()
+    });
+    let axes = |along: &dyn Fn(&Array1<f64>) -> Result<Option<Array2<f64>>, String>| {
+        let axis = |a: usize| Array1::from_shape_fn(p, |b| if a == b { 1.0 } else { 0.0 });
+        (0..p)
+            .map(|a| along(&axis(a)).expect("one direction").expect("the information moves"))
+            .collect::<Vec<_>>()
+    };
+    let rotated =
+        |axes: &[Array2<f64>]| jeffreys_rotated_axis_rows(axes, basis.view()).expect("rotation");
+    let close = |got: &Array2<f64>, want: &Array2<f64>, label: &str| {
+        assert_eq!(got.dim(), want.dim(), "{label}: shape");
+        let largest = want.iter().fold(0.0_f64, |largest, v| largest.max(v.abs()));
+        let worst = (got - want).iter().fold(0.0_f64, |worst, v| worst.max(v.abs()));
+        assert!(largest > 1e-6, "{label}: the reference vanishes");
+        assert!(worst <= 1e-11 * largest, "{label}: {worst:.3e} off on a scale of {largest:.3e}");
+    };
+
+    let first = axes(&|axis| {
+        family.joint_jeffreys_information_directional_derivative_with_specs(states, specs, axis)
+    });
+    let walk = family
+        .jeffreys_rotated_first_derivative()
+        .expect("a first derivative in one walk")
+        .first_directional_rotated_all_axes(states, specs, basis.view())
+        .expect("first derivative");
+    close(&walk, &rotated(&first), "first derivative");
+
+    let second = [u.clone(), u.mapv(|entry| 0.4 - entry * entry)].map(|u| {
+        let second = axes(&|axis| {
+            family.joint_jeffreys_information_second_directional_derivative_with_specs(
+                states, specs, &u, axis,
+            )
+        });
+        (u, second)
+    });
+    let directions = second.each_ref().map(|(u, _)| u.clone());
+    let mut seen = Vec::new();
+    let formed = family
+        .joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
+            states,
+            specs,
+            &directions,
+            basis.view(),
+            &mut |index, walk| {
+                close(&walk, &rotated(&second[index].1), "second derivative");
+                seen.push(index);
+                Ok(())
+            },
+        )
+        .expect("second derivative");
+    assert!(formed && seen == [0, 1], "a second derivative for each direction, got {seen:?}");
+
+    let kernels: Vec<Array2<f64>> = (0..p)
+        .map(|b| {
+            Array2::from_shape_fn((p, p), |(i, j)| {
+                (0.3 * b as f64 + 1.1 * (i + j) as f64).cos() + 0.2 * (i * j) as f64
+            })
+        })
+        .collect();
+    let mut seen = Vec::new();
+    family
+        .jeffreys_axis_contractions()
+        .expect("contractions in one walk")
+        .second_directional_axis_contractions_each(
+            states,
+            specs,
+            &directions,
+            &|| kernels.clone(),
+            &mut |index, walk| {
+                let want = Array2::from_shape_fn((p, p), |(a, b)| {
+                    (&second[index].1[a] * &kernels[b]).sum()
+                });
+                close(&walk, &want, "contractions of the second derivative");
+                seen.push(index);
+                Ok(())
+            },
+        )
+        .expect("contractions");
+    assert_eq!(seen, [0, 1], "contractions for each direction");
+
+    let Some(third) = family.jeffreys_third_information_derivative() else { return };
+    let [u, v] = &directions;
+    let axes = third
+        .third_directional_all_axes(states, specs, u, v)
+        .expect("third derivative")
+        .expect("the family declares it");
+    let walk = third
+        .third_directional_rotated_all_axes(states, specs, u, v, basis.view())
+        .expect("rotated third derivative")
+        .expect("the family declares it");
+    close(&walk, &rotated(&axes), "third derivative");
+}
 
 fn upper(matrix: [[f64; 2]; 2]) -> (f64, f64, f64) {
     (matrix[0][0], matrix[0][1], matrix[1][1])

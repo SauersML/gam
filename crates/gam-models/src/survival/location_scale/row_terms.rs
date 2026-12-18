@@ -29,6 +29,9 @@ pub(crate) struct SurvivalExactRowKernel {
     /// The coefficient of `eta_ls` at exit: an event's `log(du1/dt)` is `log g − eta_ls`,
     /// with the rate `g` free of the scale (#2695).
     pub(crate) log_scale: f64,
+    /// The first and the second derivative of the parts in the entry and in the exit index,
+    /// added, for a row so far in the tail that their own sum would lose it ([`far_tail`]).
+    pub(crate) far_tail: Option<[f64; 2]>,
     /// The row's log-likelihood. In the far tail the parts are astronomically large and
     /// nearly cancel, so it is not their sum but [`LinkLog::over_entry`]'s.
     pub(crate) log_likelihood: f64,
@@ -41,6 +44,7 @@ impl SurvivalExactRowKernel {
         u1: [0.0; 6],
         g: [0.0; 6],
         log_scale: 0.0,
+        far_tail: None,
         log_likelihood: 0.0,
     };
 
@@ -53,16 +57,9 @@ impl SurvivalExactRowKernel {
             }
         }
         self.log_scale *= factor;
+        self.far_tail = self.far_tail.map(|sums| sums.map(|sum| factor * sum));
         self
     }
-}
-
-/// Whether a part of a row is exactly zero. The row programs skip such a part instead of
-/// composing it: in the far tail an index has derivatives that overflow, and `0·∞` would
-/// make a NaN of a term the row doesn't have (#2342).
-#[inline(always)]
-pub(crate) fn stack_is_exactly_zero(stack: &[f64; 6]) -> bool {
-    stack.iter().all(|value| *value == 0.0)
 }
 
 /// `total += weight·term`.
@@ -117,13 +114,16 @@ impl LinkLog {
                     gam_math::probability::normal_logcdf_derivatives_through_fifth(-eta);
                 Ok([value, -d1, d2, -d3, d4, -d5])
             }
+            // ln(1 − η). The fit continues the uniform law below its support, where the link's
+            // own probability is clamped to one.
+            Self::Survival if matches!(link, InverseLink::Standard(StandardLink::Identity)) => {
+                let survival = 1.0 - eta;
+                let hazard = survival.recip();
+                let power = |k: i32| hazard.powi(k);
+                Ok([survival.ln(), -hazard, -power(2), -2.0 * power(3), -6.0 * power(4), -24.0 * power(5)])
+            }
             Self::Survival => {
-                let value = match link {
-                    // The fit continues the uniform law beyond its support, where a
-                    // predicted survival probability is clamped.
-                    InverseLink::Standard(StandardLink::Identity) => (1.0 - eta).ln(),
-                    _ => inverse_link_log_survival_checked(link, eta)?,
-                };
+                let value = inverse_link_log_survival_checked(link, eta)?;
                 let [d1, d2, d3, d4, d5, _] =
                     bernoulli_log_jet6_for_inverse_link(link, eta, BernoulliSide::Failure)
                         .map_err(failed)?;
@@ -193,7 +193,7 @@ impl LinkLog {
             format!("inverse-link shape partials failed at eta={eta}: {error}")
         };
         let moved = match link.param_partials(eta).map_err(failed)? {
-            Some(LinkParamPartials::Sas(partials)) => {
+            Some(LinkParamPartials::BetaLogistic(partials)) => {
                 vec![partials.djet_depsilon, partials.djet_dlog_delta]
             }
             Some(LinkParamPartials::Mixture(partials)) => partials.djet_drho,
@@ -415,6 +415,8 @@ impl SurvivalLocationScaleFamily {
         let entry_jet = if entry != 0.0 {
             let entry_jet = jet(LinkLog::Survival, u0)?;
             accumulate(&mut kernel.u0, entry, &entry_jet);
+            kernel.far_tail = far_tail::index_sums_at(inverse_link, &state, d)
+                .map(|sums| sums.map(|sum| -w * sum));
             Some(entry_jet)
         } else {
             None

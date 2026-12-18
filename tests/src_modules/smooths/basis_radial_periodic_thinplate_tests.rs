@@ -641,33 +641,6 @@ fn hybrid_duchon_fractional_power_is_refused_in_every_dimension_3541() {
     }
 }
 
-#[test]
-/// A derivative the kernel does not have at a centre has no collocation, and the builder
-/// says so. It must not answer in a null space of another order: that penalty would belong
-/// to a different basis than the design.
-fn duchon_collocation_refuses_a_derivative_the_kernel_does_not_have() {
-    let grid = Array2::from_shape_fn((27, 3), |(i, axis)| (i / 3usize.pow(axis as u32) % 3) as f64);
-    for (dim, order, power, missing) in [
-        (3usize, DuchonNullspaceOrder::Zero, 1.0, "D1 collocation"),
-        (2, DuchonNullspaceOrder::Linear, 0.0, "D2 collocation"),
-    ] {
-        let centers = grid.slice(s![..3usize.pow(dim as u32), ..dim]);
-        let refusal = duchon_collocation(
-            centers,
-            centers,
-            power,
-            order,
-            None,
-            2,
-            None,
-            &mut BasisWorkspace::default(),
-        )
-        .err()
-        .expect("the kernel has no such derivative");
-        assert!(refusal.to_string().contains(missing), "d={dim}: {refusal}");
-    }
-}
-
 /// #1090: a FrozenTransform Matérn build replays a fit whose centers and
 /// identifiability transform were already rank-reduced and frozen mutually
 /// consistently at train time. The prediction/replay data cloud differs (and

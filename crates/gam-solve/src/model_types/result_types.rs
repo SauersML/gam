@@ -9,7 +9,7 @@ use gam_terms::inference::smooth_score_test::WorkingModel;
 use gam_problem::{
     FitStationarityEvidence, GlmLikelihoodSpec, InverseLink, LatentCLogLogState,
     LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization, MixtureLinkSpec,
-    MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
+    BetaLogisticState, MixtureLinkState, ResponseFamily, StandardLink, StationarityRung,
 };
 
 pub fn dispersion_from_likelihood(
@@ -1186,8 +1186,8 @@ pub struct FitOptions {
     pub latent_cloglog: Option<LatentCLogLogState>,
     pub mixture_link: Option<MixtureLinkSpec>,
     pub optimize_mixture: bool,
-    pub sas_link: Option<SasLinkSpec>,
-    pub optimize_sas: bool,
+    pub beta_logistic: Option<BetaLogisticState>,
+    pub optimize_beta_logistic: bool,
     pub compute_inference: bool,
     pub max_iter: usize,
     pub tol: f64,
@@ -1215,8 +1215,9 @@ pub struct FitOptions {
     /// is not finite is not known, and the search places it as in a first fit.
     pub start_log_strengths: Option<Vec<f64>>,
     /// The fit is only where another search starts. Its own search stops at the first
-    /// certified point and does not follow the criterion along level smoothing parameters:
-    /// the later search does that at its own end, on the model that is published.
+    /// certified point. It admits no block correction there and does not follow the
+    /// criterion along level smoothing parameters: the later search does that at its own
+    /// end, on the model that is published.
     pub preliminary: bool,
 }
 
@@ -1227,8 +1228,8 @@ impl Default for FitOptions {
             latent_cloglog: None,
             mixture_link: None,
             optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
+            beta_logistic: None,
+            optimize_beta_logistic: false,
             compute_inference: true,
             max_iter: 100,
             tol: 1e-6,
@@ -1825,8 +1826,6 @@ pub enum SmoothingCorrectionAbsence {
 pub enum OuterHessianAbsence {
     /// The fit's options turned the outer Hessian off.
     DisabledByOptions,
-    /// The family's derivative policy exposes first-order calculus only.
-    FirstOrderCapability,
     /// The armed Jeffreys term needs a third information derivative the family does not provide.
     ArmedJeffreysWithoutThirdInformationDerivative,
     /// The smoothing selector published no analytic ρ-Hessian at its terminal point, or its
@@ -1838,7 +1837,6 @@ impl std::fmt::Display for OuterHessianAbsence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::DisabledByOptions => "the fit's options turned the outer Hessian off",
-            Self::FirstOrderCapability => "the family exposes first-order outer calculus only",
             Self::ArmedJeffreysWithoutThirdInformationDerivative => {
                 "the armed Jeffreys term needs a third information derivative the family does not provide"
             }
@@ -2062,12 +2060,8 @@ pub enum FittedLinkState {
     LatentCLogLog {
         state: LatentCLogLogState,
     },
-    Sas {
-        state: SasLinkState,
-        covariance: Option<Array2<f64>>,
-    },
     BetaLogistic {
-        state: SasLinkState,
+        state: BetaLogisticState,
         covariance: Option<Array2<f64>>,
     },
     Mixture {
@@ -2089,7 +2083,6 @@ impl From<InverseLink> for FittedLinkState {
         match link {
             InverseLink::Standard(_) => Self::Standard(None),
             InverseLink::LatentCLogLog(state) => Self::LatentCLogLog { state },
-            InverseLink::Sas(state) => Self::Sas { state, covariance },
             InverseLink::BetaLogistic(state) => Self::BetaLogistic { state, covariance },
             InverseLink::Mixture(state) => Self::Mixture { state, covariance },
         }
@@ -2110,11 +2103,9 @@ pub fn saved_latent_cloglog_state_from_fit(fit: &UnifiedFitResult) -> Option<Lat
     }
 }
 
-pub fn saved_sas_state_from_fit(fit: &UnifiedFitResult) -> Option<SasLinkState> {
+pub fn saved_beta_logistic_state_from_fit(fit: &UnifiedFitResult) -> Option<BetaLogisticState> {
     match &fit.fitted_link {
-        FittedLinkState::Sas { state, .. } | FittedLinkState::BetaLogistic { state, .. } => {
-            Some(*state)
-        }
+        FittedLinkState::BetaLogistic { state, .. } => Some(*state),
         _ => None,
     }
 }
@@ -2144,14 +2135,12 @@ pub(crate) fn validate_fitted_link_estimation(
             }
             Ok(())
         }
-        FittedLinkState::Sas { state, covariance }
-        | FittedLinkState::BetaLogistic { state, covariance } => {
-            ensure_finite_scalar_estimation("fit_result.sas_epsilon", state.epsilon)?;
-            ensure_finite_scalar_estimation("fit_result.sas_log_delta", state.log_delta)?;
-            ensure_finite_scalar_estimation("fit_result.sas_delta", state.delta)?;
+        FittedLinkState::BetaLogistic { state, covariance } => {
+            ensure_finite_scalar_estimation("fit_result.beta_logistic_epsilon", state.epsilon)?;
+            ensure_finite_scalar_estimation("fit_result.beta_logistic_log_delta", state.log_delta)?;
             if let Some(v) = covariance.as_ref() {
                 validate_all_finite_estimation(
-                    "fit_result.sas_param_covariance",
+                    "fit_result.beta_logistic_param_covariance",
                     v.iter().copied(),
                 )?;
             }
@@ -2365,9 +2354,6 @@ impl FitConvergenceEvidence {
                     bound: value.stationarity.bound(),
                 }
             }),
-            // The solver exports no accepted-step residual on this path, so
-            // there is no step comparison to report either.
-            step: FitStationarityEvidence::NoComparison,
             rho_checkpoint: parts.log_lambdas.to_vec(),
         }
     }
@@ -2620,7 +2606,7 @@ pub struct UnifiedFitResult {
     pub covariance_corrected: Option<Array2<f64>>,
     /// Inference quantities from the inner solver (EDF, Hessian, etc.).
     pub inference: Option<FitInference>,
-    /// Fitted link parameters (SAS, BetaLogistic, Mixture).
+    /// Fitted link parameters (BetaLogistic, Mixture).
     pub fitted_link: FittedLinkState,
     /// Working-set geometry at convergence (for ALO diagnostics and
     /// saved-model covariance reconstruction).
@@ -4485,11 +4471,6 @@ impl UnifiedFitResult {
     ///
     /// It is additive across terms and sums to `edf_total = p − Σ_all tr_kk` (#1219, #1277).
     ///
-    /// The traces give it wherever each of the `p` coefficients counts: the columns of a smooth
-    /// kernel are nearly dependent, and there the diagonal of `F` is large numbers that cancel to
-    /// nothing but rounding. A binding constraint and a direction that the data do not identify
-    /// take coefficients away, and only `F` says from which term.
-    ///
     /// `penalty_cursor` is the index of the term's first penalty block in the flat `lambdas` /
     /// `penalty_block_trace` / `edf_by_block` layout, and `k` is the number of penalty blocks
     /// the term owns (`0` for an unpenalised term). `0.0` when the fit carries no inference
@@ -4501,22 +4482,20 @@ impl UnifiedFitResult {
         k: usize,
     ) -> f64 {
         let dim = coeff_range.len() as f64;
-        let traces = self.penalty_block_trace();
-        let counted = self.edf_total().map(|total| total + traces.iter().sum::<f64>());
-        let every_one_counts = counted.is_some_and(|p| p > self.beta.len() as f64 - 0.5);
-        let own = traces.get(penalty_cursor..penalty_cursor + k);
-        let influence = self
-            .coefficient_influence()
-            .filter(|f| coeff_range.end <= f.nrows().min(f.ncols()));
-        let edf = match (own, influence) {
-            (Some(own), influence) if every_one_counts || influence.is_none() => {
-                dim - own.iter().sum::<f64>()
-            }
-            (_, Some(f)) => coeff_range.map(|j| f[[j, j]]).sum(),
-            (_, None) if k == 0 => dim,
-            (_, None) => 0.0,
-        };
-        edf.clamp(0.0, dim)
+        if let Some(f) = self.coefficient_influence()
+            && coeff_range.end <= f.nrows()
+            && coeff_range.end <= f.ncols()
+        {
+            let tr = coeff_range.clone().map(|j| f[[j, j]]).sum::<f64>();
+            return tr.clamp(0.0, dim);
+        }
+        if k == 0 {
+            return dim;
+        }
+        // A large model never materialises `F`; the recorded traces give the same number.
+        self.penalty_block_trace()
+            .get(penalty_cursor..penalty_cursor + k)
+            .map_or(0.0, |block| (dim - block.iter().sum::<f64>()).clamp(0.0, dim))
     }
 
     /// Find a block by role.
@@ -4581,7 +4560,7 @@ impl UnifiedFitResult {
     /// For standard (non-adaptive) link families, no extra state is fitted, so
     /// this returns the bare `FittedLinkState::Standard(None)` payload — the
     /// concrete `LinkFunction` lives on the family/spec and is not duplicated
-    /// into the fitted-link record.  For adaptive links (SAS, BetaLogistic,
+    /// into the fitted-link record.  For adaptive links (BetaLogistic,
     /// Mixture, LatentCLogLog) it validates that the stored state matches the
     /// family and clones it out.
     pub fn fitted_link_state(
@@ -4613,15 +4592,6 @@ impl UnifiedFitResult {
                 }
                 _ => Err(EstimationError::InvalidInput(
                     "BinomialLatentCLogLog requires fixed latent cloglog state".to_string(),
-                )),
-            },
-            (ResponseFamily::Binomial, InverseLink::Sas(_)) => match &self.fitted_link {
-                FittedLinkState::Sas { state, covariance } => Ok(FittedLinkState::Sas {
-                    state: *state,
-                    covariance: covariance.clone(),
-                }),
-                _ => Err(EstimationError::InvalidInput(
-                    "BinomialSas requires fitted SAS link parameters".to_string(),
                 )),
             },
             (ResponseFamily::Binomial, InverseLink::BetaLogistic(_)) => match &self.fitted_link {

@@ -17,17 +17,21 @@ pub use factor_cells::{FrozenCells, RandomEffectBlock, RandomEffectTermSpec, bui
 mod euclidean_frame;
 use euclidean_frame::standardize_euclidean_frame;
 
+mod tensor_basis;
+use tensor_basis::build_tensor_bspline_basis;
+
+pub(crate) mod spatial_centers;
+pub use spatial_centers::{
+    auto_initial_length_scale_for_centers, matern_low_rank_center_resolution_length_scale,
+    plan_joint_spatial_centers_for_term_blocks,
+};
+
 pub mod structure_analysis;
 pub(crate) use self::structure_analysis::SmoothStructureAnalysis;
 pub use self::structure_analysis::smooth_term_feature_cols;
 pub(crate) use self::structure_analysis::analyze_smooth_ownership;
 
-// The advisories that read the structure `structure_analysis` computes. They
-// lived in `gam-cli` with no counterpart on any other surface, so a smooth
-// silently residualized against an overlapping linear term was announced to a
-// CLI user and to nobody else (#2470, SPEC line 10). Only the aggregator is
-// public: the per-shape collectors have no caller outside the module, and an
-// unreferenced `pub` item in this workspace reads as live code.
+// The advice that reads this structure, for every front end (#2470, SPEC line 10).
 mod structure_warnings;
 pub use self::structure_warnings::collect_smooth_structure_warnings;
 

@@ -12,8 +12,8 @@ use gam_solve::rho_optimizer::OuterEvalOrder;
 struct CountingGaussianFamily {
     gaussian: OneBlockGaussianFamily,
     evaluations: Arc<AtomicUsize>,
-    /// Whether the weights count as moving with β, so that a gradient evaluates the family
-    /// for their drift.
+    /// Whether the curvature counts as moving with β, so that a gradient asks for its drift, which
+    /// counts as an evaluation.
     weights_move: bool,
 }
 
@@ -27,14 +27,16 @@ impl CustomFamily for CountingGaussianFamily {
         self.weights_move
     }
 
-    fn diagonalworking_weights_directional_derivative(
+    fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        self.gaussian
-            .diagonalworking_weights_directional_derivative(block_states, block_idx, d_eta)
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_joint_direction(block_states, direction, "counted Hessian drift");
+        if self.weights_move {
+            self.evaluations.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some(Array2::zeros((direction.len(), direction.len()))))
     }
 }
 

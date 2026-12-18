@@ -2,28 +2,22 @@ use super::*;
 
 /// The `derivative_order`-th derivative of the I-splines of `degree`.
 ///
-/// With `k = degree + 1` and `N` degree-`k` B-splines on `t`, the I-spline is
-/// `I_j = Σ_{m>j} B_{m,k} − const`, and the derivative recurrence
+/// With `k = degree + 1` and `N` B-splines of degree `k` on `t`, an I-spline is
+/// `I_j = Σ_{m>j} B_{m,k} − const`. In the sum of the derivatives
+///
 /// `B′_{m,k} = k·(B_{m,k−1}/(t_{m+k} − t_m) − B_{m+1,k−1}/(t_{m+k+1} − t_{m+1}))`
-/// collapses the suffix sum to
 ///
-///   `I_j′ = k·B_{j+1,k−1}/(t_{j+k+1} − t_{j+1}) − k·B_{N,k−1}/(t_{N+k} − t_N)`.
+/// all but the first and the last term cancel, and the last one is 0 up to `right = t_N`:
 ///
-/// The second term is supported on `[t_N, t_{N+k}]`, at and to the right of
-/// `right = t_N`, so it vanishes on the modelling interval `[left, right)` and in
-/// the left limit at `right`. What remains is column `j` of the degree-`degree`
-/// M-splines on `t′_i = t_{i+1}` (one knot trimmed from each end), whose domain
-/// is exactly `[left, right]`: B-splines times the positive scales
-/// `k/(t′_{j+k} − t′_j)`. Order `m` is therefore order `m − 1` of those
-/// B-splines with the same scales.
+/// `I_j′ = k·B_{j+1,k−1}/(t_{j+k+1} − t_{j+1})`.
 ///
-/// The first derivative is a product of non-negative numbers, so it is never
-/// negative (#3288); a suffix sum of mixed-sign B-spline derivatives is only
-/// non-negative up to rounding. Outside `[left, right]` the I-spline value is
-/// constant and every row is zero (gam#2695), as it is at a NaN point. The ends
-/// themselves carry the one-sided derivative from the inside: `right` is
-/// routinely the largest observed value, and the transformation-normal shape
-/// derivative `h'(y)` must stay positive there.
+/// So the first derivative is a B-spline of degree `degree` on the knots without the two outermost
+/// ones, times a positive number, and the order `m` is the order `m − 1` of that.
+///
+/// As a product of numbers that are not negative it is never negative (#3288), which a sum of the
+/// `B′` is only up to rounding. Outside of `[left, right]` the I-spline is constant and the row is
+/// 0 (gam#2695), as it is for NaN. At the two ends it is the derivative from the inside: `right` is
+/// often the largest observation, where the slope `h'(y)` of a transformation has to be positive.
 pub fn create_ispline_derivative_dense(
     data: ArrayView1<'_, f64>,
     knot_vector: &Array1<f64>,
@@ -86,12 +80,9 @@ pub(crate) fn create_ispline_dense(
         left_offsets[left_start + offset] = running;
     }
 
-    // Right-boundary cumulative masses `R_j(right) = Σ_{m≥j} B_m(right)`. They
-    // are formed as the complement `1 − Σ_{m<j} B_m(right)` so a column wholly
-    // left of the right support block carries exactly 1, and on a clamped knot
-    // vector (whose right-boundary support is `[0, …, 0, 1]`) every column
-    // carries exactly 1. On an open knot vector the last `bs_degree` columns
-    // carry the partial mass of the B-splines that straddle `right`.
+    // The sums `R_j(right) = Σ_{m≥j} B_m(right)`, as `1 − Σ_{m<j} B_m(right)`, so that they are
+    // exactly 1 for all columns that end before `right`, and for every column on clamped knots. On
+    // open knots the last `bs_degree` columns have less.
     let mut right_mass = vec![1.0_f64; num_bspline_basis];
     let right_start = bsplines.row(right, &mut local);
     let mut below = 0.0_f64;
@@ -100,29 +91,15 @@ pub(crate) fn create_ispline_dense(
         below += b;
     }
 
-    // Outside the knot domain the I-spline saturates: every basis is anchored
-    // at 0 at `left` and reaches its right-cumulative mass `R_j(right) − L_j`
-    // by `right`, so the saturated value is the left limit of the interior
-    // value at `right` on every knot vector. Saturation is the definition of the
-    // cumulative integral of an M-spline whose support is `[left, right]`, and
-    // it preserves the I-spline value range [0, 1] — linearly extending past
-    // the boundary would produce NEGATIVE basis entries for `x < left` and
-    // entries `> 1` for `x > right`, violating both monotonicity inside [0, 1]
-    // and the constraint that an I-spline is itself non-negative everywhere.
-    // Callers that need a different out-of-domain behavior (e.g. survival
-    // log-Λ that must keep growing past the right-most observation time) must
-    // clamp inputs and add their own extrapolation correction — the basis
-    // evaluator's contract is the same on the scalar and dense paths.
+    // Outside of the knots an I-spline is constant: 0 below `left`, and `R_j(right) − R_j(left)`
+    // from `right` on. As the integral of an M-spline on `[left, right]` it can't be anything else,
+    // and a straight line beyond the ends would leave `[0, 1]`. A caller that needs growth there,
+    // as the log cumulative hazard does after the last time, has to add it.
     //
-    // An entry is the difference of two right-cumulative sums of de Boor
-    // values, and it is set to exactly zero only when that difference is inside
-    // the sums' own rounding. Each de Boor value passes through `bs_degree`
-    // levels of the recurrence, and each level rounds two knot differences, a
-    // sum, a quotient, a product and a second sum. A value therefore carries at
-    // most `γ_{6·bs_degree}` relative error. Summing at most `support`
-    // non-negative values adds `support` operations, and the subtraction adds
-    // one (Higham, ASNA Lemma 3.1). A genuine small entry, like the
-    // `(δ/h)^bs_degree` mass just past a knot, is kept.
+    // An entry is a difference of two sums, and is 0 only where that difference is within their
+    // rounding. A value of de Boor's recurrence passes `bs_degree` levels of six operations each, a
+    // sum has at most `support` terms, and the difference is one more (Higham, ASNA Lemma 3.1). A
+    // small entry that is real, such as `(δ/h)^bs_degree` right after a knot, stays.
     let offset_growth = gam_linalg::roundoff::accumulation_growth(6 * bs_degree + support + 1);
     for (row_i, &x) in data.iter().enumerate() {
         if x < left {
@@ -138,17 +115,16 @@ pub(crate) fn create_ispline_dense(
             continue;
         }
         let start = bsplines.row(x, &mut local);
-        // A column up to the start of the support block has accumulated all of the
-        // local B-splines, and those sum to 1. The computed sum misses 1 by a
-        // rounding that changes with `x`, so a constant column would rise and fall.
+        // A column up to the start of the block has all of the B-splines at `x`, whose sum is 1.
+        // The computed sum misses it by a rounding that changes with `x`, and a constant column
+        // would go up and down.
         for j in 1..=start {
             let value = 1.0 - left_offsets[j];
             let band = offset_growth * (1.0 + left_offsets[j]);
             out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
         }
-        // The others split the block. The mass below a column is its complement, and
-        // the smaller of the two is the one summed: a column near 1 would otherwise
-        // carry the rounding of a sum of large terms.
+        // The others have a part of the block. Of that part and the rest the smaller one is summed,
+        // as a column near 1 would otherwise have the rounding of large terms.
         let mut below = 0.0_f64;
         for offset in 1..support {
             let j = start + offset;

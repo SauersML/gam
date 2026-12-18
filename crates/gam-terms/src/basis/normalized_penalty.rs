@@ -2,10 +2,6 @@
 
 use super::*;
 
-pub(crate) fn symmetrize(matrix: &Array2<f64>) -> Array2<f64> {
-    gam_linalg::matrix::symmetrize(matrix)
-}
-
 pub(crate) fn project_penalty_matrix(
     matrix: &Array2<f64>,
     transform: Option<&Array2<f64>>,

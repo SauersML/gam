@@ -1,4 +1,3 @@
-use super::axis_rows::{along, fixed_designs};
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::gradient_paths::*;
@@ -387,24 +386,6 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
         })
     }
 
-    fn directional_derivative_all_axes_dense_override(
-        &self,
-        p: usize,
-    ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        if p != self.n_coefficients() {
-            return Some(Err(format!(
-                "BMS rigid Hessian derivatives: {p} axes, expected {}",
-                self.n_coefficients(),
-            )));
-        }
-        self.dense_pass().then(|| {
-            let thirds = self.all_third_full()?;
-            self.family.rigid_axis_derivatives([None; 3], |row, _| {
-                Ok(fixed_designs(*thirds[row]))
-            })
-        })
-    }
-
     fn hessian_dense_override(
         &self,
         row_hessians: &[[[f64; 2]; 2]],
@@ -417,26 +398,6 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
             )));
         }
         self.dense_pass().then(|| self.pull_back(row_hessians))
-    }
-
-    fn second_directional_derivative_all_axes_dense_override(
-        &self,
-        d_beta_u: &[f64],
-    ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        if d_beta_u.len() != self.slices.total {
-            return Some(Err(format!(
-                "BMS rigid Hessian second derivatives: direction of {} entries, expected {}",
-                d_beta_u.len(),
-                self.slices.total,
-            )));
-        }
-        self.dense_pass().then(|| {
-            let fourths = self.all_fourth_full()?;
-            let steps = self.primary_steps(d_beta_u);
-            self.family.rigid_axis_derivatives([None; 3], |row, _| {
-                Ok(fixed_designs(along(steps[row], fourths[row])))
-            })
-        })
     }
 }
 
@@ -729,7 +690,6 @@ mod dense_override_tests {
         let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
             if j == 0 { 1.0 } else { ((i + 3 * j) as f64 * 0.23).cos() }
         });
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         let latent_measure = LatentMeasureKind::GlobalEmpirical { grid: skewed_grid() };
         let intercept_warm_starts = new_intercept_warm_start_cache_on_law(&latent_measure, n)
             .expect("an intercept cache on the empirical law");
@@ -747,7 +707,6 @@ mod dense_override_tests {
             slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
             score_warp: None,
             link_dev: None,
-            policy: policy.clone(),
             intercept_warm_starts: Some(intercept_warm_starts),
             outer_start_levels: None,
         };

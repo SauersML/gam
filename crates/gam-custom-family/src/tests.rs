@@ -12,14 +12,13 @@ use gam_problem::test_support::spec_from_dense;
 use ndarray::array;
 
 /// The ψ coordinates of `family` on the workspace given, with its Jeffreys term where it has
-/// one, and their callbacks with `second_order`.
+/// one, and their callbacks.
 fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     layout: CustomFamilyHyperLayout,
     likelihood: Arc<dyn ExactNewtonJointPsiWorkspace>,
-    second_order: bool,
 ) -> Result<ExtCoordBundle, CustomFamilyError> {
     let jeffreys = OuterJeffreys::at(family, states, specs)?
         .map(|jeffreys| jeffreys.calculus);
@@ -34,7 +33,7 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
         Some(likelihood),
         jeffreys.as_ref(),
         false,
-        second_order,
+        true,
     )
 }
 
@@ -217,10 +216,6 @@ impl CustomFamily for Quadratic {
         Ok(FamilyEvaluation { log_likelihood: -0.5 * gap.dot(&score), blockworking_sets })
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         states: &[ParameterBlockState],
@@ -292,10 +287,6 @@ impl CustomFamily for SaddleOnTheWay {
                 ),
             ],
         })
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
     }
 
     fn exact_newton_joint_hessian(
@@ -718,10 +709,6 @@ impl CustomFamily for NonFiniteWorkspaceFamily {
         OneBlockQuarticExactFamily { second_scale: 1.0 }.evaluate(block_states)
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -842,7 +829,7 @@ fn seeded_symmetric(seed: f64) -> Array2<f64> {
     (&raw + &raw.t()).mapv(|value| 0.5 * value)
 }
 
-/// `∂_ψ D_βH[e_a]` of the two tests below.
+/// `∂_ψ D_βH[e_a]` of [`MovingInformation`].
 fn mixed_axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
     seeded_symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
 }
@@ -867,11 +854,8 @@ fn twice_moved_information(psi_i: usize, psi_j: usize) -> Array2<f64> {
 }
 
 /// The ψ workspace of a likelihood whose value and score do not move along its two ψ axes, so the
-/// coordinates hold the Jeffreys term's motion alone. With `contracts` it contracts the tensors
-/// `{∂_ψ D_βH[e_a]}` itself and must not be asked for them.
-struct MovingInformation {
-    contracts: bool,
-}
+/// coordinates hold the Jeffreys term's motion alone.
+struct MovingInformation;
 
 impl ExactNewtonJointPsiWorkspace for MovingInformation {
     fn first_order_terms_all(&self) -> Result<Option<Vec<ExactNewtonJointPsiTerms>>, String> {
@@ -900,7 +884,6 @@ impl ExactNewtonJointPsiWorkspace for MovingInformation {
         psi_index: usize,
         direction: &Array1<f64>,
     ) -> Result<Option<DriftDerivResult>, String> {
-        assert!(!self.contracts, "a workspace that contracts the axis tensors forms none");
         let mut derivative = Array2::<f64>::zeros((3, 3));
         for (axis, &weight) in direction.iter().enumerate() {
             derivative.scaled_add(weight, &mixed_axis_tensor(psi_index, axis));
@@ -919,33 +902,9 @@ impl ExactNewtonJointPsiWorkspace for MovingInformation {
                 .collect(),
         ))
     }
-
-    fn all_beta_axes_contractions(
-        &self,
-    ) -> Option<&dyn gam_problem::ExactNewtonJointPsiAxisContractions> {
-        if self.contracts { Some(self) } else { None }
-    }
 }
 
-impl gam_problem::ExactNewtonJointPsiAxisContractions for MovingInformation {
-    fn hessian_all_beta_axes_contractions(
-        &self,
-        kernels: &dyn Fn() -> Vec<Array2<f64>>,
-        mixed_weights: &[Array2<f64>],
-    ) -> Result<Option<Vec<(Array2<f64>, Array1<f64>)>>, String> {
-        let kernels = kernels();
-        let contracted = mixed_weights.iter().enumerate().map(|(psi, weight)| {
-            let along = |axis, matrix: &Array2<f64>| (mixed_axis_tensor(psi, axis) * matrix).sum();
-            (
-                Array2::from_shape_fn((3, 3), |(a, b)| along(a, &kernels[b])),
-                Array1::from_shape_fn(3, |a| along(a, weight)),
-            )
-        });
-        Ok(Some(contracted.collect()))
-    }
-}
-
-/// The point at which the two tests below read [`MovingInformation`], and its two ψ axes.
+/// The point at which the test below reads [`MovingInformation`], and its two ψ axes.
 fn moving_information_point()
 -> (Vec<ParameterBlockSpec>, Vec<ParameterBlockState>, CustomFamilyHyperLayout) {
     let specs = vec![spec_from_dense("moving-information", array![[1.0, 0.5, -0.25]])];
@@ -958,41 +917,6 @@ fn moving_information_point()
     (specs, states, layout)
 }
 
-/// gam#979: a workspace that contracts `{∂_ψ D_βH[e_a]}` itself gives the explicit ψ motion of the
-/// Jeffreys score and curvature that the formed tensors give, and nobody forms them.
-#[test]
-pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_979() {
-    fn largest<'v>(values: impl IntoIterator<Item = &'v f64>) -> f64 {
-        values.into_iter().fold(0.0_f64, |most, value| most.max(value.abs()))
-    }
-    let coordinates = |contracts: bool| {
-        let (specs, states, layout) = moving_information_point();
-        let workspace = Arc::new(MovingInformation { contracts });
-        psi_coordinates(&soft_information_family(), &states, &specs, layout, workspace, false)
-            .expect("explicit-psi Jeffreys coordinates")
-            .coords
-    };
-    let (formed, contracted) = (coordinates(false), coordinates(true));
-    assert_eq!((formed.len(), contracted.len()), (2, 2));
-    for (psi, (formed, contracted)) in formed.iter().zip(&contracted).enumerate() {
-        assert!(
-            (formed.a - contracted.a).abs() <= 1e-12 * formed.a.abs().max(1.0),
-            "psi axis {psi}: value {} against {}",
-            contracted.a,
-            formed.a
-        );
-        let (scale, gap) = (largest(&formed.g), largest(&(&formed.g - &contracted.g)));
-        assert!(scale > 1e-8, "psi axis {psi}: the score has no explicit motion");
-        assert!(gap <= 1e-10 * scale, "psi axis {psi}: the scores differ by {gap:e} of {scale:e}");
-        let [formed, contracted] = [formed, contracted]
-            .map(|coordinate| coordinate.drift.dense.as_ref().expect("a dense drift"));
-        let explicit = largest(&(formed - &moved_information(psi)));
-        assert!(explicit > 1e-8, "psi axis {psi}: the curvature has no explicit motion");
-        let (scale, gap) = (largest(formed), largest(&(formed - contracted)));
-        assert!(gap <= 1e-10 * scale, "psi axis {psi}: the drifts differ by {gap:e} of {scale:e}");
-    }
-}
-
 /// The explicit ψ derivatives of `−Φ`, `Φ = ½ log|Z_Jᵀ H Z_J|₊`, are the central differences of
 /// `Φ` along the information's own ψ motion, for one axis and for a pair (gam#4313).
 #[test]
@@ -1001,8 +925,8 @@ pub(crate) fn jeffreys_psi_motion_is_the_derivative_of_its_log_determinant_4313(
     let family = soft_information_family();
     let information = &family.information;
     let (specs, states, layout) = moving_information_point();
-    let workspace = Arc::new(MovingInformation { contracts: false });
-    let bundle = psi_coordinates(&family, &states, &specs, layout, workspace, true)
+    let workspace = Arc::new(MovingInformation);
+    let bundle = psi_coordinates(&family, &states, &specs, layout, workspace)
         .expect("explicit-psi Jeffreys coordinates");
     let pairs = bundle.ext_ext_fn.expect("psi pairs");
 
@@ -1125,34 +1049,30 @@ impl CustomFamily for OneBlockQuarticExactFamily {
         })
     }
 
-    fn exact_newton_hessian_directional_derivative(
+    fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
         direction: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_eq!(block_idx, 0);
         Ok(Some(array![[block_states[0].beta[0] * direction[0]]]))
     }
 
-    fn exact_newton_hessian_second_directional_derivative(
+    fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_eq!(block_idx, 0);
         assert_states_finite(block_states, "quartic second directional derivative");
         Ok(Some(array![[self.second_scale * u[0] * v[0]]]))
     }
 }
 
-/// The second derivative that a block gives of its own curvature reaches the outer Hessian through
-/// the default joint hooks. With it the outer Hessian is the derivative of the outer gradient at a
-/// mode that moves with the strength, and a family that reports zero misses that by 0.037.
+/// The second derivative that a family gives of its curvature reaches the outer Hessian. With it the
+/// outer Hessian is the derivative of the outer gradient at a mode that moves with the strength, and
+/// a family that reports zero misses that by 0.037.
 #[test]
-pub(crate) fn generic_single_block_fallback_includes_nonzero_d2h_drift() {
+pub(crate) fn the_second_drift_of_the_curvature_reaches_the_outer_hessian() {
     let evaluate = |second_scale: f64, rho: f64, mode: EvalMode| {
         evaluate_custom_family_joint_hyper(
             &OneBlockQuarticExactFamily { second_scale },
@@ -1222,17 +1142,6 @@ impl CustomFamily for OneBlockGaussianFamily {
                 working_weights: Array1::ones(self.y.len()),
             }],
         })
-    }
-
-    fn diagonalworking_weights_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(block_idx, 0);
-        assert_states_finite(block_states, "Gaussian diagonal weight drift");
-        Ok(Some(Array1::zeros(d_eta.len())))
     }
 }
 
@@ -1305,39 +1214,58 @@ impl CustomFamily for GaussianOfUnknownDispersion {
         Some(self)
     }
 
-    fn exact_newton_joint_psi_terms(
+    fn exact_newton_joint_psi_workspace(
         &self,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         layout: &CustomFamilyHyperLayout,
-        psi: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        assert_eq!((specs.len(), layout.len(), psi), (1, 1, 0));
+    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
+        assert_eq!((specs.len(), layout.len()), (1, 1));
         let (misfit, gradient, hessian) = self.misfit(states);
+        Ok(Some(Arc::new(MovingDispersion { rows: self.y.len(), misfit, gradient, hessian })))
+    }
+}
+
+/// The misfit and its derivatives, which scale with `1/φ`.
+struct MovingDispersion {
+    rows: usize,
+    misfit: f64,
+    gradient: Array1<f64>,
+    hessian: Array2<f64>,
+}
+
+impl ExactNewtonJointPsiWorkspace for MovingDispersion {
+    fn first_order_terms(&self, psi: usize) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
+        assert_eq!(psi, 0);
         Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi: 0.5 * self.y.len() as f64 - misfit,
-            score_psi: -gradient,
-            hessian_psi: -hessian,
+            objective_psi: 0.5 * self.rows as f64 - self.misfit,
+            score_psi: -&self.gradient,
+            hessian_psi: -&self.hessian,
             hessian_psi_operator: None,
         }))
     }
 
-    fn exact_newton_joint_psisecond_order_terms(
+    fn second_order_terms(
         &self,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        layout: &CustomFamilyHyperLayout,
         psi_i: usize,
         psi_j: usize,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        assert_eq!((specs.len(), layout.len(), psi_i, psi_j), (1, 1, 0, 0));
-        let (misfit, gradient, hessian) = self.misfit(states);
+        assert_eq!((psi_i, psi_j), (0, 0));
         Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi: misfit,
-            score_psi_psi: gradient,
-            hessian_psi_psi: hessian,
+            objective_psi_psi: self.misfit,
+            score_psi_psi: self.gradient.clone(),
+            hessian_psi_psi: self.hessian.clone(),
             hessian_psi_psi_operator: None,
         }))
+    }
+
+    fn hessian_directional_derivative(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<DriftDerivResult>, String> {
+        assert_eq!((psi, direction.len()), (0, self.gradient.len()));
+        Ok(None)
     }
 }
 
@@ -1776,6 +1704,10 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
             Ok(flat_evaluation(block_states))
         }
 
+        fn joint_jeffreys_term_required(&self) -> bool {
+            true
+        }
+
         fn joint_jeffreys_information_with_specs(
             &self,
             block_states: &[ParameterBlockState],
@@ -1884,14 +1816,15 @@ impl CustomFamily for MovingCompletionFamily {
         true
     }
 
-    fn diagonalworking_weights_directional_derivative(
+    fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(block_idx, 0);
-        Ok(Some((&block_states[0].eta * d_eta) * 2.0))
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_joint_direction(block_states, direction, "moving completion Hessian drift");
+        let design = Self::design();
+        let weights = &block_states[0].eta * &design.dot(direction) * 2.0;
+        Ok(Some(design.t().dot(&(&design * &weights.insert_axis(ndarray::Axis(1))))))
     }
 
     fn exact_newton_joint_hessiansecond_directional_derivative(

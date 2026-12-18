@@ -12,7 +12,7 @@ pub(crate) use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyJointHyperModeSelection,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace,
     FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    custom_family_outer_derivatives, evaluate_custom_family_joint_hyper_best_mode_shared,
+    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper_best_mode_shared,
     fit_custom_family_fixed_log_lambda_warm_start,
     fit_custom_family_fixed_log_lambdas_from_mode_selection,
     joint_hyper_options_for_outer_tolerance,
@@ -22,13 +22,14 @@ pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
 
+pub(crate) use crate::inference::model::SavedLatentZNormalization;
 pub(crate) use crate::model_types::UnifiedFitResult;
 
 pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_xt_diag_x};
 
-pub(crate) use crate::bms::{ DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
-    LatentZPolicy, MarginalSlopeCovariance, MarginalSlopeCovarianceRef,
-    ScoreCovarianceField, marginal_slope_covariance_from_scores,
+pub(crate) use crate::bms::{
+    DeviationBlockConfig, DeviationRuntime, LatentMeasureSpec, MarginalSlopeCovariance,
+    MarginalSlopeCovarianceRef, ScoreCovarianceField, marginal_slope_covariance_from_scores,
     padded_deviation_seed,
 };
 
@@ -36,12 +37,10 @@ pub(crate) use crate::bms::{
     FlexCompileOutcome, build_link_deviation_block_from_knots_design_seed_and_weights,
     build_score_warp_deviation_block_from_seed, install_bms_flex_block_on_total_jacobian,
     project_monotone_feasible_beta, push_deviation_aux_blockspecs,
-    signed_probit_neglog_derivatives_up_to_fourth, standardize_latent_z_with_policy,
+    signed_probit_neglog_derivatives_up_to_fourth,
     unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
-
-pub(crate) use crate::index_quadrature as exact_kernel;
 
 pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 
@@ -76,8 +75,6 @@ pub(crate) use crate::wiggle::monotone_wiggle_basis_with_derivative_order;
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, SymmetricMatrix};
 
 pub(crate) use gam_solve::pirls::LinearInequalityConstraints;
-
-pub(crate) use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
 pub(crate) use crate::fit_orchestration::drivers::{
     ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
@@ -148,6 +145,7 @@ pub(crate) mod slope_geometry;
 mod spec;
 pub(crate) mod timepoint_exact;
 mod timewiggle_geometry;
+mod total_rise;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
@@ -174,7 +172,7 @@ pub(crate) use row_kernel::*;
 pub use row_math::*;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
-pub(crate) use timepoint_exact::flex_index::CalibrationLaw;
+pub(crate) use crate::bms::flex_index::{CalibrationLaw, Deviations};
 pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
 pub(crate) use timepoint_exact::flex_row::scores::FlexRowInScores;
 

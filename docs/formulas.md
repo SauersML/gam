@@ -104,8 +104,12 @@ them and name the term.
 | `s(x, by=dose)` | For numeric `dose`: a slope in `dose` that varies with `x`. |
 
 Group effects are always shrunk toward their average, by an amount REML
-estimates. With plenty of rows per level the shrinkage is negligible. Use
-`factor(year)` to treat a numeric column as levels.
+estimates. With plenty of rows per level the shrinkage is negligible.
+
+A column of numbers is a factor once a term says so: `factor(year)` or
+`group(year)`, also beside `s(x, by=year)` or `fs(x, year)`. For an effect of `x`
+that differs by year, write `factor(year) + x + x:year`. See
+[column types](data-input.md#column-types).
 
 In `y ~ x + s(x, site, bs="re")` and `y ~ s(x) + fs(x, site)`, the standard error of the
 common part is for the population the groups come from, so it includes how much they

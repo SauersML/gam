@@ -300,7 +300,7 @@ mod tests {
                 link: Some(StandardLink::Identity),
                 latent_cloglog_state: None,
                 mixture_state: None,
-                sas_state: None,
+                beta_logistic_state: None,
             },
             "gaussian".to_string(),
         );

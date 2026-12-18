@@ -188,20 +188,11 @@ fn apply_paren_link(
     Ok((LikelihoodSpec::new(base_spec.response, seeded_inverse_link(link)?), true))
 }
 
-/// The inverse link of `link`. The SAS and beta-logistic links start at their zero
-/// seed; the fit takes their state from `FitOptions`.
+/// The inverse link of `link`. The beta-logistic link starts as the logit; the fit takes its
+/// state from `FitOptions`.
 fn seeded_inverse_link(link: LinkFunction) -> Result<InverseLink, String> {
-    let seed = SasLinkSpec {
-        initial_epsilon: 0.0,
-        initial_log_delta: 0.0,
-    };
     match link {
-        LinkFunction::Sas => state_from_sasspec(seed)
-            .map(InverseLink::Sas)
-            .map_err(|err| format!("SAS link initial state: {err}")),
-        LinkFunction::BetaLogistic => state_from_beta_logisticspec(seed)
-            .map(InverseLink::BetaLogistic)
-            .map_err(|err| format!("Beta-Logistic link initial state: {err}")),
+        LinkFunction::BetaLogistic => Ok(InverseLink::BetaLogistic(BetaLogisticState::default())),
         standard => StandardLink::try_from(standard)
             .map(InverseLink::Standard)
             .map_err(|err| {
@@ -490,7 +481,6 @@ pub fn resolve_family(
             | LinkFunction::CLogLog
             | LinkFunction::LogLog
             | LinkFunction::Cauchit
-            | LinkFunction::Sas
             | LinkFunction::BetaLogistic => ResponseFamily::Binomial,
         };
         return Ok(LikelihoodSpec::new(response, link));

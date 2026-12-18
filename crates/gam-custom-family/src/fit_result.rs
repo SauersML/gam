@@ -180,14 +180,19 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     };
     // The penalized objective may fall below the mode on the way to infinity (gam#3003). Only the
     // published mode is asked: under heavy smoothing a search passes modes above such a limit on
-    // its way to an optimum well below it.
-    let not_identified = family.coefficient_mode_refusal(
-        specs,
-        &inner.block_states,
-        inner.log_likelihood,
-        inner.penalties.block_values(&inner.block_states).as_deref(),
-        inner.penalties.s_lambdas(),
-    )?;
+    // its way to an optimum well below it. An average weighs the way to infinity by its volume, and
+    // its mean is no mode.
+    let not_identified = if inner.is_average {
+        None
+    } else {
+        family.coefficient_mode_refusal(
+            specs,
+            &inner.block_states,
+            inner.log_likelihood,
+            inner.penalties.block_values(&inner.block_states).as_deref(),
+            inner.penalties.s_lambdas(),
+        )?
+    };
     if let Some(CoefficientModeRefusal::NotIdentified { reason }) = not_identified {
         return Err(CustomFamilyError::ModeNotIdentified { reason });
     }

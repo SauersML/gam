@@ -86,7 +86,8 @@ the estimates finite.
 
 ### Multinomial
 
-`predict` returns one probability per class, in the order of `model.classes_`.
+`predict` returns one probability per class, in the order of `model.classes_`. The
+response may be text or numbers: `0`, `1` and `2` are three classes.
 
 ```python
 label = np.array(["a", "b", "c"])[np.clip((3 * x + rng.normal(0, 0.3, n)).astype(int), 0, 2)]
@@ -164,7 +165,6 @@ For a binomial response, the link can be estimated from the data:
 | --- | --- |
 | `flexible(logit)` | A smooth correction to a base link (`logit`, `probit`, `cloglog`). |
 | `blended(logit, cloglog)` | A mixture of links. |
-| `sas` | Skewness and tail weight, starting from probit. |
 | `beta-logistic` | Skewness and tail weight, starting from logit. |
 
 ```python
@@ -172,7 +172,6 @@ fit(event.astype(float), link="flexible(logit)")
 ```
 
 Learned shapes are visible only when fitted probabilities get close to 0 or 1.
-With probabilities near one half, `sas` may fail to converge; use `logit`.
 
 **The fitted link never falls.** The correction is added to the linear
 predictor and is fitted together with the coefficients. It has no constant

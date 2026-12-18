@@ -21,10 +21,10 @@ use crate::model_types::{
 use crate::rho_optimizer::OuterResult;
 use crate::strength_average::{AveragedCorrection, Walls, root_of_the_sum};
 use gam_linalg::curvature_resolution::MeasuredHessianError;
-use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb, inverse_of_upper};
+use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_ata, fast_atb, inverse_of_upper};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::dispersion_cov::se_from_covariance;
-use gam_runtime::resource::{MemoryGovernor, MemoryReservation, ProblemHints, ResourcePolicy};
+use gam_runtime::resource::{MemoryGovernor, MemoryReservation, ResourcePolicy};
 
 fn failed(reason: String) -> EstimationError {
     EstimationError::RemlOptimizationFailed(reason)
@@ -57,7 +57,7 @@ pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservat
     // Two PIRLS Hessians, the reparameterization and its copy, the factor, the
     // exported precision and the transformed penalty.
     const FACTORIZED_STATE: usize = 7;
-    let policy = ResourcePolicy::for_problem(ProblemHints::default());
+    let policy = ResourcePolicy::default_library();
     if !policy.material_policy().allow_operator_materialization {
         return (false, None);
     }
@@ -317,18 +317,35 @@ pub(super) fn inverse_root(
         &fit.state.canonical_penalties,
     )?;
     let lambdas = fit.lambdas.to_vec();
-    let inputs = crate::estimate::reml::laml_logdet::HessianRootInputs {
-        design: fit.state.x(),
-        weights: weights.view(),
-        penalties: &penalties,
-        lambdas: &lambdas,
-        data_root: Some(&fit.state.data_root_cache),
-    };
-    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(&inputs).map_err(failed)?;
+    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(
+        fit.state.x(),
+        weights.view(),
+        &penalties,
+        &lambdas,
+    )
+    .map_err(failed)?;
     if triangle.nrows() < triangle.ncols() || triangle.diag().iter().any(|&pivot| pivot == 0.0) {
         return Ok(factor.inverse_root());
     }
     Ok(inverse_of_upper(&triangle))
+}
+
+/// `E` with `EᵀE = Σ_k λ_k S̃_k`, in the conditioned original basis.
+fn penalty_rows(fit: &AcceptedFit<'_, '_>) -> Result<Array2<f64>, EstimationError> {
+    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
+        &fit.pirls.reparam_result,
+        &fit.state.canonical_penalties,
+    )?;
+    let count = penalties.iter().map(|penalty| penalty.root.nrows()).sum();
+    let mut rows = Array2::zeros((count, fit.hessian.nrows()));
+    let mut start = 0;
+    for (penalty, &lambda) in penalties.iter().zip(fit.lambdas) {
+        let end = start + penalty.root.nrows();
+        let block = s![start..end, penalty.col_range.clone()];
+        rows.slice_mut(block).assign(&(&penalty.root * lambda.sqrt()));
+        start = end;
+    }
+    Ok(rows)
 }
 
 fn uncertified(error: gam_linalg::utils::CertifiedSymmetricSolveError) -> EstimationError {
@@ -486,11 +503,17 @@ impl CoefficientCovariance {
     ) -> Result<Self, EstimationError> {
         let mut covariance = Self::default();
         if let Some(factor) = &factors.original {
-            let untruncated =
-                covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
+            let inverse_root = inverse_root(fit, factor)?;
+            let untruncated = covariance.form_conditional(
+                fit,
+                factors,
+                factor,
+                &inverse_root,
+                dispersion,
+                posterior,
+            )?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
-            let inverse_root = inverse_root(fit, factor)?;
             let averaged = covariance.average_over_strengths(
                 fit,
                 dispersion,
@@ -544,14 +567,17 @@ impl CoefficientCovariance {
     /// `Vb`, and `F`, `Ve` and `XᵀWX` beside it. Returns `s·H⁻¹` where constraints
     /// truncate `Vb`.
     ///
-    /// `H⁻¹` is formed because it is the estimand. `F` and `Ve` are solved for:
-    /// a product with `H⁻¹` carries `cond(H)` times its backward error, which put
-    /// `H·F` 3.9% away from `XᵀWX` at `cond(H) = 2.1e8` (#2668).
+    /// `H⁻¹` is formed because it is the estimand. `F` comes from its root `Z`: with the rows `E` of the
+    /// penalties, `F = I − H⁻¹EᵀE = I − Z·(E·Z)ᵀ·E`, and no direction of `E·Z` is longer than one. The
+    /// error grows with the root of `cond(H)`. A product with `H⁻¹` put `H·F` 3.9% away from `XᵀWX` at
+    /// `cond(H) = 2.1e8` (#2668), and a solve for it loses every digit of a column that nearly repeats
+    /// others.
     fn form_conditional(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         factors: &ModeFactors<'_>,
         factor: &OriginalBasisHessianFactor<'_>,
+        inverse_root: &Array2<f64>,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
@@ -589,14 +615,25 @@ impl CoefficientCovariance {
         gam_linalg::matrix::symmetrize_in_place(&mut gram);
         // `F = H⁻¹XᵀWX` is not symmetric and must stay so: `Ve = φ·H⁻¹Fᵀ` and the
         // reference degrees of freedom `tr(F²)` read it (gam#1027).
-        let influence =
-            factors.influence_solve(factor, qs, &gram, "influence matrix solve H·F = X'WX")?;
-        let mut frequentist = factors.influence_solve(
-            factor,
-            qs,
-            &influence.t().to_owned(),
-            "frequentist covariance solve H·Ve/φ = Fᵀ",
-        )? * scale;
+        let whole = factors.face.is_none()
+            && !matches!(factor, OriginalBasisHessianFactor::Identified { .. });
+        let (influence, frequentist) = if whole {
+            let penalty = penalty_rows(fit)?;
+            let bent = fast_ab(&penalty, inverse_root);
+            let mut influence = -fast_ab(inverse_root, &fast_atb(&bent, &penalty));
+            influence.diag_mut().mapv_inplace(|penalized| 1.0 + penalized);
+            let frequentist = fast_abt(&fast_ab(&influence, inverse_root), inverse_root);
+            (influence, frequentist)
+        } else {
+            // On a face, and where `H` leaves a direction open, `H⁻¹H` is no identity.
+            let influence =
+                factors.influence_solve(factor, qs, &gram, "influence matrix solve H·F = X'WX")?;
+            let turned = influence.t().to_owned();
+            let label = "frequentist covariance solve H·Ve/φ = Fᵀ";
+            let frequentist = factors.influence_solve(factor, qs, &turned, label)?;
+            (influence, frequentist)
+        };
+        let mut frequentist = frequentist * scale;
         gam_linalg::matrix::symmetrize_in_place(&mut frequentist);
         self.weighted_gram = Some(gram);
         self.influence = Some(influence);
@@ -998,7 +1035,7 @@ fn published_inverse_diagonal(
     let qs = &fit.pirls.reparam_result.qs;
     // A chunk holds its right-hand side and its solution at once.
     let chunk = gam_runtime::resource::rows_for_target_bytes(
-        ResourcePolicy::for_problem(ProblemHints::default())
+        ResourcePolicy::default_library()
             .row_chunk_target_bytes
             .min(MemoryGovernor::global().remaining_bytes()),
         qs.ncols().saturating_mul(2),

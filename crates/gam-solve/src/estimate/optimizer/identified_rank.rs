@@ -5,7 +5,6 @@ use super::*;
 use crate::estimate::identified_hessian::{
     FittedHessianSpectrum, OuterCertificatePoint, certify_fitted_identified_rank,
 };
-use crate::estimate::reml::CriterionRankPredicate;
 use crate::estimate::rho_domain::ResolvabilityDomain;
 use crate::model_types::{
     IdentifiedCoefficientSubspace, IdentifiedRankConstancy, RankConstancyNotEvaluated,
@@ -63,13 +62,8 @@ pub(super) fn identified_subspace(
     let published = criterion
         .as_ref()
         .and_then(|(bundle, decision)| Some((bundle, decision.as_ref()?)));
-    let mut root_priced = false;
     let (spectrum, priced) = match published {
         Some((bundle, decision)) => {
-            root_priced = match decision.predicate {
-                CriterionRankPredicate::IdentifiedSubspace => false,
-                CriterionRankPredicate::RootScale => true,
-            };
             // The criterion's matrix is in the original basis, the spectrum in the inner one.
             let hessian = qs.t().dot(decision.hessian.as_ref()).dot(qs);
             let eigenvectors = qs.t().dot(&decision.operator.eigenvectors);
@@ -134,10 +128,10 @@ pub(super) fn identified_subspace(
                     band: certificate.band,
                 },
                 // The step bounds are taken on the assembled matrix, whose
-                // eigensolve stops at its own rounding band. The penalized root
-                // can price a mode below that, so a refusal here is no evidence
-                // that such a rank moves; a certificate still is one.
-                Err(EstimationError::IdentifiedRankNotLocallyConstant { .. }) if root_priced => {
+                // eigensolve stops at its own rounding band. The factorization of
+                // the rows can price a mode below that, so a refusal here is no
+                // evidence that such a rank moves; a certificate still is one.
+                Err(EstimationError::IdentifiedRankNotLocallyConstant { .. }) => {
                     IdentifiedRankConstancy::NotEvaluated {
                         reason: RankConstancyNotEvaluated::RootScalePricedRank,
                     }

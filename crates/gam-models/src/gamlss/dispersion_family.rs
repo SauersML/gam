@@ -4,7 +4,10 @@
 //! dispersion-channel joint-curvature corrections.
 
 use super::channel_rows::ChannelRow;
-use super::likelihood_rows::{self, ChannelRowFamily, LikelihoodRows, joint_hessian_hooks};
+use super::likelihood_rows::{
+    self, ChannelRowFamily, LikelihoodRows, jeffreys_information_forms,
+    jeffreys_information_hooks, joint_hessian_hooks,
+};
 use super::{
     BlockwiseTermFitResult, GamlssLambdaLayout, LOCATION_SCALE_N_OUTPUTS,
     LocationScaleFamilyBuilder, build_location_scale_block, fit_location_scale_terms,
@@ -1485,6 +1488,8 @@ impl ChannelRowFamily<2> for DispersionGlmLocationScaleFamily {
     }
 }
 
+jeffreys_information_forms!(DispersionGlmLocationScaleFamily);
+
 impl crate::custom_family::JeffreysArming for DispersionGlmLocationScaleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -1651,26 +1656,12 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
         Ok(ll)
     }
 
+    // The blocks are coupled for every member. Where the expected information has no cross term, as
+    // for the NB2's (μ, θ), the gamma's shape and the Tweedie's log(1/φ), the observed one has: a
+    // gamma row at y = 4, μ = 2, ν = 3 has ν(1 − y/μ) = −3 (gam#1119).
     joint_hessian_hooks!();
 
-    /// The joint likelihood Hessian is NOT block-diagonal for any member:
-    /// even the Fisher-orthogonal parameterizations — NB2 `(μ, θ)`, Gamma
-    /// shape `ν`, Tweedie `log(1/φ)` — have zero EXPECTED cross information
-    /// but nonzero per-row OBSERVED cross curvature `∂²NLL/∂η_μ∂η_d`
-    /// (Gamma at `y=4, μ=2, ν=3` has `ν(1−y/μ) = −3`). The former
-    /// `uncoupled = true` shortcut for these members made the outer calculus
-    /// consume a block-diagonal matrix as if it were the exact Hessian.
-    /// The explicit-joint-Hessian marker below is what routes the outer
-    /// dispatch to the trusted coupled override instead (gam#1119).
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        false
-    }
-
-    /// The joint Hessian is the true coupled observed one for every member, so mark
-    /// it explicit for the outer-REML trust dispatch.
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
+    jeffreys_information_hooks!();
 }
 
 /// Term spec consumed by [`fit_dispersion_glm_location_scale_terms`]; mirrors

@@ -180,13 +180,6 @@ impl<'a> PsdWeightsView<'a> {
 pub struct SignedWeightsArc(Arc<Array1<f64>>);
 
 impl SignedWeightsArc {
-    /// Wrap an existing `Arc<Array1<f64>>` as a sign-honest owned weight
-    /// buffer. Cheap (Arc clone is a refcount bump); no allocation, no scan.
-    #[inline]
-    pub fn from_arc(arc: Arc<Array1<f64>>) -> Self {
-        Self(arc)
-    }
-
     /// Take ownership of an `Array1<f64>` and wrap it in an Arc.
     #[inline]
     pub fn from_array(array: Array1<f64>) -> Self {

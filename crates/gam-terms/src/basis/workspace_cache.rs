@@ -38,12 +38,9 @@ impl ConstraintNullspaceCache {
 pub(crate) struct OwnedDataCacheKey {
     pub(crate) rows: usize,
     pub(crate) cols: usize,
-    /// [`hash_arrayview2`] of the view's values: the identity of the MATRIX. A
-    /// data pointer plus strides named an allocation instead (gam#2515): the
-    /// cache outlives the views that feed it, a data matrix freed after one
-    /// basis build is routinely reallocated at the same address for the next
-    /// same-shaped one, and the hit then handed back the previous matrix's
-    /// owned copy as this one's data.
+    /// [`hash_arrayview2`] of the values. An address would name the memory and not the matrix
+    /// (gam#2515): the cache outlives the data, and the next matrix of the same shape often lands
+    /// at the same address.
     pub(crate) value_hash: u64,
 }
 
@@ -71,15 +68,11 @@ impl Default for BasisCacheContext {
     }
 }
 
-/// Explicit per-run workspace for reusable basis-construction caches.
+/// The caches that the bases of one run share. They live as long as the caller keeps this, and
+/// there is no global state.
 ///
-/// Pass one workspace through repeated basis builds to avoid global mutable state
-/// and to keep caching scoped to a caller-controlled lifecycle.
-///
-/// Owned-data cache entries are byte-limited via the
-/// [`gam_runtime::resource::ResourcePolicy`] provided at construction; use
-/// [`BasisWorkspace::with_policy`] for large-scale workloads where a single
-/// entry can be multiple gigabytes.
+/// The copies of the data are limited in bytes by the [`gam_runtime::resource::ResourcePolicy`]
+/// given to [`BasisWorkspace::with_policy`]. A single one can have gigabytes.
 #[derive(Debug)]
 pub struct BasisWorkspace {
     pub(crate) cache: BasisCacheContext,
@@ -102,7 +95,7 @@ impl BasisWorkspace {
         Self::with_policy(gam_runtime::resource::ResourcePolicy::default_library())
     }
 
-    /// Returns the resource policy this workspace was configured with.
+    /// The policy this workspace was made with.
     pub fn policy(&self) -> &gam_runtime::resource::ResourcePolicy {
         &self.policy
     }
@@ -146,27 +139,19 @@ pub(crate) fn shared_owned_data_matrix(
     owned
 }
 
-/// Compute the kernel reparameterisation transform `Z = null(P_centers^T)`.
+/// The frame `Z = null(P(centers)ᵀ)` of a Duchon spline's side conditions: `k` rows and
+/// `k − C(d+r, r)` orthonormal columns.
 ///
-/// `Z` is a `(k, k − C(d+r, r))` orthonormal matrix whose columns span the
-/// null space of the polynomial side-condition system.  Reparameterising the
-/// radial kernel coefficients as `α = Z γ` enforces `P_centers^T α = 0` and
-/// reduces the kernel column count from `k` to `k − C(d+r, r)`.
-///
-/// After this projection the polynomial block `P_data` is appended as separate
-/// explicit unpenalized columns (see `build_duchon_basis_designwithworkspace`),
-/// so the pre-identifiability total width is always `k` (equal to the center
-/// count), regardless of the polynomial null-space dimension.
-///
-/// This is the step that absorbs the full `C(d+r, r)`-dimensional polynomial
-/// null space.  [`SpatialIdentifiability::transform`] then only removes the
-/// intercept.
+/// With `α = Z γ` the coefficients of the kernel fulfil `P(centers)ᵀ α = 0`. The polynomials follow
+/// as columns of their own without a penalty (`DuchonKernel::design`), so the spline has `k`
+/// columns, as many as centers, whatever polynomials it leaves free.
+/// [`SpatialIdentifiability::transform`] then takes out the intercept alone.
 pub(crate) fn kernel_constraint_nullspace(
     centers: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
     cache: &mut BasisCacheContext,
 ) -> Result<Array2<f64>, BasisError> {
-    let centers_centered = mean_centered_centers(centers);
+    let centers_centered = from_mean_of(centers, centers);
     let centers = centers_centered.view();
     let key = ConstraintNullspaceCacheKey {
         centersrows: centers.nrows(),
@@ -184,30 +169,21 @@ pub(crate) fn kernel_constraint_nullspace(
     Ok((*z).clone())
 }
 
-/// Translation-invariant side-condition frame (#1375, mirroring the #1269 tp
-/// fix). `Z = null(P(centers)ᵀ)` is mathematically invariant to subtracting a
-/// per-axis constant from `centers` (the polynomial columns `{1, x, …}` and
-/// `{1, x − x̄, …}` span the same space, so `P` has the same column space and
-/// `P^T` the same null space), but the RRQR pivoting that materialises `Z`
-/// drifts under a large coordinate mean — landing on a different orthonormal
-/// basis of the SAME null space, which would desync the design `K·Z` from the
-/// penalty `ZᵀK_CC Z` across a covariate translation. Subtract the center-cloud
-/// per-axis mean so the factorisation is location-standardized; both a raw and
-/// an already-centered caller then produce bit-identical `Z`. The mean is a
-/// fixed property of the (frozen `UserProvided`) centers, replayed identically
-/// at predict.
-pub(crate) fn mean_centered_centers(centers: ArrayView2<'_, f64>) -> Array2<f64> {
-    let k = centers.nrows();
-    let d = centers.ncols();
-    let center_mean: Vec<f64> = (0..d)
-        .map(|c| centers.column(c).sum() / (k.max(1) as f64))
-        .collect();
-    let mut centers_centered = centers.to_owned();
-    for c in 0..d {
-        let mu = center_mean[c];
-        centers_centered.column_mut(c).mapv_inplace(|v| v - mu);
+/// `points` from the mean of `centers`, where the polynomials of a spline have their origin.
+///
+/// Far from zero `1` and `x` are nearly parallel, and a shift of a covariate would then change the
+/// side conditions, the design and the fit (#1269, #1375). The centers move with the data and are
+/// saved with the smooth, so a prediction finds the same origin.
+pub(crate) fn from_mean_of(
+    centers: ArrayView2<'_, f64>,
+    points: ArrayView2<'_, f64>,
+) -> Array2<f64> {
+    let mut points = points.to_owned();
+    for (mut column, centers) in points.columns_mut().into_iter().zip(centers.columns()) {
+        let mean = centers.sum() / centers.len().max(1) as f64;
+        column.mapv_inplace(|value| value - mean);
     }
-    centers_centered
+    points
 }
 
 /// Refuse centers that the polynomials of `order` use up. The coefficients of the kernel
@@ -237,44 +213,33 @@ fn duchon_constraint_nullspace_of_centered(
     kernel_constraint_nullspace_from_matrix(polynomial_block_from_order(centers, order).view())
 }
 
-/// Cache-free canonical Duchon kernel-constraint null space: the SAME
-/// mean-center → RRQR construction the cached design path uses.
-/// Every consumer of a Duchon `Z` outside the workspace-cached design builder
-/// (e.g. the FFI derivative jets, which must be the exact column-for-column
-/// derivative of the forward design) must route through this one construction;
-/// re-deriving `Z` without the centering lands on a different orthonormal
-/// basis of the same null space and silently desyncs the jet's frame from the
-/// design's.
+/// [`kernel_constraint_nullspace`] without a cache. Whoever needs the `Z` of a design has to take
+/// it from here, as the derivatives for Python do. Without the shift to the mean of the centers it
+/// would be another basis of the same space, and would not fit the columns of the design.
 pub fn duchon_kernel_constraint_nullspace(
     centers: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
 ) -> Result<Array2<f64>, BasisError> {
-    duchon_constraint_nullspace_of_centered(mean_centered_centers(centers).view(), order)
+    duchon_constraint_nullspace_of_centered(from_mean_of(centers, centers).view(), order)
 }
 
-/// The order of the thin plate on `centers` and the frame `Z = null(P(centers)ᵀ)` of its
-/// side conditions, where `P` holds the polynomials that order leaves free.
+/// The order of the thin plate on `centers` and the frame `Z = null(P(centers)ᵀ)` of its side
+/// conditions, where `P` holds the polynomials that order leaves free.
 ///
-/// The order is the one with the most polynomials that the centers determine and that are
-/// fewer than the centers ([`ThinPlateOrder`]). It depends on the centers alone, so a
-/// saved smooth finds it again.
+/// The order is the one with the most polynomials that the centers determine and that are fewer
+/// than the centers ([`ThinPlateOrder`]). It depends on the centers alone, so a saved smooth finds
+/// it again.
 ///
-/// Mean-centers the centers before the RRQR, exactly like the Duchon
-/// [`kernel_constraint_nullspace`] (#1375). The dense thin-plate builder factors
-/// the knot-mean-centered knots (#1269) and freezes its radial reparam `V` in
-/// that `Z` frame, while every metadata consumer (the n-free penalty re-key, the
-/// ψ / log-κ design and penalty derivatives, the lazy chunked design) calls this
-/// function with the RAW frozen centers. Without the centering, a coordinate
-/// offset or scale changes the RRQR pivot order, so those consumers land on a
-/// rotated orthonormal basis `Z_raw = Z_centered·W` of the same null space and
-/// apply the frozen `V` in the wrong frame (`Vᵀ Wᵀ Ω W V ≠ Vᵀ Ω V`).
-/// Centering here makes a raw and an already-centered caller agree.
+/// The centers are taken from their mean (#1269, #1375). The saved transform `V` of the kernel
+/// belongs to that `Z`, and the penalties, the derivatives and the design in chunks come here with
+/// the centers as they were saved. A shift or a scale changes the pivots of the QR, which gives
+/// another basis `Z·W` of the same space, for which `V` would be wrong.
 pub(crate) fn thin_plate_side_conditions(
     centers: ArrayView2<'_, f64>,
     cache: &mut BasisCacheContext,
 ) -> Result<(ThinPlateOrder, Array2<f64>), BasisError> {
     let (k, dimension) = centers.dim();
-    let centers_centered = mean_centered_centers(centers);
+    let centers_centered = from_mean_of(centers, centers);
     let centers = centers_centered.view();
     let key = ConstraintNullspaceCacheKey {
         centersrows: k,

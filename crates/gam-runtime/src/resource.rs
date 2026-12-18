@@ -625,13 +625,6 @@ impl SearchLaneBudget {
     }
 }
 
-/// Marks code paths that are structurally operator-only, where any dense fallback would be a
-/// bug.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ProblemHints {
-    pub marginal_slope_large_scale_active: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivativeStorageMode {
     /// Operator-backed only; no dense fallback.
@@ -699,18 +692,6 @@ impl ResourcePolicy {
             derivative_storage_mode: DerivativeStorageMode::AnalyticOperatorRequired,
             ..base
         }
-    }
-
-    /// The policy for a problem. Its shape alone never changes the mode: that would only move a
-    /// cliff in rows and columns to one in bytes. Outside structurally operator-only paths, an
-    /// operation decides from its predicted live bytes against the governor's remaining budget.
-    ///
-    /// `hints.marginal_slope_large_scale_active` forces strict mode.
-    pub fn for_problem(hints: ProblemHints) -> Self {
-        if hints.marginal_slope_large_scale_active {
-            return Self::analytic_operator_required();
-        }
-        Self::default_library()
     }
 
     pub const fn material_policy(&self) -> MaterializationPolicy {
@@ -1068,15 +1049,6 @@ mod resource_policy_tests {
         assert_eq!(prediction_chunk_rows(32, 2, 100_000), 4096);
         assert_eq!(prediction_chunk_rows(1, 1, 7), 7);
         assert_eq!(prediction_chunk_rows(1, 1, 0), 1);
-    }
-
-    #[test]
-    fn only_the_large_marginal_slope_problem_forbids_dense_operators() {
-        for large in [false, true] {
-            let hints = ProblemHints { marginal_slope_large_scale_active: large };
-            let policy = ResourcePolicy::for_problem(hints).material_policy();
-            assert_eq!(policy.allow_operator_materialization, !large);
-        }
     }
 
     #[test]

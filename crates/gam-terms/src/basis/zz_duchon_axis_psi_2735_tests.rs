@@ -149,24 +149,10 @@ fn duchon_direct_pfd_axis_collision_uses_exact_algebraic_carrier_2735() {
         !duchon_hybrid_stable_integral_applies(p_order, s_order, dim),
         "the discriminator must exercise the direct partial-fraction route"
     );
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let radial = RadialScalarKind::Duchon {
-        length_scale,
-        p_order,
-        s_order,
-        dim,
-        coeffs: coeffs.clone(),
-    };
+    let kernel = BlendedKernel::new(length_scale, p_order, s_order, dim).expect("the kernel");
+    let radial = RadialScalarKind::Duchon(kernel.clone());
     let (value, global_first, global_second) =
-        duchon_partial_fraction_kernel_psi_triplet(
-            0.0,
-            length_scale,
-            p_order,
-            s_order,
-            dim,
-            &coeffs,
-        )
-        .expect("direct collision ψ jet");
+        kernel.psi_triplet(0.0).expect("direct collision ψ jet");
     let (encoded_value, encoded_q, encoded_t, marked) = radial
         .eval_per_axis_psi_carriers(0.0)
         .expect("per-axis collision carrier");
@@ -222,16 +208,16 @@ fn duchon_native_penalty_axis_psi_matches_a_central_difference_of_the_value_2735
     .expect("native per-axis derivatives");
 
     let value_blocks = |local: &DuchonBasisSpec| -> Vec<Array2<f64>> {
-        let candidates = duchon_native_penalty_candidates(
+        let kernel = DuchonKernel::new(
             centers.view(),
             local.hybrid_length_scale().expect("resolved hybrid scale"),
             local.power,
             order,
             local.aniso_log_scales.as_deref(),
-            &z,
-            transform.as_ref(),
         )
-        .expect("native penalty candidates");
+        .expect("the kernel");
+        let candidates = duchon_native_penalty_candidates(&kernel, &z, transform.as_ref(), None)
+            .expect("native penalty candidates");
         filter_penalty_candidates(candidates)
             .expect("filter native candidates")
             .active

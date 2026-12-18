@@ -34,13 +34,17 @@ pub(crate) fn validate_center_count(num_centers: usize) -> Result<(), BasisError
     Ok(())
 }
 
+/// `num_centers` rows that stand for cells of equal mass.
+///
+/// The largest cell is halved along its [`principal_axis`] until there are enough, and the row next
+/// to the mean of a cell stands for it. The axis turns with the data, and so do the centers. After a
+/// rotation another coordinate can be the widest, so a cut along that one moved them (#1456).
 pub(crate) fn select_equal_mass_centers(
     data: ArrayView2<'_, f64>,
     num_centers: usize,
 ) -> Result<Array2<f64>, BasisError> {
     validate_center_count(num_centers)?;
-    let n = data.nrows();
-    let d = data.ncols();
+    let (n, d) = data.dim();
     if num_centers > n {
         crate::bail_invalid_basis!(
             "equal-mass center selection requested {num_centers} centers but data has {n} rows"
@@ -49,285 +53,148 @@ pub(crate) fn select_equal_mass_centers(
     if d == 0 {
         crate::bail_invalid_basis!("equal-mass center selection requires at least one column");
     }
-    #[derive(Clone, Copy)]
-    struct Leaf {
-        pub(crate) start: usize,
-        pub(crate) end: usize,
-    }
-
-    // Recursive equal-mass partition that splits each leaf along its PRINCIPAL
-    // axis (the leading eigen-direction of the leaf covariance), rather than along
-    // its widest *coordinate* axis. An axis-aligned k-d-tree split is NOT
-    // rotation-equivariant: under a rigid rotation of the inputs the per-leaf
-    // coordinate spans change, "the widest coordinate" can flip, and a different
-    // center set results — which is the root cause of #1456 (default
-    // `tps(x,z)` drifting under rotation). The principal axis rotates with
-    // the data, so projecting onto it and splitting at the equal-mass median
-    // along that axis selects the SAME points (up to the rotation), making the
-    // low-rank center set rotation-equivariant while staying deterministic and
-    // permutation-invariant. The 2-D principal direction is taken from the
-    // closed-form covariance angle (continuous through near-isotropic leaves)
-    // rather than from `eigh`, whose eigenvalue ordering swaps discontinuously at
-    // near-degeneracy and would flip the split by 90° under rotation. Keep all row
-    // indices in a single buffer and sort subranges in-place so center selection
-    // stays exact without allocating fresh index vectors at every split.
+    // Each cell is a range of `order`.
     let mut order: Vec<usize> = (0..n).collect();
-    let mut leaves = vec![Leaf { start: 0, end: n }];
-
-    // Leading-eigenvector ("principal") axis of the leaf covariance. The sign of
-    // an eigenvector is arbitrary; we canonicalise it deterministically (largest
-    // |component| made positive, lowest index breaking magnitude ties) so the
-    // sort order — and hence the chosen split — is reproducible. The median
-    // split itself is sign-invariant, but canonicalisation also pins the
-    // tie-break ordering used for points with equal projections. Returns `None`
-    // when the leaf has no usable spread (all eigenvalues ~0), in which case the
-    // caller falls back to a deterministic coordinate-lexicographic order.
-    let principal_axis = |slice: &[usize]| -> Option<Vec<f64>> {
-        let m = slice.len();
-        if m < 2 {
-            return None;
-        }
-        let mut centroid = vec![0.0_f64; d];
-        for &idx in slice {
-            for j in 0..d {
-                centroid[j] += data[[idx, j]];
-            }
-        }
-        let inv = 1.0 / m as f64;
-        for v in &mut centroid {
-            *v *= inv;
-        }
-        // Covariance (d×d, small): symmetric accumulation of centred outer
-        // products. d is the covariate dimension (typically 2 for thinplate).
-        let mut cov = Array2::<f64>::zeros((d, d));
-        for &idx in slice {
-            for a in 0..d {
-                let da = data[[idx, a]] - centroid[a];
-                for b in a..d {
-                    let db = data[[idx, b]] - centroid[b];
-                    cov[[a, b]] += da * db;
-                }
-            }
-        }
-        for a in 0..d {
-            cov[[a, a]] *= inv;
-            for b in (a + 1)..d {
-                cov[[a, b]] *= inv;
-                cov[[b, a]] = cov[[a, b]];
-            }
-        }
-        if cov.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        // Leading principal direction of the leaf covariance. For the 2-D case
-        // (the thin-plate `(x, z)` smooth of #1456) use the CLOSED-FORM principal
-        // angle of the 2×2 symmetric covariance rather than `eigh`. `eigh` returns
-        // eigenvectors ordered by eigenvalue, so when a leaf is near-isotropic
-        // (the two eigenvalues nearly equal) an arbitrarily small perturbation —
-        // such as the rounding introduced by rotating the inputs — can SWAP the
-        // ordering and flip the chosen axis by 90°, producing a completely
-        // different partition (the #1456 failure: residual ~1.5, a different
-        // center set). The closed form
-        //     θ = ½·atan2(2·S_xy, S_xx − S_yy)
-        // is CONTINUOUS in the covariance entries, so it tracks the major axis
-        // smoothly through near-degeneracy, and it is rotation-equivariant: under
-        // a rotation by φ the pair (2·S_xy, S_xx − S_yy) rotates by 2φ, so θ
-        // rotates by exactly φ. It is undefined only at EXACT isotropy
-        // (S_xy == 0 and S_xx == S_yy), where there is no preferred axis and we
-        // fall back to the coordinate-lexicographic order. Higher dimensions keep
-        // the `eigh` path (the rotation-invariance regression is 2-D).
-        let mut axis: Vec<f64> = if d == 2 {
-            let sxx = cov[[0, 0]];
-            let syy = cov[[1, 1]];
-            let sxy = cov[[0, 1]];
-            if sxy == 0.0 && sxx == syy {
-                return None;
-            }
-            let angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-            vec![angle.cos(), angle.sin()]
-        } else {
-            // `eigh` returns eigenvalues in ascending order, so the principal axis
-            // is the LAST column. Fall back to coordinate order if it cannot factor.
-            let (evals, evecs) = cov.eigh(Side::Lower).ok()?;
-            let last = evals.len().checked_sub(1)?;
-            if !(evals[last] > 0.0) {
-                return None;
-            }
-            (0..d).map(|r| evecs[[r, last]]).collect()
-        };
-        if axis.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        // Canonical, rotation-EQUIVARIANT orientation: point the axis toward the
-        // leaf member farthest from the centroid. Distance-to-centroid is
-        // rotation-invariant and the lowest-index tie-break is rotation-stable, so
-        // the SAME row is chosen for the rotated leaf and the axis SIGN is
-        // therefore equivariant (it rotates with the data). A canonical
-        // orientation — not merely a canonical line — is required because an
-        // equal-mass split of an ODD-sized leaf is asymmetric (the extra point
-        // falls on one side of the median): a bare sign flip of the axis would
-        // reassign the median point and produce a different partition under
-        // rotation. Orienting by the farthest point removes that ambiguity.
-        let mut far_idx = slice[0];
-        let mut far_d2 = f64::NEG_INFINITY;
-        for &idx in slice {
-            let mut d2 = 0.0_f64;
-            for j in 0..d {
-                let delta = data[[idx, j]] - centroid[j];
-                d2 += delta * delta;
-            }
-            if d2 > far_d2 || (d2 == far_d2 && idx < far_idx) {
-                far_d2 = d2;
-                far_idx = idx;
-            }
-        }
-        let mut proj = 0.0_f64;
-        for j in 0..d {
-            proj += (data[[far_idx, j]] - centroid[j]) * axis[j];
-        }
-        if proj < 0.0 {
-            for v in &mut axis {
-                *v = -*v;
-            }
-        } else if proj == 0.0 {
-            // Farthest point sits orthogonal to the axis (no orientation cue):
-            // fall back to the deterministic magnitude-pivot sign so the split is
-            // still reproducible.
-            let mut pivot = 0usize;
-            for r in 1..d {
-                if axis[r].abs() > axis[pivot].abs() {
-                    pivot = r;
-                }
-            }
-            if axis[pivot] < 0.0 {
-                for v in &mut axis {
-                    *v = -*v;
-                }
-            }
-        }
-        Some(axis)
-    };
-
-    while leaves.len() < num_centers {
-        let mut split_pos = None;
-        let mut split_size = 0usize;
-        for (i, leaf) in leaves.iter().enumerate() {
-            let leaf_size = leaf.end - leaf.start;
-            if leaf_size > split_size && leaf_size > 1 {
-                split_size = leaf_size;
-                split_pos = Some(i);
-            }
-        }
-        let Some(pos) = split_pos else {
-            break;
-        };
-
-        let leaf = leaves.swap_remove(pos);
-        let axis = principal_axis(&order[leaf.start..leaf.end]);
-        match axis {
-            Some(axis) => {
-                // Project each row onto the principal axis and sort by the scalar
-                // projection (index tie-break for determinism). The projection
-                // rotates with the data, so this split is rotation-equivariant.
-                order[leaf.start..leaf.end].sort_by(|&a, &b| {
-                    let mut pa = 0.0_f64;
-                    let mut pb = 0.0_f64;
-                    for j in 0..d {
-                        pa += data[[a, j]] * axis[j];
-                        pb += data[[b, j]] * axis[j];
-                    }
-                    let ord = pa.total_cmp(&pb);
-                    if ord.is_eq() { a.cmp(&b) } else { ord }
-                });
-            }
-            None => {
-                // Degenerate leaf (no spread / non-finite covariance): fall back
-                // to a deterministic coordinate-lexicographic order so the split
-                // is still well defined and permutation-invariant.
-                order[leaf.start..leaf.end].sort_by(|&a, &b| {
-                    for j in 0..d {
-                        let ord = data[[a, j]].total_cmp(&data[[b, j]]);
-                        if !ord.is_eq() {
-                            return ord;
-                        }
-                    }
-                    a.cmp(&b)
-                });
-            }
-        }
-        let mid = leaf.start + (split_size / 2);
-
-        if mid == leaf.start || mid == leaf.end {
-            leaves.push(leaf);
-            break;
-        }
-
-        leaves.push(Leaf {
-            start: leaf.start,
-            end: mid,
+    let mut cells: Vec<Range<usize>> = vec![0..n];
+    while cells.len() < num_centers {
+        // The first of the largest cells. It has two rows at least, as there are more rows than
+        // cells.
+        let largest = (1..cells.len()).fold(0_usize, |best, cell| {
+            if cells[cell].len() > cells[best].len() { cell } else { best }
         });
-        leaves.push(Leaf {
-            start: mid,
-            end: leaf.end,
+        let cell = cells.swap_remove(largest);
+        let rows = &mut order[cell.clone()];
+        let axis = principal_axis(data, rows);
+        rows.sort_by(|&a, &b| {
+            let by_place = match &axis {
+                Some(axis) => {
+                    let along = |row: usize| {
+                        (0..d).fold(0.0_f64, |sum, j| sum + data[[row, j]] * axis[j])
+                    };
+                    along(a).total_cmp(&along(b))
+                }
+                None => (0..d)
+                    .map(|j| data[[a, j]].total_cmp(&data[[b, j]]))
+                    .find(|order| order.is_ne())
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            };
+            by_place.then(a.cmp(&b))
         });
-    }
-
-    if leaves.len() < num_centers {
-        crate::bail_invalid_basis!(
-            "equal-mass partition produced {} leaves, expected {num_centers}",
-            leaves.len()
-        );
+        let middle = cell.start + cell.len() / 2;
+        cells.push(cell.start..middle);
+        cells.push(middle..cell.end);
     }
 
     let mut centers = Array2::<f64>::zeros((num_centers, d));
-    for (c, leaf) in leaves.iter().take(num_centers).enumerate() {
-        let slice = &order[leaf.start..leaf.end];
-        let m = slice.len() as f64;
-        let mut centroid = vec![0.0_f64; d];
-        for &idx in slice {
-            for j in 0..d {
-                centroid[j] += data[[idx, j]];
-            }
+    for (cell, mut center) in cells.iter().zip(centers.rows_mut()) {
+        let rows = &order[cell.clone()];
+        let mut mean = column_sums(data, rows);
+        for value in &mut mean {
+            *value /= rows.len() as f64;
         }
-        for v in &mut centroid {
-            *v /= m.max(1.0);
-        }
-
-        let best_idx = slice
+        let nearest = rows
             .par_iter()
-            .filter_map(|&idx| {
-                let mut d2 = 0.0;
-                for j in 0..d {
-                    let delta = data[[idx, j]] - centroid[j];
-                    d2 += delta * delta;
-                }
-                if d2.is_finite() {
-                    Some((idx, d2))
-                } else {
-                    None
-                }
-            })
-            .reduce_with(|a, b| {
-                if b.1 < a.1 || (b.1 == a.1 && b.0 < a.0) {
-                    b
-                } else {
-                    a
-                }
-            })
-            .map(|(idx, _)| idx)
-            .unwrap_or(slice[0]);
-        centers.row_mut(c).assign(&data.row(best_idx));
+            .map(|&row| (squared_distance(data, row, &mean), row))
+            .filter(|(distance, _)| distance.is_finite())
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map_or(rows[0], |(_, row)| row);
+        center.assign(&data.row(nearest));
     }
     Ok(centers)
 }
 
+fn column_sums(data: ArrayView2<'_, f64>, rows: &[usize]) -> Vec<f64> {
+    (0..data.ncols())
+        .map(|j| rows.iter().fold(0.0_f64, |sum, &row| sum + data[[row, j]]))
+        .collect()
+}
+
+fn squared_distance(data: ArrayView2<'_, f64>, row: usize, point: &[f64]) -> f64 {
+    point.iter().enumerate().fold(0.0_f64, |sum, (j, &value)| {
+        let delta = data[[row, j]] - value;
+        sum + delta * delta
+    })
+}
+
+/// The direction along which `rows` spread the most, or `None` where there is no such one.
+///
+/// In two dimensions it is the angle `½·atan2(2·S_xy, S_xx − S_yy)` of the covariance, which is
+/// continuous and turns with the data. `eigh` sorts by the eigenvalues, and where these are nearly
+/// equal the rounding of a rotation was enough to swap them and turn the axis by 90° (#1456).
+///
+/// It points to the row farthest from the mean. An odd number of rows has no equal halves, and
+/// which one gets the row in the middle depends on the side the count starts from.
+fn principal_axis(data: ArrayView2<'_, f64>, rows: &[usize]) -> Option<Vec<f64>> {
+    let d = data.ncols();
+    let inverse_count = 1.0 / rows.len() as f64;
+    let mut mean = column_sums(data, rows);
+    for value in &mut mean {
+        *value *= inverse_count;
+    }
+    let mut covariance = Array2::<f64>::zeros((d, d));
+    for &row in rows {
+        for a in 0..d {
+            let delta = data[[row, a]] - mean[a];
+            for b in a..d {
+                covariance[[a, b]] += delta * (data[[row, b]] - mean[b]);
+            }
+        }
+    }
+    for a in 0..d {
+        for b in a..d {
+            covariance[[a, b]] *= inverse_count;
+            covariance[[b, a]] = covariance[[a, b]];
+        }
+    }
+    if covariance.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let mut axis = if d == 2 {
+        let (xx, xy, yy) = (covariance[[0, 0]], covariance[[0, 1]], covariance[[1, 1]]);
+        if xy == 0.0 && xx == yy {
+            return None;
+        }
+        let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+        vec![angle.cos(), angle.sin()]
+    } else {
+        let (values, vectors) = covariance.eigh(Side::Lower).ok()?;
+        if !(values[d - 1] > 0.0) {
+            return None;
+        }
+        vectors.column(d - 1).to_vec()
+    };
+    if axis.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let distance = |row: usize| squared_distance(data, row, &mean);
+    let farthest = rows.iter().fold(rows[0], |best, &row| {
+        let farther = distance(row).total_cmp(&distance(best)).then(best.cmp(&row));
+        if farther.is_gt() { row } else { best }
+    });
+    let mut side =
+        (0..d).fold(0.0_f64, |sum, j| sum + (data[[farthest, j]] - mean[j]) * axis[j]);
+    if side == 0.0 {
+        // That row is on neither side. The first of the largest components is then positive.
+        side = axis.iter().fold(0.0_f64, |best, &value| {
+            if value.abs() > best.abs() { value } else { best }
+        });
+    }
+    if side < 0.0 {
+        for value in &mut axis {
+            *value = -*value;
+        }
+    }
+    Some(axis)
+}
+
+/// `num_centers` rows that cut the widest coordinate into parts of equal mass, each part's middle
+/// one.
 pub(crate) fn select_equal_mass_covar_representative_centers(
     data: ArrayView2<'_, f64>,
     num_centers: usize,
 ) -> Result<Array2<f64>, BasisError> {
     validate_center_count(num_centers)?;
-    let n = data.nrows();
-    let d = data.ncols();
+    let (n, d) = data.dim();
     if num_centers > n {
         crate::bail_invalid_basis!(
             "equal-mass covariate-representative center selection requested {num_centers} centers but data has {n} rows"
@@ -336,44 +203,26 @@ pub(crate) fn select_equal_mass_covar_representative_centers(
     if d == 0 {
         crate::bail_invalid_basis!(
             "equal-mass covariate-representative center selection requires at least one column"
-                .to_string(),
         );
     }
-
-    let mut split_dim = 0usize;
-    let mut best_span = f64::NEG_INFINITY;
-    for j in 0..d {
-        let mut minv = f64::INFINITY;
-        let mut maxv = f64::NEG_INFINITY;
-        for i in 0..n {
-            let v = data[[i, j]];
-            if v < minv {
-                minv = v;
-            }
-            if v > maxv {
-                maxv = v;
-            }
-        }
-        let span = maxv - minv;
-        if span > best_span {
-            best_span = span;
-            split_dim = j;
-        }
-    }
+    let ends = (f64::INFINITY, f64::NEG_INFINITY);
+    let spans: Vec<f64> = data
+        .columns()
+        .into_iter()
+        .map(|column| column.iter().fold(ends, |(low, high), &v| (low.min(v), high.max(v))))
+        .map(|(low, high)| high - low)
+        .collect();
+    let widest = (1..d).fold(0_usize, |best, j| if spans[j] > spans[best] { j } else { best });
 
     let mut sorted: Vec<usize> = (0..n).collect();
     sorted.sort_by(|&a, &b| {
-        let ord = data[[a, split_dim]].total_cmp(&data[[b, split_dim]]);
-        if ord.is_eq() { a.cmp(&b) } else { ord }
+        data[[a, widest]].total_cmp(&data[[b, widest]]).then(a.cmp(&b))
     });
 
     let mut centers = Array2::<f64>::zeros((num_centers, d));
-    for c in 0..num_centers {
-        let lo = (c * n) / num_centers;
-        let hi = ((c + 1) * n) / num_centers;
-        let chunk = &sorted[lo..hi.max(lo + 1)];
-        let mid = chunk[chunk.len() / 2];
-        centers.row_mut(c).assign(&data.row(mid));
+    for (c, mut center) in centers.rows_mut().into_iter().enumerate() {
+        let part = &sorted[c * n / num_centers..(c + 1) * n / num_centers];
+        center.assign(&data.row(part[part.len() / 2]));
     }
     Ok(centers)
 }
@@ -393,11 +242,8 @@ pub(crate) fn select_kmeans_centers(
     // No row has a center before the first sweep.
     let mut assign = vec![usize::MAX; n];
 
-    // Lloyd sweeps over every row, so the centers come from one estimator at
-    // every n (SPEC rule 6); each observation's nearest-center query is
-    // independent. A sweep that reassigns no row reproduces the previous
-    // centroids bit for bit, and so would every later sweep, so stopping there
-    // returns exactly what the remaining sweeps would.
+    // Every sweep of Lloyd's method reads all rows, whatever their number (SPEC rule 6). After one
+    // that moves no row every later one gives the same centers.
     const KMEANS_CHUNK: usize = 4096;
     for _ in 0..max_iter.max(1) {
         // Assignment: find nearest center for each observation.

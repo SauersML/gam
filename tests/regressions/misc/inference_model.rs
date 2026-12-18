@@ -10,7 +10,7 @@ fn gaussian(estimator: FittedEstimator) -> FittedModelPayload {
         link: Some(StandardLink::Identity),
         latent_cloglog_state: None,
         mixture_state: None,
-        sas_state: None,
+        beta_logistic_state: None,
     };
     let [formula, name] = ["y ~ 1", "gaussian"].map(str::to_string);
     let mut payload = FittedModelPayload::new(formula, family, name);

@@ -1,13 +1,14 @@
 //! A Duchon smooth of two covariates: the derivatives of its design in the logarithms of the scales
 //! of the axes, a design that is too large to store, and one that is built from a kept basis.
 
-use Derivative::{First, Mixed, Second};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_runtime::resource::ResourcePolicy;
 use gam_terms::basis::{
     BasisMetadata, BasisWorkspace, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
     DuchonOperatorPenaltySpec, FixedRowSpaceProjector, ImplicitDesignPsiDerivative,
-    MaternLengthScale, OneDimensionalBoundary, SpatialIdentifiability, build_duchon_basis,
+    MaternLengthScale, OneDimensionalBoundary, PsiDerivative,
+    PsiDerivative::{First, Second},
+    SpatialIdentifiability, build_duchon_basis,
     build_duchon_basis_log_kappa_aniso_derivatives, build_duchon_basiswithworkspace,
 };
 use ndarray::{Array1, Array2, Axis};
@@ -27,35 +28,13 @@ fn spec(center_strategy: CenterStrategy, power: f64, contrast: f64) -> DuchonBas
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Derivative {
-    First(usize),
-    Second(usize),
-    Mixed,
-}
-
 /// A derivative as a matrix, after a check that the operator multiplies as this matrix does.
-fn matrix(operator: &ImplicitDesignPsiDerivative, derivative: Derivative) -> Array2<f64> {
-    let matrix = match derivative {
-        First(axis) => operator.materialize_first(axis),
-        Second(axis) => operator.materialize_second_diag(axis),
-        Mixed => operator.materialize_second_cross(0, 1),
-    }
-    .expect("a derivative");
+fn matrix(operator: &ImplicitDesignPsiDerivative, derivative: PsiDerivative) -> Array2<f64> {
+    let matrix = operator.matrix(derivative).expect("a derivative");
     let right = Array1::from_shape_fn(matrix.ncols(), |j| (j as f64 + 0.3).sin());
     let left = Array1::from_shape_fn(matrix.nrows(), |i| (i as f64 + 0.7).cos());
-    let (u, v) = (&right.view(), &left.view());
-    let (forward, back) = match derivative {
-        First(axis) => (operator.forward_mul(axis, u), operator.transpose_mul(axis, v)),
-        Second(axis) => (
-            operator.forward_mul_second_diag(axis, u),
-            operator.transpose_mul_second_diag(axis, v),
-        ),
-        Mixed => (
-            operator.forward_mul_second_cross(0, 1, u),
-            operator.transpose_mul_second_cross(0, 1, v),
-        ),
-    };
+    let forward = operator.forward(derivative, &right.view());
+    let back = operator.transpose(derivative, &left.view());
     for (product, direct) in [(forward, matrix.dot(&right)), (back, matrix.t().dot(&left))] {
         let gaps = product.expect("a product") - direct;
         assert!(gaps.iter().all(|gap| gap.abs() < 1e-10), "{derivative:?}: {gaps:.1e}");
@@ -121,13 +100,13 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
         let operator = operator.expect("derivatives").implicit_operator.expect("an operator");
         let projected = operator.clone().with_fixed_row_space_projection(projector.clone());
         let projected = projected.expect("a projected operator");
-        for derivative in [First(0), First(1), Second(0), Second(1), Mixed] {
+        for derivative in [First(0), First(1), Second(0, 0), Second(1, 1), Second(0, 1)] {
             let quotient = |h: f64| match derivative {
                 First(axis) => (one(axis, h) - one(axis, -h)) / (2.0 * h),
-                Second(axis) => {
+                Second(axis, other) if axis == other => {
                     (one(axis, h) + one(axis, -h) - 2.0 * design([0.0; 2])) / (h * h)
                 }
-                Mixed => {
+                Second(..) => {
                     let same = design([h, h]) + design([-h, -h]);
                     (same - design([h, -h]) - design([-h, h])) / (4.0 * h * h)
                 }
@@ -142,9 +121,8 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
         }
         for axis in 0..2 {
             let first = matrix(&projected, First(axis));
-            let mut row = Array1::zeros(first.ncols());
-            projected.row_vector_first_into(axis, 3, row.view_mut()).expect("a row");
-            let gaps = row - first.row(3);
+            let row = projected.row_chunk(First(axis), 3..4).expect("a row");
+            let gaps = &row.row(0) - &first.row(3);
             assert!(gaps.iter().all(|gap| gap.abs() < 1e-10), "{case}, axis {axis}: {gaps:.1e}");
         }
     }

@@ -205,13 +205,12 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         );
     }
 
+    use gam_problem::Derivative;
     use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
 
     let n_rho = rho0.len();
-    let (gradient, hessian) = custom_family_outer_derivatives(family, specs, options);
-    let outer_hessian_absence =
-        crate::joint_newton::custom_family_outer_hessian_absence(family, specs, options);
-    let hessian_declared = hessian.is_analytic();
+    let outer_hessian_absence = custom_family_outer_hessian_absence(family, options);
+    let hessian_declared = outer_hessian_absence.is_none();
     let domain = resolvability_rho_domain_and_limit_faces(
         specs,
         &label_layout,
@@ -243,8 +242,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         Vec::new()
     };
     let mut problem = OuterProblem::new(n_rho)
-        .with_gradient(gradient)
-        .with_hessian(hessian)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(if hessian_declared { Derivative::Analytic } else { Derivative::Unavailable })
         // An armed Jeffreys term makes the outer Hessian an order-five computation, most of an
         // evaluation's cost, so the search then runs on the gradient and the certificate alone
         // prices the Hessian (#2898). Without the term the Hessian pays for itself (#3306).
@@ -468,7 +467,7 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
     penalty_counts: &[usize],
     log_lambdas: &Array1<f64>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let tightened = criterion_inner_solve_options(family, options, 0);
+    let tightened = criterion_inner_solve_options(options, 0);
     let inner = inner_blockwise_fit(
         family,
         specs,

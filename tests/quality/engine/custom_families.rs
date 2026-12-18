@@ -110,10 +110,6 @@ impl<L: RowLikelihood<K>, const K: usize> CustomFamily for RowFamily<L, K> {
         Some((0..specs.len()).collect())
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let rows = self.rows(states);
         let hessians: Vec<_> = rows.iter().map(|row| row.h).collect();

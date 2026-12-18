@@ -963,7 +963,7 @@ mod tests {
         // The link with two parameters of its own has the data another test fits it to.
         let learned = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../gam-cli/tests/fixtures/bug_hunt_sas_link_cap_guard.csv"
+            "/../gam-cli/tests/fixtures/learned_link_a.csv"
         );
         let mut learned = csv::Reader::from_path(learned).expect("fixture");
         let headers = learned.headers().expect("headers").iter().map(str::to_string).collect();
@@ -972,7 +972,7 @@ mod tests {
         for (family, link, levels, table) in [
             ("binomial", Some("cloglog"), None, table(&event)),
             ("binomial", Some("probit"), None, table(&event)),
-            ("binomial", Some("sas"), None, learned),
+            ("binomial", Some("beta-logistic"), None, learned),
             ("gamma", Some("log"), None, table(&positive)),
             ("expectile", None, Some(vec![0.9]), table(&|rank, x| positive(rank, x).ln())),
         ] {

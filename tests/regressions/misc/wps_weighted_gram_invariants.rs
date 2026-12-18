@@ -58,6 +58,23 @@ fn penalized_hessian_times_influence_equals_weighted_gram() {
     });
 }
 
+/// The columns of a long kernel nearly repeat each other. Solved for with the Hessian, the diagonal of
+/// F was rounding, and a `matern()` of one variable on 20,000 rows had an EDF of zero.
+#[test]
+fn nearly_dependent_columns_keep_their_degrees_of_freedom() {
+    init_parallelism();
+    for rows in [300, 20_000] {
+        let [x, y] = noisy_curve(rows, 5, 0.3, |x| (6.0 * x).sin());
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        let fit = fit_standard("y ~ matern(x)", &data, &config("gaussian")).fit;
+        let influence = fit.coefficient_influence().expect("an influence");
+        let (trace, edf) = (influence.diag().sum(), fit.edf_total().expect("an EDF"));
+        assert!((trace - edf).abs() <= 1e-5 * edf, "{rows} rows: tr F {trace}, EDF {edf}");
+        let squared = (influence * &influence.t()).sum();
+        assert!(squared > 1.0 && squared <= edf * (1.0 + 1e-5), "{rows} rows: tr F² {squared}");
+    }
+}
+
 #[track_caller]
 fn compare(fit: &StandardFitResult, y: &[f64]) -> ModelComparison {
     let geometry = fit.fit.artifacts.pirls.as_ref().expect("the converged fit");

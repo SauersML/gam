@@ -548,15 +548,17 @@ fn blocks_for(
         .collect()
 }
 
-/// `½ Σ ln λ_i` with the smallest eigenvalues held at `1e-12`, and the roundoff one eigensolve
-/// leaves on it: Jeffreys' logarithm without the upper bound of the production prior.
+/// `½ Σ ln max(λ_i, 1e-12)`, Jeffreys' logarithm without the upper bound of the production prior,
+/// and its width over the interval one eigensolve leaves around each `λ_i`. An eigenvalue that is
+/// negative beyond that interval is held whatever its rounding, and adds none.
 fn unbounded_jeffreys(spectrum: &[f64]) -> (f64, f64) {
     const ZERO: f64 = 1e-12;
     let largest = spectrum.iter().fold(ZERO, |acc, &lambda| acc.max(lambda));
     let perturbation = spectrum.len() as f64 * f64::EPSILON * largest;
+    let half_log = |lambda: f64| 0.5 * lambda.max(ZERO).ln();
     spectrum.iter().fold((0.0, 0.0), |(value, roundoff), &lambda| {
-        let lambda = lambda.max(ZERO);
-        (value + 0.5 * lambda.ln(), roundoff + 0.5 * perturbation / lambda)
+        let width = half_log(lambda + perturbation) - half_log(lambda - perturbation);
+        (value + half_log(lambda), roundoff + width)
     })
 }
 

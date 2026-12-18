@@ -3,9 +3,7 @@
 
 use super::*;
 
-use gam::terms::inference::automatic_formula::{
-    formula_has_automatic_term, formula_without_automatic_term,
-};
+use gam::terms::inference::automatic_formula::formula_has_automatic_term;
 use gam::terms::inference::formula_dsl::formula_with_response;
 use gam_predict::response_geometry::{
     ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
@@ -19,19 +17,20 @@ pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliRe
     // The left side of the formula is only a label, so a column of the response takes its place.
     let first = args.response_columns.first().ok_or("--response-geometry needs --response-columns")?;
     let named = formula_with_response(&document.formula, first)?;
-    let parsed = parse_formula(&formula_without_automatic_term(&named)?)?;
     let mut columns = Vec::new();
     // `.` ranges over the whole table, and an empty request loads every column.
     if !formula_has_automatic_term(&named)? {
-        let mut read = formula_columns(&parsed)?;
+        let mut read = formula_columns(&parse_formula(&named)?)?;
         read.extend(args.response_columns.iter().cloned());
         read.extend(document.config.weights.iter().cloned());
         columns.extend(read);
     }
-    let dataset = load_fit_dataset_with_roles(&args.data, &columns, &parsed, false)?;
-    require_dataset_rows("fit", &args.data, dataset.values.nrows())?;
     let config = serde_json::to_string(&document.config)
         .map_err(|error| format!("failed to serialize the fit request: {error}"))?;
+    let fit_config = crate::config_resolve::parse_fit_config_json(Some(&config))?;
+    let factors = fit_factor_columns(&named, &fit_config)?;
+    let dataset = load_dataset_with_factors(&args.data, &columns, &factors)?;
+    require_dataset_rows("fit", &args.data, dataset.values.nrows())?;
     let request = ResponseGeometryRequest {
         geometry: geometry.to_string(),
         response_columns: args.response_columns.clone(),
@@ -93,12 +92,11 @@ pub(crate) fn run_predict_response_geometry(args: &PredictArgs) -> CliResult<()>
         (args.noise_offset_column.is_some(), "--noise-offset-column"),
     ] {
         if given {
-            return Err(CliError::IncompatibleConfig {
-                reason: format!(
-                    "{option} does not apply to a response on a manifold: `gam predict` writes the \
-                     predicted response alone"
-                ),
-            });
+            return Err(format!(
+                "{option} does not apply to a response on a manifold: `gam predict` writes the \
+                 predicted response alone"
+            )
+            .into());
         }
     }
     let model = load(&args.model)?;

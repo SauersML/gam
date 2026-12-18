@@ -34,7 +34,7 @@ fn lone_gaussian_smooth<'r>(
         && request.penalty_block_gamma_priors.is_empty()
         && options.latent_cloglog.is_none()
         && options.mixture_link.is_none()
-        && options.sas_link.is_none()
+        && options.beta_logistic.is_none()
         && options.linear_constraints.is_none()
         && !options.firth_bias_reduction
         && options.nullspace_dims.is_empty()

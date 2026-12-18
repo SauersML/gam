@@ -21,6 +21,12 @@
 use ndarray::{Array1, Array2};
 use std::collections::BTreeMap;
 
+/// How many times stiffer than the data a hold is that keeps a fit at a place of its line. The
+/// likelihood curves by at most about the number of events in the log of what is held, so at a
+/// hundred times that the held quantity is normal to a hundredth of its own width and stays within a
+/// hundredth of its place. The value itself cancels out of the average.
+pub const HOLD_OVER_DATA: f64 = 100.0;
+
 /// The line and the length on which the fit changes along it. The length and the centre decide how
 /// many points are needed, not what the average is.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1,13 +1,11 @@
-//! The options of a custom-family fit, its warm start, which outer derivatives a family offers,
-//! and the argument checks that the family hooks share.
+//! The options of a custom-family fit, its warm start and the argument checks that the family
+//! hooks share.
 
 use crate::custom_family::psi_design::CustomFamilyHyperLayout;
 use crate::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::Array1;
 use std::ops::Range;
 use std::sync::Arc;
-
-pub use crate::ExactOuterDerivativeOrder;
 
 // There is no damping option: the solver derives any transient shift from the current
 // curvature and must converge the undamped score equation.
@@ -104,8 +102,7 @@ pub(crate) fn assert_block_index_matches_spec(
     );
 }
 
-/// Check a direction in the coefficient space of its block
-/// (`exact_newton_hessian_directional_derivative`, `max_feasible_step_size`, ...).
+/// Check a direction in the coefficient space of its block.
 pub(crate) fn assert_block_local_beta_direction(
     states: &[ParameterBlockState],
     block_index: usize,
@@ -125,31 +122,6 @@ pub(crate) fn assert_block_local_beta_direction(
     assert!(
         direction.iter().all(|v| !v.is_nan()),
         "{context}: NaN entry in block {block_index} coefficient direction"
-    );
-}
-
-/// Check a direction in the predictor space of its block
-/// (`diagonalworking_weights_directional_derivative`). `dw` has one entry per row, so a vector of
-/// coefficients would give a weight derivative of the wrong length.
-pub(crate) fn assert_block_local_eta_direction(
-    states: &[ParameterBlockState],
-    block_index: usize,
-    d_eta: &Array1<f64>,
-    context: &str,
-) {
-    assert!(
-        block_index < states.len(),
-        "{context}: block index {block_index} out of range for {} blocks",
-        states.len()
-    );
-    assert_eq!(
-        d_eta.len(),
-        states[block_index].eta.len(),
-        "{context}: direction is not in block {block_index}'s predictor space"
-    );
-    assert!(
-        d_eta.iter().all(|v| !v.is_nan()),
-        "{context}: NaN entry in block {block_index} predictor direction"
     );
 }
 
@@ -176,44 +148,6 @@ pub(crate) fn assert_hyper_layout_matches_specs(
         specs.len(),
         "{context}: hyper-layout/spec block count mismatch"
     );
-}
-
-/// The outer derivatives a family offers, as the outer planner asks for them.
-///
-/// Only the family's capability decides whether an exact Hessian is declared. A large problem
-/// keeps it and takes an operator in place of a dense matrix; it does not fall back to BFGS here.
-#[derive(Clone, Copy, Debug)]
-pub struct OuterDerivativePolicy {
-    /// The exact derivatives that the family can produce.
-    pub capability: ExactOuterDerivativeOrder,
-}
-
-impl OuterDerivativePolicy {
-    /// The highest order the family can give for `requested`: a Hessian only if it declares one.
-    /// The value and the gradient are always there.
-    pub fn order_for_evaluation(&self, requested: crate::OuterEvalOrder) -> crate::OuterEvalOrder {
-        use crate::OuterEvalOrder;
-        match requested {
-            OuterEvalOrder::Value => OuterEvalOrder::Value,
-            OuterEvalOrder::ValueAndGradient => OuterEvalOrder::ValueAndGradient,
-            OuterEvalOrder::ValueGradientHessian => {
-                if self.declared_hessian().is_analytic() {
-                    OuterEvalOrder::ValueGradientHessian
-                } else {
-                    OuterEvalOrder::ValueAndGradient
-                }
-            }
-        }
-    }
-
-    /// Whether the family has an exact outer Hessian.
-    pub fn declared_hessian(&self) -> crate::Derivative {
-        if self.capability.has_hessian() {
-            crate::Derivative::Analytic
-        } else {
-            crate::Derivative::Unavailable
-        }
-    }
 }
 
 /// The column range of each spec in the concatenated β, in order and without gaps. A spec without
@@ -325,33 +259,6 @@ pub struct BlockwiseFitOptions {
     /// above it, because the remaining rows cannot bring the trial back under it. `None` sums
     /// every row; only the backtracking test sets it.
     pub early_exit_threshold: Option<f64>,
-    /// Stable public API for installing outer-score subsampling.
-    ///
-    /// Optional stratified row subsample used by outer-only score/gradient
-    /// passes. When `Some(s)`, outer score/gradient hot loops should iterate
-    /// only over `s.rows` and multiply each contribution by that row's
-    /// Horvitz-Thompson inverse-inclusion weight. Inner-PIRLS and final
-    /// covariance passes always run on the full data, so this field is
-    /// consulted only by outer-only call sites. Default `None` preserves the
-    /// full-data behavior. Wrapping in `Arc` keeps `Clone` cheap across the
-    /// many places `BlockwiseFitOptions` is duplicated per-eval.
-    pub outer_score_subsample: Option<Arc<crate::outer_subsample::OuterScoreSubsample>>,
-    /// Gate for marginal-slope families to auto-derive a stratified
-    /// outer-score subsample whenever the shared size rule picks `K < n` (see
-    /// `gam_models::marginal_slope_shared::auto_outer_score_subsample`).
-    ///
-    /// **Default `true`.** Auto-subsampling makes the early rho-gradient
-    /// evaluations unbiased stochastic estimators with relative noise about
-    /// `1/√K` (1 % at `K = 10_000`, 2 % at `K = 2_000`), then the family switches
-    /// back to full-data gradients for the remaining outer iterations. That
-    /// keeps large marginal-slope fits fast during the high-motion part of the
-    /// trajectory while preserving the default tight `outer_tol` polish on
-    /// exact gradients. For small datasets the auto path declines to install a
-    /// mask and the fit remains full-data throughout.
-    ///
-    /// When `outer_score_subsample` is already `Some(...)` the auto
-    /// path is bypassed entirely (caller-provided masks always win).
-    pub auto_outer_subsample: bool,
     /// The earlier fit's certified outer point to start from; see [`WarmStart`].
     pub warm_start: Option<WarmStart>,
     /// Penalties that span the blocks, with their current `log λ` from the outer ρ. They add
@@ -399,8 +306,6 @@ impl Default for BlockwiseFitOptions {
             use_outer_hessian: true,
             compute_covariance: false,
             early_exit_threshold: None,
-            outer_score_subsample: None,
-            auto_outer_subsample: true,
             warm_start: None,
             joint_penalties: None,
         }

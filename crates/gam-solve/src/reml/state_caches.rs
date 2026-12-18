@@ -921,21 +921,23 @@ impl gam_problem::laplace_sampler_contract::BlockAxisTruncation for BoundedDomai
 }
 
 #[cfg(test)]
-mod exact_deviance_state_cache_tests {
+mod block_target_tests {
     use super::*;
-    use ndarray::{Array2, array};
+    use ndarray::{Array2, Axis, array, concatenate};
 
-    fn target<'t>(
-        x: &'t Array2<f64>,
+    fn target(
+        x: &Array2<f64>,
         block_vecs: Array2<f64>,
         eta_hat: Array1<f64>,
         weights_obs: Array1<f64>,
         y: Array1<f64>,
-        likelihood: GlmLikelihoodSpec,
-    ) -> Gam784BlockTarget<'t> {
-        let n = eta_hat.len();
-        let prior_weights = Array1::<f64>::ones(n);
-        let inverse_link = likelihood.spec.link.clone();
+        response: ResponseFamily,
+        link: StandardLink,
+    ) -> Gam784BlockTarget<'_> {
+        let inverse_link = InverseLink::Standard(link);
+        let likelihood =
+            GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, inverse_link.clone()));
+        let prior_weights = Array1::<f64>::ones(eta_hat.len());
         let base_rows = crate::pirls::deviance_eta_rows_with_log_measure_scale(
             y.view(),
             &eta_hat,
@@ -946,22 +948,22 @@ mod exact_deviance_state_cache_tests {
         )
         .expect("base rows");
         let base_half: Vec<f64> = base_rows.iter().map(|row| row.half_deviance).collect();
-        let weights_obs_log_abs = weights_obs.mapv(|weight| {
-            if weight == 0.0 {
-                f64::NEG_INFINITY
-            } else {
-                weight.abs().ln()
-            }
-        });
+        let closed_rows = ClosedRows::new(
+            &likelihood,
+            &inverse_link,
+            eta_hat.view(),
+            y.view(),
+            prior_weights.view(),
+            1.0,
+        );
         Gam784BlockTarget {
             x_transformed: x,
             block_lambdas: Array1::ones(block_vecs.ncols()),
             block_design: Gam784BlockDesign::new(x, &block_vecs),
             block_vecs,
+            weights_obs_log_abs: weights_obs.mapv(|weight| weight.abs().ln()),
             weights_obs,
-            weights_obs_log_abs,
-            closed_rows: ClosedRows::new(&likelihood, &inverse_link, eta_hat.view(), y.view(), prior_weights.view(), 1.0)
-                .map(Arc::new),
+            closed_rows: closed_rows.map(Arc::new),
             row_measures: crate::pirls::DevianceRowMeasure::rows(prior_weights.view(), 0.0),
             y,
             prior_weights,
@@ -974,385 +976,165 @@ mod exact_deviance_state_cache_tests {
             base_scaled_half_deviance: crate::pirls::stable_finite_signed_sum(&base_half, "base")
                 .expect("base half-deviance"),
             base_absolute_half_deviance: base_half.iter().map(|value| value.abs()).sum(),
-            base_neg_score_at_mode: Array1::from_iter(base_rows.iter().map(|row| row.eta_score)),
+            base_neg_score_at_mode: base_rows.iter().map(|row| row.eta_score).collect(),
             eta_hat,
         }
     }
 
-    fn poisson_quadratic_target(x: &Array2<f64>, weights_obs: Array1<f64>) -> Gam784BlockTarget<'_> {
-        let n = weights_obs.len();
-        target(
-            x,
-            Array2::zeros((1, 1)),
-            Array1::zeros(n),
-            weights_obs,
-            Array1::zeros(n),
-            GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Poisson,
-                InverseLink::Standard(StandardLink::Log),
-            )),
-        )
+    /// `(x, η̂, w, y)` of 64 yes/no rows, each of them `copies` times.
+    fn yes_no_rows(copies: usize) -> (Array2<f64>, Array1<f64>, Array1<f64>, Array1<f64>) {
+        let x = Array2::from_shape_fn((64 * copies, 3), |(i, j)| {
+            let u = ((i % 64) as f64 + 0.5) / 64.0;
+            [1.0, 2.0 * u - 1.0, (3.0 * u).sin()][j]
+        });
+        let eta_hat = x.dot(&array![-0.3, 1.2, 0.7]);
+        let weights = eta_hat.mapv(|eta: f64| 1.0 / ((1.0 + eta.exp()) * (1.0 + (-eta).exp())));
+        let y = Array1::from_shape_fn(64 * copies, |i| if (i % 64) * 7 % 5 < 2 { 1.0 } else { 0.0 });
+        (x, eta_hat, weights, y)
     }
 
+    fn two_directions() -> Array2<f64> {
+        array![[0.6, 0.0], [0.8, 0.0], [0.0, 1.0]]
+    }
+
+    /// `s²` overflows in the first case. In the second a term is subnormal and summed on a scale.
     #[test]
-    fn observed_quadratic_scales_before_squaring_and_preserves_sign() {
-        // `s_i²` alone overflows; `(W_i s_i) s_i` does not.
+    fn the_observed_quadratic_leaves_no_range() {
         let x = Array2::<f64>::zeros((2, 1));
-        let target = poisson_quadratic_target(&x, array![1.0e-320_f64, -1.0e-320_f64]);
-        let s = array![1.0e200, 5.0e199];
-        let observed = target
-            .observed_quadratic(s.view())
-            .expect("weighted quadratic");
-        let first = (target.weights_obs[0] * s[0]) * s[0];
-        let second = (target.weights_obs[1] * s[1]) * s[1];
-        assert!(first > 0.0 && second < 0.0 && (first + second).is_finite());
-        approx::assert_relative_eq!(observed, first + second, max_relative = 4.0 * f64::EPSILON);
+        let of = |weights: Array1<f64>, s: Array1<f64>| {
+            let (block, zeros) = (Array2::zeros((1, 1)), Array1::zeros(2));
+            let (response, link) = (ResponseFamily::Poisson, StandardLink::Log);
+            target(&x, block, zeros.clone(), weights, zeros, response, link)
+                .observed_quadratic(s.view())
+        };
+        let tiny = 1.0e-320_f64;
+        let exact = (tiny * 1.0e200) * 1.0e200 - (tiny * 5.0e199) * 5.0e199;
+        for (weights, s, exact) in [
+            (array![tiny, -tiny], array![1.0e200, 5.0e199], exact),
+            (array![1.0e-300, -0.5], array![1.0e-5, 3.0], -4.5),
+        ] {
+            let found = of(weights, s).expect("a finite sum");
+            assert!((found / exact - 1.0).abs() <= 8.0 * f64::EPSILON, "{found:e}, not {exact:e}");
+        }
+        assert!(of(array![1.0e-300, -0.5], array![f64::INFINITY, 3.0]).is_err());
     }
 
+    /// Three families have rows in closed form. Every other goes through the row deviances, and
+    /// both have to give the same within their stated rounding.
     #[test]
-    fn observed_quadratic_sums_terms_outside_the_normal_range_on_the_scaled_surface() {
-        // The first term, 1e-310, is subnormal: the scaled surface sums it.
-        let x = Array2::<f64>::zeros((2, 1));
-        let target = poisson_quadratic_target(&x, array![1.0e-300_f64, -0.5]);
-        let s = array![1.0e-5, 3.0];
-        let observed = target
-            .observed_quadratic(s.view())
-            .expect("weighted quadratic");
-        approx::assert_relative_eq!(observed, -4.5, max_relative = 8.0 * f64::EPSILON);
-        let non_finite = array![f64::INFINITY, 3.0];
-        assert!(target.observed_quadratic(non_finite.view()).is_err());
-    }
-
-    /// The closed-form rows and the family's row oracle are one surface: each
-    /// reads within the two routes' own bands of the other.
-    #[test]
-    fn closed_form_rows_match_the_row_oracle() {
+    fn closed_form_rows_match_the_row_deviances() {
+        let nodes = array![[0.0, 0.4, -1.1, 2.0, 1e-4], [0.0, -0.7, 0.3, 1.5, -3e-4]];
         for (response, link) in [
             (ResponseFamily::Binomial, StandardLink::Logit),
             (ResponseFamily::Binomial, StandardLink::Probit),
             (ResponseFamily::Poisson, StandardLink::Log),
         ] {
-            let (x, eta_hat, logit_weights, y) = replicated_logit_rows(3);
-            let weights_obs = match response {
-                ResponseFamily::Binomial => logit_weights,
-                _ => eta_hat.mapv(f64::exp),
-            };
-            // A canonical row cancels less than the oracle's; a probit's as much.
-            let canonical = !matches!(link, StandardLink::Probit);
-            let likelihood =
-                GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, InverseLink::Standard(link)));
-            let block_vecs = array![[0.6, 0.0], [0.8, 0.0], [0.0, 1.0]];
-            let mut target = target(&x, block_vecs, eta_hat, weights_obs, y, likelihood);
-            let nodes = array![[0.0, 0.4, -1.1, 2.0, 1e-4], [0.0, -0.7, 0.3, 1.5, -3e-4]];
+            let (x, eta_hat, mut weights, y) = yes_no_rows(3);
+            if matches!(response, ResponseFamily::Poisson) {
+                weights = eta_hat.mapv(f64::exp);
+            }
+            let mut target = target(&x, two_directions(), eta_hat, weights, y, response, link);
             let closed = target.excess_band_and_displaced_neg_score_batch(&nodes);
             assert!(target.closed_rows.take().is_some());
-            let oracle = target.excess_band_and_displaced_neg_score_batch(&nodes);
-            for (closed, oracle) in closed.iter().zip(&oracle) {
+            let summed = target.excess_band_and_displaced_neg_score_batch(&nodes);
+            for (closed, summed) in closed.iter().zip(&summed) {
                 assert!(
-                    (closed.excess - oracle.excess).abs() <= closed.rounding_band + oracle.rounding_band,
-                    "{:e} against the oracle's {:e} ± {:e}",
+                    (closed.excess - summed.excess).abs()
+                        <= closed.rounding_band + summed.rounding_band,
+                    "{link:?}: {:e} against {:e} ± {:e}",
                     closed.excess,
-                    oracle.excess,
-                    oracle.rounding_band
+                    summed.excess,
+                    summed.rounding_band
                 );
-                assert!(!canonical || closed.rounding_band <= oracle.rounding_band);
-                let scores = |node: &BlockNodeEvaluation| node.displaced_neg_score.clone().expect("a score");
-                for (closed, oracle) in scores(closed).iter().zip(&scores(oracle)) {
-                    approx::assert_abs_diff_eq!(closed, oracle, epsilon = 1e-13 * oracle.abs().max(1.0));
+                // A canonical row cancels less, a probit row as much.
+                let probit = matches!(link, StandardLink::Probit);
+                assert!(probit || closed.rounding_band <= summed.rounding_band, "{link:?}");
+                let [ours, theirs] = [closed, summed]
+                    .map(|node| node.displaced_neg_score.as_ref().expect("a score"));
+                for (ours, theirs) in ours.iter().zip(theirs) {
+                    let allowed = 1e-13 * theirs.abs().max(1.0);
+                    assert!((ours - theirs).abs() <= allowed, "{link:?}: {ours:e}, {theirs:e}");
                 }
             }
         }
     }
 
+    /// The sums behind `ΔF` are compensated, so its band grows with their size, not with the number
+    /// of rows. A column that the block does not move adds exact zeros. On 39,000 rows and 96
+    /// columns either mistake put a floor of 2.5e-7 under an axis that has to resolve to 1.5e-9
+    /// (#784).
     #[test]
-    fn node_batch_matches_the_single_node_excess_and_score() {
-        // Binomial-logit rows at a real mode: the batched node sweep must give
-        // each node the excess and displaced score of the one-node path.
-        let n = 64;
-        let x = Array2::from_shape_fn((n, 3), |(i, j)| {
-            let u = (i as f64 + 0.5) / n as f64;
-            match j {
-                0 => 1.0,
-                1 => 2.0 * u - 1.0,
-                _ => (3.0 * u).sin(),
-            }
-        });
-        let beta = array![-0.3, 1.2, 0.7];
-        let eta_hat = x.dot(&beta);
-        let y = Array1::from_iter((0..n).map(|i| f64::from(u8::from((i * 7) % 5 < 2))));
-        let weights_obs = eta_hat.mapv(|eta: f64| {
-            let mu = 1.0 / (1.0 + (-eta).exp());
-            mu * (1.0 - mu)
-        });
-        let block_vecs = array![[0.6, 0.0], [0.8, 0.0], [0.0, 1.0]];
-        let target = target(
-            &x,
-            block_vecs,
-            eta_hat,
-            weights_obs,
-            y,
-            GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            )),
+    fn the_rounding_band_grows_only_with_the_sums() {
+        let (copies, unmoved) = (512, 5);
+        let (x, eta_hat, weights, y) = yes_no_rows(1);
+        let (x_many, eta_many, weights_many, y_many) = yes_no_rows(copies);
+        let large = Array2::from_shape_fn((64, unmoved), |(i, j)| 1e4 * ((i * (j + 4)) as f64).sin());
+        let x_wide = concatenate![Axis(1), x, large];
+        let wide_directions = concatenate![Axis(0), two_directions(), Array2::zeros((unmoved, 2))];
+        let (binomial, logit) = (|| ResponseFamily::Binomial, StandardLink::Logit);
+        let many = target(
+            &x_many, two_directions(), eta_many, weights_many, y_many, binomial(), logit,
         );
-        let nodes = array![[0.0, 0.4, -1.1, 2.0], [0.0, -0.7, 0.3, 1.5]];
-        let batch = target.excess_with_displaced_neg_score_batch(&nodes);
-        let excess_only = target.excess_batch(&nodes);
-        for (col, ((excess, score), &only)) in batch.iter().zip(excess_only.iter()).enumerate() {
-            let t = nodes.column(col).to_owned();
-            let (serial_excess, serial_score) = target.excess_with_displaced_neg_score(&t);
-            let score = score.as_ref().expect("batched displaced score");
-            let serial_score = serial_score.expect("serial displaced score");
-            assert_eq!(*excess, only);
-            approx::assert_abs_diff_eq!(*excess, serial_excess, epsilon = 1.0e-12);
-            for (batched, single) in score.iter().zip(serial_score.iter()) {
-                approx::assert_abs_diff_eq!(*batched, *single, epsilon = 1.0e-14);
-            }
-        }
-        assert_eq!(batch[0].0, 0.0);
+        let wide = target(
+            &x_wide, wide_directions, eta_hat.clone(), weights.clone(), y.clone(), binomial(), logit,
+        );
+        let one = target(&x, two_directions(), eta_hat, weights, y, binomial(), logit);
 
-        // One sweep of the rows gives each node the excess and score above and the
-        // band the one-node path derives from its own sweep.
-        let fused = target.excess_band_and_displaced_neg_score_batch(&nodes);
-        assert_eq!(fused.len(), nodes.ncols());
-        for (col, (node, (excess, score))) in fused.iter().zip(batch.iter()).enumerate() {
-            let t = nodes.column(col).to_owned();
-            assert_eq!(node.excess, *excess);
-            assert_eq!(node.displaced_neg_score.as_ref(), score.as_ref());
-            let band = target.excess_rounding_band(&t);
-            // At the mode every closed-form row is exactly zero.
-            assert!(band.is_finite() && (band > 0.0) == (col > 0), "band {band:e} at t = {t}");
-            assert_eq!(node.rounding_band, band);
-        }
-    }
-
-    /// Binomial-logit rows about a fixed `η̂`, each row repeated `copies` times.
-    fn replicated_logit_rows(copies: usize) -> (Array2<f64>, Array1<f64>, Array1<f64>, Array1<f64>) {
-        let rows = 64;
-        let n = rows * copies;
-        let x = Array2::from_shape_fn((n, 3), |(i, j)| {
-            let u = ((i % rows) as f64 + 0.5) / rows as f64;
-            match j {
-                0 => 1.0,
-                1 => 2.0 * u - 1.0,
-                _ => (3.0 * u).sin(),
-            }
-        });
-        let eta_hat = x.dot(&array![-0.3, 1.2, 0.7]);
-        let y = Array1::from_iter((0..n).map(|i| f64::from(u8::from(((i % rows) * 7) % 5 < 2))));
-        let weights_obs = eta_hat.mapv(|eta: f64| {
-            let mu = 1.0 / (1.0 + (-eta).exp());
-            mu * (1.0 - mu)
-        });
-        (x, eta_hat, weights_obs, y)
-    }
-
-    /// Repeating every row `r` times multiplies each sum `ΔF` accumulates by
-    /// `r`, so the exact excess is `r` times the single copy's, and a band
-    /// derived from those sums grows by `r`. The half-deviance, linear and
-    /// quadratic sums are compensated, whose rounding carries no factor of the
-    /// row count; banding them with `γ_n` made the band grow by `r²`, and on
-    /// the adult fit (`n ≈ 39 000`) put a 2.99e-7 floor under a composite axis
-    /// that had to resolve to 1.47e-9, refusing it as `CompositeRoundingFloor`.
-    #[test]
-    fn excess_rounding_band_does_not_scale_with_the_row_count_784() {
-        let copies = 512;
-        let (x_one, eta_one, weights_one, y_one) = replicated_logit_rows(1);
-        let (x_many, eta_many, weights_many, y_many) = replicated_logit_rows(copies);
-        let logit = || {
-            GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            ))
-        };
-        let block_vecs = array![[0.6, 0.0], [0.8, 0.0], [0.0, 1.0]];
-        let one = target(&x_one, block_vecs.clone(), eta_one, weights_one, y_one, logit());
-        let many = target(&x_many, block_vecs, eta_many, weights_many, y_many, logit());
-        let n_many = x_many.nrows();
         let r = copies as f64;
+        let longer_sum = 1.0 + gam_linalg::roundoff::accumulation_growth(x_many.nrows());
+        let longer_product = (3 + unmoved + 2) as f64 / (3 + 2) as f64;
         for t in [array![0.4, -0.7], array![-1.1, 0.3], array![2.0, 1.5]] {
-            let band_one = one.excess_rounding_band(&t);
-            let band_many = many.excess_rounding_band(&t);
-            assert!(band_one.is_finite() && band_one > 0.0, "band {band_one:e} at t = {t}");
-            assert!(
-                band_many
-                    <= r * band_one * (1.0 + gam_linalg::roundoff::accumulation_growth(n_many)),
-                "{copies} copies of the rows moved the band from {band_one:.3e} to \
-                 {band_many:.3e}, {:.1} times the {copies}-fold its sums grew by (t = {t})",
-                band_many / band_one / r
-            );
-            let excess_one = one.excess(&t);
-            let excess_many = many.excess(&t);
-            assert!(
-                (excess_many - r * excess_one).abs() <= band_many + r * band_one,
-                "ΔF {excess_many:.17e} of the repeated rows against {copies} × {excess_one:.17e} \
-                 lies outside the two bands {band_many:.3e} + {copies} × {band_one:.3e}"
-            );
+            let [band, band_many, band_wide] =
+                [&one, &many, &wide].map(|target| target.excess_rounding_band(&t));
+            assert!(band.is_finite() && band > 0.0, "{band:e} at {t}");
+            assert!(band_many <= r * band * longer_sum, "{band_many:e} from {band:e} at {t}");
+            assert!(band_wide <= longer_product * band, "{band_wide:e} from {band:e} at {t}");
+            let gap = (many.excess(&t) - r * one.excess(&t)).abs();
+            assert!(gap <= band_many + r * band, "{gap:e} at {t}");
         }
     }
 
-    /// Design columns the block direction leaves at zero add exact zeros to
-    /// `s = X_t (V_b t)`, so they move neither `ΔF` nor its rounding beyond the
-    /// longer products' growth `γ_{p+m}`. Banding the product by
-    /// `Σ_j |x_ij|·‖δ‖∞` charged every column at the largest coefficient move; on
-    /// the adult fit (p = 96, one axis) that design term was 99.7% of a 2.5e-7
-    /// floor under an axis that had to resolve to 1.5e-9.
+    /// `ΔF = F(β̂+δ) − F(β̂) − ½δᵀHδ` at an exact mode: for the score `g` the penalty
+    /// `S = ggᵀ/(−g·β̂)` gives `Sβ̂ = −g`. The penalty scores that the target is given are `1e12`
+    /// times a residue of `3e-15`, as a strength at its bound leaves them. Read into `ΔF` they
+    /// would add `3e-3·δ`, which once stopped the search of a nearly separated fit.
     #[test]
-    fn excess_rounding_band_ignores_design_columns_the_block_does_not_move_784() {
-        let (x_narrow, eta_hat, weights_obs, y) = replicated_logit_rows(1);
-        let extra = 5;
-        let (n, p_narrow) = x_narrow.dim();
-        let x_wide = Array2::from_shape_fn((n, p_narrow + extra), |(i, j)| {
-            if j < p_narrow {
-                x_narrow[(i, j)]
-            } else {
-                1.0e4 * ((i * (j + 1)) as f64).sin()
-            }
-        });
-        let narrow_vecs = array![[0.6, 0.0], [0.8, 0.0], [0.0, 1.0]];
-        let wide_vecs = Array2::from_shape_fn((p_narrow + extra, 2), |(j, r)| {
-            if j < p_narrow { narrow_vecs[(j, r)] } else { 0.0 }
-        });
-        let logit = || {
-            GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            ))
-        };
-        let narrow = target(
-            &x_narrow,
-            narrow_vecs,
-            eta_hat.clone(),
-            weights_obs.clone(),
-            y.clone(),
-            logit(),
-        );
-        let wide = target(&x_wide, wide_vecs, eta_hat, weights_obs, y, logit());
-        let growth = (p_narrow + extra + 2) as f64 / (p_narrow + 2) as f64;
-        for t in [array![0.4, -0.7], array![-1.1, 0.3], array![2.0, 1.5]] {
-            let band_narrow = narrow.excess_rounding_band(&t);
-            let band_wide = wide.excess_rounding_band(&t);
-            assert!(band_narrow.is_finite() && band_narrow > 0.0, "band {band_narrow:e} at t = {t}");
-            assert!(
-                band_wide <= growth * band_narrow,
-                "{extra} unmoved columns of magnitude 1e4 moved the band from {band_narrow:.3e} to \
-                 {band_wide:.3e}, {:.1} times the {growth:.2} of the longer products (t = {t})",
-                band_wide / band_narrow
-            );
-        }
-    }
-
-    /// `ΔF` is the definition `F(β̂+δ) − F(β̂) − ½ δᵀ H δ` at an exact mode, and
-    /// reads nothing of the penalty.
-    ///
-    /// The mode is exact by construction: a Poisson-log likelihood at an
-    /// arbitrary `β̂`, and the rank-one penalty `S = g gᵀ/(−g·β̂)` for
-    /// `g = Xᵀ ψ'(η̂)`, which gives `S β̂ = −g`. The target is handed penalty
-    /// scores that are a stiff `λ = 1e12` times a residue of `3e-15` — what a
-    /// railed smoothing parameter does to `S_k β̂` in floating point — and must
-    /// match the definition regardless. Rebuilding `(S β̂)·δ` from those scores
-    /// put `3e-3·δ` into `ΔF`, and that noise stopped the outer search on a
-    /// near-separated binomial CV fold.
-    #[test]
-    fn remainder_is_the_taylor_definition_at_an_exact_mode_and_ignores_penalty_rounding() {
-        let x = array![
-            [1.0, 0.2],
-            [1.0, -0.7],
-            [1.0, 1.3],
-            [1.0, 0.4],
-            [1.0, -1.1],
-            [1.0, 0.9]
-        ];
+    fn the_excess_is_its_definition_and_reads_no_penalty_score() {
+        let x = array![[1.0, 0.2], [1.0, -0.7], [1.0, 1.3], [1.0, 0.4], [1.0, -1.1], [1.0, 0.9]];
         let y = array![3.0, 0.0, 6.0, 2.0, 1.0, 4.0];
         let beta_hat = array![0.3, 0.1];
         let eta_hat = x.dot(&beta_hat);
         let mu = eta_hat.mapv(f64::exp);
-        let psi = |eta: &Array1<f64>| -> f64 {
-            eta.iter()
-                .zip(y.iter())
-                .map(|(&e, &yi): (&f64, &f64)| {
-                    let m = e.exp();
-                    let log_ratio = if yi > 0.0 { yi * (yi.ln() - e) } else { 0.0 };
-                    log_ratio - (yi - m)
-                })
-                .sum()
-        };
         let g = x.t().dot(&(&mu - &y));
-        let curvature = -g.dot(&beta_hat);
-        assert!(curvature > 0.0, "fixture needs g·β̂ < 0 for a PSD penalty");
-        let s_pen = {
-            let mut s_pen = Array2::<f64>::zeros((2, 2));
-            for a in 0..2 {
-                for b in 0..2 {
-                    s_pen[(a, b)] = g[a] * g[b] / curvature;
-                }
-            }
-            s_pen
+        let along = -g.dot(&beta_hat);
+        assert!(along > 0.0, "the penalty is not positive");
+        let penalty = Array2::from_shape_fn((2, 2), |(a, b)| g[a] * g[b] / along);
+        let half_deviance = |beta: &Array1<f64>| -> f64 {
+            let rows = x.dot(beta).into_iter().zip(&y).map(|(eta, &y): (f64, &f64)| {
+                let own = if y > 0.0 { y * (y.ln() - eta) } else { 0.0 };
+                own - y + eta.exp()
+            });
+            rows.sum()
         };
-        let mode_residual = &g + &s_pen.dot(&beta_hat);
-        assert!(mode_residual.iter().all(|r| r.abs() < 1.0e-12));
+        let objective =
+            |beta: &Array1<f64>| half_deviance(beta) + 0.5 * beta.dot(&penalty.dot(beta));
+        let h = x.t().dot(&Array2::from_diag(&mu).dot(&x)) + &penalty;
 
-        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Poisson,
-            InverseLink::Standard(StandardLink::Log),
-        ));
-        let inverse_link = InverseLink::Standard(StandardLink::Log);
-        let prior_weights = Array1::<f64>::ones(6);
-        let base_rows = crate::pirls::deviance_eta_rows_with_log_measure_scale(
-            y.view(),
-            &eta_hat,
-            &likelihood,
-            &inverse_link,
-            prior_weights.view(),
-            0.0,
-        )
-        .expect("base rows");
-        let base_half: Vec<f64> = base_rows.iter().map(|row| row.half_deviance).collect();
-        let base_scaled_half_deviance: f64 = base_half.iter().sum();
-        let base_absolute_half_deviance: f64 = base_half.iter().map(|v| v.abs()).sum();
-        let base_neg_score_at_mode = Array1::from_iter(base_rows.iter().map(|row| row.eta_score));
-        let weights_obs = mu.clone();
-        let weights_obs_log_abs = weights_obs.mapv(f64::ln);
-        let target = Gam784BlockTarget {
-            x_transformed: &x,
-            block_vecs: Array2::eye(2),
-            block_design: Gam784BlockDesign::new(&x, &Array2::eye(2)),
-            block_lambdas: array![1.0, 1.0],
-            eta_hat: eta_hat.clone(),
-            weights_obs,
-            weights_obs_log_abs,
-            y: y.clone(),
-            closed_rows: ClosedRows::new(&likelihood, &inverse_link, eta_hat.view(), y.view(), prior_weights.view(), 1.0)
-                .map(Arc::new),
-            row_measures: crate::pirls::DevianceRowMeasure::rows(prior_weights.view(), 0.0),
-            prior_weights,
-            likelihood,
-            inverse_link,
-            phi: 1.0,
-            penalty_scores: Arc::new(vec![array![3.0e-15, -3.0e-15]]),
-            penalties: &[],
-            lambdas: vec![1.0e12],
-            base_scaled_half_deviance,
-            base_neg_score_at_mode,
-            base_absolute_half_deviance,
-        };
-
-        let h = x.t().dot(&Array2::from_diag(&mu).dot(&x)) + &s_pen;
-        let objective = |beta: &Array1<f64>| psi(&x.dot(beta)) + 0.5 * beta.dot(&s_pen.dot(beta));
+        let (poisson, log) = (ResponseFamily::Poisson, StandardLink::Log);
+        let mut target =
+            target(&x, Array2::eye(2), eta_hat, mu.clone(), y.clone(), poisson, log);
+        target.penalty_scores = Arc::new(vec![array![3.0e-15, -3.0e-15]]);
+        target.lambdas = vec![1.0e12];
         let draws = array![[0.4, -0.25, 0.05], [-0.3, 0.6, 0.02]];
-        let batch = target.excess_with_displaced_neg_score_batch(&draws);
-        for (column, (batched, _)) in draws.columns().into_iter().zip(batch) {
-            let t = column.to_owned();
-            let definition = objective(&(&beta_hat + &t)) - objective(&beta_hat) - 0.5 * t.dot(&h.dot(&t));
-            let excess = target.excess(&t);
-            let band = target.excess_rounding_band(&t);
-            assert!(
-                (excess - definition).abs() <= 1.0e-12 * definition.abs().max(1.0) + band,
-                "ΔF {excess:.17e} against the definition {definition:.17e} at t = {t:?}"
-            );
-            assert!((excess - batched).abs() <= band, "batched ΔF {batched:.17e} against {excess:.17e}");
-            assert!(target.excess_rho_gradient(&t).iter().all(|&v| v == 0.0));
+        let nodes = target.excess_band_and_displaced_neg_score_batch(&draws);
+        for (t, node) in draws.columns().into_iter().zip(nodes) {
+            let t = t.to_owned();
+            let moved = objective(&(&beta_hat + &t)) - objective(&beta_hat);
+            let definition = moved - 0.5 * t.dot(&h.dot(&t));
+            let allowed = 1.0e-12 * definition.abs().max(1.0) + node.rounding_band;
+            let gap = (node.excess - definition).abs();
+            assert!(gap <= allowed, "{:e}, not {definition:e} at {t}", node.excess);
+            assert!(target.excess_rho_gradient(&t).iter().all(|&slope| slope == 0.0));
         }
     }
 }

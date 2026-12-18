@@ -1,248 +1,19 @@
 use super::*;
 use crate::smooth::center_aniso_log_scales;
 
-/// The values, gradients and Hessians of the columns of a Duchon spline without a length scale at
-/// some points. An order that was not asked for has no rows.
-pub(crate) struct DuchonCollocation {
-    /// A row for each point.
-    pub(crate) d0: Array2<f64>,
-    /// A row for each point and axis.
-    pub(crate) d1: Array2<f64>,
-    /// A row for each point and pair of axes.
-    pub(crate) d2: Array2<f64>,
-}
-
-/// The matrices for `∫‖Dᵠf‖²` as a sum over `points`, up to the order `highest`.
+/// Chebyshev coefficients for `√x·e^x·K₀(x)` on `x ≥ 2`, in ascending powers of `y = 2/x`.
 ///
-/// The points are a sample of the data's support and not the centers: at the centers alone the sum
-/// misses what the columns do in between, and the penalties explode. The columns are those of the
-/// design, the kernels in the chart `α·K·Z·V` (gam#979, #1355) and then the polynomials.
-pub(crate) fn duchon_collocation(
-    centers: ArrayView2<'_, f64>,
-    points: ArrayView2<'_, f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    identifiability_transform: Option<&Array2<f64>>,
-    highest: usize,
-    radial_reparam: Option<&Array2<f64>>,
-    workspace: &mut BasisWorkspace,
-) -> Result<DuchonCollocation, BasisError> {
-    let p_order = duchon_p_from_nullspace_order(nullspace_order);
-    let dim = centers.ncols();
-    if points.ncols() != dim {
-        crate::bail_dim_basis!("collocation points dim {} != centers dim {dim}", points.ncols());
-    }
-    validate_duchon_collocation_orders(p_order, power, dim, highest)?;
-    let kernel = PolyharmonicBlockCoeff::new(pure_duchon_block_order(p_order, power), dim);
-    let amplification = duchon_kernel_amplification(
-        centers,
-        None,
-        p_order,
-        duchon_power_to_usize(power),
-        dim,
-        None,
-        None,
-        Some(&kernel),
-    );
-    let mut z = kernel_constraint_nullspace(centers, nullspace_order, &mut workspace.cache)?;
-    if let Some(v) = radial_reparam {
-        if v.nrows() != z.ncols() {
-            crate::bail_dim_basis!(
-                "Duchon frozen radial reparam shape {:?} does not match constrained kernel dimension {}",
-                v.dim(),
-                z.ncols()
-            );
-        }
-        z = fast_ab(&z, v);
-    }
-
-    let gradient_rows = if highest >= 1 { points.nrows() * dim } else { 0 };
-    let hessian_rows = if highest >= 2 { points.nrows() * dim * dim } else { 0 };
-    let mut d0 = Array2::<f64>::zeros((points.nrows(), centers.nrows()));
-    let mut d1 = Array2::<f64>::zeros((gradient_rows, centers.nrows()));
-    let mut d2 = Array2::<f64>::zeros((hessian_rows, centers.nrows()));
-    // A point of the sample can be a center, where `r²·log r` has no second derivative.
-    const R_EPS: f64 = 1e-10;
-    for i in 0..points.nrows() {
-        for j in 0..centers.nrows() {
-            let along = |axis: usize| points[[i, axis]] - centers[[j, axis]];
-            let r = stable_euclidean_norm((0..dim).map(along)).max(R_EPS);
-            let [phi, phi_r, phi_rr] = kernel.derivatives(r)?;
-            let (q, t) = if r > R_EPS {
-                let q = phi_r / r;
-                (q, (phi_rr - q) / (r * r))
-            } else {
-                (phi_rr, 0.0)
-            };
-            if !phi.is_finite() || !q.is_finite() || !t.is_finite() {
-                crate::bail_invalid_basis!(
-                    "non-finite Duchon collocation operator derivative at (colloc {i}, center {j}), r={r}"
-                );
-            }
-            let (q, t) = (q * amplification, t * amplification);
-            d0[[i, j]] = phi * amplification;
-            if highest >= 1 && r > R_EPS {
-                for axis in 0..dim {
-                    d1[[i * dim + axis, j]] = q * along(axis);
-                }
-            }
-            if highest >= 2 {
-                for a in 0..dim {
-                    for b in 0..dim {
-                        let diagonal = if a == b { q } else { 0.0 };
-                        d2[[(i * dim + a) * dim + b, j]] = diagonal + t * along(a) * along(b);
-                    }
-                }
-            }
-        }
-    }
-
-    let polynomials = polynomial_block_from_order(points, nullspace_order);
-    let poly_cols = polynomials.ncols();
-    let derivatives_of_polynomials = |order: usize| {
-        if order <= highest {
-            polynomial_derivative_block(points, nullspace_order, order)
-        } else {
-            Array2::<f64>::zeros((0, poly_cols))
-        }
-    };
-    let columns = |kernels: Array2<f64>, polynomials: Array2<f64>| {
-        let mut columns = Array2::<f64>::zeros((kernels.nrows(), z.ncols() + poly_cols));
-        columns.slice_mut(s![.., ..z.ncols()]).assign(&fast_ab(&kernels, &z));
-        columns.slice_mut(s![.., z.ncols()..]).assign(&polynomials);
-        match identifiability_transform {
-            Some(transform) => fast_ab(&columns, transform),
-            None => columns,
-        }
-    };
-    Ok(DuchonCollocation {
-        d0: columns(d0, polynomials),
-        d1: columns(d1, derivatives_of_polynomials(1)),
-        d2: columns(d2, derivatives_of_polynomials(2)),
-    })
-}
-
-pub(crate) fn polynomial_derivative_block(
-    points: ArrayView2<'_, f64>,
-    order: DuchonNullspaceOrder,
-    derivative_order: usize,
-) -> Array2<f64> {
-    let n = points.nrows();
-    let d = points.ncols();
-    let degree = match order {
-        DuchonNullspaceOrder::Zero => 0,
-        DuchonNullspaceOrder::Linear => 1,
-        DuchonNullspaceOrder::Degree(degree) => degree,
-    };
-    let exponents = monomial_exponents(d, degree);
-    match derivative_order {
-        1 => {
-            let mut block = Array2::<f64>::zeros((n * d, exponents.len()));
-            for row in 0..n {
-                for axis in 0..d {
-                    let out_row = row * d + axis;
-                    for (col, exps) in exponents.iter().enumerate() {
-                        block[[out_row, col]] = monomial_derivative_value(points, row, exps, axis);
-                    }
-                }
-            }
-            block
-        }
-        2 => {
-            let mut block = Array2::<f64>::zeros((n * d * d, exponents.len()));
-            for row in 0..n {
-                for axis_a in 0..d {
-                    for axis_b in 0..d {
-                        let out_row = (row * d + axis_a) * d + axis_b;
-                        for (col, exps) in exponents.iter().enumerate() {
-                            block[[out_row, col]] =
-                                monomial_second_derivative_value(points, row, exps, axis_a, axis_b);
-                        }
-                    }
-                }
-            }
-            block
-        }
-        _ => Array2::<f64>::zeros((0, exponents.len())),
-    }
-}
-
-fn monomial_derivative_value(
-    points: ArrayView2<'_, f64>,
-    row: usize,
-    exponents: &[usize],
-    axis: usize,
-) -> f64 {
-    let exponent = exponents[axis];
-    if exponent == 0 {
-        return 0.0;
-    }
-    let mut value = exponent as f64;
-    for a in 0..points.ncols() {
-        let power = exponents[a] - usize::from(a == axis);
-        if power != 0 {
-            value *= points[[row, a]].powi(power as i32);
-        }
-    }
-    value
-}
-
-fn monomial_second_derivative_value(
-    points: ArrayView2<'_, f64>,
-    row: usize,
-    exponents: &[usize],
-    axis_a: usize,
-    axis_b: usize,
-) -> f64 {
-    let coeff = if axis_a == axis_b {
-        let exponent = exponents[axis_a];
-        if exponent < 2 {
-            return 0.0;
-        }
-        (exponent * (exponent - 1)) as f64
-    } else {
-        let exponent_a = exponents[axis_a];
-        let exponent_b = exponents[axis_b];
-        if exponent_a == 0 || exponent_b == 0 {
-            return 0.0;
-        }
-        (exponent_a * exponent_b) as f64
-    };
-    let mut value = coeff;
-    for axis in 0..points.ncols() {
-        let consumed = usize::from(axis == axis_a) + usize::from(axis == axis_b);
-        let power = exponents[axis] - consumed;
-        if power != 0 {
-            value *= points[[row, axis]].powi(power as i32);
-        }
-    }
-    value
-}
-
-/// Chebyshev coefficients for `√x·e^x·K₀(x)` on `x ≥ 2`, in ASCENDING powers of
-/// `y = 2/x ∈ (0, 1]`, and likewise for `K₁` below.
+/// The function is analytic for `y` in `[0, 1]`, so the series converges geometrically: 24 terms
+/// leave `8e−18`, and the error is the `3e−16` of the evaluation. The seven terms of Abramowitz &
+/// Stegun 9.8.6 / 9.8.8 are right to `1.6e−7` only, and where they met the series below `x = 2` the
+/// kernel had a step of `2.9e−9`.
 ///
-/// The scaled function is analytic on the closed interval (its only branch
-/// point, `x = 0`, sits at `y = ∞`), so a Chebyshev projection converges
-/// geometrically: 12 terms reach `2.5e−11`, 16 reach `1.1e−13`, 20 reach
-/// `8.3e−16`, and the 24 kept here reach `8.4e−18` — comfortably under `f64`,
-/// so the shipped error is the Horner evaluation's own `2.8e−16` and not the
-/// truncation. Every coefficient is `O(1)` (largest `1.33`, smallest `5.2e−4`),
-/// so the monomial-basis Horner is well conditioned despite the degree.
-///
-/// Regenerate with, at 40 digits:
+/// With 40 digits in mpmath, and then reversed:
 ///
 /// ```text
 /// f = lambda y: sqrt(2/y) * e**(2/y) * besselk(nu, 2/y)   # f(0) := sqrt(pi/2)
-/// chebyfit(f, [0, 1], 24, error=False)                    # descending; reverse
+/// chebyfit(f, [0, 1], 24, error=False)
 /// ```
-///
-/// These replace the Abramowitz & Stegun 9.8.6 / 9.8.8 seven-term polynomials,
-/// whose stated accuracy is `|ε| < 2e−7` and which measured `1.6e−7` relative
-/// here — against a small-`x` branch that is already accurate to `1e−15`, so
-/// the pair also had a `2.9e−9` STEP at their `x = 2` crossover. That step was
-/// a jump discontinuity in the Matérn/Duchon radial kernel, and therefore in
-/// every length-scale derivative taken through it.
 const SCALED_BESSEL_K0_CHEBYSHEV: [f64; 24] = [
     1.2533141373155003,
     -0.07833213358220663,
@@ -270,9 +41,7 @@ const SCALED_BESSEL_K0_CHEBYSHEV: [f64; 24] = [
     -0.0005187103462358833,
 ];
 
-/// Chebyshev coefficients for `√x·e^x·K₁(x)` on `x ≥ 2`; see
-/// [`SCALED_BESSEL_K0_CHEBYSHEV`] for the derivation and the regeneration
-/// recipe (same call with `nu = 1`).
+/// The same for `K₁`.
 const SCALED_BESSEL_K1_CHEBYSHEV: [f64; 24] = [
     1.2533141373155003,
     0.23499640074664313,
@@ -309,19 +78,12 @@ fn scaled_bessel_k_large(x: f64, coefficients: &[f64; 24]) -> f64 {
     (-x).exp() / x.sqrt() * series
 }
 
-// The modified Bessel functions of the second kind have a pole at the origin:
-// `K_ν(x) → +∞` as `x → 0⁺`. These primitives return that pole honestly (the
-// small-`x` series produces `+∞` at `x = 0`) instead of evaluating at a floored
-// `max(x, 1e-300)`, which returned a large finite value that is the kernel of
-// no argument the caller passed. Every production caller evaluates at `r = 0`
-// through its own exact-limit branch (`origin_limit`, the `r <= 0` returns in
-// the Matérn block and the stable integrals, the positive collision radius of
-// the radial jets), so a `+∞` reaching a Gram assembly is a leaked collision
-// that the finiteness validators refuse — not a value to be hidden (#2469).
+// At 0 these are infinite, as `K_ν` is. A value there that is large but finite would be the kernel
+// of no distance (#2469). Whoever needs a kernel at a center has its limit.
 #[inline(always)]
 pub(crate) fn bessel_k0_stable(x: f64) -> f64 {
     if x <= 2.0 {
-        return bessel_k0_small_series(x);
+        return bessel_k0_k1_small_series(x).0;
     }
     scaled_bessel_k_large(x, &SCALED_BESSEL_K0_CHEBYSHEV)
 }
@@ -329,23 +91,17 @@ pub(crate) fn bessel_k0_stable(x: f64) -> f64 {
 #[inline(always)]
 pub(crate) fn bessel_k1_stable(x: f64) -> f64 {
     if x <= 2.0 {
-        return bessel_k1_small_series(x);
+        return bessel_k0_k1_small_series(x).1;
     }
     scaled_bessel_k_large(x, &SCALED_BESSEL_K1_CHEBYSHEV)
 }
 
 #[inline(always)]
 pub(crate) fn bessel_k0_k1_small_series(x: f64) -> (f64, f64) {
-    const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
     let y = 0.25 * x * x;
-    // `ln(x/2) + γ`, written on `x` itself rather than as `½·ln(x²/4)`. The two
-    // are the same number in exact arithmetic, but `y = x²/4` underflows to `0`
-    // for `x < 3e-162` and `ln 0 = −∞` then poisons both `K₀` and `K₁` at
-    // arguments that are perfectly ordinary for this series (`K₁ ~ 1/x`,
-    // `K₀ ~ −ln(x/2) − γ`). Reading `x` directly also removes one rounding: the
-    // argument of the logarithm is exact instead of `x²` rounded, and the two
-    // constants fold into one (#4291).
-    let log_half_plus_gamma = x.ln() + (EULER_GAMMA - std::f64::consts::LN_2);
+    // From `x` and not from `y`, which is 0 for `x < 3e−162`, where the series is still right
+    // (#4291).
+    let log_half_plus_gamma = x.ln() + (EULER_MASCHERONI - std::f64::consts::LN_2);
     let mut i0 = 1.0;
     let mut i1 = 0.5 * x;
     let mut harmonic = 0.0;
@@ -371,30 +127,14 @@ pub(crate) fn bessel_k0_k1_small_series(x: f64) -> (f64, f64) {
     (k0, k1)
 }
 
-#[inline(always)]
-pub(crate) fn bessel_k0_small_series(x: f64) -> f64 {
-    bessel_k0_k1_small_series(x).0
-}
-
-#[inline(always)]
-pub(crate) fn bessel_k1_small_series(x: f64) -> f64 {
-    bessel_k0_k1_small_series(x).1
-}
-
 pub(crate) const DUCHON_DERIVATIVE_R_FLOOR_REL: f64 = 1e-5;
 
-/// Minimum `(row, center)` pair count before a radial design sweep builds a
-/// certified [`radial_profile::RadialProfile`] instead of evaluating every
-/// pair exactly. The profile build costs a few hundred exact jet
-/// evaluations, so it only pays for itself when the sweep reuses it well
-/// beyond that; below the threshold the exact path keeps small fits
-/// bit-identical to the pre-profile behavior.
+/// From this many pairs of a row and a center on, a [`radial_profile::RadialProfile`] is made,
+/// which costs some hundred exact values.
 pub(crate) const RADIAL_PROFILE_MIN_PAIRS: usize = 16_384;
 
-/// The one m→order mapping: `m` is the spline ORDER knob (mgcv's `m`), and it
-/// selects the polynomial null space the smoother leaves unpenalized
-/// (1 → mean only, 2 → mean + linear, k → total degree ≤ k−1). It is NOT the
-/// spectral power. Inverse of `duchon_p_from_nullspace_order`.
+/// The null space for the spline order `m`, which is mgcv's: the polynomials of degree below `m`.
+/// The inverse of [`duchon_p_from_nullspace_order`].
 #[inline(always)]
 pub fn duchon_nullspace_order_from_m(m: usize) -> DuchonNullspaceOrder {
     match m {
@@ -407,31 +147,14 @@ pub fn duchon_nullspace_order_from_m(m: usize) -> DuchonNullspaceOrder {
 #[inline(always)]
 pub(crate) fn duchon_p_from_nullspace_order(order: DuchonNullspaceOrder) -> usize {
     match order {
-        // Duchon null spaces contain all polynomials of degree < m.
-        // The public `order` knob chooses that polynomial degree cutoff:
-        //   order=0 -> constants only  -> m=1
-        //   order=1 -> constants+linear -> m=2
         DuchonNullspaceOrder::Zero => 1,
         DuchonNullspaceOrder::Linear => 2,
         DuchonNullspaceOrder::Degree(degree) => degree + 1,
     }
 }
 
-/// Whether a Duchon spec's **per-axis** ψ derivative surface is complete, so
-/// its `aniso_log_scales` may be enrolled as outer REML coordinates (gam#2735).
-///
-/// This is a capability question, not a policy one, and it is asked of the spec
-/// alone so the answer cannot depend on which call site is asking. It returns
-/// `false` — leaving the term on its single isotropic ψ axis, exactly as
-/// before — for every configuration whose per-axis derivative is not derived:
-///
-/// * a **scale-free** (`length_scale = None`) Duchon: every ψ-derivative
-///   builder in the family refuses it, isotropic included;
-/// * a **periodic** Duchon: the periodic path is a different builder with its
-///   own chart, and no per-axis route through it exists;
-/// * a term with no per-axis contrasts to learn (`d ≤ 1`, or η absent / the
-///   wrong length);
-/// * a fractional spectral power, which never reaches the partial-fraction jets.
+/// Whether the scales of the axes can be searched for: whether
+/// [`build_duchon_basis_log_kappa_aniso_derivatives`] has the derivatives by them (gam#2735).
 pub(crate) fn duchon_spec_supports_axis_psi(spec: &DuchonBasisSpec, dim: usize) -> bool {
     if dim <= 1 || spec.length_scale.is_none() || spec.periodic.is_some() {
         return false;
@@ -443,15 +166,10 @@ pub(crate) fn duchon_spec_supports_axis_psi(spec: &DuchonBasisSpec, dim: usize) 
     spec.hybrid_s_order().is_ok()
 }
 
-/// `n!` as `f64`, from the exact integer product: within one rounding of `n!`
-/// for `n ≤ 34` (the product is exact in `u128` and converted once), and one
-/// more rounding per factor past 34.
+/// `n!`, rounded once for `n ≤ 34` and once more for each factor beyond.
 ///
-/// The Duchon partial-fraction Taylor coefficients take `Γ` only at positive
-/// integers, and their `ln r` parts cancel across blocks to a real zero, so the
-/// cancellation band has to count every rounding that forms a summand. The
-/// Lanczos approximation [`gamma_lanczos`] carries a truncation error of a few
-/// ulps that no rounding count describes; this does not.
+/// Terms with this factor cancel in the partial fractions, and the bound on what is left counts
+/// their roundings. [`gamma_lanczos`] is off by a few more that no count has.
 pub(crate) fn factorial_f64(n: usize) -> f64 {
     let mut exact: u128 = 1;
     let mut k = 2usize;
@@ -468,6 +186,19 @@ pub(crate) fn factorial_f64(n: usize) -> f64 {
         k += 1;
     }
     value
+}
+
+/// Euler-Mascheroni constant γ ≈ 0.5772.
+const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
+
+/// The digamma function `ψ(n) = −γ + Σ_{j=1}^{n−1} 1/j` of a positive integer.
+fn digamma_pos_int(n: usize) -> f64 {
+    assert!(n >= 1, "digamma_pos_int requires n >= 1: n={n}");
+    let mut h = 0.0_f64;
+    for j in 1..n {
+        h += 1.0 / j as f64;
+    }
+    -EULER_MASCHERONI + h
 }
 
 #[inline(always)]
@@ -518,17 +249,10 @@ pub(crate) fn bessel_k_integer_order(n: usize, z: f64) -> f64 {
 
 #[inline(always)]
 pub(crate) fn bessel_k_half_integer_order(l: usize, z: f64) -> f64 {
-    // Exact closed-form seeds and the stable upward recurrence
-    //   K_{1/2}(z) = sqrt(π/(2z))·e^{−z},
-    //   K_{3/2}(z) = K_{1/2}(z)·(1 + 1/z),
-    //   K_{ν+1}(z) = K_{ν−1}(z) + (2ν/z)·K_ν(z)   (ν = 1/2 + m, m ≥ 1).
-    // Equivalent to the closed-form polynomial sum, but uses EXACT integer
-    // coefficients via the recurrence instead of approximate Lanczos-gamma
-    // values for `c_j = (l+j)!/(j!(l−j)!)`. The Lanczos approximation is
-    // accurate to ~1 ULP at integer arguments; that error gets amplified
-    // through catastrophic cancellation in derivative lattices of the
-    // r^μ·K_μ(κr) family. Matching the [`BesselKLadder`] arithmetic byte-
-    // for-byte also ensures the ladder/per-call paths agree exactly.
+    // `K_{ν+1} = K_{ν−1} + (2ν/z)·K_ν` upwards from `K_{1/2} = √(π/(2z))·e^{−z}` and
+    // `K_{3/2} = K_{1/2}·(1 + 1/z)`. Its coefficients are exact, those of the closed sum are not,
+    // and derivatives of `r^μ K_μ(κr)` magnify the difference. The [`BesselKLadder`] has the same
+    // values to the last bit.
     let k_half = (std::f64::consts::PI / (2.0 * z)).sqrt() * (-z).exp();
     if l == 0 {
         return k_half;
@@ -565,13 +289,7 @@ pub(crate) fn bessel_k_real_half_integer_or_integer(
     }
 }
 
-/// Exact `i32` representation of a floating-point exponent, when one exists.
-///
-/// Duchon block orders are allowed to be fractional in the public pure-kernel
-/// API, but the auto-topology/operator path carries integer `m` and therefore
-/// integer exponents `2m-d-j`. Keeping the distinction explicit lets that hot
-/// path use LLVM's integral-power primitive while fractional callers retain
-/// the existing `powf` domain and rounding semantics.
+/// The exponent as an integer, if it is one: `powi` is faster than `powf`.
 #[inline(always)]
 fn exact_i32_exponent(exponent: f64) -> Option<i32> {
     if !exponent.is_finite() {
@@ -581,23 +299,21 @@ fn exact_i32_exponent(exponent: f64) -> Option<i32> {
     (integral as f64 == exponent).then_some(integral)
 }
 
-/// `(c, logarithmic)` of the fundamental solution `(−Δ)^m φ = δ` in `R^d`:
-/// `φ(r) = c·r^{2m−d}`, or `c·r^{2m−d}·ln r` when `logarithmic`.
+/// `(c, logarithmic)` of the solution `(−Δ)^m φ = δ` in `R^d`: `φ(r) = c·r^{2m−d}`, or
+/// `c·r^{2m−d}·ln r` when `logarithmic`.
 ///
 /// ```text
 /// c = Γ(d/2 − m) / (4^m π^{d/2} Γ(m))
 /// ```
 ///
-/// has a pole where `2m − d = 2n` for an integer `n ≥ 0`. There `r^{2n}` is a
-/// polynomial, and the solution is the finite part
+/// has a pole where `2m − d = 2n` for an integer `n ≥ 0`. There `r^{2n}` is a polynomial, and up to
+/// a multiple of it the solution has the logarithm and
 ///
 /// ```text
-/// c = (−1)^{n+1} / (2^{2m−1} π^{d/2} Γ(m) n!),
+/// c = (−1)^{n+1} / (2^{2m−1} π^{d/2} Γ(m) n!).
 /// ```
 ///
-/// up to a multiple of `r^{2n}`. A half-integer `m` meets the pole in odd `d`.
-/// At a pole `m` is a multiple of 1/2, so `m − d/2` carries no rounding and the
-/// test needs no slack.
+/// At a pole `m` is a multiple of 1/2, so `m − d/2` is exact and the test needs no slack.
 pub(crate) fn polyharmonic_constant(m: f64, k_dim: usize) -> (f64, bool) {
     assert!(
         m.is_finite() && m > 0.0,
@@ -621,9 +337,7 @@ pub(crate) fn polyharmonic_constant(m: f64, k_dim: usize) -> (f64, bool) {
     }
 }
 
-/// The coefficient and exponent of `polyharmonic_kernel`, which depend only on
-/// `m` and `k_dim`, not on `r`. Avoids repeated gamma evaluations in the hot
-/// kernel evaluation loop (called n × k times per basis build).
+/// [`polyharmonic_kernel`] with its coefficient worked out once, for many distances.
 #[derive(Clone, Copy, Debug)]
 pub struct PolyharmonicBlockCoeff {
     pub(crate) c: f64,
@@ -659,36 +373,10 @@ impl PolyharmonicBlockCoeff {
         }
     }
 
-    /// `(φ, q, t)` at `r > 0`, with `q = φ'/r` and `t = q'/r`.
-    ///
-    /// Every derivative of `φ = c·r^α·(a·ln r + b)` stays in that family: `d/dr`
-    /// then `1/r` takes `(α, a, b)` to `(α − 2, α·a, α·b + a)`.
-    #[inline]
-    pub(crate) fn operator_scalars(&self, r: f64) -> (f64, f64, f64) {
-        let (a, b) = if self.is_log_case { (1.0, 0.0) } else { (0.0, 1.0) };
-        let (q_a, q_b) = (self.power * a, self.power * b + a);
-        let q_power = self.power - 2.0;
-        let (t_a, t_b) = (q_power * q_a, q_power * q_b + q_a);
-        let log_r = if self.is_log_case { r.ln() } else { 0.0 };
-        let power = |drop: i32| {
-            self.power_i32.map_or_else(
-                || r.powf(self.power - f64::from(drop)),
-                |power| r.powi(power - drop),
-            )
-        };
-        (
-            self.c * power(0) * (a * log_r + b),
-            self.c * power(2) * (q_a * log_r + q_b),
-            self.c * power(4) * (t_a * log_r + t_b),
-        )
-    }
-
     /// The kernel and its first `N − 1` derivatives at `r`.
     #[inline]
     pub(crate) fn derivatives<const N: usize>(&self, r: f64) -> Result<[f64; N], BasisError> {
-        if !r.is_finite() || r < 0.0 {
-            crate::bail_invalid_basis!("polyharmonic distance must be finite and non-negative");
-        }
+        require_distance(r)?;
         let log_r = if self.is_log_case && r > 0.0 { r.ln() } else { 0.0 };
         Ok(std::array::from_fn(|order| {
             let exponent = self.power - order as f64;
@@ -722,15 +410,7 @@ pub(crate) fn polyharmonic_kernel(r: f64, m: f64, k_dim: usize) -> f64 {
     PolyharmonicBlockCoeff::new(m, k_dim).eval(r)
 }
 
-#[inline(always)]
-pub(crate) fn signed_infinity(sign: f64) -> f64 {
-    if sign.is_sign_negative() {
-        f64::NEG_INFINITY
-    } else {
-        f64::INFINITY
-    }
-}
-
+/// The limit of `coeff · r^exponent · (log_coeff · ln r + pure_coeff)` at `r = 0`.
 #[inline(always)]
 pub(crate) fn log_power_origin_limit(
     coeff: f64,
@@ -738,22 +418,14 @@ pub(crate) fn log_power_origin_limit(
     log_coeff: f64,
     pure_coeff: f64,
 ) -> f64 {
-    if log_coeff == 0.0 && pure_coeff == 0.0 {
-        return 0.0;
-    }
-    if exponent > 0.0 {
-        return 0.0;
-    }
-    if exponent == 0.0 {
-        if log_coeff != 0.0 {
-            signed_infinity(-coeff * log_coeff)
-        } else {
-            coeff * pure_coeff
-        }
+    if exponent > 0.0 || (log_coeff == 0.0 && pure_coeff == 0.0) {
+        0.0
     } else if log_coeff != 0.0 {
-        signed_infinity(-coeff * log_coeff)
+        f64::INFINITY.copysign(-coeff * log_coeff)
+    } else if exponent == 0.0 {
+        coeff * pure_coeff
     } else {
-        signed_infinity(coeff * pure_coeff)
+        f64::INFINITY.copysign(coeff * pure_coeff)
     }
 }
 
@@ -775,9 +447,7 @@ pub(crate) fn duchon_matern_block(
             // r^ν K_ν(κr) → 2^(ν−1) Γ(ν) κ^(−ν) as r→0+.
             return Ok(c * 2.0_f64.powf(nu - 1.0) * gamma_lanczos(nu) * kappa.powf(-nu));
         }
-        // ν ≤ 0: c·r^ν·K_|ν|(κr) is divergent at r=0 (logarithmically for ν=0,
-        // power-law for ν<0). Where the whole kernel is finite,
-        // `duchon_center_expansion` has its value.
+        // Infinite. Where the whole kernel is finite, [`duchon_center_expansion`] has its value.
         crate::bail_invalid_basis!(
             "Duchon Matérn block at r=0 with ν={nu} ≤ 0 is divergent; \
              evaluate the hybrid kernel diagonal via the collision routine"
@@ -811,104 +481,65 @@ pub(crate) fn falling_factorial_derivative(alpha: f64, order: usize) -> f64 {
     total
 }
 
-#[inline(always)]
-pub(crate) fn log_power_family_derivative(
+/// `r^exponent · (log · ln r + pure)`. Its derivative and its quotient by `r` have the same form.
+#[derive(Clone, Copy)]
+struct LogPower {
     exponent: i32,
-    log_coeff: f64,
-    pure_coeff: f64,
-) -> (i32, f64, f64) {
-    let exponent_f64 = exponent as f64;
-    (
-        exponent - 1,
-        exponent_f64 * log_coeff,
-        exponent_f64 * pure_coeff + log_coeff,
-    )
+    log: f64,
+    pure: f64,
 }
 
-#[inline(always)]
-pub(crate) fn log_power_family_value(
-    r: f64,
-    coeff: f64,
-    exponent: i32,
-    log_coeff: f64,
-    pure_coeff: f64,
-) -> f64 {
-    if r <= 0.0 {
-        log_power_origin_limit(coeff, exponent as f64, log_coeff, pure_coeff)
-    } else {
-        coeff * r.powi(exponent) * (log_coeff * r.ln() + pure_coeff)
+impl LogPower {
+    #[inline(always)]
+    fn derivative(self) -> Self {
+        let exponent = self.exponent as f64;
+        Self {
+            exponent: self.exponent - 1,
+            log: exponent * self.log,
+            pure: exponent * self.pure + self.log,
+        }
+    }
+
+    #[inline(always)]
+    fn over_r(self) -> Self {
+        Self { exponent: self.exponent - 1, ..self }
+    }
+
+    /// `coeff` times the function, or its limit at `r = 0`.
+    #[inline(always)]
+    fn value(self, coeff: f64, r: f64) -> f64 {
+        if r <= 0.0 {
+            log_power_origin_limit(coeff, self.exponent as f64, self.log, self.pure)
+        } else {
+            coeff * r.powi(self.exponent) * (self.log * r.ln() + self.pure)
+        }
     }
 }
 
+/// `q = φ'/r` and `t = q'/r` of the polyharmonic part of order `m`.
 #[inline(always)]
-pub(crate) fn duchon_polyharmonic_operator_block_jets(
-    r: f64,
-    m: usize,
-    k_dim: usize,
-) -> Result<(f64, f64, f64, f64), BasisError> {
+pub(crate) fn polyharmonic_quotients(r: f64, m: usize, k_dim: usize) -> [f64; 2] {
+    let (c, logarithmic) = polyharmonic_constant(m as f64, k_dim);
+    let (log, pure) = if logarithmic { (1.0, 0.0) } else { (0.0, 1.0) };
+    let phi = LogPower { exponent: 2 * m as i32 - k_dim as i32, log, pure };
+    let q = phi.derivative().over_r();
+    let t = q.derivative().over_r();
+    [q.value(c, r), t.value(c, r)]
+}
+
+/// Refuse a distance that is negative or not finite.
+#[inline(always)]
+pub(crate) fn require_distance(r: f64) -> Result<(), BasisError> {
     if !r.is_finite() || r < 0.0 {
-        crate::bail_invalid_basis!("polyharmonic distance must be finite and non-negative");
+        crate::bail_invalid_basis!("a kernel's distance must be finite and non-negative, got {r}");
     }
-    assert!(
-        m > 0,
-        "duchon_polyharmonic_operator_block_jets: m must be > 0, got {m}"
-    );
-
-    let Ok(m_i32) = i32::try_from(m) else {
-        crate::bail_invalid_basis!("polyharmonic order {m} exceeds the supported i32 range");
-    };
-    let Ok(k_dim_i32) = i32::try_from(k_dim) else {
-        crate::bail_invalid_basis!("Duchon dimension {k_dim} exceeds the supported i32 range");
-    };
-    let Some(alpha) = m_i32
-        .checked_mul(2)
-        .and_then(|twice_m| twice_m.checked_sub(k_dim_i32))
-    else {
-        crate::bail_invalid_basis!("Duchon exponent 2*{m}-{k_dim} exceeds the supported i32 range");
-    };
-    let (c, is_log_case) = polyharmonic_constant(m as f64, k_dim);
-    let (phi_log_coeff, phi_pure_coeff) = if is_log_case {
-        (1.0, 0.0)
-    } else {
-        (0.0, 1.0)
-    };
-
-    let (phi_r_exp, phi_r_log, phi_r_pure) =
-        log_power_family_derivative(alpha, phi_log_coeff, phi_pure_coeff);
-    let q_exp = phi_r_exp - 1;
-    let q = log_power_family_value(r, c, q_exp, phi_r_log, phi_r_pure);
-
-    let (q_r_exp_raw, q_r_log, q_r_pure) =
-        log_power_family_derivative(q_exp, phi_r_log, phi_r_pure);
-    let t_exp = q_r_exp_raw - 1;
-    let t = log_power_family_value(r, c, t_exp, q_r_log, q_r_pure);
-
-    let (t_r_exp, t_r_log, t_r_pure) = log_power_family_derivative(t_exp, q_r_log, q_r_pure);
-    let t_r = log_power_family_value(r, c, t_r_exp, t_r_log, t_r_pure);
-
-    let (t_rr_exp, t_rr_log, t_rr_pure) = log_power_family_derivative(t_r_exp, t_r_log, t_r_pure);
-    let t_rr = log_power_family_value(r, c, t_rr_exp, t_rr_log, t_rr_pure);
-
-    Ok((q, t, t_r, t_rr))
+    Ok(())
 }
 
-/// Shared Bessel-K ladder for one evaluation point `z = κ·r`.
-///
-/// Every Matérn partial-fraction block and every term of its radial
-/// derivative lattice consumes `K_ν(z)` at orders from ONE parity class
-/// (integer when the covariate dimension is even, half-integer when odd),
-/// differing by integers — and all at the SAME `z`. The previous code
-/// restarted the `K₀/K₁` (or closed-form half-integer) seed evaluation and
-/// the upward recurrence inside every per-term Bessel call: hundreds of
-/// redundant seed+recurrence runs per `(row, center)` pair, which the #979
-/// CTN stage-1 stack profile showed to be the dominant cost of every Duchon
-/// κ-trial at scale. One ladder per point replaces all of them: two seed
-/// evaluations plus the standard upward recurrence
-/// `K_{ν+1}(z) = K_{ν−1}(z) + (2ν/z)·K_ν(z)`, which is the numerically
-/// STABLE direction for `K` (it grows with ν). For integer orders this is
-/// arithmetic-identical to the old per-call `bessel_k_integer_order`, which
-/// ran the same seeds and recurrence internally; for half-integer orders the
-/// recurrence is exact and replaces the per-order closed-form sum.
+/// `K_ν(z)` for the orders `ν = 0, 1, 2, …` or `½, 3/2, 5/2, …` at one `z = κr`: what all Matérn
+/// parts of a kernel and their derivatives read. The recurrence `K_{ν+1} = K_{ν−1} + (2ν/z)·K_ν` is
+/// stable upwards, because `K` grows with `ν`. One for every term was most of the time of a Duchon
+/// fit (#979).
 pub(crate) struct BesselKLadder {
     /// `values[i] = K_{base + i}(z)` with `base ∈ {0, ½}`.
     pub(crate) values: SmallVec<[f64; 16]>,
@@ -919,7 +550,6 @@ impl BesselKLadder {
     pub(crate) fn build(z: f64, half_integer: bool, max_order_steps: usize) -> Self {
         let mut values: SmallVec<[f64; 16]> = SmallVec::with_capacity(max_order_steps + 2);
         if half_integer {
-            // K_{1/2}(z) = √(π/(2z))·e^{−z};  K_{3/2}(z) = K_{1/2}(z)·(1 + 1/z).
             let k_half = (std::f64::consts::PI / (2.0 * z)).sqrt() * (-z).exp();
             values.push(k_half);
             values.push(k_half * (1.0 + 1.0 / z));
@@ -948,139 +578,29 @@ impl BesselKLadder {
     }
 }
 
-/// Radial-derivative jets of the Matérn family `coeff·r^μ·K_μ(κr)` up to
-/// order `max_j ≤ 4`, evaluated against a shared [`BesselKLadder`].
-///
-/// Exact recurrence derived from `d/dr[r^ν K_ν(κr)]` and the Bessel identity
-/// `dK_ν/dz = −K_{ν−1}(z) − (ν/z)K_ν(z)`:
-///
-///   g⁽⁰⁾ = c · r^ν · K_ν(z)
-///   g⁽¹⁾ = −c · κ · r^ν · K_{ν−1}(z)
-///   g⁽²⁾ = c·κ² r^ν K_{ν−2} − c·κ r^{ν−1} K_{ν−1}, ...
-///
-/// Same derivative lattice as the per-order reference implementation
-/// `duchon_matern_family_radial_derivative_reference` (kept in the test
-/// module as the equivalence oracle)
-/// (term-for-term, in the same order), but: (a) the lattice is expanded
-/// incrementally once instead of rebuilt from scratch per derivative order,
-/// (b) terms live in a fixed-capacity stack buffer instead of per-call heap
-/// `Vec`s (≤ 2^max_j ≤ 16 terms), and (c) every Bessel factor is an indexed
-/// ladder read instead of a fresh seed+recurrence evaluation. Only orders
-/// `0..=max_j` are computed — the q-family consumes order 0 only and the
-/// t-family orders ≤ 2, where the old path always expanded to order 4 and
-/// discarded the tail.
-pub(crate) fn duchon_matern_family_jets_with_ladder(
-    r: f64,
-    kappa: f64,
-    coeff: f64,
-    mu: f64,
-    max_j: usize,
-    ladder: &BesselKLadder,
-    out: &mut [f64],
-) -> Result<(), BasisError> {
-    if max_j > 4 || out.len() <= max_j {
-        crate::bail_invalid_basis!(
-            "Duchon Matérn-family ladder jets support derivative orders 0..=4 with an output slot per order"
-        );
-    }
-    if r <= 0.0 {
-        out[..=max_j].fill(0.0);
-        if mu > 0.0 {
-            out[0] = coeff * 2.0_f64.powf(mu - 1.0) * gamma_lanczos(mu) * kappa.powf(-mu);
-        }
-        return Ok(());
-    }
-    let mut terms: SmallVec<[DuchonMaternDerivativeTerm; 16]> =
-        smallvec![DuchonMaternDerivativeTerm {
-            coeff,
-            kappa_power: 0,
-            r_power: mu,
-            bessel_order: mu,
-        }];
-    for (j, slot) in out.iter_mut().enumerate().take(max_j + 1) {
-        if j > 0 {
-            let mut next: SmallVec<[DuchonMaternDerivativeTerm; 16]> =
-                SmallVec::with_capacity(terms.len() * 2);
-            for term in &terms {
-                let stay_coeff = term.coeff * (term.r_power - term.bessel_order);
-                if stay_coeff != 0.0 {
-                    next.push(DuchonMaternDerivativeTerm {
-                        coeff: stay_coeff,
-                        kappa_power: term.kappa_power,
-                        r_power: term.r_power - 1.0,
-                        bessel_order: term.bessel_order,
-                    });
-                }
-                next.push(DuchonMaternDerivativeTerm {
-                    coeff: -term.coeff,
-                    kappa_power: term.kappa_power + 1,
-                    r_power: term.r_power,
-                    bessel_order: term.bessel_order - 1.0,
-                });
-            }
-            terms = next;
-        }
-        let mut value = CompensatedSum::default();
-        for term in &terms {
-            if term.coeff == 0.0 {
-                continue;
-            }
-            value.add(
-                term.coeff
-                    * kappa.powi(term.kappa_power as i32)
-                    * r.powf(term.r_power)
-                    * ladder.k_abs(term.bessel_order.abs()),
-            );
-        }
-        *slot = value.value();
-    }
-    Ok(())
-}
-
-/// Maximum ladder steps (`K_base ..= K_{base+steps}`) needed by the q/t
-/// operator families of Matérn block `n` in dimension `k_dim`: the q-family
-/// reads `K_{|ν−1|}` and the t-family `K_{|ν−2−j|}` for `j ≤ 2`, ν = n − d/2.
-pub(crate) fn duchon_matern_block_max_ladder_steps(n_order: usize, k_dim: usize) -> usize {
+/// How far a [`BesselKLadder`] has to go for [`matern_quotients`].
+pub(crate) fn matern_quotient_ladder_steps(n_order: usize, k_dim: usize) -> usize {
     let nu = n_order as f64 - 0.5 * k_dim as f64;
-    let candidates = [
-        (nu - 1.0).abs(),
-        (nu - 2.0).abs(),
-        (nu - 3.0).abs(),
-        (nu - 4.0).abs(),
-    ];
-    let max_abs = candidates.iter().copied().fold(0.0_f64, f64::max);
-    max_abs.floor() as usize + 1
+    (nu - 1.0).abs().max((nu - 2.0).abs()).floor() as usize + 1
 }
 
-pub(crate) fn duchon_matern_operator_block_jets_with_ladder(
+/// `q = φ'/r` and `t = q'/r` of the Matérn part `φ = c·r^ν·K_ν(κr)`, `ν = n − d/2`, for `r > 0`.
+/// From `d/dr[r^ν K_ν(κr)] = −κ r^ν K_{ν−1}(κr)` they are `−cκ·r^{ν−1} K_{ν−1}(κr)` and
+/// `cκ²·r^{ν−2} K_{ν−2}(κr)`.
+pub(crate) fn matern_quotients(
     r: f64,
     kappa: f64,
     n_order: usize,
     k_dim: usize,
     ladder: &BesselKLadder,
-) -> Result<(f64, f64, f64, f64), BasisError> {
-    if r <= 0.0 {
-        return Ok((0.0, 0.0, 0.0, 0.0));
-    }
+) -> [f64; 2] {
     let n = n_order as f64;
     let k_half = 0.5 * k_dim as f64;
     let nu = n - k_half;
     let c = kappa.powf(k_half - n)
         / ((2.0 * std::f64::consts::PI).powf(k_half) * 2.0_f64.powf(n - 1.0) * gamma_lanczos(n));
-
-    let mut q_out = [0.0_f64; 1];
-    duchon_matern_family_jets_with_ladder(r, kappa, -c * kappa, nu - 1.0, 0, ladder, &mut q_out)?;
-    let mut t_out = [0.0_f64; 3];
-    duchon_matern_family_jets_with_ladder(
-        r,
-        kappa,
-        c * kappa * kappa,
-        nu - 2.0,
-        2,
-        ladder,
-        &mut t_out,
-    )?;
-    Ok((q_out[0], t_out[0], t_out[1], t_out[2]))
+    let part = |coeff: f64, order: f64| coeff * r.powf(order) * ladder.k_abs(order.abs());
+    [part(-c * kappa, nu - 1.0), part(c * kappa * kappa, nu - 2.0)]
 }
 
 #[inline(always)]
@@ -1102,56 +622,24 @@ pub(crate) fn validate_duchon_kernel_orders(
     {
         crate::bail_invalid_basis!("Duchon hybrid length_scale must be finite and positive");
     }
-    // Two independent well-posedness conditions on (p, s, d) for pure Duchon.
+    // Without a length scale the kernel `r^{2m−d}`, `m = p + s`, has to be conditionally positive
+    // definite of an order up to `p`, or the matrix between the centers is not positive on the
+    // constrained coefficients. The order is `⌈(2m−d)/2⌉`, and with a logarithm `(2m−d)/2 + 1`
+    // (Wendland 2005, theorems 8.17 and 8.18). Both conditions are `2s < d`, whatever `p` is
+    // (#2278). So `r² ln r` in two dimensions needs the lines free, and not the constants alone.
     //
-    // (1) CPD-vs-nullspace adequacy — gated below on `length_scale.is_none()`.
-    //     The pure-polyharmonic kernel of effective order m = p+s in R^d is
-    //     phi(r) = r^{2m-d}, or r^{2m-d}·log r when 2m-d is a non-negative
-    //     even integer (the "log case": 2s is an integer of the parity of
-    //     d, so s is half-integer in odd dimensions). Wendland's Theorem
-    //     8.17 / 8.18 give its conditional-positive-definiteness order:
+    // With a length scale the Matérn part is positive definite by itself, and any `p` will do. That
+    // kernel exists for a whole `s` only (#3541).
     //
-    //         log case:   (2m-d)/2 + 1
-    //         otherwise:  ceil((2m-d)/2)
-    //
-    //     Duchon interpolation with polynomial nullspace P_p (polynomials
-    //     of degree < p) is uniquely solvable iff the kernel's CPD order
-    //     does not exceed p. Substituting m = p + s:
-    //
-    //         log case:   2s <= d - 2
-    //         otherwise:  2s <= d
-    //
-    //     Both are `2s < d`: 2s = d is itself the log case, and in the log
-    //     case 2s - d is even.
-    //
-    //     Counter-example admitted if this guard is dropped: d=2, p=1, s=1
-    //     passes the spectral check (2(1+1)=4 > 2) and builds the TPS
-    //     kernel c·r²·log r against a constants-only nullspace P_1; the
-    //     interpolation form is not PD on lambda perp P_1 and the fitted
-    //     penalty is meaningless.
-    //
-    //     The hybrid (Matérn-blended) Duchon kernel sidesteps this entirely:
-    //     the Matérn remainder is strictly positive definite (CPD order 0),
-    //     so any P_p suffices — hence the `length_scale.is_none()` gate.
-    //
-    // (2) Spectral kernel-existence — universal, gated below on the sum.
-    //     The pointwise kernel comes from the inverse Fourier of
-    //     1/|xi|^{2(p+s)}, which is a finite distribution at the origin
-    //     iff `2(p+s) > d`. Below that threshold the radial kernel value
-    //     diverges and there is nothing to evaluate.
+    // In both cases the inverse transform of `|ξ|^{−2(p+s)}` has values at points only if
+    // `2(p + s) > d`.
     if !s_order.is_finite() || s_order < 0.0 {
         crate::bail_invalid_basis!("Duchon spectral power must be finite and ≥ 0; got s={s_order}");
     }
-    // (0) The hybrid kernel exists only for integer `s` (#3541).
     if length_scale.is_some() {
         crate::basis::duchon_hybrid_s_order(s_order)?;
     }
     if length_scale.is_none() && 2.0 * s_order >= k_dim as f64 {
-        // The `2s >= d` boundary is INDEPENDENT of the nullspace degree p (it
-        // cancels in the CPD-order-vs-p derivation above, #2278): a former
-        // `p_order < 2` conjunct here wrongly let `p >= 2` configs (e.g. d=2,
-        // Linear nullspace p=2, explicit power s=1) bypass the check and build a
-        // penalty from a kernel that is not CPD on the nullspace complement.
         crate::bail_invalid_basis!(
             "pure Duchon requires spectral power < dimension/2 (2s < d), independent of nullspace degree; got power={s_order}, dimension={k_dim}"
         );
@@ -1169,60 +657,11 @@ pub(crate) fn validate_duchon_kernel_orders(
     Ok(())
 }
 
-pub(crate) fn validate_duchon_collocation_orders(
-    p_order: usize,
-    s_order: f64,
-    k_dim: usize,
-    max_operator_derivative_order: usize,
-) -> Result<(), BasisError> {
-    // Kernel-level conditions (existence + CPD/nullspace adequacy) come first;
-    // the operator-level conditions below build on a pointwise-valid kernel.
-    validate_duchon_kernel_orders(None, p_order, s_order, k_dim)?;
-    // The spectral_order > k_dim + k checks below are C^k-at-origin
-    // conditions: for the polyharmonic kernel r^{2(p+s)-d} (or the log
-    // variant) to admit k-th radial derivatives in the distributional sense
-    // — and therefore for k-th-order derivative *collocation* of the
-    // kernel against centers to produce a finite operator — we need its
-    // exponent to clear the next k orders of differentiation at the
-    // origin. Equivalently: 2(p+s) - d > k.
-    //
-    // Note these are independent of the CPD/nullspace check. The penalty
-    // matrices ultimately built from these collocation operators are of
-    // the form S = D_k^T D_k and are PSD by construction; the discipline
-    // here is purely about *existence* of D_k itself.
-    let spectral_order = 2.0 * (p_order as f64 + s_order);
-    if max_operator_derivative_order >= 1 && spectral_order <= k_dim as f64 + 1.0 {
-        return Err(BasisError::duchon_smoothness_insufficient(
-            "D1 collocation",
-            1,
-            k_dim,
-            p_order,
-            s_order,
-        ));
-    }
-    if max_operator_derivative_order >= 2 && spectral_order <= k_dim as f64 + 2.0 {
-        return Err(BasisError::duchon_smoothness_insufficient(
-            "D2 collocation",
-            2,
-            k_dim,
-            p_order,
-            s_order,
-        ));
-    }
-    Ok(())
-}
-
 /// The inverse length scale `κ = 1/ℓ` of a Matérn / hybrid-Duchon kernel.
 ///
-/// One owner for a conversion every kernel site used to spell as
-/// `1.0 / length_scale.max(1e-300)`. That floor was not a bound of the
-/// arithmetic: a length scale of `0` is not a kernel with `κ = 1e300`, it is a
-/// construction defect — the spectral density `1/(ρ^{2p}(κ²+ρ²)^s)` has no
-/// hybrid limit there (the scale-free family is `length_scale = None`, a
-/// different spectrum) — and the floor kept `κ·r` finite out to `r ≈ 1.8e8`
-/// while evaluating a kernel no caller asked for. A length scale that is not
-/// finite and positive, or whose inverse is not representable, is refused with
-/// the calling context named (#2469).
+/// A length scale of 0 is no kernel with a huge `κ`: the density `1/(ρ^{2p}(κ²+ρ²)^s)` has no
+/// limit there, and the kernel without a scale is `length_scale = None`. So a scale that is not
+/// finite and positive, or whose inverse is not finite, is refused and never lifted (#2469).
 #[inline]
 pub(crate) fn duchon_inverse_length_scale(
     length_scale: f64,
@@ -1244,13 +683,28 @@ pub struct DuchonPartialFractionCoeffs {
     pub(crate) b: Vec<f64>,
 }
 
+impl DuchonPartialFractionCoeffs {
+    /// The parts `a·ρ^{−2m}` as `(m, a)`.
+    pub(crate) fn powers(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        nonzero_parts(&self.a)
+    }
+
+    /// The parts `b·(κ² + ρ²)^{−n}` as `(n, b)`.
+    pub(crate) fn materns(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        nonzero_parts(&self.b)
+    }
+}
+
+fn nonzero_parts(coefficients: &[f64]) -> impl Iterator<Item = (usize, f64)> + '_ {
+    coefficients.iter().copied().enumerate().skip(1).filter(|&(_, coefficient)| coefficient != 0.0)
+}
+
 #[inline(always)]
 pub(crate) fn duchon_partial_fraction_coeffs(
     p_order: usize,
     s_order: usize,
     kappa: f64,
 ) -> DuchonPartialFractionCoeffs {
-    // 1/(ρ^{2p}(κ²+ρ²)^s) = Σ a_m/ρ^{2m} + Σ b_n/(κ²+ρ²)^n
     let mut a = vec![0.0_f64; p_order + 1]; // 1-based m
     let mut b = vec![0.0_f64; s_order + 1]; // 1-based n
     if s_order == 0 {
@@ -1286,20 +740,14 @@ pub(crate) fn duchon_partial_fraction_coeffs(
     DuchonPartialFractionCoeffs { a, b }
 }
 
-/// Evaluate the hybrid Duchon–Matérn kernel
-/// `φ(r) = F^{-1}[ ρ^{-2p} (κ²+ρ²)^{-s} ](r)` via a single, cancellation-free
-/// 1-D integral (gam#1424).
+/// The hybrid Duchon–Matérn kernel `φ = F⁻¹[ρ^{−2p} (κ²+ρ²)^{−s}]` of one shape at one length
+/// scale, as a single integral without cancellation (gam#1424).
 ///
-/// The partial-fraction expansion `Σ a_m/ρ^{2m} + Σ b_n/(κ²+ρ²)^n` evaluates
-/// the radial kernel as an alternating sum of individually huge polyharmonic
-/// (`r^{2m-d}`) and Matérn blocks whose leading singular parts cancel. For
-/// high `d` (e.g. d=16, p=2, s=7) the largest block is ~1e3 while the true
-/// value is ~1e-13, so f64 loses *every* significant digit and the resulting
-/// Gram matrix is no longer PSD (λ_min ≈ −0.26 after normalization).
-///
-/// Using the Schwinger / Feynman parametrization of both rational factors and
-/// performing the Gaussian (radial inverse-FT) integral analytically reduces
-/// the kernel to
+/// The partial fractions `Σ a_m/ρ^{2m} + Σ b_n/(κ²+ρ²)^n` are an alternating sum of large
+/// polyharmonic and Matérn blocks whose singular parts cancel. At `d = 16, p = 2, s = 7` the
+/// largest block is about `1e3` and the kernel `1e−13`: no digit is left, and the Gram matrix has
+/// negative eigenvalues. With the Schwinger form of both factors the inverse transform of the
+/// Gaussian is known, and
 ///
 /// ```text
 ///   φ(r) = (4π)^{-d/2} / (Γ(p)Γ(s))
@@ -1307,40 +755,12 @@ pub(crate) fn duchon_partial_fraction_coeffs(
 ///   with  b = p + s − d/2,  A = w κ²,  B = r²/4.
 /// ```
 ///
-/// With `ρ = κ r` every `κ` leaves the integrand: `φ(r; κ) = pref · κ^{-2b}
-/// · G(ρ)` for the universal profile `G` of `(p, s, d)`, which
-/// [`duchon_radial_profile`] represents once per process, certified against
-/// its own adaptive reference integral (a fixed 64-node Gauss–Legendre rule
-/// on `w` was measured 1 % off for half-integer `b` at every distance and
-/// 100 % off for `κ r ≳ 10³`; see that module). The value returned is `φ(r) − φ(0)`
-/// with `φ(0) = (4π)^{-d/2} Γ(b)/(Γ(p)Γ(s)) κ^{-2b} B(s−b, p)`: the origin constant,
-/// which the Duchon constraint annihilates, is removed by construction
-/// ([`DuchonHybridEvaluator::value`], gam#2735).
+/// With `ρ = κr` no `κ` is left in the integrand: `φ(r) = pref · κ^{−2b} · G(κr)` for the profile
+/// `G` of `(p, s, d)`, which [`duchon_radial_profile`] makes once per process and certifies
+/// against its own adaptive integral. A design or a ψ sweep reads all its pairs at one shape and
+/// `κ`. Finding the profile again for every pair took 37 % of a fit in 6 dimensions (gam#2735).
 ///
-/// Requires `b = p + s − d/2 > 0` (kernel existence, `2(p+s) > d`) and
-/// `s − b = d/2 − p > 0` (integrable `w → 0` endpoint), i.e. `2p < d`. Callers
-/// must check [`duchon_hybrid_stable_integral_applies`] before invoking.
-pub(crate) fn duchon_hybrid_kernel_stable_integral(
-    r: f64,
-    kappa: f64,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-) -> Result<f64, BasisError> {
-    DuchonHybridEvaluator::new(kappa, p_order, s_order, k_dim)?.value(r)
-}
-
-/// The hybrid Duchon–Matérn kernel of one shape at one length scale, bound
-/// once for a whole sweep.
-///
-/// `φ(r) = pref · κ^{-2b} · G(κ r)` and `φ^{(m)}(r) = pref · κ^{m-2b} ·
-/// G^{(m)}(κ r)` split into a factor fixed by `(p, s, d, κ)` and the shape's
-/// certified profile. A design build walks its `n · k` pairs at one
-/// `(shape, κ)`, and so does every ψ sweep, so re-deriving that factor per
-/// pair — two `Γ` evaluations, two `powf`s, and a lookup of the profile —
-/// costs more than the Chebyshev evaluation it sets up: the lookup alone
-/// measured 37 % of a 6-D `n = 50 000`, `k = 100` fit (gam#2735). Binding it
-/// once leaves the per-pair work at the profile evaluation itself.
+/// The integral converges for `b > 0` and `2p < d` ([`duchon_hybrid_stable_integral_applies`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DuchonHybridEvaluator {
     profile: &'static DuchonRadialProfile,
@@ -1353,10 +773,7 @@ pub(crate) struct DuchonHybridEvaluator {
 }
 
 impl DuchonHybridEvaluator {
-    /// Bind the certified profile of `(p, s, d)` and the `κ`-fixed factor.
-    ///
-    /// Callers must check [`duchon_hybrid_stable_integral_applies`] first;
-    /// [`duchon_hybrid_evaluator`] does that and is the usual entry point.
+    /// The orders have to pass [`duchon_hybrid_stable_integral_applies`].
     pub(crate) fn new(
         kappa: f64,
         p_order: usize,
@@ -1379,64 +796,25 @@ impl DuchonHybridEvaluator {
         })
     }
 
-    /// `φ(r) − φ(0)`: the kernel with its origin value removed.
+    /// `φ(r) − φ(0)`. A kernel that is infinite at its center has none at 0.
     ///
-    /// `φ(0) = pref · κ^{-2b} · G(0)` is a constant, a degree-zero polynomial
-    /// that every Duchon constraint `Z` annihilates, on both sides of `Zᵀ K Z`
-    /// and on the centre side of `K(x, c) Z`. At long length scales its
-    /// `κ^{-2b}` growth is the whole magnitude of the kernel, so forming `K`
-    /// with it and projecting afterwards cancels about `2b · log₁₀ ℓ` digits. At
-    /// `d = 6`, `p = s = 2`, `ℓ ≈ 2e7`, `max|K_CC|` was 1e11 against
-    /// `max|Zᵀ K Z|` ≈ 1e-2, and the constrained penalty went indefinite
-    /// (gam#2735). The represented function differs from `φ`
-    /// by that constant alone, so every projected quantity is unchanged in
-    /// exact arithmetic. The scaling-law ψ derivative `δ φ + r φ_r` also stays
-    /// exact for it, because `∂/∂ln κ` of `c₀ κ^δ` is `δ c₀ κ^δ`. A kernel
-    /// singular at the origin has no constant to remove and owns its `r = 0`
-    /// refusal.
+    /// The side conditions take the constant `φ(0)` out of the penalty and of every row of the
+    /// design. At a long length scale it is all of the kernel's size, and leaving it in costs about
+    /// `2b·log₁₀ ℓ` digits: with `d = 6`, `p = s = 2` and `ℓ = 2e7` the kernel was 1e11, the
+    /// penalty 1e−2, and that had negative eigenvalues (gam#2735). The law `φ_ψ = δφ + rφ_r` holds
+    /// without the constant too.
     pub(crate) fn value(&self, r: f64) -> Result<f64, BasisError> {
-        if !r.is_finite() || r < 0.0 {
-            crate::bail_invalid_basis!("Duchon kernel distance must be finite and non-negative");
+        require_distance(r)?;
+        if r == 0.0 {
+            return self.profile.origin_value().map(|_| 0.0);
         }
-        let value = if r == 0.0 {
-            if let Err(error) = self.profile.origin_value() {
-                return Err(error);
-            }
-            0.0
-        } else {
-            self.scale * self.profile.origin_reduced_value(self.kappa * r)
-        };
-        if !value.is_finite() {
-            crate::bail_invalid_basis!(
-                "non-finite Duchon hybrid value (stable form) at r={r}, p={}, s={}, d={}",
-                self.p_order,
-                self.s_order,
-                self.k_dim
-            );
-        }
-        Ok(value)
+        self.scaled(self.profile.origin_reduced_value(self.kappa * r), r)
     }
 
-    /// `φ(r)` itself, origin constant included: `pref · κ^{-2b} · G(κ r)`, and
-    /// the closed-form `φ(0)` at `r = 0`.
-    ///
-    /// The origin-reduced [`Self::value`] is the accurate representative where
-    /// a row's entries sit near `φ(0)` (long length scales), and this one where
-    /// they sit far below it (the far field, where `φ(r) ≪ φ(0)` and the
-    /// reduced entries are all `≈ −φ(0)`, so the differences the constraint
-    /// keeps lose `φ(0)/φ(r)` of their precision). Both differ from `φ` by a
-    /// constant, and a design row's constant is annihilated by the Duchon
-    /// constraint on its own (`Σ_j Z_jk = 0`), so a build may pick the
-    /// representative per row (gam#4588).
-    pub(crate) fn value_with_origin(&self, r: f64) -> Result<f64, BasisError> {
-        if !r.is_finite() || r < 0.0 {
-            crate::bail_invalid_basis!("Duchon kernel distance must be finite and non-negative");
-        }
-        let value = if r == 0.0 {
-            self.scale * self.profile.origin_value()?
-        } else {
-            self.scale * self.profile.value(self.kappa * r)
-        };
+    /// `pref · κ^{-2b}` times what the profile gives for the distance `r`.
+    #[inline]
+    fn scaled(&self, shape: f64, r: f64) -> Result<f64, BasisError> {
+        let value = self.scale * shape;
         if !value.is_finite() {
             crate::bail_invalid_basis!(
                 "non-finite Duchon hybrid value at r={r}, p={}, s={}, d={}",
@@ -1448,12 +826,21 @@ impl DuchonHybridEvaluator {
         Ok(value)
     }
 
-    /// Whether a row whose distances span `[r_min, r_max]` is represented more
-    /// precisely with the origin constant than without it: the representative
-    /// whose largest entry is smaller carries the smaller rounding into the
-    /// constraint's cancellation. `φ` decreases in `r` on the hybrid path, so
-    /// the largest entry is `φ(r_min)` with the constant and `φ(0) − φ(r_max)`
-    /// without it (gam#4588).
+    /// `φ(r)`, which is the better one far from the center: there `φ(r) − φ(0)` is about `−φ(0)`,
+    /// and what the side conditions keep has lost `φ(0)/φ(r)` of its precision (gam#4588).
+    pub(crate) fn value_with_origin(&self, r: f64) -> Result<f64, BasisError> {
+        require_distance(r)?;
+        let shape = if r == 0.0 {
+            self.profile.origin_value()?
+        } else {
+            self.profile.value(self.kappa * r)
+        };
+        self.scaled(shape, r)
+    }
+
+    /// Whether the values of a row with distances from `r_min` to `r_max` are smaller with `φ(0)`
+    /// than without. `φ` falls with the distance, so the largest are `φ(r_min)` and
+    /// `φ(0) − φ(r_max)` (gam#4588).
     pub(crate) fn row_keeps_origin(&self, r_min: f64, r_max: f64) -> Result<bool, BasisError> {
         let Ok(origin) = self.profile.origin_value().map(|g0| self.scale * g0) else {
             return Ok(false);
@@ -1463,107 +850,27 @@ impl DuchonHybridEvaluator {
         Ok(nearest.abs() < (origin - farthest).abs())
     }
 
-    /// Radial operator scalars `(q, t, t_r, t_rr)` of the hybrid Duchon–Matérn
-    /// kernel via the same cancellation-free single integral as
-    /// [`Self::value`], differentiated under the integral
-    /// sign (gam#1424 / gam#1453).
-    ///
-    /// The partial-fraction operator core (`duchon_regularized_operator_core`)
-    /// assembles `q, t` as a sign-alternating sum of polyharmonic and Matérn
-    /// *operator* blocks. In high dimensions (e.g. d=16, p=1, s=9) each block is
-    /// ~1e3 while the true operator scalar is ~1e-13, so f64 loses every
-    /// significant digit — Kahan summation fixes accumulation, not the
-    /// cancellation between huge opposing terms, leaving `q, t` with ~1e-2 relative
-    /// noise. That floor sits above the Chebyshev profile certificate, so the
-    /// production profile cannot certify (gam#1453).
-    ///
-    /// This reads the radial derivatives `φ′…φ⁗` off the
-    /// universal profile of `(p, s, d)`: `φ^{(m)}(r) = pref · κ^{m−2b} ·
-    /// G^{(m)}(κ r)`, where [`duchon_radial_profile`] carries `G` and its first
-    /// four derivatives, each the smooth per-`w` integrand differentiated under
-    /// the integral sign (a single well-conditioned `z^a K_ν(z)` term list per
-    /// slice, no cross-block cancellation) and certified against the adaptive
-    /// reference. The operator scalars are then assembled from the standard
-    /// radial relations
-    /// `q = φ′/r`, `t = q′/r`, `t_r = (q″−t)/r`, `t_rr = q‴/r − 2q″/r² + 2q′/r³`.
-    ///
-    /// Requires `r > 0`; the shape precondition is the constructor's.
-    pub(crate) fn operator_core(
-        &self,
-        r: f64,
-    ) -> Result<DuchonRegularizedOperatorCore, BasisError> {
-        assert!(
-            r > 0.0 && r.is_finite(),
-            "DuchonHybridEvaluator::operator_core requires r > 0, got r={r}"
-        );
+    /// `q = φ′/r` and `t = q′/r` for `r > 0`, from the derivatives of the profile:
+    /// `φ⁽ᵐ⁾(r) = pref · κ^{m−2b} · G⁽ᵐ⁾(κr)`. The sum of the parts would leave them two digits at
+    /// `d = 16`, `p = 1`, `s = 9` (gam#1453).
+    pub(crate) fn quotients(&self, r: f64) -> [f64; 2] {
+        assert!(r > 0.0 && r.is_finite(), "the quotients of a kernel need r > 0, got r={r}");
         let kappa = self.kappa;
         let g = self.profile.derivatives(kappa * r);
-        // φ^{(m)}(r) = pref · κ^{m−2b} · G^{(m)}(κ r).
         let phi1 = self.scale * kappa * g[1];
         let phi2 = self.scale * kappa * kappa * g[2];
-        let phi3 = self.scale * kappa * kappa * kappa * g[3];
-        let phi4 = self.scale * kappa * kappa * kappa * kappa * g[4];
-        if !(phi1.is_finite() && phi2.is_finite() && phi3.is_finite() && phi4.is_finite()) {
-            crate::bail_invalid_basis!(
-                "non-finite Duchon hybrid operator (stable form) at r={r}, p={}, s={}, d={}",
-                self.p_order,
-                self.s_order,
-                self.k_dim
-            );
-        }
-        // Assemble the operator scalars from the radial derivatives. For r > 0
-        // these divisions are removable-singularity quotients of moderate
-        // quantities (no cancellation between blocks remains).
         let inv_r = 1.0 / r;
-        let q = phi1 * inv_r;
-        // q′ = φ″/r − φ′/r²; q″ = φ‴/r − 2φ″/r² + 2φ′/r³;
-        // q‴ = φ⁗/r − 3φ‴/r² + 6φ″/r³ − 6φ′/r⁴.
         let q_r = phi2 * inv_r - phi1 * inv_r * inv_r;
-        let q_rr = phi3 * inv_r - 2.0 * phi2 * inv_r * inv_r + 2.0 * phi1 * inv_r * inv_r * inv_r;
-        let q_rrr = phi4 * inv_r - 3.0 * phi3 * inv_r * inv_r + 6.0 * phi2 * inv_r * inv_r * inv_r
-            - 6.0 * phi1 * inv_r * inv_r * inv_r * inv_r;
-        let t = q_r * inv_r;
-        let t_r = q_rr * inv_r - q_r * inv_r * inv_r;
-        let t_rr = q_rrr * inv_r - 2.0 * q_rr * inv_r * inv_r + 2.0 * q_r * inv_r * inv_r * inv_r;
-        Ok(DuchonRegularizedOperatorCore { q, t, t_r, t_rr })
+        [phi1 * inv_r, q_r * inv_r]
     }
 }
 
-/// The bound hybrid evaluator for these orders, or `None` when the orders or
-/// the missing length scale put the evaluation on the partial-fraction path.
+/// Whether the single integral of [`DuchonHybridEvaluator`] exists for these orders: a genuine
+/// Matérn blend (`s ≥ 1`) with an integrable `w → 0` endpoint (`2p < d`).
 ///
-/// One owner for the question every caller of the hybrid kernel asks before
-/// its own loop: is this shape on the cancellation-free single-integral path,
-/// and at which `κ`?
-pub(crate) fn duchon_hybrid_evaluator(
-    length_scale: Option<f64>,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-) -> Result<Option<DuchonHybridEvaluator>, BasisError> {
-    let Some(length_scale) = length_scale else {
-        return Ok(None);
-    };
-    if !duchon_hybrid_stable_integral_applies(p_order, s_order, k_dim) {
-        return Ok(None);
-    }
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon hybrid kernel")?;
-    Ok(Some(DuchonHybridEvaluator::new(
-        kappa, p_order, s_order, k_dim,
-    )?))
-}
-
-/// Whether the cancellation-free [`duchon_hybrid_kernel_stable_integral`] is
-/// applicable for these orders: a genuine Matérn blend (`s ≥ 1`) whose
-/// single-integral reduction has an integrable `w → 0` endpoint (`2p < d`).
-///
-/// The complementary cases — `s = 0` (pure polyharmonic, already evaluated
-/// directly with no cancellation), `p = 0` (a bare Matérn block: the Schwinger
-/// parametrization behind the single integral carries `1/Γ(p)`, so the
-/// reduction does not exist there and the previous evaluator returned exactly
-/// `0` for it) and `2p ≥ d` (only reachable at low `d`, where the
-/// partial-fraction sum has no meaningful cancellation) — retain the existing
-/// partial-fraction path.
+/// The others keep the partial fractions: `s = 0` is one polyharmonic block and `p = 0` one
+/// Matérn block (the integral carries `1/Γ(p)`), and `2p ≥ d` is only reached in low dimensions,
+/// where the blocks do not cancel.
 #[inline]
 pub(crate) fn duchon_hybrid_stable_integral_applies(
     p_order: usize,
@@ -1571,66 +878,6 @@ pub(crate) fn duchon_hybrid_stable_integral_applies(
     k_dim: usize,
 ) -> bool {
     p_order >= 1 && s_order >= 1 && 2 * p_order < k_dim
-}
-
-pub(crate) fn duchon_matern_kernel_general_from_distance(
-    r: f64,
-    length_scale: Option<f64>,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-    coeffs: Option<&DuchonPartialFractionCoeffs>,
-) -> Result<f64, BasisError> {
-    if !r.is_finite() || r < 0.0 {
-        crate::bail_invalid_basis!("Duchon kernel distance must be finite and non-negative");
-    }
-    let Some(length_scale) = length_scale else {
-        return Ok(polyharmonic_kernel(
-            r,
-            pure_duchon_block_order(p_order, s_order as f64),
-            k_dim,
-        ));
-    };
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon hybrid kernel")?;
-
-    // gam#1424: for genuine high-dimensional Matérn blends the partial-fraction
-    // sum below cancels catastrophically (the largest block dwarfs the true
-    // ~1e-13 kernel value, destroying every significant digit and the PSD
-    // property of the Gram matrix). Evaluate those orders with the
-    // cancellation-free single-integral form instead — it also handles the
-    // `r = 0` diagonal in closed form.
-    if duchon_hybrid_stable_integral_applies(p_order, s_order, k_dim) {
-        return duchon_hybrid_kernel_stable_integral(r, kappa, p_order, s_order, k_dim);
-    }
-    // The blocks grow like negative powers of `r` and cancel. A kernel that is
-    // infinite at its center has no expansion there and keeps the sum.
-    if kappa * r <= 1.0 && 2 * (p_order + s_order) > k_dim {
-        let mut value = [0.0];
-        duchon_center_expansion(r, kappa, p_order, s_order, k_dim, &mut value);
-        return Ok(value[0]);
-    }
-
-    let coeffs_local;
-    let coeffs_ref = if let Some(c) = coeffs {
-        c
-    } else {
-        coeffs_local = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
-        &coeffs_local
-    };
-    let mut val = CompensatedSum::default();
-    for (m, coeff) in coeffs_ref.a.iter().enumerate().skip(1) {
-        if *coeff == 0.0 {
-            continue;
-        }
-        val.add(coeff * polyharmonic_kernel(r, (m) as f64, k_dim));
-    }
-    for (n, coeff) in coeffs_ref.b.iter().enumerate().skip(1) {
-        if *coeff == 0.0 {
-            continue;
-        }
-        val.add(coeff * duchon_matern_block(r, kappa, n, k_dim)?);
-    }
-    Ok(val.value())
 }
 
 /// `φ` and its derivatives `(1/r · d/dr)^k φ`, one for each slot of `out`, near a center.
@@ -1654,7 +901,8 @@ pub(crate) fn duchon_matern_kernel_general_from_distance(
 ///
 /// The second one belongs to partial fractions `r^{2n} ln r` without a term `r^{2n}`. `r` may
 /// be 0 for the orders `k < b`; the others have no value there, and what `out` then holds for
-/// them is not finite. The series is made for `κr ≤ 1`.
+/// them is not finite. The terms grow until `j ≈ κr/2` and cancel: the sum has all its digits
+/// for `κr ≤ 1` and loses at most two of them up to `κr = 6`.
 pub(crate) fn duchon_center_expansion(
     r: f64,
     kappa: f64,
@@ -1663,32 +911,78 @@ pub(crate) fn duchon_center_expansion(
     k_dim: usize,
     out: &mut [f64],
 ) {
+    duchon_center_expansion_past(0, r, kappa, p_order, s_order, k_dim, out);
+}
+
+/// [`duchon_center_expansion`] without its polynomials `r^{2j}`, `j < head`.
+pub(crate) fn duchon_center_expansion_past(
+    head: usize,
+    r: f64,
+    kappa: f64,
+    p_order: usize,
+    s_order: usize,
+    k_dim: usize,
+    out: &mut [f64],
+) {
+    out.fill(0.0);
+    let add = |out: &mut [f64], mut term: LogPower, z: f64| {
+        for sum in out.iter_mut() {
+            if term.log == 0.0 && term.pure == 0.0 {
+                break;
+            }
+            *sum += term.value(1.0, z);
+            term = term.derivative().over_r();
+        }
+    };
+    let twice_b = 2 * (p_order + s_order) as i32 - k_dim as i32;
+    if s_order == 0 {
+        // Without a Matérn factor the kernel is its first power alone, in any unit of length.
+        let (c, logarithm) = polyharmonic_constant(p_order as f64, k_dim);
+        let (log, pure) = if logarithm { (c, 0.0) } else { (0.0, c) };
+        add(out, LogPower { exponent: twice_b, log, pure }, r);
+        return;
+    }
+    let z = kappa * r;
+    let mut before = [f64::NAN; 5];
+    for (step, term) in duchon_center_terms(kappa, p_order, s_order, k_dim).enumerate() {
+        let exponent = 2 * step as i32;
+        // The logarithm that stays is `ln r = ln z − ln κ`.
+        let pure = if step < head { -term.log * kappa.ln() } else { term.pure };
+        add(out, LogPower { exponent, log: term.log, pure }, z);
+        add(out, LogPower { exponent: twice_b + exponent, log: 0.0, pure: term.odd }, z);
+        // Past `p + s` the terms fall like those of an exponential series. An order without a
+        // value at the center adds up infinities of both signs, and `NaN` equals nothing.
+        let settled = out.iter().zip(&before).all(|(now, then)| now == then || !now.is_finite());
+        if step > p_order + s_order && settled {
+            break;
+        }
+        before[..out.len()].copy_from_slice(out);
+    }
+    for (order, sum) in out.iter_mut().enumerate() {
+        *sum *= kappa.powf(2.0 * order as f64 - f64::from(twice_b));
+    }
+}
+
+/// `z^{2j} (log · ln z + pure) + odd · z^{2b+2j}` with `z = κr`: the terms `A_j` and `B_j` of
+/// [`duchon_center_expansion`] in units of `κ^{−2b}`.
+struct DuchonCenterTerm {
+    log: f64,
+    pure: f64,
+    odd: f64,
+}
+
+/// The terms for `j = 0, 1, 2, …` of a kernel with `s ≥ 1`.
+fn duchon_center_terms(
+    kappa: f64,
+    p_order: usize,
+    s_order: usize,
+    k_dim: usize,
+) -> impl Iterator<Item = DuchonCenterTerm> {
     let half_d = 0.5 * k_dim as f64;
     let (p, s) = (p_order as f64, s_order as f64);
     let b = p + s - half_d;
     assert!(b > 0.0, "a kernel with 2(p+s) <= d has no value at its center");
     let (first_power, logarithm) = polyharmonic_constant(p + s, k_dim);
-    // Without a Matérn factor the kernel is its first power alone, in any unit of length.
-    let unit = if s_order == 0 { 1.0 } else { kappa };
-    let z = unit * r;
-    out.fill(0.0);
-    // Adds `z^e (log · ln z + pure)`.
-    let add = |out: &mut [f64], exponent: f64, log: f64, pure: f64| {
-        let mut term = (exponent as i32, log, pure);
-        for sum in out.iter_mut() {
-            if term.1 == 0.0 && term.2 == 0.0 {
-                break;
-            }
-            *sum += log_power_family_value(z, 1.0, term.0, term.1, term.2);
-            let (exponent, log, pure) = log_power_family_derivative(term.0, term.1, term.2);
-            term = (exponent - 1, log, pure);
-        }
-    };
-    if s_order == 0 {
-        let (log, pure) = if logarithm { (first_power, 0.0) } else { (0.0, first_power) };
-        add(out, 2.0 * b, log, pure);
-        return;
-    }
     let low = half_d - p;
     let gamma_low = if logarithm && low <= 0.0 {
         let n = (-low) as usize;
@@ -1698,333 +992,49 @@ pub(crate) fn duchon_center_expansion(
     };
     let mut even = gamma_low * gamma_lanczos(b)
         / ((4.0 * std::f64::consts::PI).powf(half_d) * gamma_lanczos(half_d) * gamma_lanczos(s));
-    let mut odd = first_power;
+    let mut odd = if logarithm { 0.0 } else { first_power };
     let digamma = |x: f64| digamma_pos_int(x as usize);
-    let mut before = [f64::NAN; 5];
-    for step in 0.. {
-        let j = step as f64;
+    let or_one = |factor: f64| if factor == 0.0 { 1.0 } else { factor };
+    (0_u32..).map(move |step| {
+        let j = f64::from(step);
         let (from_pole, to_pole) = (low + j, b - j);
-        if !logarithm {
-            add(out, 2.0 * j, 0.0, even);
-            add(out, 2.0 * (b + j), 0.0, odd);
+        let (log, pure) = if !logarithm || (from_pole > 0.0 && to_pole > 0.0) {
+            (0.0, even)
         } else if to_pole <= 0.0 {
             let digammas = digamma(1.0 - to_pole) + digamma(j + 1.0) + digamma(half_d + j)
                 - digamma(from_pole);
-            add(out, 2.0 * j, -2.0 * even, even * (digammas + 2.0 * std::f64::consts::LN_2));
-        } else if from_pole <= 0.0 {
+            (-2.0 * even, even * (digammas + 2.0 * std::f64::consts::LN_2))
+        } else {
             let digammas = digamma(1.0 - from_pole)
                 - digamma(to_pole)
                 - digamma(j + 1.0)
                 - digamma(half_d + j);
-            add(out, 2.0 * j, 0.0, even * (digammas + 2.0 * (0.5 * kappa).ln()));
-        } else {
-            add(out, 2.0 * j, 0.0, even);
-        }
-        // Past `p + s` the terms fall like those of an exponential series. An order without a
-        // value at the center adds up infinities of both signs, and `NaN` equals nothing.
-        let settled = out.iter().zip(&before).all(|(now, then)| now == then || !now.is_finite());
-        if step > p_order + s_order && settled {
-            break;
-        }
-        before[..out.len()].copy_from_slice(out);
-        let or_one = |factor: f64| if factor == 0.0 { 1.0 } else { factor };
-        even *= -or_one(from_pole)
-            / (4.0 * (j + 1.0) * (half_d + j) * or_one(to_pole - 1.0));
+            (0.0, even * (digammas + 2.0 * (0.5 * kappa).ln()))
+        };
+        let term = DuchonCenterTerm { log, pure, odd };
+        even *= -or_one(from_pole) / (4.0 * (j + 1.0) * (half_d + j) * or_one(to_pole - 1.0));
         odd *= (s + j) / (4.0 * (j + 1.0) * (p + s + j) * (b + j + 1.0));
-    }
-    for (order, sum) in out.iter_mut().enumerate() {
-        *sum *= kappa.powf(2.0 * (order as f64 - b));
-    }
+        term
+    })
 }
 
-/// One `r^k` Taylor coefficient of the hybrid Duchon–Matérn kernel, assembled
-/// from its partial-fraction blocks.
-struct DuchonHybridTaylorTerm {
-    /// The coefficient of `r^k`.
-    pure: f64,
-    /// The coefficient of `r^k · ln r`.
-    log: f64,
-    /// The sum of the absolute block contributions to `pure` — the roundoff
-    /// scale of THAT assembly, so a caller bounds its own error from the
-    /// numbers actually added instead of assuming one. An order whose
-    /// coefficient vanishes structurally has a scale that does not, which is
-    /// the whole reason such orders are skipped rather than summed.
-    pure_scale: f64,
-    /// The same, for `log`.
-    log_scale: f64,
-}
-
-/// Assemble [`DuchonHybridTaylorTerm`] at order `k` from the partial-fraction
-/// blocks.
-fn duchon_hybrid_taylor_rk(
-    kappa: f64,
-    k_dim: usize,
-    coeffs: &DuchonPartialFractionCoeffs,
-    k: usize,
-) -> DuchonHybridTaylorTerm {
-    let mut pure = CompensatedSum::default();
-    let mut log = CompensatedSum::default();
-    let mut pure_scale = 0.0_f64;
-    let mut log_scale = 0.0_f64;
-    for (m, &a_m) in coeffs.a.iter().enumerate().skip(1) {
-        if a_m == 0.0 {
-            continue;
-        }
-        let (block_pure, block_log) = duchon_polyharmonic_block_taylor_rk(m, k_dim, k);
-        let term_pure = a_m * block_pure;
-        let term_log = a_m * block_log;
-        pure.add(term_pure);
-        log.add(term_log);
-        pure_scale += term_pure.abs();
-        log_scale += term_log.abs();
-    }
-    for (n, &b_n) in coeffs.b.iter().enumerate().skip(1) {
-        if b_n == 0.0 {
-            continue;
-        }
-        let (block_pure, block_log) = duchon_matern_block_taylor_rk(kappa, n, k_dim, k);
-        let term_pure = b_n * block_pure;
-        let term_log = b_n * block_log;
-        pure.add(term_pure);
-        log.add(term_log);
-        pure_scale += term_pure.abs();
-        log_scale += term_log.abs();
-    }
-    DuchonHybridTaylorTerm {
-        pure: pure.value(),
-        log: log.value(),
-        pure_scale,
-        log_scale,
-    }
-}
-
-/// `q!` overflows binary64 past `q = 170`. Every block's `r^k` coefficient
-/// carries a `1/(k − q₀)!` with `q₀ ≤ s`, so no order above `s + 170` has a
-/// representable coefficient at all: this is the Taylor form's own ceiling,
-/// not a budget chosen for it.
-const DUCHON_TAYLOR_ORDER_CEILING: usize = 170;
-
-/// The hybrid Duchon–Matérn kernel with the polynomial head that the Duchon
-/// constraint null space annihilates removed in closed form (gam#4558).
-///
-/// ## What is removed, and why the penalty is unchanged by removing it
-///
-/// `Z` spans the orthogonal complement, at the centers, of the polynomials of
-/// degree `< p`. Expanding `r_ij^{2j} = (|c_i|² − 2 c_i·c_j + |c_j|²)^j` gives
-/// monomials `(|c_i|²)^a (c_i·c_j)^e (|c_j|²)^f` with `a + e + f = j`, whose
-/// degrees `2a + e` in `c_i` and `2f + e` in `c_j` sum to `2j`; for `j ≤ p−1`
-/// at least one of the two is `≤ p−1`, so `Zᵀ (r^{2j}) Z = 0` IDENTICALLY.
-/// Subtracting `Σ_{j<p} c_{2j} r^{2j}` — the PURE (non-`ln r`) even Taylor
-/// coefficients of `φ` below `r^{2p}` — therefore leaves
-/// `Ω_c = α² Zᵀ K_CC Z` unchanged in exact arithmetic. `r^{2j} ln r` is not a
-/// polynomial, so the `ln r` coefficients are NOT part of the head and stay in
-/// the value.
-///
-/// ## Why the penalty cannot read `φ(r)` itself at a long length scale
-///
-/// With `b = p + s − d/2` the kernel is `φ(r) = pref · κ^{−2b} · G(κ r)` for a
-/// profile `G` that is `O(1)` at the origin, so a long length scale makes the
-/// VALUE a huge constant while the penalty's content stays a relatively tiny
-/// shape. At `d = 1, p = 2, s = 2, length_scale = 100` the fixture's centers
-/// span `κ r ≤ 0.02`: `φ ≈ 1.25e14` while the leading term `Z` keeps is
-/// `g₂ κ^{−3} r⁴ ≈ 1.0e4 r⁴`. One binary64 holds `φ(r)` to
-/// `ulp(1.25e14) = 1.6e−2`, so `Zᵀ K_CC Z` inherits an absolute error of that
-/// size against a signal of `1.0e4 r⁴` — `1.2e−7` of `λ_max` at the fixture's
-/// radii, which is the mode `d1_hybrid_penalty_is_psd_1604` refused. No
-/// evaluator repairs that: the digits are not in the rounded value.
-/// Subtracting a separately computed `φ(0)` from it reproduces the same mode
-/// to two digits, because the difference inherits the granularity it was meant
-/// to remove — which is what the withdrawn `φ(r) − φ(0)` attempt measured.
-///
-/// ## The two forms, and which one answers
-///
-/// * **Series.** `Σ_k C_k r^k` over the orders the head does not cover, each
-///   `C_k` assembled by [`duchon_hybrid_taylor_rk`]. The orders that vanish
-///   identically are SKIPPED, not summed: the analytic sector is even and the
-///   reduction starts it at `r^{2p}` (below that it IS the head), and the
-///   non-analytic sector starts at `r^{2(p+s)−d}` — in odd `d` that sector is
-///   the odd powers, whose coefficients below it cancel exactly across the
-///   blocks and would otherwise contribute `ε · κ^{−2(p+s−1)}` of pure
-///   rounding (`2.2e−4` at the fixture above, against a `1.0e4` answer).
-/// * **Difference.** The partial-fraction sum minus the head. This is the
-///   accurate form once `κ r` is large enough that the head no longer
-///   dominates, and the only one defined when `2(p+s) ≤ d`, where the kernel is
-///   singular at the origin and has no analytic head.
-///
-/// Neither is a fallback for the other. Each reports the absolute error its own
-/// assembly can guarantee — rounding over the terms actually added, plus, for
-/// the series, the geometric bound on the tail past its last term — and the
-/// smaller bound answers.
-///
-/// ## Not taken here
-///
-/// [`duchon_hybrid_stable_integral_applies`] orders (`2p < d`) evaluate `φ`
-/// through the profile, not through these blocks, and keep the unreduced value:
-/// the same head domination exists there and its head is a different closed
-/// form, `c_{2j} = pref · κ^{2j−2b} · Γ(b) · B(s−b+j, p) / (4^j · j! · (1−b)_j)`
-/// (finite for every `j ≤ p−1` on that branch, since `b > p` there). No
-/// measurement calls for it yet, so it is recorded rather than written.
-pub(crate) fn duchon_hybrid_kernel_nullspace_reduced(
+/// The polynomials `r^{2j}`, `j < p`, of [`duchon_center_expansion`].
+pub(crate) fn duchon_center_polynomial(
     r: f64,
-    length_scale: f64,
+    kappa: f64,
     p_order: usize,
     s_order: usize,
     k_dim: usize,
-    coeffs: &DuchonPartialFractionCoeffs,
-) -> Result<f64, BasisError> {
-    if !r.is_finite() || r < 0.0 {
-        crate::bail_invalid_basis!(
-            "Duchon null-space-reduced kernel distance must be finite and non-negative"
-        );
+) -> f64 {
+    if s_order == 0 {
+        return 0.0;
     }
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon null-space-reduced kernel")?;
-    // The kernel's spectrum decays as ρ^{-2(p+s)}, so its origin expansion
-    // carries r^{2(p+s)-d} beside the analytic even series. That power is the
-    // first order of the non-analytic sector, and `2(p+s) > d` — the kernel's
-    // own existence condition — is what makes the analytic head exist at all.
-    let non_analytic = 2 * (p_order + s_order) as i64 - k_dim as i64;
-    let analytic_start = 2 * p_order;
-
-    if r == 0.0 {
-        if non_analytic <= 0 {
-            crate::bail_invalid_basis!(
-                "Duchon null-space-reduced kernel at r=0 requires 2(p+s) > d; \
-                 got p={p_order}, s={s_order}, d={k_dim}"
-            );
-        }
-        // Every order the reduction keeps is `r^k` with `k ≥ 1`, and the head is
-        // exactly `φ(0)` at `k = 0`: the reduced diagonal is zero, not rounded.
-        return Ok(0.0);
+    let mut sum = 0.0;
+    let terms = duchon_center_terms(kappa, p_order, s_order, k_dim).take(p_order);
+    for (j, term) in terms.enumerate() {
+        sum += (term.pure + term.log * kappa.ln()) * (kappa * r).powi(2 * j as i32);
     }
-
-    // The head, at this radius.
-    let mut head = CompensatedSum::default();
-    let mut head_scale = 0.0_f64;
-    let mut even_power = 1.0_f64;
-    for j in 0..p_order {
-        let term = duchon_hybrid_taylor_rk(kappa, k_dim, coeffs, 2 * j);
-        head.add(term.pure * even_power);
-        head_scale += term.pure_scale * even_power;
-        even_power *= r * r;
-    }
-    let head = head.value();
-
-    // Difference form: the partial-fraction sum, with the head taken off inside
-    // the same compensated accumulation rather than after it.
-    let mut difference = CompensatedSum::default();
-    let mut difference_scale = head_scale;
-    difference.add(-head);
-    for (m, &a_m) in coeffs.a.iter().enumerate().skip(1) {
-        if a_m == 0.0 {
-            continue;
-        }
-        let value = a_m * polyharmonic_kernel(r, m as f64, k_dim);
-        difference.add(value);
-        difference_scale += value.abs();
-    }
-    for (n, &b_n) in coeffs.b.iter().enumerate().skip(1) {
-        if b_n == 0.0 {
-            continue;
-        }
-        let value = b_n * duchon_matern_block(r, kappa, n, k_dim)?;
-        difference.add(value);
-        difference_scale += value.abs();
-    }
-    let mut best_value = difference.value();
-    let difference_error = f64::EPSILON * difference_scale;
-
-    // Series form.
-    if non_analytic >= 1 {
-        let z = kappa * r;
-        let ln_r = r.ln();
-        let start = analytic_start.min(non_analytic as usize);
-        let mut series = CompensatedSum::default();
-        let mut series_scale = 0.0_f64;
-        let mut power = r.powi(start as i32);
-        let mut k = start;
-        let mut certified: Option<f64> = None;
-        // The bound the previous order carries forward (see below).
-        let mut carried_bound = 0.0_f64;
-        while k <= s_order + DUCHON_TAYLOR_ORDER_CEILING {
-            let term = duchon_hybrid_taylor_rk(kappa, k_dim, coeffs, k);
-            let even = k.is_multiple_of(2);
-            // Below `2p` the even sector is the head; below `2(p+s)−d` the
-            // non-analytic sector's coefficients vanish identically.
-            let keeps_pure = (even && k >= analytic_start) || (!even && (k as i64) >= non_analytic);
-            let keeps_log = (k as i64) >= non_analytic;
-            let mut coefficient = 0.0_f64;
-            let mut kept_scale = 0.0_f64;
-            if keeps_pure {
-                coefficient += term.pure;
-                kept_scale += term.pure_scale;
-            }
-            if keeps_log {
-                coefficient += term.log * ln_r;
-                kept_scale += term.log_scale * ln_r.abs();
-            }
-            series.add(coefficient * power);
-            // What was summed sets the rounding; what the order COULD carry —
-            // including a channel this order skips — sets the bound on what
-            // follows it, so a structurally vanishing order cannot certify a
-            // tail it says nothing about.
-            series_scale += kept_scale * power;
-            // Every block's order-`k` coefficient carries `(−κ)^{k−q₀}/(k−q₀)!`
-            // for a block-fixed `q₀ ≤ s`, so past `k = s` the per-order ratio is
-            // at most `z / (k − s)`, and past `k = 2p` — beyond every
-            // polyharmonic block, which contributes to a single order — that
-            // ratio is the whole of it. Where the ratio is below one half the
-            // untaken tail is a geometric series on this order's own bound.
-            //
-            // An order's own scale bounds the tail only if the order carries the
-            // series: in even `d` every odd order is structurally zero, so its
-            // own scale is zero while the next even order is not. That zero
-            // certified the tail at `k = 2p + 1`, one term in, and the reduced
-            // kernel dropped every order past `2p`: at `d = 2, p = 2, s = 1` the
-            // omitted `r⁶` term made the constrained Gram indefinite
-            // (`λ_min = −2.2e−3` against an exact `+1.0e−5`, gam#3020). The same
-            // ratio argument carries the previous order's bound across a
-            // vanishing order, `|C_k| r^k ≤ bound_{k−1} · z/(k − s)`, so the
-            // bound an order reports is the larger of its own scale and that.
-            let own_bound = (term.pure_scale + term.log_scale * ln_r.abs()) * power;
-            let order_bound = if (k as f64) > s_order as f64 {
-                own_bound.max(carried_bound * z / (k as f64 - s_order as f64))
-            } else {
-                own_bound
-            };
-            carried_bound = order_bound;
-            if !(series_scale.is_finite() && order_bound.is_finite()) {
-                break;
-            }
-            if k > analytic_start && (k as f64) > s_order as f64 + 2.0 * z {
-                let ratio = z / (k as f64 - s_order as f64);
-                let tail = order_bound * ratio / (1.0 - ratio);
-                if tail <= f64::EPSILON * series_scale {
-                    certified = Some(f64::EPSILON * series_scale + tail);
-                    break;
-                }
-            }
-            if f64::EPSILON * series_scale >= difference_error {
-                // The series' rounding alone has passed the form already in
-                // hand; paying for more orders cannot change the answer.
-                break;
-            }
-            k += 1;
-            power *= r;
-        }
-        if let Some(error) = certified {
-            if error < difference_error {
-                best_value = series.value();
-            }
-        }
-    }
-
-    if !best_value.is_finite() {
-        crate::bail_invalid_basis!(
-            "non-finite Duchon null-space-reduced kernel at r={r}, p={p_order}, \
-             s={s_order}, d={k_dim}"
-        );
-    }
-    Ok(best_value)
+    sum * kappa.powi(k_dim as i32 - 2 * (p_order + s_order) as i32)
 }
 
 #[inline(always)]
@@ -2034,20 +1044,9 @@ where
     I::IntoIter: Clone,
 {
     let components = components.into_iter();
-    // The norm IS the square root of the sum of squares, and that sum is the
-    // right way to compute it for every vector whose squares are
-    // representable — which is every coordinate of a standardized design. It
-    // costs one multiply-add per component. The scaled recurrence below costs
-    // a branch and a DIVISION per component, and this function runs once per
-    // (point, centre) pair of every design build and every kappa trial, so
-    // paying for overflow protection that no coordinate needs is the whole
-    // cost of it.
-    //
-    // The two states where the plain sum is not the answer announce themselves
-    // in the accumulator, so nothing here assumes a bound on the inputs: an
-    // overflow (or a non-finite component) leaves it non-finite, and an
-    // underflow, total or gradual, leaves it below the smallest sum that keeps
-    // all its digits. Either way the scaled form runs and answers.
+    // The plain sum of squares is right unless it overflows or underflows, and then the sum itself
+    // shows it. The scaled form below has a division for each component, and this runs for every
+    // pair of a row and a center in every design.
     let mut plain = 0.0_f64;
     let mut any_nonzero = false;
     for component in components.clone() {
@@ -2135,24 +1134,20 @@ pub(crate) fn centered_aniso_log_scale_mean(eta: &[f64]) -> f64 {
     }
 }
 
-#[inline]
-pub(crate) fn centered_aniso_log_scale(value: f64, mean: f64) -> f64 {
-    // The contrast as it is, never pinned to a box. Its exponentials are the axis
-    // scale and the metric weight: `set_spatial_aniso_log_scales` refuses a contrast
-    // whose weight `exp(2ψ)` is not a positive finite double, and a non-finite
-    // contrast from any other route reaches the design and penalty builders'
-    // finiteness refusals as it is instead of being saturated into a valid metric.
-    value - mean
-}
-
+/// The scale `exp(ψ)` of an axis, for the contrast `ψ = value − mean`.
+///
+/// The contrast is never pinned to a box: `set_spatial_aniso_log_scales` refuses one whose weight
+/// `exp(2ψ)` is not a positive finite double, and one from any other route reaches the finiteness
+/// checks of the design and the penalties as it is.
 #[inline]
 pub(crate) fn aniso_axis_scale(value: f64, mean: f64) -> f64 {
-    centered_aniso_log_scale(value, mean).exp()
+    (value - mean).exp()
 }
 
+/// The weight `exp(2ψ)` of an axis in the squared distance.
 #[inline]
 pub(crate) fn aniso_metric_weight(value: f64, mean: f64) -> f64 {
-    (2.0 * centered_aniso_log_scale(value, mean)).exp()
+    (2.0 * (value - mean)).exp()
 }
 
 pub(crate) fn centered_aniso_metric_weights(eta: &[f64]) -> Vec<f64> {
@@ -2241,23 +1236,11 @@ where
     Ok(())
 }
 
-/// Return y-space points `y_{i,a} = exp(ψ_a) x_{i,a}` with
-/// `ψ_a = η_a - mean(η)` so Euclidean pairwise
-/// distances in y equal anisotropic kernel distances in x:
-///   |y_i - y_j|² = Σ_a exp(2 ψ_a) (x_{i,a} - x_{j,a})² = r²(x_i, x_j, η).
-/// Use this before `pairwise_distance_bounds` whenever κ conditioning
-/// bounds must match the kernel's actual metric (anisotropic case). For
-/// isotropic terms, pass `None` and keep using the raw centers.
+/// The points with each axis times its scale `exp(ψ_a)`, so that their Euclidean distances are the
+/// distances of the anisotropic kernel. Bounds on `κ` must come from these.
 pub(crate) fn points_in_aniso_y_space(points: ArrayView2<'_, f64>, eta: &[f64]) -> Array2<f64> {
     assert_eq!(points.ncols(), eta.len());
-    let mut y = points.to_owned();
-    let eta_mean = centered_aniso_log_scale_mean(eta);
-    let weights: Vec<f64> = eta.iter().map(|&e| aniso_axis_scale(e, eta_mean)).collect();
-    for a in 0..eta.len() {
-        let w_a = weights[a];
-        y.column_mut(a).mapv_inplace(|v| v * w_a);
-    }
-    y
+    &points * &Array1::from(aniso_axis_scales(eta))
 }
 
 /// Compute per-axis standard deviations of knot center coordinates.
@@ -2314,103 +1297,49 @@ pub fn initial_aniso_contrasts(centers: ArrayView2<'_, f64>) -> Vec<f64> {
     }
     let scales = knot_cloud_axis_scales(centers);
     let mean_neg_log: f64 = scales.iter().map(|&s| -s.ln()).sum::<f64>() / d as f64;
-    // η_a = −ln(σ_a) + (1/d) Σ_b ln(σ_b)
-    //     = −ln(σ_a) − mean(−ln(σ_b))
-    //     = neg_log_scales[a] − mean(neg_log_scales)
     scales
         .iter()
         .map(|&scale| -scale.ln() - mean_neg_log)
         .collect()
 }
 
-/// Pure forward transform of the supplied anisotropy log-scales: subtract the
-/// mean (so Σ η = 0) and zero tiny residuals. `None` (or a 1-D problem, where
-/// centering is a no-op) means *no* anisotropy.
+/// The contrasts `η` minus their mean. `None` means no anisotropy.
 ///
-/// This is a **continuous function of η with no hidden data dependence**: an
-/// explicit all-zero vector centers to all-zero, i.e. the isotropic metric
-/// (weights `exp(2·0) = 1`, Euclidean radius). It is therefore identical, as a
-/// design, to the `None` path through `η = 0`, and is continuous across it —
-/// `[1e-9, -1e-9]` and `[0, 0]` map to neighboring designs, not a jump.
-///
-/// The `UserProvided`-center forward design applies *this* transform, so an explicit
-/// isotropic request is the closed-form isotropic Matérn kernel rather than a
-/// data-driven anisotropic one (#1042).
-///
-/// Auto-initialization of `η` from knot-cloud geometry is a *separate* concern
-/// handled by [`auto_seed_aniso_contrasts`]; it is reserved for callers that
-/// opt into data-derived geometry (the Matérn κ-optimizer's data-driven center
-/// strategies), selected by
-/// [`resolve_matern_forward_aniso`].
+/// All-zero contrasts stay zero, the isotropic metric, and the design is continuous in `η` there
+/// (#1042). Contrasts from the centers are [`auto_seed_aniso_contrasts`].
 pub(crate) fn centered_aniso_contrasts(aniso: Option<&[f64]>) -> Option<Vec<f64>> {
-    match aniso {
-        Some(v) if v.len() > 1 => Some(center_aniso_log_scales(v)),
-        Some(v) => Some(v.to_vec()),
-        None => None,
-    }
+    aniso.map(center_aniso_log_scales)
 }
 
-/// Auto-seed anisotropy contrasts from knot-cloud geometry for callers that use
-/// an all-zero vector as the "initialize me" sentinel.
-///
-/// Used by the Matérn forward design when the term
-/// uses a **data-driven** center strategy, i.e. the κ-optimizer's seeding
-/// sentinel (the optimizer's analytic ψ-gradient is computed against the same
-/// auto-seeded design, so the pair stays consistent). A non-zero (or absent)
-/// vector is honored verbatim (centered, exactly like [`centered_aniso_contrasts`]);
-/// only an *exactly* all-zero vector is replaced by `initial_aniso_contrasts(centers)`.
-///
-/// A literal-coordinate Matérn term does NOT use this — its geometry is fully
-/// caller-specified, so an explicit all-zero η must be honored literally; folding
-/// the geometry seed into that path made the public design discontinuous at
-/// `η = 0` and hijacked explicit isotropic requests (#1042). Duchon likewise
-/// honors literal coordinates, since its anisotropy is an optimized parameter.
+/// [`centered_aniso_contrasts`], except that all-zero contrasts ask for those of the centers
+/// ([`initial_aniso_contrasts`]).
 pub(crate) fn auto_seed_aniso_contrasts(
     centers: ArrayView2<'_, f64>,
     aniso: Option<&[f64]>,
 ) -> Option<Vec<f64>> {
-    let eta = match aniso {
-        Some(v) if v.len() > 1 => v,
-        Some(v) => return Some(v.to_vec()),
-        None => return None,
-    };
-    let all_zero = eta.iter().all(|&e| e == 0.0);
-    if !all_zero {
-        return Some(center_aniso_log_scales(eta));
+    let eta = aniso?;
+    if eta.len() > 1 && centers.ncols() > 1 && eta.iter().all(|&e| e == 0.0) {
+        return Some(center_aniso_log_scales(&initial_aniso_contrasts(centers)));
     }
-    let contrasts = initial_aniso_contrasts(centers);
-    if contrasts.is_empty() {
-        Some(center_aniso_log_scales(eta))
-    } else {
-        Some(center_aniso_log_scales(&contrasts))
-    }
+    Some(center_aniso_log_scales(eta))
 }
 
-/// How the Matérn forward design build interprets an *exactly all-zero*
-/// `aniso_log_scales` vector.
+/// What all-zero `aniso_log_scales` mean to the design of a Matérn smooth.
+///
+/// The centers do not tell the two apart: when the search over `κ` builds a design again, a rule
+/// for the centers has become a list of them, as in a request that names its centers. So the
+/// caller says which it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnisoSeedMode {
-    /// All-zero `η` is the κ-optimizer / `scale_dims` seeding sentinel: replace
-    /// it with geometry-derived contrasts from the knot cloud
-    /// (`auto_seed_aniso_contrasts`). This is the default for every internal
-    /// build entry; the optimizer's analytic ψ-gradient is computed against the
-    /// same auto-seeded design, so value/gradient stay consistent. Note that by
-    /// the time the κ-optimizer rebuilds a frozen design the center strategy has
-    /// usually been resolved to `UserProvided`, so center provenance cannot be
-    /// used to distinguish this from a genuine literal request — the mode must
-    /// be carried explicitly.
+    /// "Start from the centers" ([`auto_seed_aniso_contrasts`]). The search over `κ` takes its
+    /// gradient at the same start.
     AutoSeedFromGeometry,
-    /// All-zero `η` is an explicit isotropic request and is honored literally
-    /// (`centered_aniso_contrasts`): the design reduces to the closed-form
-    /// isotropic Matérn and varies continuously through `η = 0`. The public
-    /// `matern_basis` FFI (and its input-location jet/Hessian) selects this so a
-    /// caller's explicit isotropic request is not hijacked into a data-driven
-    /// anisotropic kernel (#1042).
+    /// The isotropic kernel ([`centered_aniso_contrasts`]), as `matern_basis` of the Python
+    /// module and its derivatives promise (#1042).
     Literal,
 }
 
-/// Resolve the anisotropy contrasts the Matérn forward design build applies,
-/// dispatching on the explicit [`AnisoSeedMode`].
+/// The contrasts a Matérn design is built with.
 pub(crate) fn resolve_matern_forward_aniso(
     mode: AnisoSeedMode,
     centers: ArrayView2<'_, f64>,
@@ -2446,71 +1375,26 @@ pub(crate) fn pairwise_distance_bounds(points: ArrayView2<'_, f64>) -> Option<(f
     }
 }
 
-/// Capped-sample pairwise distance bounds for large point clouds.
+/// [`pairwise_distance_bounds`] of at most 1024 of the points.
 ///
-/// Returns `(r_min_hat, r_max_hat)` such that:
-/// - `r_max_hat <= true r_max`  (pairwise max over a sub-sample is monotone
-///    in the sample, so the sampled max underestimates the true max).
-/// - `r_min_hat >= true r_min`  (pairwise min over a sub-sample can only
-///    exclude some pairs, so the sampled min overestimates the true min).
+/// The largest distance of a sample is at most the true one, and the smallest at least the true
+/// one. So the window for `κ` that `spatial_term_psi_bounds` makes of them can only be narrower,
+/// by the ratios of the distances, and it is made again from all distances of the centers once
+/// these are known.
 ///
-/// Both approximations can only narrow the κ window `spatial_term_psi_bounds`
-/// derives from them, `[√ε / r_max_hat, 1 / (√ε·r_min_hat)]`, and only by the
-/// sampling ratios `r_max / r_max_hat` and `r_min_hat / r_min`. Once the term's
-/// centers are resolved, the window is re-derived from exact center distances.
-///
-/// Sampling picks `K = 1024` indices spaced evenly across the FULL index range
-/// `[0, n-1]` (endpoints included): `idx(s) = round(s·(n-1)/(K-1))`. For a cap
-/// of `K = 1024` and n up to ~10⁹ this yields O(K²·d) work per call — a few
-/// hundred μs. For n ≤ K the exact pairwise is used.
-///
-/// #1033: spanning the full range (rather than the contiguous prefix `0,
-/// stride, …, (K-1)·stride` that an integer `stride = n/K` produces — which
-/// floors to `1` for every n in `(K, 2K]` and so visits only indices `0..K`,
-/// dropping the entire tail of the cloud) is what makes the diameter estimate
-/// `r_max_hat` n-STABLE. The κ/ψ window is derived once from `r_max_hat`
-/// (`psi_lo = ln(diameter_fraction / r_max_hat)`); a prefix-sampled `r_max_hat`
-/// shrinks with the prefix's spatial extent as n crosses `K`, which silently
-/// makes the outer optimizer's box — and therefore its whole trajectory —
-/// n-dependent. Even spacing keeps `r_max_hat` ≈ the true cloud diameter at
-/// every n, so the sufficient-statistic outer loop touches the same ψ window
-/// regardless of n.
+/// The rows are spread evenly over all of them, the first and the last included. A sample of the
+/// first rows would see less of the cloud the more rows there are, and the search over `κ` would
+/// depend on `n` (#1033).
 pub(crate) fn pairwise_distance_bounds_sampled(points: ArrayView2<'_, f64>) -> Option<(f64, f64)> {
-    const K_CAP: usize = 1024;
+    const SAMPLE: usize = 1024;
     let n = points.nrows();
-    let d = points.ncols();
-    if n < 2 || d == 0 {
-        return None;
-    }
-    if n <= K_CAP {
+    if n <= SAMPLE {
         return pairwise_distance_bounds(points);
     }
-    // Evenly spaced indices spanning `[0, n-1]` inclusive (n > K_CAP ⇒ k = K_CAP
-    // ≥ 2, so the denominator is positive and `idx(0)=0`, `idx(k-1)=n-1`). The
-    // spacing `(n-1)/(k-1) > 1`, so distinct `s` map to distinct rows; any rare
-    // rounding collision is harmless (the `r > 0.0` guard drops a zero pair).
-    let k = K_CAP;
-    let denom = (k - 1) as f64;
-    let span = (n - 1) as f64;
-    let sample_index = |s: usize| -> usize { ((s as f64) * span / denom).round() as usize };
-    let mut r_min = f64::INFINITY;
-    let mut r_max = 0.0_f64;
-    for i_idx in 0..k {
-        let i = sample_index(i_idx);
-        for j_idx in (i_idx + 1)..k {
-            let j = sample_index(j_idx);
-            let r = stable_euclidean_norm((0..d).map(|c| points[[i, c]] - points[[j, c]]));
-            if r.is_finite() && r > 0.0 {
-                r_min = r_min.min(r);
-                r_max = r_max.max(r);
-            }
-        }
-    }
-    if r_min.is_finite() && r_max.is_finite() && r_min > 0.0 && r_max > 0.0 {
-        Some((r_min, r_max))
-    } else {
-        None
-    }
+    let (span, steps) = ((n - 1) as f64, (SAMPLE - 1) as f64);
+    let rows: Vec<usize> =
+        (0..SAMPLE).map(|step| (step as f64 * span / steps).round() as usize).collect();
+    pairwise_distance_bounds(points.select(Axis(0), &rows).view())
 }
 
 #[cfg(test)]
@@ -2640,12 +1524,11 @@ mod duchon_hybrid_psd_tests {
     /// its analytic head at every radius, and the constrained Gram built from
     /// it is positive semidefinite, as the hybrid spectrum makes it.
     ///
-    /// At `d = 2, p = 2, s = 1` every odd Taylor order is structurally zero.
-    /// The series form certified its tail on the first of them and dropped
-    /// every order past `r⁴`, so the reduced kernel missed `φ − c₀ − c₂r²` by
-    /// up to `6e−4` at `ℓ = 0.7` and the constrained Gram had `λ_min = −2.2e−3`
-    /// where the exact kernel's is `+1.0e−5`: the bending penalty was refused
-    /// as indefinite. Here both forms are compared to the value the direct
+    /// Here every odd power of `r` has the coefficient zero. A series that took
+    /// the first of them for its end dropped every order past `r⁴`: the reduced
+    /// kernel missed `φ − c₀ − c₂r²` by up to `6e−4` at `ℓ = 0.7`, and the
+    /// constrained Gram had `λ_min = −2.2e−3` where the exact kernel's is
+    /// `+1.0e−5`. The reduced kernel is compared to the value the
     /// partial-fraction sum gives (which matches the closed form
     /// `r² ln r/(8πκ²) + (ln r + K₀(κr))/(2πκ⁴)` to `3e−16`). The bar is the
     /// accumulation band of every summand the two evaluations add: the
@@ -2657,8 +1540,6 @@ mod duchon_hybrid_psd_tests {
         for length_scale in [0.7_f64, 1.0] {
             let kappa = 1.0 / length_scale;
             let coeffs = duchon_partial_fraction_coeffs(p, s, kappa);
-            let c0 = duchon_hybrid_taylor_rk(kappa, d, &coeffs, 0);
-            let c2 = duchon_hybrid_taylor_rk(kappa, d, &coeffs, 2);
             for step in 1..=56 {
                 let r = 0.05 * step as f64;
                 let blocks: Vec<f64> = coeffs
@@ -2678,22 +1559,11 @@ mod duchon_hybrid_psd_tests {
                             .map(|(n, b)| b * duchon_matern_block(r, kappa, n, d).expect("block")),
                     )
                     .collect();
-                let value = duchon_matern_kernel_general_from_distance(
-                    r,
-                    Some(length_scale),
-                    p,
-                    s,
-                    d,
-                    Some(&coeffs),
-                )
-                .expect("value");
-                let head = c0.pure + c2.pure * r * r;
-                let reduced =
-                    duchon_hybrid_kernel_nullspace_reduced(r, length_scale, p, s, d, &coeffs)
-                        .expect("reduced");
-                let magnitude = blocks.iter().map(|v| v.abs()).sum::<f64>()
-                    + c0.pure_scale
-                    + c2.pure_scale * r * r;
+                let kernel = BlendedKernel::new(length_scale, p, s, d).expect("kernel");
+                let value = kernel.value(r).expect("value");
+                let head = duchon_center_polynomial(r, kappa, p, s, d);
+                let reduced = kernel.reduced_value(r).expect("reduced");
+                let magnitude = blocks.iter().map(|v| v.abs()).sum::<f64>() + head.abs();
                 let terms = 2 * (blocks.len() + 2);
                 let bar = gam_linalg::roundoff::accumulation_band(terms, magnitude);
                 assert!(
@@ -2719,14 +1589,14 @@ mod duchon_hybrid_psd_tests {
                 &mut workspace.cache,
             )
             .expect("nullspace");
-            let (kernel, _) = crate::basis::duchon_center_kernel_matrix(
+            let kernel = DuchonKernel::new(
                 centers.view(),
                 Some(length_scale),
                 1.0,
                 DuchonNullspaceOrder::Linear,
                 None,
-                crate::basis::DuchonCenterKernelForm::NullspaceReduced,
             )
+            .and_then(|kernel| kernel.between_centers_reduced())
             .expect("reduced center kernel");
             let omega = z.t().dot(&kernel).dot(&z);
             let omega = (&omega + &omega.t()) * 0.5;
@@ -2826,7 +1696,7 @@ mod duchon_hybrid_psd_tests {
         *log *= old_exponent;
     }
 
-    fn powf_operator_reference(r: f64, m: usize, d: usize) -> [f64; 4] {
+    fn powf_quotients(r: f64, m: usize, d: usize) -> [f64; 2] {
         let (c, alpha, log_case) = powf_polyharmonic_constants(m as f64, d);
         let (mut exponent, mut log, mut pure) = if log_case {
             (alpha, 1.0, 0.0)
@@ -2839,11 +1709,7 @@ mod duchon_hybrid_psd_tests {
         differentiate_powf_family(&mut exponent, &mut log, &mut pure);
         exponent -= 1.0; // t = q'/r
         let t = powf_family_value(r, c, exponent, log, pure);
-        differentiate_powf_family(&mut exponent, &mut log, &mut pure);
-        let t_r = powf_family_value(r, c, exponent, log, pure);
-        differentiate_powf_family(&mut exponent, &mut log, &mut pure);
-        let t_rr = powf_family_value(r, c, exponent, log, pure);
-        [q, t, t_r, t_rr]
+        [q, t]
     }
 
     #[test]
@@ -2883,12 +1749,9 @@ mod duchon_hybrid_psd_tests {
                     assert_pow_parity("jet channel", got[derivative], reference);
                 }
 
-                let got = duchon_polyharmonic_operator_block_jets(r, m, d)
-                    .expect("the operator block jets are defined at this fixture radius");
-                let got = [got.0, got.1, got.2, got.3];
-                let reference = powf_operator_reference(r, m, d);
-                for channel in 0..4 {
-                    assert_pow_parity("operator channel", got[channel], reference[channel]);
+                let got = polyharmonic_quotients(r, m, d);
+                for (got, reference) in got.into_iter().zip(powf_quotients(r, m, d)) {
+                    assert_pow_parity("quotient", got, reference);
                 }
             }
         }
@@ -2919,15 +1782,13 @@ mod duchon_hybrid_psd_tests {
         let start = std::time::Instant::now();
         let powf_sum = (0..N).fold(0.0, |sum, i| {
             let radius = std::hint::black_box(r + (i % 17) as f64 * 1.0e-6);
-            sum + powf_operator_reference(radius, m, d)[0]
+            sum + powf_quotients(radius, m, d)[0]
         });
         let powf_time = start.elapsed();
         let start = std::time::Instant::now();
         let powi_sum = (0..N).fold(0.0, |sum, i| {
             let radius = std::hint::black_box(r + (i % 17) as f64 * 1.0e-6);
-            sum + duchon_polyharmonic_operator_block_jets(radius, m, d)
-                .expect("the operator block jets are defined at this benchmark radius")
-                .0
+            sum + polyharmonic_quotients(radius, m, d)[0]
         });
         let powi_time = start.elapsed();
         assert_pow_parity("benchmark accumulator", powi_sum, powf_sum);
@@ -3078,7 +1939,7 @@ mod duchon_hybrid_psd_tests {
     /// Smallest symmetric eigenvalue of `matrix` (the matrix is symmetrized
     /// first; the constrained Duchon penalty is symmetric by construction).
     fn lambda_min(matrix: &Array2<f64>) -> f64 {
-        let sym = symmetrize_penalty(matrix);
+        let sym = symmetrize(matrix);
         let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).expect("symmetric eigendecomposition");
         evals.iter().copied().fold(f64::INFINITY, f64::min)
     }
@@ -3090,7 +1951,7 @@ mod duchon_hybrid_psd_tests {
     /// `ρ^{-2p}(κ²+ρ²)^{-s}` is nonnegative (so the true penalty is PSD). The
     /// kernel now routes through the cancellation-free single-integral form, so
     /// the spectrum is numerically PSD. This mirrors the production penalty path
-    /// `duchon_constrained_bending_penalty` → `normalize_penalty`.
+    /// `DuchonKernel::bending_penalty` → `normalize_penalty`.
     #[test]
     fn high_dim_hybrid_penalty_is_numerically_psd_1424() {
         let d = 16usize;
@@ -3108,11 +1969,12 @@ mod duchon_hybrid_psd_tests {
             "cubic-default power for d=16 is 7.5"
         );
         let power = 7.0_f64;
-        assert_eq!(duchon_hybrid_s_order(power).expect("integer power"), 7);
+        let s_order = duchon_hybrid_s_order(power).expect("integer power");
+        assert_eq!(s_order, 7);
         // The reroute must engage for this fixture (s = 7 ≥ 1, 2p = 4 < d = 16).
         assert!(duchon_hybrid_stable_integral_applies(
             duchon_p_from_nullspace_order(nullspace_order),
-            duchon_power_to_usize(power),
+            s_order,
             d,
         ));
         let length_scale = Some(1.0_f64);
@@ -3122,15 +1984,9 @@ mod duchon_hybrid_psd_tests {
         let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
             .expect("constraint null space");
 
-        let omega = duchon_constrained_bending_penalty(
-            centers.view(),
-            length_scale,
-            power,
-            nullspace_order,
-            None,
-            &z,
-        )
-        .expect("constrained bending penalty assembles for the hybrid fixture");
+        let omega = DuchonKernel::new(centers.view(), length_scale, power, nullspace_order, None)
+            .and_then(|kernel| kernel.bending_penalty(&z))
+            .expect("constrained bending penalty assembles for the hybrid fixture");
         let (penalty, _scale) = normalize_penalty(&omega);
 
         let lam_min = lambda_min(&penalty);
@@ -3248,14 +2104,14 @@ mod duchon_hybrid_psd_tests {
             .expect("constraint null space");
         for &power in &[2.0f64, 3.0] {
             for &length_scale in &[0.5f64, 1.0, 10.0, 100.0] {
-                let omega = duchon_constrained_bending_penalty(
+                let omega = DuchonKernel::new(
                     centers.view(),
                     Some(length_scale),
                     power,
                     nullspace_order,
                     None,
-                    &z,
                 )
+                .and_then(|kernel| kernel.bending_penalty(&z))
                 .unwrap_or_else(|e| {
                     panic!("d=1 p=2 s={power} ls={length_scale} penalty rejected: {e}")
                 });
@@ -3280,13 +2136,11 @@ mod duchon_hybrid_psd_tests {
     /// half-integer Bessel-K at eight for its closed-form seed and upward
     /// recurrence, and one each for a multiply or divide. That makes a block
     /// VALUE twenty-two (two `powf`, one `gamma_lanczos`, the Bessel-K, four
-    /// multiplies) and one block's Taylor coefficient at one order sixteen
-    /// (three `gamma_lanczos`, a `powf`, a `powi`, five multiplies or
-    /// divides). Every sum over them runs through `CompensatedSum`, two ulp of
-    /// the absolute sum whatever the term count, and the series form stops
-    /// only where it has certified its untaken tail below one ulp of that same
-    /// sum: at most seven more. Forty-eight ulp of an assembly's absolute
-    /// scale bounds each of the sums the evaluator can answer from.
+    /// multiplies), and their sum runs through `CompensatedSum`, two ulp of the
+    /// absolute sum. A term of the expansion at a center is one product: four
+    /// `gamma_lanczos`, two powers and about six operations for each order
+    /// before it, forty ulp for the orders that count. Forty-eight ulp of an
+    /// assembly's absolute scale bounds each of them.
     const KERNEL_ULPS: f64 = 48.0;
 
     /// The `d = 1, p = 2, s = 2` hybrid kernel in closed form and independent
@@ -3381,26 +2235,17 @@ mod duchon_hybrid_psd_tests {
     fn nullspace_reduced_hybrid_kernel_matches_its_closed_form_4558() {
         let (d, p_order, s_order) = (1usize, 2usize, 2usize);
         for &length_scale in &[0.5f64, 1.0, 10.0, 100.0] {
-            let kappa = 1.0 / length_scale;
-            let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
+            let kernel = BlendedKernel::new(length_scale, p_order, s_order, d).expect("kernel");
             for &r in &[1.0e-8_f64, 1.0e-4, 0.01, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0] {
-                let got = duchon_hybrid_kernel_nullspace_reduced(
-                    r,
-                    length_scale,
-                    p_order,
-                    s_order,
-                    d,
-                    &coeffs,
-                )
-                .expect("the reduced hybrid kernel is defined for d=1, p=2, s=2");
+                let got = kernel
+                    .reduced_value(r)
+                    .expect("the reduced hybrid kernel is defined for d=1, p=2, s=2");
                 let want = d1_p2_s2_closed_form(r, length_scale);
-                // The evaluator answers with whichever of its two forms bounds
-                // its own assembly more tightly, so its error is `KERNEL_ULPS`
-                // of the smaller absolute scale: the series' per-order block
-                // contributions, or the difference form's `φ` — the absolute
-                // sum of the four blocks, every one of them positive here —
-                // plus the head's own assembly. This reference's rounding is
-                // counted term by term as it sums.
+                // The error is within `KERNEL_ULPS` of the smaller of two scales:
+                // what the blocks contribute to each order of the series, or
+                // `φ` — the absolute sum of the four blocks, every one of them
+                // positive here — plus the head's own assembly. This
+                // reference's rounding is counted term by term as it sums.
                 let assembly = want.series_scale.min(want.value.abs() + want.head_scale);
                 let band = KERNEL_ULPS * f64::EPSILON * assembly + want.reference_rounding;
                 let error = (got - want.reduced).abs();
@@ -3414,19 +2259,33 @@ mod duchon_hybrid_psd_tests {
             }
             // The head is the whole value at the origin, so the reduced
             // diagonal is exactly zero rather than a rounded difference.
-            let diagonal = duchon_hybrid_kernel_nullspace_reduced(
-                0.0,
-                length_scale,
-                p_order,
-                s_order,
-                d,
-                &coeffs,
-            )
-            .expect("the reduced diagonal is defined");
+            let diagonal = kernel.reduced_value(0.0).expect("the reduced diagonal is defined");
             assert_eq!(
                 diagonal, 0.0,
                 "reduced hybrid diagonal at ls={length_scale} is {diagonal:.3e}, not exactly zero"
             );
+        }
+    }
+
+    /// The two forms of the reduced kernel give one number where the second takes over.
+    #[test]
+    fn the_reduced_kernel_has_no_step_where_its_two_forms_meet() {
+        for d in 1..=8_usize {
+            for p in d.div_ceil(2)..=4 {
+                for s in 1..=3 {
+                    // `κ` and `6/κ` are exact.
+                    for length_scale in [1.0, 8.0] {
+                        let kernel = BlendedKernel::new(length_scale, p, s, d).expect("kernel");
+                        let [last, next] = [6.0, 6.0 * (1.0 + f64::EPSILON)].map(|z| {
+                            kernel.reduced_value(z * length_scale).expect("the reduced kernel")
+                        });
+                        assert!(
+                            (last - next).abs() <= 1e-11 * last.abs(),
+                            "d={d} p={p} s={s} ℓ={length_scale}: {last:.16e} and {next:.16e}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -3524,26 +2383,12 @@ mod duchon_hybrid_psd_tests {
         let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
             .expect("constraint null space");
 
-        let reduced = duchon_constrained_bending_penalty(
-            centers.view(),
-            Some(length_scale),
-            power,
-            nullspace_order,
-            None,
-            &z,
-        )
-        .expect("reduced constrained bending penalty");
-
-        let (value_kernel, amplification) = duchon_center_kernel_matrix(
-            centers.view(),
-            Some(length_scale),
-            power,
-            nullspace_order,
-            None,
-            DuchonCenterKernelForm::Value,
-        )
-        .expect("unreduced center kernel");
-        let amp2 = amplification * amplification;
+        let kernel =
+            DuchonKernel::new(centers.view(), Some(length_scale), power, nullspace_order, None)
+                .expect("kernel");
+        let reduced = kernel.bending_penalty(&z).expect("reduced constrained bending penalty");
+        let value_kernel = kernel.between_centers().expect("unreduced center kernel");
+        let amp2 = kernel.chart.scale * kernel.chart.scale;
         let unreduced = fast_ab(&fast_atb(&z, &value_kernel), &z).mapv(|value| value * amp2);
 
         // Exactly, `Zᵀ K Z = Zᵀ K̃ Z`: the two penalties can differ only by how
@@ -3591,7 +2436,7 @@ mod duchon_hybrid_psd_tests {
     /// No-regression guard: a well-conditioned low-dimensional fixture must keep
     /// the exact kernel VALUES the partial-fraction path produced before the
     /// gam#1424 fix. For d=2 the stable-integral reroute does not apply
-    /// (`2p=4 ≥ d=2`), so `duchon_matern_kernel_general_from_distance` still runs
+    /// (`2p=4 ≥ d=2`), so `BlendedKernel::value` still runs
     /// the original sum verbatim; pinning it against an independent direct
     /// evaluation of the same partial-fraction blocks proves the production
     /// routing is unchanged for low `d`.
@@ -3601,10 +2446,10 @@ mod duchon_hybrid_psd_tests {
         let p_order = 2usize; // Linear null space (m=2)
         let s_order = 2usize;
         let kappa = 1.0_f64;
-        let length_scale = Some(1.0_f64);
         // The d=2 case is NOT rerouted to the stable integral.
         assert!(!duchon_hybrid_stable_integral_applies(p_order, s_order, d));
         let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
+        let kernel = BlendedKernel::new(1.0, p_order, s_order, d).expect("kernel");
 
         for &r in &[0.25_f64, 0.75, 1.5] {
             // Independent reference: the raw partial-fraction sum
@@ -3622,15 +2467,7 @@ mod duchon_hybrid_psd_tests {
                 }
             }
 
-            let got = duchon_matern_kernel_general_from_distance(
-                r,
-                length_scale,
-                p_order,
-                s_order,
-                d,
-                Some(&coeffs),
-            )
-            .expect("low-d hybrid kernel value");
+            let got = kernel.value(r).expect("low-d hybrid kernel value");
             assert!(
                 (got - reference).abs() <= 1e-10,
                 "low-d hybrid kernel value regressed at r={r}: got {got:.15e}, reference {reference:.15e}"

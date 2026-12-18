@@ -1,15 +1,18 @@
-//! The survival location-scale row as a [`ChannelRow`]: what a ψ that moves the
-//! location or the log-σ design adds to the joint criterion comes from
-//! [`design_motion`], out of the row programs that give the Hessian.
+//! The survival location-scale row as a [`ChannelRow`]: the gradient of a fit, its Hessian and
+//! that matrix's derivatives, and what a ψ that moves the location or the log-σ design adds to
+//! the joint criterion ([`design_motion`]), all out of the row programs.
 
+use super::far_tail::End;
 use super::wiggle_row::{Bend, ENTRY_ORDERS, EXIT_ORDERS, LOCATION};
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
 use crate::gamlss::SharedDesign;
-use crate::gamlss::channel_rows::{ChannelRow, Channels};
+use crate::gamlss::channel_rows::ChannelRow;
 use crate::gamlss::design_motion;
-use crate::gamlss::likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows};
-use gam_runtime::resource::ResourcePolicy;
+use crate::gamlss::likelihood_rows::{
+    ChannelDesign, ChannelRowFamily, LikelihoodRows, PointDerivatives, PointRows,
+};
+use gam_linalg::pairwise_reduce::pairwise_sum;
 
 /// The exit and the entry channel of the location and of log σ, where the block does not
 /// vary with time and both read one design. The exit channel then stands for both.
@@ -18,6 +21,20 @@ pub(super) struct Tied([Option<(usize, usize)>; 2]);
 
 impl Tied {
     pub(super) const NONE: Self = Self([None; 2]);
+
+    /// The ties of a row whose location channels start at `location` and those of log σ behind
+    /// them; `invariant` says which of the two blocks doesn't vary with time.
+    pub(super) fn new(location: usize, invariant: [bool; 2]) -> Self {
+        Self(std::array::from_fn(|block| {
+            let exit = location + 3 * block;
+            invariant[block].then_some((exit, exit + 1))
+        }))
+    }
+
+    /// The channel that stands for both ends, of the location and of log σ.
+    pub(super) fn shared(self) -> [Option<usize>; 2] {
+        self.0.map(|tie| tie.map(|(exit, _)| exit))
+    }
 
     fn pairs(self) -> impl Iterator<Item = (usize, usize)> {
         self.0.into_iter().flatten()
@@ -63,8 +80,11 @@ impl ChannelRow<SLS_ROW_K> for SurvivalLsRow {
         let Some((primary, kernel)) = &self.likelihood else {
             return ([0.0; SLS_ROW_K], [[0.0; SLS_ROW_K]; SLS_ROW_K]);
         };
-        let (_, gradient, hessian) = sls_row_vgh_generated(primary, kernel);
-        (self.tied.gather(gradient), self.tied.gather_both(hessian))
+        let at = |kernel: &SurvivalExactRowKernel| {
+            let (_, gradient, hessian) = sls_row_vgh_generated(primary, kernel);
+            (self.tied.gather(gradient), self.tied.gather_both(hessian))
+        };
+        far_tail::added(kernel, self.tied, || End::both(primary, &Bend::NONE), at)
     }
 
     fn third(&self, z: &[f64; SLS_ROW_K]) -> [[f64; SLS_ROW_K]; SLS_ROW_K] {
@@ -103,22 +123,123 @@ impl SurvivalLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        let policy = &self.policy;
         if self.has_wiggle() {
-            design_motion::workspace::<SLS_WIGGLE_K, _>(
-                self, policy, block_states, specs, hyper_layout,
-            )
+            design_motion::workspace::<SLS_WIGGLE_K, _>(self, block_states, specs, hyper_layout)
         } else {
-            design_motion::workspace::<SLS_ROW_K, _>(
-                self, policy, block_states, specs, hyper_layout,
-            )
+            design_motion::workspace::<SLS_ROW_K, _>(self, block_states, specs, hyper_layout)
         }
+    }
+
+    /// The information of the Jeffreys term, for derivatives along up to `directions`
+    /// coefficient directions: the observed one in the plain scale, whatever scale the outer
+    /// Hessian is factorized in. Differentiating that scaled matrix in its place would change the
+    /// prior wherever the scale moves with the coefficients.
+    pub(super) fn jeffreys_information(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        directions: usize,
+    ) -> Result<Box<dyn PointDerivatives>, String> {
+        self.validate_joint_specs(specs, "SurvivalLocationScaleFamily Jeffreys information")?;
+        let deepest = if self.has_wiggle() { 2 } else { 3 };
+        if directions > deepest {
+            return Err(format!("these survival rows have {deepest} derivatives of the Hessian"));
+        }
+        self.derivatives(block_states)
+    }
+
+    /// The loss at `block_states` in the joint coefficients.
+    pub(super) fn derivatives(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<Box<dyn PointDerivatives>, String> {
+        self.derivatives_at(&self.build_dynamic_geometry(block_states)?, 0.0)
+    }
+
+    /// The loss at `dynamic` in the joint coefficients, divided by `exp(log_scale)`.
+    pub(super) fn derivatives_at(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        log_scale: f64,
+    ) -> Result<Box<dyn PointDerivatives>, String> {
+        self.derivatives_of(dynamic, self.parts_at(dynamic, log_scale)?)
+    }
+
+    /// The log-likelihood at `block_states`, and the loss there in the joint coefficients.
+    pub(super) fn likelihood(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<(f64, Box<dyn PointDerivatives>), String> {
+        let dynamic = self.build_dynamic_geometry(block_states)?;
+        let parts = self.parts_at(&dynamic, 0.0)?;
+        let values = parts.iter().map(|parts| parts.map_or(0.0, |parts| parts.log_likelihood));
+        let log_likelihood = pairwise_sum(&values.collect::<Vec<f64>>());
+        Ok((log_likelihood, self.derivatives_of(&dynamic, parts)?))
+    }
+
+    /// The log-likelihood at `block_states` and its gradient in the joint coefficients.
+    pub(super) fn log_likelihood_and_gradient(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<(f64, Array1<f64>), String> {
+        let (log_likelihood, loss) = self.likelihood(block_states)?;
+        Ok((log_likelihood, -loss.gradient()?))
+    }
+
+    /// The loss at `dynamic` whose rows have the likelihoods `parts`, in the joint coefficients.
+    ///
+    /// A wiggle's coefficients meet the index that they bend within the row, so the rows of a
+    /// family with one have a program and channels of their own.
+    pub(super) fn derivatives_of(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        parts: Vec<Option<SurvivalExactRowKernel>>,
+    ) -> Result<Box<dyn PointDerivatives>, String> {
+        if self.has_wiggle() {
+            let wiggles = self.wiggles(dynamic)?;
+            let rows = self.wiggle_rows(dynamic, &wiggles, parts);
+            Ok(self.reading::<SLS_WIGGLE_K, _>(&self.wiggle_designs(wiggles), rows))
+        } else {
+            let rows = self.plain_rows(dynamic, parts);
+            Ok(self.reading::<SLS_ROW_K, _>(&self.plain_designs(), rows))
+        }
+    }
+
+    fn reading<const K: usize, R: ChannelRow<K> + Send + Sync + 'static>(
+        &self,
+        designs: &[ChannelDesign],
+        rows: Vec<R>,
+    ) -> Box<dyn PointDerivatives> {
+        let rows = LikelihoodRows { rows, basis: Vec::new() };
+        let channels = rows.reading(designs, &self.joint_block_offsets());
+        Box::new(PointRows::<K, R> { channels, rows: rows.rows })
+    }
+
+    /// The likelihood of every row at `dynamic`, its parts divided by `exp(log_scale)`.
+    fn parts_at(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        log_scale: f64,
+    ) -> Result<Vec<Option<SurvivalExactRowKernel>>, String> {
+        let factor = (-log_scale).exp();
+        self.each_row(|row| {
+            let state = self.row_predictor_state_at(dynamic, row);
+            Ok(self.exact_row_kernel(row, state)?.map(|parts| parts.scaled(factor)))
+        })
+    }
+
+    /// `of` at every row.
+    pub(super) fn each_row<T: Send>(
+        &self,
+        of: impl Fn(usize) -> Result<T, String> + Send + Sync,
+    ) -> Result<Vec<T>, String> {
+        let rows = (0..self.n).into_par_iter().with_min_len(Self::EVALUATE_PARALLEL_ROW_THRESHOLD);
+        rows.map(of).collect()
     }
 
     /// The ties of a row whose location channels start at `location`.
     fn tied(&self, location: usize) -> Tied {
-        let tie = |entry: &Option<DesignMatrix>, exit| entry.is_none().then_some((exit, exit + 1));
-        Tied([tie(&self.x_threshold_entry, location), tie(&self.x_log_sigma_entry, location + 3)])
+        Tied::new(location, [self.x_threshold_entry.is_none(), self.x_log_sigma_entry.is_none()])
     }
 
     /// The designs of the time transform at entry, at exit and of its rate, without the
@@ -146,7 +267,7 @@ impl SurvivalLocationScaleFamily {
     /// The designs of the location and of log σ, each at exit, at entry and of its rate. A
     /// tied entry channel has none, and neither has the rate of a block that does not vary
     /// with time.
-    fn covariate_designs(&self, policy: &ResourcePolicy) -> Result<Vec<ChannelDesign>, String> {
+    fn covariate_designs(&self) -> Vec<ChannelDesign> {
         let location = [
             Some(&self.x_threshold),
             self.x_threshold_entry.as_ref(),
@@ -162,55 +283,36 @@ impl SurvivalLocationScaleFamily {
         for (block, stacked) in blocks {
             let copies = if stacked[1].is_some() { 3 } else { 1 };
             for (copy, design) in stacked.into_iter().enumerate() {
+                // The dense copy is made once and stays with the design. One that has no room is
+                // read through the design's own products.
                 let design = match design {
                     Some(design) => design
-                        .try_to_dense_arc_with_policy("survival location-scale channel", policy)?,
-                    None => Arc::new(Array2::zeros((self.n, 0))),
+                        .try_to_dense_arc("survival location-scale channel")
+                        .map_or_else(|_| SharedDesign::new(design), SharedDesign::new),
+                    None => SharedDesign::new(Array2::zeros((self.n, 0))),
                 };
-                let design = SharedDesign::new(design);
                 designs.push(ChannelDesign { design, block, first: 0, copy, copies });
             }
         }
-        Ok(designs)
+        designs
     }
 
     /// The time and the link wiggle at `dynamic`, where the family has them. Each bends a
     /// plain index, so its basis is taken there; the other indices of `dynamic` are bent.
-    fn wiggles(&self, dynamic: &SurvivalDynamicGeometry) -> Result<[Option<Wiggle>; 2], String> {
-        let of = |ends: [&Array1<f64>; 2],
-                  beta: &Option<Array1<f64>>,
-                  knots: &Option<Array1<f64>>,
-                  degree: Option<usize>| {
-            let Some(beta) = beta else { return Ok(None) };
-            let (Some(knots), Some(degree)) = (knots, degree) else {
-                return Err("a wiggle needs its knots and its degree".to_string());
-            };
-            Wiggle::at(ends, knots, degree, beta).map(Some)
+    fn wiggles(&self, dynamic: &SurvivalDynamicGeometry) -> Result<[Option<BentRows>; 2], String> {
+        let of = |wiggle: &Option<Wiggle>, ends| {
+            wiggle.as_ref().map(|wiggle| BentRows::at(wiggle, ends)).transpose()
         };
         Ok([
-            of(
-                [&dynamic.h_base_exit, &dynamic.h_base_entry],
-                &dynamic.time_wiggle_beta,
-                &self.time_wiggle_knots,
-                self.time_wiggle_degree,
-            )?,
-            of(
-                [&dynamic.q_base_exit, &dynamic.q_base_entry],
-                &dynamic.wiggle_beta,
-                &self.wiggle_knots,
-                self.wiggle_degree,
-            )?,
+            of(&dynamic.time_wiggle, [&dynamic.h_base_exit, &dynamic.h_base_entry])?,
+            of(&dynamic.link_wiggle, [&dynamic.q_base_exit, &dynamic.q_base_entry])?,
         ])
     }
 
     /// The designs of the channels of a [`SurvivalLsWiggleRow`]. A wiggle that the family
     /// doesn't have brings channels without coefficients.
-    fn wiggle_designs(
-        &self,
-        [time, link]: [Option<Wiggle>; 2],
-        policy: &ResourcePolicy,
-    ) -> Result<Vec<ChannelDesign>, String> {
-        let taylor = |wiggle: Option<Wiggle>, block: usize, first: usize| {
+    fn wiggle_designs(&self, [time, link]: [Option<BentRows>; 2]) -> Vec<ChannelDesign> {
+        let taylor = |wiggle: Option<BentRows>, block: usize, first: usize| {
             let bases = match wiggle {
                 Some(wiggle) => wiggle.bases,
                 None => vec![Array2::zeros((self.n, 0)); EXIT_ORDERS + ENTRY_ORDERS],
@@ -228,107 +330,52 @@ impl SurvivalLocationScaleFamily {
         let mut designs = Vec::with_capacity(SLS_WIGGLE_K);
         designs.extend(self.time_designs());
         designs.extend(taylor(time, Self::BLOCK_TIME, self.time_wiggle_range().start));
-        designs.extend(self.covariate_designs(policy)?);
+        designs.extend(self.covariate_designs());
         designs.extend(taylor(link, link_block, 0));
-        Ok(designs)
+        designs
     }
 
-    /// The rows of a family with a wiggle at `dynamic`, with the likelihood that `parts`
-    /// gives each of them.
+    /// The rows of a family with a wiggle at `dynamic`, with the likelihoods `parts`.
     fn wiggle_rows(
         &self,
         dynamic: &SurvivalDynamicGeometry,
-        wiggles: &[Option<Wiggle>; 2],
-        parts: impl Fn(usize) -> Result<Option<SurvivalExactRowKernel>, String> + Sync,
-    ) -> Result<Vec<SurvivalLsWiggleRow>, String> {
-        let kernel = self.survival_ls_row_kernel_rescaled(dynamic, 0.0);
+        wiggles: &[Option<BentRows>; 2],
+        parts: Vec<Option<SurvivalExactRowKernel>>,
+    ) -> Vec<SurvivalLsWiggleRow> {
         let tied = self.tied(LOCATION);
-        let rows = (0..self.n).into_par_iter().map(|row| {
-            let mut primary = kernel.row_primary_values(row);
+        let rows = parts.into_par_iter().enumerate().map(|(row, parts)| {
+            let mut primary = dynamic.primaries(row);
             primary[2] = dynamic.time_base_derivative_exit[row];
             let [time, link] = wiggles
                 .each_ref()
                 .map(|wiggle| wiggle.as_ref().map_or(Bend::NONE, |wiggle| wiggle.bend(row)));
-            let likelihood = parts(row)?.map(|parts| (primary, parts));
-            Ok(SurvivalLsWiggleRow { likelihood, time, link, tied })
+            let likelihood = parts.map(|parts| (primary, parts));
+            SurvivalLsWiggleRow { likelihood, time, link, tied }
         });
         rows.collect()
     }
 
-    /// The channels and rows of a family with a wiggle at `dynamic`, every part divided by
-    /// `exp(log_scale)`.
-    pub(super) fn wiggle_channels(
-        &self,
-        dynamic: &SurvivalDynamicGeometry,
-        log_scale: f64,
-    ) -> Result<(Channels, Vec<SurvivalLsWiggleRow>), String> {
-        self.wiggle_channels_of(dynamic, self.parts_at(dynamic, log_scale))
-    }
-
-    /// The channels of a family with a wiggle at `dynamic`, and its rows with the likelihood
-    /// that `parts` gives each of them.
-    pub(super) fn wiggle_channels_of(
-        &self,
-        dynamic: &SurvivalDynamicGeometry,
-        parts: impl Fn(usize) -> Result<Option<SurvivalExactRowKernel>, String> + Sync,
-    ) -> Result<(Channels, Vec<SurvivalLsWiggleRow>), String> {
-        let wiggles = self.wiggles(dynamic)?;
-        let rows = self.wiggle_rows(dynamic, &wiggles, parts)?;
-        let designs = self.wiggle_designs(wiggles, &self.policy)?;
-        Ok(self.reading(&designs, rows))
-    }
-
-    /// [`Self::wiggle_channels_of`] for a family without a wiggle.
-    pub(super) fn plain_channels_of(
-        &self,
-        dynamic: &SurvivalDynamicGeometry,
-        parts: impl Fn(usize) -> Result<Option<SurvivalExactRowKernel>, String> + Sync,
-    ) -> Result<(Channels, Vec<SurvivalLsRow>), String> {
-        let rows = self.plain_rows(dynamic, parts)?;
-        Ok(self.reading(&self.plain_designs(&self.policy)?, rows))
-    }
-
-    fn plain_designs(&self, policy: &ResourcePolicy) -> Result<Vec<ChannelDesign>, String> {
-        let time = self.time_designs().into_iter();
-        Ok(time.chain(self.covariate_designs(policy)?).collect())
-    }
-
+    /// [`Self::wiggle_rows`] for a family without a wiggle.
     fn plain_rows(
         &self,
         dynamic: &SurvivalDynamicGeometry,
-        parts: impl Fn(usize) -> Result<Option<SurvivalExactRowKernel>, String> + Sync,
-    ) -> Result<Vec<SurvivalLsRow>, String> {
-        let kernel = self.survival_ls_row_kernel_rescaled(dynamic, 0.0);
+        parts: Vec<Option<SurvivalExactRowKernel>>,
+    ) -> Vec<SurvivalLsRow> {
         let tied = self.tied(3);
-        let rows = (0..self.n).into_par_iter().map(|row| {
-            let likelihood = parts(row)?.map(|parts| (kernel.row_primary_values(row), parts));
-            Ok(SurvivalLsRow { likelihood, tied })
+        let rows = parts.into_par_iter().enumerate().map(|(row, parts)| {
+            let likelihood = parts.map(|parts| (dynamic.primaries(row), parts));
+            SurvivalLsRow { likelihood, tied }
         });
         rows.collect()
     }
 
-    fn reading<R: Sync>(&self, designs: &[ChannelDesign], rows: Vec<R>) -> (Channels, Vec<R>) {
-        let rows = LikelihoodRows { rows, basis: Vec::new() };
-        let channels = rows.reading(designs, &self.joint_block_offsets());
-        (channels, rows.rows)
-    }
-
-    /// The likelihood of a row at `dynamic`, its parts divided by `exp(log_scale)`.
-    fn parts_at<'a>(
-        &'a self,
-        dynamic: &'a SurvivalDynamicGeometry,
-        log_scale: f64,
-    ) -> impl Fn(usize) -> Result<Option<SurvivalExactRowKernel>, String> + Sync + 'a {
-        let factor = (-log_scale).exp();
-        move |row| {
-            let state = self.row_predictor_state_at(dynamic, row);
-            Ok(self.exact_row_kernel(row, state)?.map(|parts| parts.scaled(factor)))
-        }
+    fn plain_designs(&self) -> Vec<ChannelDesign> {
+        self.time_designs().into_iter().chain(self.covariate_designs()).collect()
     }
 }
 
 /// A monotone wiggle at every row's exit and entry index.
-struct Wiggle {
+struct BentRows {
     /// The derivatives of its basis that the Taylor channels read, exit before entry.
     bases: Vec<Array2<f64>>,
     /// The derivatives of the bent index in the plain one, from the first on.
@@ -336,37 +383,13 @@ struct Wiggle {
     entry: [Array1<f64>; ENTRY_ORDERS],
 }
 
-impl Wiggle {
-    fn at(
-        [exit, entry]: [&Array1<f64>; 2],
-        knots: &Array1<f64>,
-        degree: usize,
-        beta: &Array1<f64>,
-    ) -> Result<Self, String> {
-        let exit: [Array2<f64>; EXIT_ORDERS + 1] =
-            survival_wiggle_derivatives(exit.view(), knots, degree)?;
-        let entry: [Array2<f64>; ENTRY_ORDERS + 1] =
-            survival_wiggle_derivatives(entry.view(), knots, degree)?;
-        if exit[0].ncols() != beta.len() {
-            return Err(format!(
-                "a wiggle of {} columns has {} coefficients",
-                exit[0].ncols(),
-                beta.len()
-            ));
-        }
-        // The plain index itself has the slope one.
-        let derivative = |basis: &Array2<f64>, order: usize| {
-            basis.dot(beta) + if order == 1 { 1.0 } else { 0.0 }
-        };
-        Ok(Self {
-            exit: std::array::from_fn(|k| derivative(&exit[k + 1], k + 1)),
-            entry: std::array::from_fn(|k| derivative(&entry[k + 1], k + 1)),
-            bases: exit
-                .into_iter()
-                .take(EXIT_ORDERS)
-                .chain(entry.into_iter().take(ENTRY_ORDERS))
-                .collect(),
-        })
+impl BentRows {
+    fn at(wiggle: &Wiggle, [exit, entry]: [&Array1<f64>; 2]) -> Result<Self, String> {
+        let (exit_bases, [_, exit @ ..]) = wiggle.bend::<{ EXIT_ORDERS + 1 }>(exit)?;
+        let (entry_bases, [_, entry @ ..]) = wiggle.bend::<{ ENTRY_ORDERS + 1 }>(entry)?;
+        let exit_bases = exit_bases.into_iter().take(EXIT_ORDERS);
+        let entry_bases = entry_bases.into_iter().take(ENTRY_ORDERS);
+        Ok(Self { bases: exit_bases.chain(entry_bases).collect(), exit, entry })
     }
 
     fn bend(&self, row: usize) -> Bend {
@@ -386,11 +409,10 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
         assert_eq!(block_states.len(), specs.len(), "one state per block");
         self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
-        self.plain_designs(policy)
+        Ok(self.plain_designs())
     }
 
     fn likelihood_rows(
@@ -402,7 +424,7 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
             return Err("the row ends at its fifth derivative".to_string());
         }
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        let rows = self.plain_rows(&dynamic, self.parts_at(&dynamic, 0.0))?;
+        let rows = self.plain_rows(&dynamic, self.parts_at(&dynamic, 0.0)?);
         Ok(LikelihoodRows { rows, basis: Vec::new() })
     }
 }
@@ -415,10 +437,10 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
         self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
-        self.wiggle_designs(self.wiggles(&self.build_dynamic_geometry(block_states)?)?, policy)
+        let wiggles = self.wiggles(&self.build_dynamic_geometry(block_states)?)?;
+        Ok(self.wiggle_designs(wiggles))
     }
 
     /// The rows are as deep for one direction as for two.
@@ -432,7 +454,7 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         }
         let dynamic = self.build_dynamic_geometry(block_states)?;
         let wiggles = self.wiggles(&dynamic)?;
-        let rows = self.wiggle_rows(&dynamic, &wiggles, self.parts_at(&dynamic, 0.0))?;
+        let rows = self.wiggle_rows(&dynamic, &wiggles, self.parts_at(&dynamic, 0.0)?);
         Ok(LikelihoodRows { rows, basis: Vec::new() })
     }
 }

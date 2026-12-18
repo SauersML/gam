@@ -1,88 +1,19 @@
 use super::*;
 
-/// Which radial kernel family is being used. Stored in the streaming operator
-/// so that (q, t) scalars can be recomputed on the fly without a closure.
+/// The kernel of a radial smooth whose length scale is searched for. Thin plates and Duchon splines
+/// without a scale have none.
 #[derive(Debug, Clone)]
 pub enum RadialScalarKind {
-    /// Matern kernel: (length_scale, nu).
     Matern { length_scale: f64, nu: MaternNu },
-    /// Hybrid Duchon kernel: parameters needed for `duchon_radial_jets`.
-    Duchon {
-        length_scale: f64,
-        p_order: usize,
-        s_order: usize,
-        dim: usize,
-        coeffs: DuchonPartialFractionCoeffs,
-    },
-    /// Pure Duchon kernel: a single intrinsic polyharmonic block, held as the
-    /// coefficients the design evaluates, whose order may be fractional.
-    PureDuchon {
-        block: PolyharmonicBlockCoeff,
-        dim: usize,
-    },
-    /// Thin-Plate Spline kernel: isotropic with a scalar length-scale, used
-    /// only with `n_axes = 1` (`ScalarTotal` streaming mode). The chain rule
-    /// for ψ = log κ = -log(length_scale) and r̃ = ‖x − c‖ gives
-    /// ∂φ/∂ψ   = φ'(z)·z
-    /// ∂²φ/∂ψ² = φ''(z)·z² + φ'(z)·z
-    /// where z = r̃ / length_scale. With the operator's c=0, s_0 = r̃²,
-    /// `shape_0 = q·s_0` and `shape_00 = t·s_0² + 2 q s_0` reproduce both
-    /// derivatives exactly when q = φ'(r̃)/r̃ and t = (φ''(r̃) − q)/r̃².
-    ThinPlate { length_scale: f64, kernel: ThinPlateKernel },
+    /// A Duchon spline with a length scale.
+    Duchon(BlendedKernel),
 }
 
 impl RadialScalarKind {
-    /// Evaluate the `(phi, q, t)` radial scalars for a given distance `r`.
+    /// The kernel `φ` at the distance `r`, with `q = φ'/r` and `t = (φ'' − q)/r²`.
     ///
-    /// `q = φ'(r)/r` and `t = (φ''(r) - q)/r²` (with the appropriate
-    /// finite limits at `r → 0`). This is exactly the scalar pair needed
-    /// to assemble the first and second derivatives of `Φ(t) = φ(‖t − c‖)`
-    /// with respect to the input location `t`:
-    ///
-    /// ```text
-    /// ∂Φ/∂t_a       = q · (t − c)_a
-    /// ∂²Φ/∂t_a∂t_b  = q · δ_ab + t · (t − c)_a (t − c)_b
-    /// ```
-    ///
-    /// Returns `true` iff both `q = φ'(r)/r` and `t = (φ''(r) − q)/r²` have
-    /// finite limits as `r → 0+` for this kernel. When this returns `false`
-    /// the design-row gradient/Hessian at a center collision (`r = 0`) is not
-    /// defined by a single finite value; callers must either move off the
-    /// collision or surface a `BasisError::DegenerateAtCollision`.
-    ///
-    /// Smoothness criteria used here (matching the analytic limits derived
-    /// in this file and the comments on `eval_design_triplet`):
-    ///   - Matérn ν = 1/2: `q = -s·E/r → -∞`, not smooth.
-    ///   - Matérn ν = 3/2: `q` finite but `t = s³E/r → ∞`, not smooth.
-    ///   - Matérn ν = 5/2, 7/2, 9/2: both finite, smooth.
-    ///   - Duchon hybrid (`Duchon`): finite via the hybrid PFD identity;
-    ///     the radial-jets routine produces a finite limit, so smooth.
-    ///   - PureDuchon (raw polyharmonic block, exponent α = 2m − d):
-    ///       non-log case and α ≥ 4 ⇒ both `q` and `t` vanish (smooth);
-    ///       log case at any α, or α < 4 ⇒ at least one derivative diverges.
-    ///   - ThinPlate dim = 1: φ = r³, `q = 3r → 0`, but `t = 3/r → ∞`. The
-    ///     1-D Hessian formula `q·δ + t·s·s` at r = 0 has the only diagonal
-    ///     entry contracted by `s_a = 0`, but the bare scalar limit is still
-    ///     not finite, so we report it as non-smooth and let callers in 1-D
-    ///     (where `s_a` literally vanishes) opt in by handling the error.
-    ///     Dim 2 (log r), Dim 3 (-r) both diverge.
-    #[inline]
-    pub(crate) fn is_smooth_at_collision(&self) -> bool {
-        match self {
-            RadialScalarKind::Matern { nu, .. } => matches!(
-                nu,
-                MaternNu::FiveHalves | MaternNu::SevenHalves | MaternNu::NineHalves
-            ),
-            RadialScalarKind::Duchon { .. } => true,
-            // The block evaluates `φ(r) = c·r^α (log r)` with its own exponent
-            // `α = 2m − d`. It is not the ψ-scaling exponent `d − 2(p + s)` of
-            // `duchon_scaling_exponent`, which has the opposite sign and describes
-            // how the kernel moves with `κ`, not how it behaves at `r = 0`.
-            RadialScalarKind::PureDuchon { block, .. } => !block.is_log_case && block.power >= 4.0,
-            RadialScalarKind::ThinPlate { .. } => false,
-        }
-    }
-
+    /// They give the derivatives of `φ(‖x − c‖)` by `x`: `q·(x − c)_a`, and
+    /// `q·δ_ab + t·(x − c)_a·(x − c)_b`.
     pub fn eval_design_triplet(&self, r: f64) -> Result<(f64, f64, f64), BasisError> {
         match self {
             RadialScalarKind::Matern { length_scale, nu } => {
@@ -95,205 +26,63 @@ impl RadialScalarKind {
                 };
                 Ok((ladder.rung(0, 0), ratio(1), ratio(2)))
             }
-            RadialScalarKind::Duchon {
-                length_scale,
-                p_order,
-                s_order,
-                dim,
-                coeffs,
-            } => {
-                let jets = duchon_radial_jets(r, *length_scale, *p_order, *s_order, *dim, coeffs)?;
+            RadialScalarKind::Duchon(kernel) => {
+                let jets = kernel.jets(r)?;
                 Ok((jets.phi, jets.q, jets.t))
-            }
-            RadialScalarKind::PureDuchon { block, dim } => {
-                if !r.is_finite() || r < 0.0 {
-                    crate::bail_invalid_basis!(
-                        "polyharmonic distance must be finite and non-negative"
-                    );
-                }
-                if r == 0.0 {
-                    // Collision: q = φ'/r and t = (φ'' − q)/r² generally
-                    // diverge here. Only the non-log, α = 2m − d ≥ 4 case
-                    // gives finite limits (both 0). Otherwise the design
-                    // gradient/Hessian at r = 0 is undefined: surface a
-                    // `DegenerateAtCollision` so callers can detect it.
-                    if !self.is_smooth_at_collision() {
-                        return Err(BasisError::DegenerateAtCollision {
-                            kernel: "PureDuchon (polyharmonic)",
-                            dim: *dim,
-                            m: 0.5 * (block.power + *dim as f64),
-                            message: "raw polyharmonic block φ(r) = c r^α (log r) is \
-                                      not C² at r = 0 for α = 2m − d < 4 or for log \
-                                      cases; first/second radial derivatives diverge",
-                        });
-                    }
-                    return Ok((block.origin_limit(), 0.0, 0.0));
-                }
-                Ok(block.operator_scalars(r))
-            }
-            RadialScalarKind::ThinPlate { length_scale, kernel } => {
-                // (q, t) individually diverge at r = 0 for ThinPlate
-                // (q = 2 log r + 1 → −∞ in dim 2, q = −1/r → −∞ in dim 3,
-                // t = 3/r → ∞ in dim 1, …) but the chain-rule coefficient
-                // The kernel has no factor `κ^δ`, so every
-                // consumer multiplies q by a squared displacement s_a and t
-                // by s_a · s_b before use (design row uses φ alone, and
-                // φ(0) = 0). The products
-                //   q · s_a = (φ'(r) · r) · (s_a / r²),
-                //   t · s_a · s_b = (φ''(r) · r² − φ'(r) · r) · (s_a/r²)·(s_b/r²)
-                // both vanish as r → 0+, since r · φ'(r) → 0 and r² · φ''(r) → 0
-                // for every standard TPS kernel (φ = r³ in dim 1, r² log r in
-                // dim 2, −r in dim 3, and the general polyharmonic case for
-                // d ≥ 4) and the ratios s_a/r², s_b/r² are bounded. The
-                // closed-form ψ-derivative limit at the collision is
-                // therefore (0, 0, 0).
-                if r == 0.0 {
-                    return Ok((0.0, 0.0, 0.0));
-                }
-                let scaled_r = r / *length_scale;
-                let (phi, phi_kernel_first, phi_kernel_second) = kernel.triplet(scaled_r)?;
-                // The implicit operator uses derivatives w.r.t. the unscaled r
-                // (the operator's chain rule will rescale them to ψ-derivatives
-                // via s_0 = r²). Convert φ'(z), φ''(z) → φ'(r), φ''(r) by the
-                // length-scale chain rule:
-                //   φ'(r)  = φ'(z) / length_scale
-                //   φ''(r) = φ''(z) / length_scale²
-                let phi_r = phi_kernel_first / *length_scale;
-                let phi_rr = phi_kernel_second / (*length_scale * *length_scale);
-                let q = phi_r / r;
-                let t = (phi_rr - q) / (r * r);
-                Ok((phi, q, t))
             }
         }
     }
 
-    /// Return radial carriers `(phi, q_psi, t_psi, s_psi)` for a scalar-total
-    /// `psi = log(kappa)` design derivative.
-    ///
-    /// The generic implicit operator realizes
+    /// `(φ, q_ψ, t_ψ, s_ψ)`, by which one `ψ = log κ` moves the design:
     ///
     /// ```text
-    /// K_psi     = q_psi s_psi + delta K
-    /// K_psi_psi = t_psi s_psi^2 + 2(1 + delta) q_psi s_psi + delta^2 K.
+    /// K_ψ  = q_ψ s_ψ + δ K
+    /// K_ψψ = t_ψ s_ψ² + 2(1 + δ) q_ψ s_ψ + δ² K.
     /// ```
     ///
-    /// For kernels whose chosen representative is homogeneous, the ordinary
-    /// radial `(q, t)` and geometric component `s_psi = r^2` are already those
-    /// carriers. Low-dimensional hybrid Duchon uses a partial-fraction
-    /// representative with logarithmic Riesz blocks; it is homogeneous only
-    /// modulo polynomials, so its carriers must be derived from the exact psi
-    /// value jet actually shipped.
-    ///
-    /// That distinction is essential at a data/center collision. There the
-    /// finite-part representative can have `K_psi(0) != delta K(0)`, so no
-    /// finite `q_psi` multiplied by the geometric `r^2 = 0` can represent the
-    /// derivative. Scalar-total derivatives have no per-axis geometry to
-    /// preserve, so the partial-fraction route uses the exact algebraic carrier
-    /// `s_psi = 1` and solves for `(q_psi, t_psi)` from `(K, K_psi,
-    /// K_psipsi)`. This represents the direct jet without a singular division,
-    /// at collisions and away from them. The per-axis sibling below retains
-    /// genuine geometric components away from a collision and uses one marked
-    /// algebraic carrier at the collision itself, where every geometric
-    /// component is identically zero.
+    /// For a homogeneous kernel these are its `(q, t)` and `s_ψ = r²`. A hybrid Duchon kernel with
+    /// logarithmic Riesz blocks is homogeneous only modulo polynomials. At a center its `K_ψ(0)`
+    /// need not be `δ K(0)`, and no finite `q_ψ` times `r² = 0` gives that. One ψ has no axes to
+    /// keep apart, so `s_ψ` is 1 for such a kernel, at every `r`, and `q_ψ` and `t_ψ` follow from
+    /// its exact derivatives without a division.
     pub(crate) fn eval_scalar_total_psi_carriers(
         &self,
         r: f64,
     ) -> Result<(f64, f64, f64, f64), BasisError> {
-        let ordinary = self.eval_design_triplet(r)?;
-        let RadialScalarKind::Duchon {
-            length_scale,
-            p_order,
-            s_order,
-            dim,
-            coeffs,
-        } = self
-        else {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, r * r));
+        let (phi, q, t) = self.eval_design_triplet(r)?;
+        let Some(kernel) = self.inhomogeneous() else {
+            return Ok((phi, q, t, r * r));
         };
-        if duchon_hybrid_stable_integral_applies(*p_order, *s_order, *dim) {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, r * r));
-        }
-        let (value, first, second) = duchon_partial_fraction_kernel_psi_triplet(
-            r,
-            *length_scale,
-            *p_order,
-            *s_order,
-            *dim,
-            coeffs,
-        )?;
-        let scale = ordinary.0.abs().max(value.abs()).max(1.0);
-        if (ordinary.0 - value).abs() > 256.0 * f64::EPSILON * scale {
-            crate::bail_invalid_basis!(
-                "Duchon scalar psi authority disagrees with its value path at r={r}: radial value={}, exact value={value}",
-                ordinary.0
-            );
-        }
-        let delta = duchon_scaling_exponent(*p_order, *s_order, *dim);
-        let carrier = 1.0;
-        let q_psi = first - delta * value;
-        let t_psi = (second
-            - 2.0 * (1.0 + delta) * q_psi * carrier
-            - delta * delta * value)
-            / (carrier * carrier);
-        if !(q_psi.is_finite() && t_psi.is_finite()) {
-            crate::bail_invalid_basis!(
-                "non-finite Duchon scalar psi carriers at r={r}: q_psi={q_psi}, t_psi={t_psi}"
-            );
-        }
-        Ok((value, q_psi, t_psi, carrier))
+        let (value, first, second) = exact_psi_jet(kernel, phi, r)?;
+        let delta = kernel.scaling_exponent();
+        let q = first - delta * value;
+        let t = second - 2.0 * (1.0 + delta) * q - delta * delta * value;
+        refuse_infinite_carriers(r, q, t)?;
+        Ok((value, q, t, 1.0))
     }
 
-    /// The raw per-axis ψ carrier at an exact center collision.
+    /// `(φ, q, t, marked)`, by which the ψ of the axes move the design.
     ///
-    /// For the low-dimensional partial-fraction Duchon representative,
-    /// `K_ψ(0) != δ K(0)` in general. A raw axis owns `1/d` of the global
-    /// log-κ direction and its centered anisotropy direction does not move an
-    /// exact collision, hence
+    /// At a center every component `s_a` is zero, while an inhomogeneous kernel has a `K_ψ(0)` that
+    /// is not `δ K(0)`. One axis has `1/d` of the direction of `log κ`, and a centered anisotropy
+    /// does not move `r = 0`, so there
     ///
     /// ```text
     /// K_a(0)  = K_ψ(0) / d,       K_ab(0) = K_ψψ(0) / d².
     /// ```
     ///
-    /// The ordinary `(q,t,s_a)` representation cannot express these values:
-    /// every genuine `s_a` is zero. Return an algebraic `(q,t)` pair together
-    /// with `marked=true`; [`ALGEBRAIC_PER_AXIS_COMPONENT`] then stands
-    /// for every component. Away from the
-    /// collision the usual geometric carrier remains authoritative.
+    /// Then `marked` is true, and [`ALGEBRAIC_PER_AXIS_COMPONENT`] stands for every `s_a`.
     pub(crate) fn eval_per_axis_psi_carriers(
         &self,
         r: f64,
     ) -> Result<(f64, f64, f64, bool), BasisError> {
-        let ordinary = self.eval_design_triplet(r)?;
-        let RadialScalarKind::Duchon {
-            length_scale,
-            p_order,
-            s_order,
-            dim,
-            coeffs,
-        } = self
-        else {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, false));
+        let (phi, q, t) = self.eval_design_triplet(r)?;
+        let Some(kernel) = self.inhomogeneous().filter(|_| r == 0.0) else {
+            return Ok((phi, q, t, false));
         };
-        if r != 0.0 || duchon_hybrid_stable_integral_applies(*p_order, *s_order, *dim) {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, false));
-        }
-        let (value, first, second) = duchon_partial_fraction_kernel_psi_triplet(
-            r,
-            *length_scale,
-            *p_order,
-            *s_order,
-            *dim,
-            coeffs,
-        )?;
-        let scale = ordinary.0.abs().max(value.abs()).max(1.0);
-        if (ordinary.0 - value).abs() > 256.0 * f64::EPSILON * scale {
-            crate::bail_invalid_basis!(
-                "Duchon per-axis psi authority disagrees with its value path at the collision: radial value={}, exact value={value}",
-                ordinary.0
-            );
-        }
-        let inv_d = 1.0 / *dim as f64;
-        let c = duchon_scaling_exponent(*p_order, *s_order, *dim) * inv_d;
+        let (value, first, second) = exact_psi_jet(kernel, phi, r)?;
+        let inv_d = 1.0 / kernel.dim() as f64;
+        let c = kernel.scaling_exponent() * inv_d;
         // The marked evaluator computes
         //   K_a  = q + g_a K,
         //   K_ab = t + (g_a+g_b)q + (g_a g_b + Lambda_ab)K.
@@ -301,56 +90,66 @@ impl RadialScalarKind {
         // `c`; chart log-jets can then enter through `g_a = c + L_a` exactly.
         let q = first * inv_d - c * value;
         let t = second * inv_d * inv_d - 2.0 * c * q - c * c * value;
-        if !(q.is_finite() && t.is_finite()) {
-            crate::bail_invalid_basis!(
-                "non-finite Duchon per-axis collision carriers: q={q}, t={t}"
-            );
-        }
+        refuse_infinite_carriers(r, q, t)?;
         Ok((value, q, t, true))
     }
 
     #[inline]
     pub(crate) fn uses_algebraic_per_axis_collision_carrier(&self) -> bool {
-        matches!(
-            self,
-            RadialScalarKind::Duchon {
-                p_order,
-                s_order,
-                dim,
-                ..
-            } if !duchon_hybrid_stable_integral_applies(*p_order, *s_order, *dim)
-        )
+        self.inhomogeneous().is_some()
+    }
+
+    /// The kernel, if its derivatives by the length scale do not follow from its scaling.
+    fn inhomogeneous(&self) -> Option<&BlendedKernel> {
+        match self {
+            RadialScalarKind::Duchon(kernel) if !kernel.is_homogeneous() => Some(kernel),
+            _ => None,
+        }
     }
 
     /// `δ` of a kernel `κ^δ H(κr)`.
     pub(crate) fn scaling_exponent(&self) -> f64 {
         match self {
-            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. } => 0.0,
-            RadialScalarKind::Duchon { p_order, s_order, dim, .. } => {
-                duchon_scaling_exponent(*p_order, *s_order, *dim)
-            }
-            RadialScalarKind::PureDuchon { block, .. } => -block.power,
+            RadialScalarKind::Matern { .. } => 0.0,
+            RadialScalarKind::Duchon(kernel) => kernel.scaling_exponent(),
         }
     }
 
-    #[inline]
-    pub(crate) fn is_duchon_family(&self) -> bool {
-        matches!(
-            self,
-            RadialScalarKind::Duchon { .. } | RadialScalarKind::PureDuchon { .. }
-        )
-    }
-
-    /// Whether an exact `(φ, q, t)` is one exponential or logarithm and a short
-    /// polynomial, and so costs less than the three Clenshaw sums of a
-    /// [`radial_profile::RadialProfile`].
+    /// Whether an exact `(φ, q, t)` is one exponential and a short polynomial, and so costs less
+    /// than the three Clenshaw sums of a [`radial_profile::RadialProfile`].
     #[inline]
     pub(crate) fn has_elementary_triplet(&self) -> bool {
-        matches!(
-            self,
-            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. }
-        )
+        matches!(self, RadialScalarKind::Matern { .. })
     }
+}
+
+/// `(K, K_ψ, K_ψψ)` of a kernel that is not homogeneous. `phi` is its value by the way that the
+/// design takes, and has to be the same one.
+fn exact_psi_jet(
+    kernel: &BlendedKernel,
+    phi: f64,
+    r: f64,
+) -> Result<(f64, f64, f64), BasisError> {
+    let jet = kernel.psi_triplet(r)?;
+    let scale = phi.abs().max(jet.0.abs()).max(1.0);
+    if (phi - jet.0).abs() > 256.0 * f64::EPSILON * scale {
+        crate::bail_invalid_basis!(
+            "the Duchon kernel at r={r} is {phi} in the design and {} in its derivatives by the \
+             length scale",
+            jet.0
+        );
+    }
+    Ok(jet)
+}
+
+fn refuse_infinite_carriers(r: f64, q: f64, t: f64) -> Result<(), BasisError> {
+    if q.is_finite() && t.is_finite() {
+        return Ok(());
+    }
+    crate::bail_invalid_basis!(
+        "the derivatives of the Duchon kernel by the length scale at r={r} are not finite: \
+         q={q}, t={t}"
+    );
 }
 
 /// `X·T` for a sparse `X`.

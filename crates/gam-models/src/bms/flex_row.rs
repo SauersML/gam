@@ -28,7 +28,7 @@
 //!
 //! A law is a list of weighted nodes. A finite law brings its own. The standard
 //! normal's are the Gauss–Legendre nodes of its cells, as many on each as its integrand
-//! needs to be exact to rounding ([`visit_polynomial_log_quadrature`]).
+//! needs to be exact to rounding ([`FlexIndex::for_each_piece`]).
 //! A cell sums its nodes once, at the row's root, into the moments `E[φ(η)·t^k]/N`;
 //! its index is a polynomial in `t`, so every table above, at every order of
 //! differentiation, is algebra on those moments ([`FlexRow::cell_law`]).
@@ -39,19 +39,17 @@
 //! `f64` it is the row's order two. At a truncated scalar seeded along directions
 //! `d` of the primaries it is exact forward differentiation of that same Hessian:
 //! [`OneSeed`] carries `∂³ℓ[d, ·, ·]` and [`TwoSeed`] carries `∂⁴ℓ[d, d′, ·, ·]`,
-//! several directions at once. The third derivative traced against a Gram matrix
-//! is [`FlexRow::third_trace`].
+//! several directions at once. [`Traced`] carries `Σ_d ∂⁴ℓ[d, d, ·, ·]` alone, at
+//! half the work. The third derivative traced against a Gram matrix is
+//! [`FlexRow::third_trace`].
 
 use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
-use super::family::{BernoulliMarginalLinkMap, BernoulliMarginalSlopeFamily};
-use super::flex_index::score_edges;
+use super::family::BernoulliMarginalSlopeFamily;
+use super::flex_index::{CalibrationLaw, Deviations, FlexIndex, Piece};
 use super::hessian_paths::{
     BernoulliMarginalSlopeFlexRowScratch, BernoulliMarginalSlopeRowExactContext,
 };
-use super::{DeviationRuntime, EmpiricalZGrid};
-use crate::index_quadrature::{
-    interval_probe_point, shifted_polynomial, visit_polynomial_log_quadrature,
-};
+use super::DeviationRuntime;
 use crate::latent_anchor::CalibrationUnit;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
@@ -134,40 +132,69 @@ struct TwoSeed<const L: usize> {
     st: [f64; L],
 }
 
+/// `v + Σ_l ε_l·d[l]` with the sum `trace` of its second derivatives along the `L` directions. A
+/// product's trace reads only its factors' traces and first derivatives, so no direction's own
+/// second derivative is kept.
+#[derive(Clone, Copy)]
+struct Traced<const L: usize> {
+    v: f64,
+    d: [f64; L],
+    trace: [f64; 1],
+}
+
 #[inline(always)]
 fn lanes<const L: usize>(f: impl Fn(usize) -> f64) -> [f64; L] {
     std::array::from_fn(f)
 }
 
-impl<const L: usize> Add for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, o: Self) -> Self {
-        Self {
-            v: self.v + o.v,
-            d: lanes(|l| self.d[l] + o.d[l]),
+/// What a seeded scalar does in every part alike, its value and each array of lanes. Its product and
+/// its composition are its own.
+macro_rules! linear_in_parts {
+    ($scalar:ident { $($part:ident),+ }) => {
+        impl<const L: usize> Add for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn add(self, o: Self) -> Self {
+                Self { v: self.v + o.v, $($part: lanes(|l| self.$part[l] + o.$part[l])),+ }
+            }
         }
-    }
+
+        impl<const L: usize> Sub for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn sub(self, o: Self) -> Self {
+                Self { v: self.v - o.v, $($part: lanes(|l| self.$part[l] - o.$part[l])),+ }
+            }
+        }
+
+        impl<const L: usize> Mul<f64> for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn mul(self, c: f64) -> Self {
+                Self { v: self.v * c, $($part: lanes(|l| self.$part[l] * c)),+ }
+            }
+        }
+
+        impl<const L: usize> Neg for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn neg(self) -> Self {
+                self * -1.0_f64
+            }
+        }
+
+        impl<const L: usize> AddAssign for $scalar<L> {
+            #[inline(always)]
+            fn add_assign(&mut self, o: Self) {
+                *self = *self + o;
+            }
+        }
+    };
 }
 
-impl<const L: usize> Sub for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, o: Self) -> Self {
-        Self {
-            v: self.v - o.v,
-            d: lanes(|l| self.d[l] - o.d[l]),
-        }
-    }
-}
-
-impl<const L: usize> Neg for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        self * -1.0_f64
-    }
-}
+linear_in_parts!(OneSeed { d });
+linear_in_parts!(TwoSeed { s, t, st });
+linear_in_parts!(Traced { d, trace });
 
 impl<const L: usize> Mul for OneSeed<L> {
     type Output = Self;
@@ -177,24 +204,6 @@ impl<const L: usize> Mul for OneSeed<L> {
             v: self.v * o.v,
             d: lanes(|l| self.v * o.d[l] + self.d[l] * o.v),
         }
-    }
-}
-
-impl<const L: usize> Mul<f64> for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, c: f64) -> Self {
-        Self {
-            v: self.v * c,
-            d: lanes(|l| self.d[l] * c),
-        }
-    }
-}
-
-impl<const L: usize> AddAssign for OneSeed<L> {
-    #[inline(always)]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o;
     }
 }
 
@@ -224,40 +233,6 @@ impl<const L: usize> RowScalar for OneSeed<L> {
     }
 }
 
-impl<const L: usize> Add for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, o: Self) -> Self {
-        Self {
-            v: self.v + o.v,
-            s: lanes(|l| self.s[l] + o.s[l]),
-            t: lanes(|l| self.t[l] + o.t[l]),
-            st: lanes(|l| self.st[l] + o.st[l]),
-        }
-    }
-}
-
-impl<const L: usize> Sub for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, o: Self) -> Self {
-        Self {
-            v: self.v - o.v,
-            s: lanes(|l| self.s[l] - o.s[l]),
-            t: lanes(|l| self.t[l] - o.t[l]),
-            st: lanes(|l| self.st[l] - o.st[l]),
-        }
-    }
-}
-
-impl<const L: usize> Neg for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        self * -1.0_f64
-    }
-}
-
 impl<const L: usize> Mul for TwoSeed<L> {
     type Output = Self;
     #[inline(always)]
@@ -270,26 +245,6 @@ impl<const L: usize> Mul for TwoSeed<L> {
                 self.v * o.st[l] + self.s[l] * o.t[l] + self.t[l] * o.s[l] + self.st[l] * o.v
             }),
         }
-    }
-}
-
-impl<const L: usize> Mul<f64> for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, c: f64) -> Self {
-        Self {
-            v: self.v * c,
-            s: lanes(|l| self.s[l] * c),
-            t: lanes(|l| self.t[l] * c),
-            st: lanes(|l| self.st[l] * c),
-        }
-    }
-}
-
-impl<const L: usize> AddAssign for TwoSeed<L> {
-    #[inline(always)]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o;
     }
 }
 
@@ -315,6 +270,53 @@ impl<const L: usize> RowScalar for TwoSeed<L> {
             s: lanes(|l| stack[1] * self.s[l]),
             t: lanes(|l| stack[1] * self.t[l]),
             st: lanes(|l| stack[1] * self.st[l] + stack[2] * self.s[l] * self.t[l]),
+        }
+    }
+    #[inline(always)]
+    fn seeds(self) -> Self {
+        Self { v: 0.0, ..self }
+    }
+}
+
+/// `Σ_l left[l]·right[l]`.
+#[inline(always)]
+fn dot_lanes<const L: usize>(left: &[f64; L], right: &[f64; L]) -> f64 {
+    (0..L).map(|l| left[l] * right[l]).sum()
+}
+
+impl<const L: usize> Mul for Traced<L> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        let across = 2.0 * dot_lanes(&self.d, &o.d);
+        Self {
+            v: self.v * o.v,
+            d: lanes(|l| self.v * o.d[l] + self.d[l] * o.v),
+            trace: [self.v * o.trace[0] + across + self.trace[0] * o.v],
+        }
+    }
+}
+
+impl<const L: usize> RowScalar for Traced<L> {
+    const ORDER: usize = 2;
+    #[inline(always)]
+    fn constant(value: f64) -> Self {
+        Self {
+            v: value,
+            d: [0.0; L],
+            trace: [0.0],
+        }
+    }
+    #[inline(always)]
+    fn value(self) -> f64 {
+        self.v
+    }
+    #[inline(always)]
+    fn compose(self, stack: [f64; 3]) -> Self {
+        Self {
+            v: stack[0],
+            d: lanes(|l| stack[1] * self.d[l]),
+            trace: [stack[1] * self.trace[0] + stack[2] * dot_lanes(&self.d, &self.d)],
         }
     }
     #[inline(always)]
@@ -428,7 +430,7 @@ impl<'a> Span<'a> {
 #[derive(Clone, Copy)]
 struct Node {
     z: f64,
-    /// `z − left` on the node's score span.
+    /// `z − left` in the node's cell.
     t: f64,
     eta: f64,
     /// `ω·φ(η)/N`.
@@ -440,10 +442,15 @@ struct Node {
 struct Cell {
     score: usize,
     link: usize,
+    /// The score at `t = 0`: the left end of the score span, and `centre` without a score warp.
+    left: f64,
+    /// A score inside the cell. About a point far outside it, the powers through the row's degree
+    /// are large and cancel in those of `σ`.
+    centre: f64,
     h: [f64; TERMS],
     w: [f64; TERMS],
     nodes: Range<usize>,
-    /// `E[φ(η)·t^k]/N` over the stretch, `k` through the row's degree.
+    /// `E[φ(η)·(z − centre)^k]/N` over the stretch, `k` through the row's degree.
     moments: [f64; MOMENTS],
 }
 
@@ -468,7 +475,7 @@ struct CellLaw<S> {
 }
 
 /// A cell's deviations over the scalar: `h(z) = Σ_m h_m·t^m` with
-/// `t = z − score_left`, and `w(u) = Σ_n w_n·σ^n` with
+/// `t = z − left`, and `w(u) = Σ_n w_n·σ^n` with
 /// `σ = u − link_left = offset + b·t`.
 struct CellPoint<S> {
     h: [S; TERMS],
@@ -638,6 +645,30 @@ fn through_affine<S: RowScalar>(c: &[S; TERMS], offset: S, slope: S) -> [S; TERM
     out
 }
 
+/// The coefficients in `x` of the polynomial `c` at `x + shift`.
+#[inline]
+fn about<S: RowScalar>(mut c: [S; TERMS], shift: f64) -> [S; TERMS] {
+    for done in 0..TERMS - 1 {
+        for k in (done..TERMS - 1).rev() {
+            let above = c[k + 1] * shift;
+            c[k] += above;
+        }
+    }
+    c
+}
+
+/// A functional's values on `(x + shift)^k` from those on `x^k`, `k < D`.
+#[inline]
+fn moved_powers<S: RowScalar, const D: usize>(mut moments: [S; D], shift: f64) -> [S; D] {
+    for done in 1..D {
+        for k in (done..D).rev() {
+            let below = moments[k - 1] * shift;
+            moments[k] += below;
+        }
+    }
+    moments
+}
+
 /// A functional's values on `σ^n·t^m` from those on `t^k`, `k < D`, for
 /// `σ = offset + b·t`.
 fn local_powers<S: RowScalar, const D: usize>(moments: [S; D], offset: S, b: S) -> Powers<S, D> {
@@ -676,20 +707,15 @@ pub(super) struct FlexRow<'a> {
 
 /// The data a [`FlexRow`] is built from.
 pub(super) struct FlexRowInput<'a> {
-    pub(super) score_warp: Option<&'a DeviationRuntime>,
-    pub(super) link_dev: Option<&'a DeviationRuntime>,
-    /// The latent law where it is finite, else it is the standard normal.
-    pub(super) grid: Option<&'a EmpiricalZGrid>,
+    pub(super) index: FlexIndex<'a, TERMS>,
+    pub(super) law: CalibrationLaw<'a>,
     /// The degree of the moments the row is read through: [`GRADIENT_DEGREE`] and its
     /// kin.
     pub(super) degree: usize,
-    pub(super) marginal: BernoulliMarginalLinkMap,
-    pub(super) b: f64,
-    pub(super) beta_h: &'a [f64],
-    pub(super) beta_w: &'a [f64],
+    /// The marginal index.
+    pub(super) q: f64,
     /// The calibration's root.
     pub(super) a: f64,
-    pub(super) scale: f64,
     pub(super) z: f64,
     pub(super) y: f64,
     pub(super) weight: f64,
@@ -697,68 +723,58 @@ pub(super) struct FlexRowInput<'a> {
 
 impl<'a> FlexRow<'a> {
     pub(super) fn new(input: FlexRowInput<'a>) -> Result<Self, String> {
-        let FlexRowInput {
-            score_warp,
-            link_dev,
-            grid,
-            degree,
-            marginal,
-            b,
-            beta_h,
-            beta_w,
-            a,
-            scale,
-            z,
-            y,
-            weight,
-        } = input;
-        for (label, runtime, beta) in [("score warp", score_warp, beta_h), ("link", link_dev, beta_w)] {
-            let width = runtime.map_or(0, DeviationRuntime::basis_dim);
-            if width != beta.len() {
-                return Err(format!(
-                    "flex row: {label} has {} coefficients for {width} columns",
-                    beta.len()
-                ));
-            }
-        }
-        let unit = CalibrationUnit::new(marginal.q);
+        let FlexRowInput { index, law, degree, q, a, z, y, weight } = input;
+        let curves = [index.warp, index.link];
+        let [beta_h, beta_w] = curves.map(|curve| curve.map_or(&[][..], |curve| curve.beta));
+        let deviations = curves.map(|curve| curve.map(|curve| curve.runtime));
+        let [score_warp, link_dev] = deviations;
+        let b = index.slope;
+        let atoms = match law {
+            CalibrationLaw::Finite(grid) => grid.len(),
+            CalibrationLaw::Gaussian { .. } => 0,
+        };
+        let unit = CalibrationUnit::new(q);
         let mut row = Self {
             r: 2 + beta_h.len() + beta_w.len(),
-            q: marginal.q,
+            q,
             b,
             beta_h,
             beta_w,
             a,
-            scale,
+            scale: index.scale,
             z,
             marginal: unit.marginal_stack(),
             loss: [0.0; 5],
             score_spans: Vec::with_capacity(Span::room(score_warp)),
             link_spans: Vec::with_capacity(Span::room(link_dev)),
             cells: Vec::with_capacity(Span::room(score_warp) + Span::room(link_dev)),
-            nodes: Vec::with_capacity(grid.map_or(0, |grid| grid.nodes.len())),
+            nodes: Vec::with_capacity(atoms),
             kinks: Vec::new(),
             degree,
-            observed_spans: [
-                Span::at(score_warp, z)?,
-                Span::at(link_dev, a + b * z)?,
-            ],
+            observed_spans: [Span::at(score_warp, z)?, Span::at(link_dev, a + b * z)?],
         };
-        let deviations = [score_warp, link_dev];
-        match grid {
-            Some(grid) => {
-                for (z, weight) in grid.pairs() {
-                    let cell = row.enter(deviations, z)?;
-                    row.add_node(cell, &unit, z, weight.ln());
+        // The nodes are chosen for the smaller tail of `E[Φ(η)]`, whose density is `φ(η)` too.
+        let sign = if q >= 0.0 { -1.0 } else { 1.0 };
+        let mut link_before = None;
+        index.for_each_piece(law, a, sign, degree, |piece| {
+            if let (Some(before), Some(z)) = (link_before.replace(piece.link), piece.edge) {
+                let [third_before, third] =
+                    [before, piece.link].map(|link| link.derivatives::<4>(a + b * z)[3]);
+                if third != third_before {
+                    let log_density = -0.5 * (z * z + std::f64::consts::TAU.ln());
+                    let density = unit.weighted_density(log_density, index.at(a, z)[0]);
+                    let mass = density * index.scale * (third - third_before) / b;
+                    row.kinks.push(Kink { z, mass });
                 }
             }
-            None => row.add_standard_normal(deviations, &unit)?,
-        }
+            let cell = row.enter(deviations, &piece)?;
+            for &(z, log_weight) in piece.nodes {
+                row.add_node(cell, &unit, z, log_weight);
+            }
+            Ok(())
+        })?;
         let sign = 2.0 * y - 1.0;
-        let [score, link] = &row.observed_spans;
-        let u = a + b * z;
-        let warp = horner(&score.combine(beta_h), z - score.left);
-        let eta = scale * (u + b * warp + horner(&link.combine(beta_w), u - link.left));
+        let [eta, ..] = index.at(a, z);
         let stack = super::gradient_paths::signed_probit_neglog_unary_stack(sign * eta, weight);
         row.loss = [
             stack[0],
@@ -770,22 +786,26 @@ impl<'a> FlexRow<'a> {
         Ok(row)
     }
 
-    /// The index in `cells` of the one holding the score `z`. The scores are visited in
-    /// order, so it is the last one or a new one.
+    /// The index in `cells` of the one holding `piece`. The pieces are visited in the order of
+    /// the score, so it is the last one or a new one.
     fn enter(
         &mut self,
         [score_warp, link_dev]: [Option<&'a DeviationRuntime>; 2],
-        z: f64,
+        piece: &Piece<'_, TERMS>,
     ) -> Result<usize, String> {
+        let z = piece.probe;
         let score = Span::enter(&mut self.score_spans, score_warp, z)?;
         let link = Span::enter(&mut self.link_spans, link_dev, self.a + self.b * z)?;
         if !self.cells.last().is_some_and(|cell| cell.score == score && cell.link == link) {
             let first = self.nodes.len();
+            let left = if score_warp.is_some() { self.score_spans[score].left } else { z };
             self.cells.push(Cell {
                 score,
                 link,
-                h: self.score_spans[score].combine(self.beta_h),
-                w: self.link_spans[link].combine(self.beta_w),
+                left,
+                centre: z,
+                h: piece.warp.coefficients,
+                w: piece.link.coefficients,
                 nodes: first..first,
                 moments: [0.0; MOMENTS],
             });
@@ -798,7 +818,7 @@ impl<'a> FlexRow<'a> {
     fn index(&self, cell: usize, z: f64) -> f64 {
         let cell = &self.cells[cell];
         let u = self.a + self.b * z;
-        let warp = horner(&cell.h, z - self.score_spans[cell.score].left);
+        let warp = horner(&cell.h, z - cell.left);
         let link = horner(&cell.w, u - self.link_spans[cell.link].left);
         self.scale * (u + self.b * warp + link)
     }
@@ -808,9 +828,9 @@ impl<'a> FlexRow<'a> {
         let eta = self.index(cell, z);
         let density = unit.weighted_density(log_weight, eta);
         let cell = &mut self.cells[cell];
-        let t = z - self.score_spans[cell.score].left;
-        let square = t * t;
-        let mut powers = [density, density * t, density * square, density * square * t];
+        let x = z - cell.centre;
+        let square = x * x;
+        let mut powers = [density, density * x, density * square, density * square * x];
         let step = square * square;
         let held = (self.degree + 1).next_multiple_of(LANES);
         for moments in cell.moments[..held].chunks_exact_mut(LANES) {
@@ -820,50 +840,7 @@ impl<'a> FlexRow<'a> {
             }
         }
         cell.nodes.end += 1;
-        self.nodes.push(Node { z, t, eta, density });
-    }
-
-    /// The standard normal's nodes, cell by cell. Each rule is chosen for the smaller tail
-    /// of `E[Φ(η)]`, whose density is `φ(η)` too.
-    fn add_standard_normal(
-        &mut self,
-        deviations: [Option<&'a DeviationRuntime>; 2],
-        unit: &CalibrationUnit,
-    ) -> Result<(), String> {
-        let sign = if self.q >= 0.0 { -1.0 } else { 1.0 };
-        let mut before: Option<usize> = None;
-        let [warp, link] =
-            deviations.map(|runtime| runtime.into_iter().flat_map(DeviationRuntime::breakpoints));
-        for ends in score_edges(warp, link, self.a, self.b).windows(2) {
-            let ends = [ends[0], ends[1]];
-            let inside = interval_probe_point(ends[0], ends[1])?;
-            let cell = self.enter(deviations, inside)?;
-            if let Some(before) = before
-                && self.cells[before].link != self.cells[cell].link
-            {
-                let [third_before, third] = [before, cell].map(|cell| {
-                    let cell = &self.cells[cell];
-                    let at = self.a + self.b * ends[0] - self.link_spans[cell.link].left;
-                    6.0 * shifted_polynomial(cell.w, at)[3]
-                });
-                let log_density = -0.5 * (ends[0] * ends[0] + std::f64::consts::TAU.ln());
-                let density = unit.weighted_density(log_density, self.index(cell, ends[0]));
-                self.kinks.push(Kink {
-                    z: ends[0],
-                    mass: density * self.scale * (third - third_before) / self.b,
-                });
-            }
-            before = Some(cell);
-            let Cell { score, h, w, .. } = &self.cells[cell];
-            let left = self.score_spans[*score].left;
-            let index = self.cell_point(cell, *h, *w, self.a, self.b).index(self.scale);
-            // From powers of `t = z − left` to powers of `z`.
-            let index = shifted_polynomial(index, -left).map(|c| sign * c);
-            visit_polynomial_log_quadrature(ends, index, self.degree, |z, log_weight| {
-                self.add_node(cell, unit, z, log_weight);
-            })?;
-        }
-        Ok(())
+        self.nodes.push(Node { z, t: z - cell.left, eta, density });
     }
 
     /// `cell` with the deviations' polynomials `h` and `w`, at the intercept `a` and the
@@ -876,9 +853,9 @@ impl<'a> FlexRow<'a> {
         a: S,
         b: S,
     ) -> CellPoint<S> {
-        let Cell { score, link, .. } = self.cells[cell];
+        let Cell { left, link, .. } = self.cells[cell];
         let link_left = self.link_spans[link].left;
-        let offset = a + b * self.score_spans[score].left - S::constant(link_left);
+        let offset = a + b * left - S::constant(link_left);
         CellPoint { h, w, link_left, offset, b }
     }
 
@@ -946,15 +923,23 @@ impl<'a> FlexRow<'a> {
         calibration.x.iter().map(|&f| -(f * inverse)).collect()
     }
 
-    /// The law on a cell, from its moments `held` at the row's root.
+    /// The law on `cell` at `point`, from the cell's moments at the row's root.
     ///
     /// Off the root the index moves by `δ`, its seed part, and
     /// `φ(η + δ) = φ(η)·(1 − η·δ + (η² − 1)·δ²/2)` turns the moved moments into
-    /// combinations of the held ones: `η` and `δ` are polynomials in `t`.
-    fn cell_law<S: RowScalar>(&self, held: &[f64], cell: &CellPoint<S>, second: bool) -> CellLaw<S> {
+    /// combinations of the held ones: `η` and `δ` are polynomials in `x = z − centre`.
+    fn cell_law<S: RowScalar>(
+        &self,
+        cell: &Cell,
+        point: &CellPoint<S>,
+        second: bool,
+    ) -> CellLaw<S> {
         let zero = S::constant(0.0);
         let s = self.scale;
-        let index = cell.index(s);
+        let held = &cell.moments[..=self.degree];
+        // `t = x + shift`.
+        let shift = cell.centre - cell.left;
+        let index = about(point.index(s), shift);
         let mut factor = [zero; 2 * SQUARE_DEGREE + 1];
         factor[0] = S::constant(1.0);
         if S::ORDER > 0 {
@@ -993,7 +978,7 @@ impl<'a> FlexRow<'a> {
 
         let first = std::array::from_fn(|k| moments[k] * s);
         let mut law = CellLaw {
-            first: local_powers(first, cell.offset, cell.b),
+            first: local_powers(moved_powers(first, shift), point.offset, point.b),
             second: [[zero; CURVED]; CURVED],
         };
         if second {
@@ -1004,7 +989,7 @@ impl<'a> FlexRow<'a> {
                 }
                 sum * (s * s)
             });
-            law.second = local_powers(by_index, cell.offset, cell.b);
+            law.second = local_powers(moved_powers(by_index, shift), point.offset, point.b);
         }
         law
     }
@@ -1030,12 +1015,11 @@ impl<'a> FlexRow<'a> {
         let mut slope_slope = zero;
         let mut slope_a = zero;
         for (index, cell) in self.cells.iter().enumerate() {
-            let left = self.score_spans[cell.score].left;
+            let left = cell.left;
             let (score, link) = (&mut score[cell.score], &mut link[cell.link]);
             let (h, w) = (score.deviation, link.deviation);
             let local = self.cell_point(index, h, w, point.a, point.b);
-            let CellLaw { first, second: curved } =
-                self.cell_law(&cell.moments[..=self.degree], &local, second);
+            let CellLaw { first, second: curved } = self.cell_law(cell, &local, second);
             // `∂η/∂a = s·e_a` and `∂η/∂b = s·e_b`, with `e_a = 1 + w′(u)` a
             // polynomial in `σ` and `e_b = z·e_a + h(z)`.
             let mut e_a = slope_terms(&w);
@@ -1292,29 +1276,20 @@ impl<'a> FlexRow<'a> {
 
     /// Visits `d(−∇ℓ)/dz_k` for every node `k` of a finite law, in the law's order.
     ///
-    /// The node moves the row through its intercept alone: `∂ℓ/∂z_k = c·F_k` with
-    /// `c = −ℓ′·η_a/F_a` read at the observed score and `F_k = ω_k·φ(η_k)·η_z(z_k)/N`, the
-    /// calibration's own derivative in the node. Differentiated along the primaries with the
-    /// intercept following, `D = ∂_x + a_x·∂_a`, that is `Dc·F_k + c·DF_k`.
+    /// Moving the node by one moves the calibration's target `M(q) = Φ(q)/N` by `−F_k`,
+    /// `F_k = ω_k·φ(η_k)·η_z(z_k)/N`, so `∂ℓ/∂z_k = c·F_k` with `c = −ℓ_q/M′(q)`. Differentiated
+    /// along the primaries with the intercept following that is `Dc·F_k + c·DF_k`, and
+    /// `M″ = −q·M′` leaves `Dc = −∇ℓ_q/M′(q)`, with `q·c` more in `q` itself.
     pub(super) fn node_sensitivities(
         &self,
         mut visit: impl FnMut(usize, &[f64]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let [_, l1, l2, ..] = self.loss;
-        let (s, b, point) = (self.scale, self.b, self.at_root());
-        let calibration = self.calibration(&point, true);
-        let observed = self.observed(&point);
-        let inverse = calibration.inverse_a();
-        let a_x = self.intercept_gradient(&calibration);
-        let carried = -(l1 * observed.a * inverse);
-        let carried_x: Vec<f64> = (0..self.r)
-            .map(|i| {
-                let eta = observed.x[i] + observed.a * a_x[i];
-                let eta_a = observed.ax[i] + observed.aa * a_x[i];
-                let f_a = calibration.ax[i] + calibration.aa * a_x[i];
-                -inverse * (l2 * eta * observed.a + l1 * eta_a + carried * f_a)
-            })
-            .collect();
+        let (s, b) = (self.scale, self.b);
+        let RowDerivatives { gradient, hessian, intercept_gradient: a_x } = self.order2(true);
+        let c = -gradient[0] / self.marginal[1];
+        let mut c_x: Vec<f64> =
+            hessian[..self.r].iter().map(|by_q| -by_q / self.marginal[1]).collect();
+        c_x[0] += self.q * c;
         let (h, w) = (self.h(), self.w());
         // `Dη` and `Dη_z` at the node, then the node's row.
         let mut eta_x = vec![0.0; self.r];
@@ -1344,7 +1319,7 @@ impl<'a> FlexRow<'a> {
                 link.lift(&sigma[1].map(|power| s * b * power), &mut slope_x[w.clone()]);
                 for (i, out) in out.iter_mut().enumerate() {
                     let moved = slope_x[i] - eta * slope * eta_x[i];
-                    *out = -density * (carried_x[i] * slope + carried * moved);
+                    *out = -density * (c_x[i] * slope + c * moved);
                 }
                 visit(k, &out)?;
             }
@@ -1413,10 +1388,14 @@ impl<'a> FlexRow<'a> {
             .collect();
         let mut sum = vec![0.0; self.r * self.r];
         for chunk in columns.chunks(LANES) {
-            let pairs: Vec<_> = chunk.iter().map(|column| (column, column)).collect();
-            let jet = self.fourth_lanes::<LANES>(&pairs);
+            let seed = |axis: usize| Traced::<LANES> {
+                v: 0.0,
+                d: lanes(|l| chunk.get(l).map_or(0.0, |column| column[axis])),
+                trace: [0.0],
+            };
+            let jet = self.derivatives(&self.point(seed, Traced::constant(self.z)), true);
             for (sum, entry) in sum.iter_mut().zip(&jet.hessian) {
-                *sum += entry.st.iter().sum::<f64>();
+                *sum += entry.trace[0];
             }
         }
         self.symmetric(|index| sum[index])
@@ -1855,6 +1834,19 @@ impl IndexJet {
 }
 
 impl BernoulliMarginalSlopeFamily {
+    /// Both deviations at their coefficients.
+    pub(super) fn flex_deviations<'a>(
+        &'a self,
+        beta_h: Option<&'a Array1<f64>>,
+        beta_w: Option<&'a Array1<f64>>,
+    ) -> Result<Deviations<'a, TERMS>, String> {
+        Deviations::new(
+            self.probit_frailty_scale(),
+            self.score_warp.as_ref().zip(beta_h),
+            self.link_dev.as_ref().zip(beta_w),
+        )
+    }
+
     /// Read `row`'s lowering at its block states and solved intercept, through moments of
     /// degree `degree`.
     pub(super) fn with_flex_row<T>(
@@ -1896,32 +1888,22 @@ impl BernoulliMarginalSlopeFamily {
                 row_ctx.m_a
             ));
         }
-        let grid = self.training_row_grid(row)?;
-        fn coefficients(beta: Option<&Array1<f64>>) -> Result<&[f64], String> {
-            match beta {
-                Some(beta) => beta
-                    .as_slice()
-                    .ok_or_else(|| "flex row: deviation coefficients are not contiguous".to_string()),
-                None => Ok(&[]),
-            }
-        }
-        let lowered = FlexRow::new(FlexRowInput {
-            score_warp: self.score_warp.as_ref(),
-            link_dev: self.link_dev.as_ref(),
-            grid: grid.as_deref(),
-            degree,
-            marginal: self.marginal_link_map(q)?,
-            b,
-            beta_h: coefficients(beta_h)?,
-            beta_w: coefficients(beta_w)?,
-            a,
-            scale: self.probit_frailty_scale(),
-            z: self.z[row],
-            y: self.y[row],
-            weight: self.weights[row],
+        let q = self.marginal_link_map(q)?.q;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        self.with_row_law(row, |law| {
+            let lowered = FlexRow::new(FlexRowInput {
+                index: deviations.at_slope(b),
+                law,
+                degree,
+                q,
+                a,
+                z: self.z[row],
+                y: self.y[row],
+                weight: self.weights[row],
+            })?;
+            Ok(read(&lowered))
         })
-        .map_err(|error| format!("row {row}: {error}"))?;
-        Ok(read(&lowered))
+        .map_err(|error| format!("row {row}: {error}"))
     }
 
     /// Lower `row` into `scratch`: its objective, its gradient and, with
@@ -1934,30 +1916,8 @@ impl BernoulliMarginalSlopeFamily {
         need_hessian: bool,
         scratch: &mut BernoulliMarginalSlopeFlexRowScratch,
     ) -> Result<f64, String> {
-        self.lower_flex_row_at(
-            row,
-            block_states[0].eta[row],
-            block_states[1].eta[row],
-            self.score_beta(block_states)?,
-            self.link_beta(block_states)?,
-            row_ctx,
-            need_hessian,
-            scratch,
-        )
-    }
-
-    /// [`Self::lower_flex_row`] at explicit primaries.
-    pub(super) fn lower_flex_row_at(
-        &self,
-        row: usize,
-        q: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        need_hessian: bool,
-        scratch: &mut BernoulliMarginalSlopeFlexRowScratch,
-    ) -> Result<f64, String> {
+        let (q, b) = (block_states[0].eta[row], block_states[1].eta[row]);
+        let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
         let degree = if need_hessian { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
         self.with_flex_row_at(row, q, b, beta_h, beta_w, row_ctx, degree, |lowered| {
             let order2 = lowered.order2(need_hessian);

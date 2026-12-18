@@ -1,4 +1,3 @@
-#![cfg(test)]
 // Behavior tests for the gamlss family stack (real `#[cfg(test)] mod tests`).
 // `super::*` resolves to the parent `gamlss` module, whose flat re-exports
 // surface every concern-submodule item these tests exercise.
@@ -12,13 +11,12 @@
 use super::*;
 // Helpers exercised only by these tests; imported here (not at module scope)
 // so they are not flagged unused in a non-test `--lib` build.
-use super::binomial_q_derivs::{cloglog_stack, logit_stack, probit_stack};
 use super::dispersion_family::dispersion_row_kernel;
 
 use super::test_support::dispersion_tweedie_nll_generic;
 use crate::custom_family::CustomFamilyHyperLayout;
 use crate::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use crate::sigma_link::logb_sigma_from_eta_scalar;
+use crate::test_support::design_derivative;
 
 /// Dense `Tower4<2>` Tweedie row NLL oracle: the #932 all-channels instantiation
 /// of the single-source [`dispersion_tweedie_nll_generic`] that production runs
@@ -88,26 +86,6 @@ pub(crate) fn compose_theta_from_hints_test(
             .assign(extra_rho0);
     }
     theta
-}
-
-#[test]
-pub(crate) fn logb_dlog_sigma_deta_preserves_negative_tail_precision() {
-    let eta = -703.4873664863218;
-    let SigmaJet1 { sigma, d1 } = logb_sigma_jet1_scalar(TEST_SIGMA_FLOOR, eta);
-
-    assert_eq!(
-        1.0 - TEST_SIGMA_FLOOR / sigma,
-        0.0,
-        "the algebraically equivalent complement form must cancel at this eta"
-    );
-    assert!(
-        logb_dlog_sigma_deta(sigma, d1) > 0.0,
-        "d_sigma_deta / sigma must preserve the remaining tail derivative"
-    );
-    assert!(
-        logb_dlog_sigma_deta(f64::INFINITY, f64::INFINITY).is_nan(),
-        "an unrepresentable link must be certified by its caller, not projected to an analytic limit"
-    );
 }
 
 pub(crate) fn assert_rel_close(label: &str, actual: f64, expected: f64, tol: f64) {
@@ -320,154 +298,33 @@ pub(crate) fn gaussian_psi_test_spec(name: &str, design: Array2<f64>) -> Paramet
     }
 }
 
+/// Far in the tails the log-likelihood is the linear predictor itself, or its exponential: neither
+/// is lost with the probability it belongs to.
 #[test]
-pub(crate) fn cloglog_binomial_right_tail_derivatives_stay_finite() {
-    for q in [300.0, 1000.0] {
-        assert_eq!(cloglog_stack(1.0, 1.0, q), [0.0; 4], "q={q}");
-    }
-}
-
-#[test]
-pub(crate) fn cloglog_binomial_fractional_right_tail_keeps_y0_branch() {
-    let y = 0.25;
-    let weight = 2.0;
-    let q = 300.0;
-    let expected = weight * (1.0 - y) * q.exp();
-    let [m1, m2, m3, m4] = cloglog_stack(y, weight, q);
-
-    assert!(m1.is_finite());
-    assert!(m2.is_finite());
-    assert!(m3.is_finite());
-    assert!(m4.is_finite());
-    assert_eq!(m1, expected);
-    assert_eq!(m2, expected);
-    assert_eq!(m3, expected);
-    assert_eq!(m4, expected);
-}
-
-#[test]
-pub(crate) fn logit_binomial_tail_derivatives_are_exact_not_clipped() {
-    // Regression for issue #948 (2b): the logit curvature/4th derivative
-    // must be the EXACT Bernoulli variance s = p(1-p) in the saturated
-    // tail — never floored to MIN_PROB·(1−MIN_PROB) ≈ 1e-10. At q=50 the
-    // true variance is s = e^{-50}/(1+e^{-50})² ≈ e^{-50} ≈ 1.93e-22.
-    let q = 50.0;
-    let t = (-q).exp();
-    let denom = 1.0 + t;
-    let s_exact = t / (denom * denom);
-
-    let [m1, m2, m3, m4] = logit_stack(1.0, 1.0, q);
-
-    // The clipped surrogate would have reported ~1e-10; the exact value is
-    // ~1.9e-22, twelve orders of magnitude smaller.
-    assert!(
-        s_exact < 1e-21,
-        "sanity: exact tail variance should be ~1e-22, got {s_exact}"
-    );
-    // m1 = w(p - y); at q=50, p rounds to 1.0 exactly, so m1 = 0.
-    assert!(m1.abs() <= 1e-15, "m1 should be ~0 at p≈1, got {m1}");
-    assert!(
-        (m2 - s_exact).abs() <= 1e-30,
-        "logit curvature must equal exact s=p(1-p) in the tail, got {m2}, want {s_exact}"
-    );
-    // The clipped floor would be ~5e-12 larger than the truth: assert we
-    // are nowhere near it.
-    assert!(
-        m2 < 1e-15,
-        "logit curvature must NOT be floored at MIN_PROB·(1−MIN_PROB)≈1e-10, got {m2}"
-    );
-    assert!(m3.is_finite());
-    assert!(
-        (m4 - s_exact * (1.0 - 6.0 * s_exact)).abs() <= 1e-30,
-        "logit fourth derivative must equal exact ws(1-6s) in the tail, got {m4}"
-    );
-}
-
-#[test]
-pub(crate) fn probit_binomial_incompatible_tail_keeps_mills_score() {
-    let q = 40.0;
-    let [m1, m2, m3, m4] = probit_stack(0.0, 1.0, q);
-
-    assert!(
-        m1 > 39.0 && m1 < 41.0,
-        "right-tail probit score should be Mills-ratio sized, got {m1}"
-    );
-    assert!(
-        m2 > 0.9 && m2 < 1.1,
-        "right-tail probit curvature should stay near one, got {m2}"
-    );
-    assert!(
-        m3.is_finite(),
-        "third derivative must stay finite, got {m3}"
-    );
-    assert!(
-        m4.is_finite(),
-        "fourth derivative must stay finite, got {m4}"
-    );
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_loglik_uses_tail_stable_standard_links() {
-    use crate::custom_family::{CustomFamily, ParameterBlockState};
-
-    let n = 2usize;
+fn a_binomial_location_scale_log_likelihood_survives_a_rounded_probability() {
     let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        Array2::from_elem((n, 1), 1.0),
+        Array2::from_elem((2, 1), 1.0),
     ));
-    let log_sigma = ParameterBlockState {
-        beta: array![0.0],
-        eta: array![0.0, 0.0],
-    };
-
-    let logit_family = BinomialLocationScaleFamily {
-        y: array![0.0, 1.0],
-        weights: Array1::ones(n),
-        link_kind: InverseLink::Standard(StandardLink::Logit),
-        threshold_design: Some(design.clone()),
-        log_sigma_design: Some(design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: false,
-    };
-    let logit_states = vec![
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![-1000.0, 1000.0],
-        },
-        log_sigma.clone(),
-    ];
-    let logit_ll = logit_family
-        .log_likelihood_only(&logit_states)
-        .expect("logit tail likelihood");
-    assert!(
-        (logit_ll + 2000.0).abs() <= 1e-10,
-        "logit tail likelihood must use softplus natural-parameter algebra, got {logit_ll}"
-    );
-
-    let cloglog_family = BinomialLocationScaleFamily {
-        y: array![0.0, 1.0],
-        weights: Array1::ones(n),
-        link_kind: InverseLink::Standard(StandardLink::CLogLog),
-        threshold_design: Some(design.clone()),
-        log_sigma_design: Some(design),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: false,
-    };
-    let cloglog_states = vec![
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![-20.0, 1000.0],
-        },
-        log_sigma,
-    ];
-    let cloglog_ll = cloglog_family
-        .log_likelihood_only(&cloglog_states)
-        .expect("cloglog tail likelihood");
-    let expected = -20.0_f64.exp() - 1000.0;
-    let rel = (cloglog_ll - expected).abs() / expected.abs();
-    assert!(
-        rel <= 1e-14,
-        "cloglog tail likelihood must use exp(q) survival algebra, got {cloglog_ll}, expected {expected}"
-    );
+    for (link, threshold, expected) in [
+        (StandardLink::Logit, array![-1000.0, 1000.0], -2000.0),
+        (StandardLink::CLogLog, array![-20.0, 1000.0], -20.0_f64.exp() - 1000.0),
+    ] {
+        let family = BinomialLocationScaleFamily {
+            y: array![0.0, 1.0],
+            weights: Array1::ones(2),
+            link_kind: InverseLink::Standard(link),
+            threshold_design: Some(design.clone()),
+            log_sigma_design: Some(design.clone()),
+            jeffreys_armed: false,
+        };
+        let states = [threshold, array![0.0, 0.0]]
+            .map(|eta| ParameterBlockState { beta: array![0.0], eta });
+        let found = family.log_likelihood_only(&states).expect("a tail log-likelihood");
+        assert!(
+            (found - expected).abs() <= 1e-14 * expected.abs(),
+            "{link:?}: {found}, exactly {expected}"
+        );
+    }
 }
 
 /// Helper: build a small Gaussian location-scale family + state + specs
@@ -501,7 +358,6 @@ pub(crate) fn gls_workspace_fixture() -> (
         mu_design: Some(mu_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
         sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let states = vec![
@@ -563,7 +419,6 @@ pub(crate) fn bls_workspace_fixture() -> (
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(threshold_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let states = vec![
@@ -714,78 +569,56 @@ pub(crate) fn binomial_location_scale_workspace_d2h_operator_finite_difference()
     }
 }
 
+/// `σ = floor + e^η` runs from its floor to `1e152`, and the working sets stay exact. With
+/// `κ = e^η/σ` a row on its mean has the location weight `1/σ²`, the scale weight `2κ²` and the
+/// scale response `η − 1/(2κ)`. The step is that of the expected information: where `κ` is one the
+/// log-likelihood falls on a straight line and has no curvature to divide by.
 #[test]
-pub(crate) fn gaussian_diagonal_log_sigma_block_uses_fisher_score_step_in_far_tail() {
+fn gaussian_working_sets_are_exact_from_the_floor_to_the_far_tail() {
+    let eta = array![350.0, 200.0, -20.0];
     let family = GaussianLocationScaleFamily {
-        y: array![0.0],
-        weights: array![1.0],
+        y: Array1::zeros(3),
+        weights: Array1::ones(3),
         mu_design: None,
         log_sigma_design: None,
         sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
-    let eta_mu = array![0.0];
-    let eta_ls0 = 350.0_f64;
-    let states_at = |eta_ls: f64| {
-        vec![
-            ParameterBlockState {
-                beta: Array1::zeros(0),
-                eta: eta_mu.clone(),
-            },
-            ParameterBlockState {
-                beta: Array1::zeros(0),
-                eta: array![eta_ls],
-            },
-        ]
+    let states = |eta: &Array1<f64>| {
+        [Array1::zeros(3), eta.clone()]
+            .map(|eta| ParameterBlockState { beta: Array1::zeros(0), eta })
     };
-
-    let eval = family.evaluate(&states_at(eta_ls0)).expect("evaluate");
-    match &eval.blockworking_sets[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA] {
-        BlockWorkingSet::Diagonal {
-            working_response,
-            working_weights,
-        } => {
-            // logb link σ = b + e^η: at η ≫ log b the floor is dwarfed
-            // (σ ≈ e^η ~ 1e304), so dlogσ/dη = 1 − b/σ → 1 to within
-            // f64 precision and the IRLS step matches the pure-exp Fisher
-            // step. Compute the expectation explicitly from the new link.
-            let sigma = logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, eta_ls0);
-            let inv_s2 = sigma.recip() * sigma.recip();
-            let dlog = logb_dlog_sigma_deta(sigma, logb_sigma_jet1_scalar(TEST_SIGMA_FLOOR, eta_ls0).d1);
-            let residual = family.y[0] - eta_mu[0];
-            let expected_score = family.weights[0] * (residual * residual * inv_s2 - 1.0) * dlog;
-            let expected_info = 2.0 * family.weights[0] * dlog * dlog;
-            let expected_response = eta_ls0 + expected_score / expected_info;
-
-            assert!((working_weights[0] - expected_info).abs() < 1e-12);
-            assert!(
-                (working_response[0] - expected_response).abs() < 1e-12,
-                "working response mismatch: got {}, expected {}",
-                working_response[0],
-                expected_response
-            );
+    let eval = family.evaluate(&states(&eta)).expect("three representable rows");
+    let working = |block: usize| match &eval.blockworking_sets[block] {
+        BlockWorkingSet::Diagonal { working_response, working_weights } => {
+            (working_response.clone(), working_weights.clone())
         }
-        BlockWorkingSet::ExactNewton { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-            panic!("expected diagonal Gaussian log-sigma block")
+        _ => panic!("block {block} has no diagonal working set"),
+    };
+    let (_, location) = working(GaussianLocationScaleFamily::BLOCK_MU);
+    let (response, scale) = working(GaussianLocationScaleFamily::BLOCK_LOG_SIGMA);
+    for (row, &eta) in eta.iter().enumerate() {
+        let sigma = TEST_SIGMA_FLOOR + eta.exp();
+        let kappa = eta.exp() / sigma;
+        for (what, found, exact) in [
+            ("location weight", location[row], sigma.recip() * sigma.recip()),
+            ("scale weight", scale[row], 2.0 * kappa * kappa),
+            ("scale response", response[row], eta - 0.5 / kappa),
+        ] {
+            assert!(
+                (found / exact - 1.0).abs() <= 4.0 * f64::EPSILON,
+                "{what} at {eta}: {found:e}, exactly {exact:e}"
+            );
         }
     }
 
-    let loglik = |eta_ls: f64| family.log_likelihood_only(&states_at(eta_ls)).expect("ll");
     let h = 1e-4;
-    let ll_plus = loglik(eta_ls0 + h);
-    let ll0 = loglik(eta_ls0);
-    let ll_minus = loglik(eta_ls0 - h);
-    let score_fd = (ll_plus - ll_minus) / (2.0 * h);
-    assert!(score_fd.is_finite());
-    assert!(
-        (score_fd + 1.0).abs() < 1e-6,
-        "far-tail score should be -1, got {score_fd}"
-    );
-    assert!(
-        (ll_plus - 2.0 * ll0 + ll_minus).abs() < 1e-5,
-        "far-tail Gaussian log-sigma block should have near-zero observed curvature"
-    );
+    let [below, at, above] = [-h, 0.0, h].map(|step| {
+        let moved = array![eta[0] + step, eta[1], eta[2]];
+        family.log_likelihood_only(&states(&moved)).expect("a log-likelihood")
+    });
+    assert!(((above - below) / (2.0 * h) + 1.0).abs() < 1e-6, "the slope is minus one");
+    assert!((above - 2.0 * at + below).abs() < 1e-5, "and there is no curvature");
 }
 
 #[test]
@@ -799,7 +632,6 @@ pub(crate) fn gaussian_exact_joint_path_refuses_unrepresentable_scale_atomically
         mu_design: Some(mu_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
         sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let beta_mu = array![0.0];
@@ -822,53 +654,6 @@ pub(crate) fn gaussian_exact_joint_path_refuses_unrepresentable_scale_atomically
         err.contains("row 0") && err.contains("Gaussian scale link"),
         "typed row refusal should identify the first row and quantity: {err}"
     );
-}
-
-#[test]
-pub(crate) fn gaussian_diagonal_geometry_preserves_representable_tiny_fisher_weights() {
-    let family = GaussianLocationScaleFamily {
-        y: array![0.0, 0.0],
-        weights: array![1.0, 1.0],
-        mu_design: None,
-        log_sigma_design: None,
-        sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cached_row_scalars: std::sync::RwLock::new(None),
-    };
-    let states = vec![
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: array![0.0, 0.0],
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: array![200.0, -20.0],
-        },
-    ];
-    let eval = family
-        .evaluate(&states)
-        .expect("representable tiny geometry");
-    let location = match &eval.blockworking_sets[GaussianLocationScaleFamily::BLOCK_MU] {
-        BlockWorkingSet::Diagonal {
-            working_weights, ..
-        } => working_weights,
-        _ => panic!("expected diagonal location block"),
-    };
-    let scale = match &eval.blockworking_sets[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA] {
-        BlockWorkingSet::Diagonal {
-            working_weights, ..
-        } => working_weights,
-        _ => panic!("expected diagonal scale block"),
-    };
-    assert!(location[0] > 0.0 && location[0] < 1.0e-12);
-    assert!(scale[1] > 0.0 && scale[1] < 1.0e-12);
-    let sigma0 = logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, 200.0);
-    let expected_location = sigma0.recip() * sigma0.recip();
-    assert!((location[0] / expected_location - 1.0).abs() <= 4.0 * f64::EPSILON);
-    let jet1 = logb_sigma_jet1_scalar(TEST_SIGMA_FLOOR, -20.0);
-    let kappa1 = jet1.d1 / jet1.sigma;
-    let expected_scale = 2.0 * kappa1 * kappa1;
-    assert!((scale[1] / expected_scale - 1.0).abs() <= 4.0 * f64::EPSILON);
 }
 
 pub(crate) fn simple_matern_term_collection(
@@ -956,7 +741,6 @@ pub(crate) fn binomial_location_scale_exact_probit_tailobjects_stay_finite() {
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(threshold_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let beta_t = array![250.0];
@@ -994,132 +778,66 @@ pub(crate) fn binomial_location_scale_exact_probit_tailobjects_stay_finite() {
     assert!(d2_h.iter().all(|v| v.is_finite()));
 }
 
+/// A location-scale fit refuses wrong input before any search, as the caller's mistake and with the
+/// reason in words.
 #[test]
-pub(crate) fn gaussian_location_scale_terms_reject_invalidweights_early() {
+fn a_location_scale_fit_refuses_wrong_input_by_name() {
     let n = 8usize;
-    let mut data = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        data[[i, 0]] = i as f64;
-        data[[i, 1]] = (i as f64).sin();
-    }
+    let data = Array2::from_shape_fn((n, 2), |(i, j)| [i as f64, (i as f64).cos()][j]);
+    let matern = || simple_matern_term_collection(&[0, 1], 0.4);
+    let labels = || Array1::from_shape_fn(n, |i| (i % 2) as f64);
+    let (options, kappa_options) =
+        (BlockwiseFitOptions::default(), SpatialLengthScaleOptimizationOptions::default());
+    let check = |refusal: Option<(gam_problem::FailureCategory, String)>, reason: &str| {
+        let (category, message) = refusal.unwrap_or_else(|| panic!("must be refused: {reason}"));
+        assert_eq!(category, gam_problem::FailureCategory::Input, "{message}");
+        assert!(message.contains(reason), "{message}");
+    };
+
+    let mut weights = Array1::ones(n);
+    weights[2] = -0.5;
     let spec = GaussianLocationScaleTermSpec {
         y: Array1::zeros(n),
-        weights: Array1::from_vec(vec![1.0, 1.0, -0.5, 1.0, 1.0, 1.0, 1.0, 1.0]),
-        meanspec: simple_matern_term_collection(&[0, 1], 0.35),
-        log_sigmaspec: simple_matern_term_collection(&[0, 1], 0.6),
+        weights,
+        meanspec: matern(),
+        log_sigmaspec: matern(),
         mean_offset: Array1::zeros(n),
         log_sigma_offset: Array1::zeros(n),
     };
+    let refusal = fit_gaussian_location_scale_terms(data.view(), spec, &options, &kappa_options)
+        .err()
+        .map(|err| (err.category(), err.to_string()));
+    check(refusal, "weights must be finite and non-negative");
 
-    let err = match fit_gaussian_location_scale_terms(
-        data.view(),
-        spec,
-        &BlockwiseFitOptions::default(),
-        &SpatialLengthScaleOptimizationOptions::default(),
-    ) {
-        Ok(_) => panic!("term API should reject negative weights"),
-        Err(err) => err,
-    };
-    assert_eq!(err.category(), gam_problem::FailureCategory::Input, "{err}");
-    let err = err.to_string();
-    assert!(err.contains("weights must be finite and non-negative"));
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_terms_reject_invalid_response_early() {
-    let n = 8usize;
-    let mut data = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        data[[i, 0]] = i as f64;
-        data[[i, 1]] = (i as f64).cos();
-    }
-    let spec = BinomialLocationScaleTermSpec {
-        y: Array1::from_vec(vec![0.0, 1.0, 0.0, 2.0, 1.0, 0.0, 1.0, 0.0]),
-        weights: Array1::from_elem(n, 1.0),
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
-        log_sigmaspec: simple_matern_term_collection(&[0, 1], 0.75),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
-    };
-
-    let err = match fit_binomial_location_scale_terms(
-        data.view(),
-        spec,
-        &BlockwiseFitOptions::default(),
-        &SpatialLengthScaleOptimizationOptions::default(),
-    ) {
-        Ok(_) => panic!("term API should reject invalid binomial responses"),
-        Err(err) => err,
-    };
-    assert_eq!(err.category(), gam_problem::FailureCategory::Input, "{err}");
-    let err = err.to_string();
-    assert!(err.contains("binomial response must be finite in [0,1]"));
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_terms_reject_unidentified_log_sigma_early() {
-    let n = 8usize;
-    let data = Array2::<f64>::zeros((n, 2));
-    for (log_sigmaspec, reason) in [
+    let mut two = labels();
+    two[3] = 2.0;
+    for (link, rows, y, log_sigmaspec, reason) in [
+        (StandardLink::Probit, n, two, matern(), "binomial response must be finite in [0,1]"),
+        (StandardLink::Probit, n - 1, labels(), matern(), "data row count must match response"),
+        (StandardLink::Logit, n, labels(), matern(), "cannot have smooth, group or factor terms"),
         (
-            simple_matern_term_collection(&[0, 1], 0.75),
-            "cannot have smooth, group or factor terms",
-        ),
-        (
+            StandardLink::Logit,
+            n,
+            labels(),
             empty_term_collection(),
             "intercept-only log_sigma is not a binomial scale model",
         ),
     ] {
         let spec = BinomialLocationScaleTermSpec {
-            y: Array1::from_iter((0..n).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 })),
-            weights: Array1::from_elem(n, 1.0),
-            link_kind: InverseLink::Standard(StandardLink::Logit),
-            thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
+            y,
+            weights: Array1::ones(n),
+            link_kind: InverseLink::Standard(link),
+            thresholdspec: matern(),
             log_sigmaspec,
             threshold_offset: Array1::zeros(n),
             log_sigma_offset: Array1::zeros(n),
         };
-        let err = match fit_binomial_location_scale_terms(
-            data.view(),
-            spec,
-            &BlockwiseFitOptions::default(),
-            &SpatialLengthScaleOptimizationOptions::default(),
-        ) {
-            Ok(_) => panic!("must be refused: {reason}"),
-            Err(err) => err,
-        };
-        assert_eq!(err.category(), gam_problem::FailureCategory::Input, "{err}");
-        assert!(err.to_string().contains(reason), "{err}");
+        let observed = data.slice(s![..rows, ..]);
+        let refusal = fit_binomial_location_scale_terms(observed, spec, &options, &kappa_options)
+            .err()
+            .map(|err| (err.category(), err.to_string()));
+        check(refusal, reason);
     }
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_terms_reject_datarow_mismatch_early() {
-    let n = 8usize;
-    let data = Array2::<f64>::zeros((n - 1, 2));
-    let spec = BinomialLocationScaleTermSpec {
-        y: Array1::from_elem(n, 0.0),
-        weights: Array1::from_elem(n, 1.0),
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
-        log_sigmaspec: simple_matern_term_collection(&[0, 1], 0.75),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
-    };
-
-    let err = match fit_binomial_location_scale_terms(
-        data.view(),
-        spec,
-        &BlockwiseFitOptions::default(),
-        &SpatialLengthScaleOptimizationOptions::default(),
-    ) {
-        Ok(_) => panic!("term API should reject data/y row mismatches"),
-        Err(err) => err,
-    };
-    assert_eq!(err.category(), gam_problem::FailureCategory::Input, "{err}");
-    let err = err.to_string();
-    assert!(err.contains("data row count must match response length"));
 }
 
 // "Fit finitely" requires an interior REML optimum to certify. Linear, noiseless
@@ -1339,7 +1057,6 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
         log_sigma_design: Some(DesignMatrix::Dense(
             gam_linalg::matrix::DenseDesignMatrix::from(x_ls0_mat.clone()),
         )),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let specs = vec![
@@ -1358,30 +1075,22 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
     ];
     let derivative_blocks = vec![
         Vec::new(),
-        vec![CustomFamilyBlockPsiDerivative {
-            penalty_index: None,
-            x_psi: x_ls_psi.clone().insert_axis(Axis(1)),
-            s_psi: Array2::zeros((1, 1)),
-            s_psi_components: None,
-            s_psi_penalty_components: None,
-            x_psi_psi: Some(vec![x_ls_psi_psi.clone().insert_axis(Axis(1))]),
-            s_psi_psi: Some(vec![Array2::zeros((1, 1))]),
-            s_psi_psi_components: None,
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }],
+        vec![design_derivative(
+            0,
+            x_ls_psi.clone().insert_axis(Axis(1)),
+            vec![x_ls_psi_psi.clone().insert_axis(Axis(1))],
+        )],
     ];
 
     let psi2_terms = family
-        .exact_newton_joint_psisecond_order_terms(
+        .exact_newton_joint_psi_workspace(
             &states,
             &specs,
             &test_design_hyper_layout(&derivative_blocks),
-            0,
-            0,
         )
+        .expect("psi workspace")
+        .expect("the design moves")
+        .second_order_terms(0, 0)
         .expect("joint psi psi terms")
         .expect("expected gaussian psi psi terms");
 
@@ -1538,7 +1247,8 @@ pub(crate) fn gaussian_joint_second_directional_hessian_matches_autodiff() {
 
     let designs = [SharedDesign::new(&xmu), SharedDesign::new(&x_ls)];
     let analytic = gaussian_rows(&y, &weights, &etamu, &eta_ls)
-        .hessian_along_both(&designs, &u, &v)
+        .derivatives(&designs)
+        .and_then(|loss| loss.hessian_along_both(&u, &v))
         .expect("gaussian joint second-directional H");
 
     // AD ground truth for ∂⁴N/∂β_i ∂β_j ∂ε_u ∂ε_v at (ε_u, ε_v) = (0, 0).
@@ -1693,7 +1403,6 @@ pub(crate) fn gls_wiggle_workspace_fixture() -> (
         sigma_floor: TEST_SIGMA_FLOOR,
         wiggle_knots: knots,
         wiggle_degree: 2,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
     };
     // The wiggle block has dynamic geometry (q0-dependent basis): the
@@ -1796,7 +1505,6 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
             link_kind: link.clone(),
             threshold_design: None,
             log_sigma_design: None,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: true,
         };
         let states = states_at(&beta);
@@ -1810,7 +1518,7 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
         let second_at = |coefficients: &Array1<f64>| {
             family
                 .information_rows(&states_at(coefficients), 2)
-                .and_then(|rows| rows.hessian_along_both(&designs, &u, &v))
+                .and_then(|rows| rows.derivatives(&designs)?.hessian_along_both(&u, &v))
                 .expect("second information derivative")
         };
         let mut scale = 0.0_f64;
