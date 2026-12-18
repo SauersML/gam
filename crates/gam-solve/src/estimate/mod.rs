@@ -96,7 +96,7 @@ pub use external_options::{ExternalOptimOptions, ExternalOptimResult};
 pub(crate) use external_options::{
     effective_sas_link_for_family, resolved_external_config, validate_penalty_spec_shape,
 };
-pub use fit::{fit_gam_with_penalty_specs, fit_gamwith_heuristic_log_lambdas};
+pub use fit::{fit_gam_with_penalty_specs, fit_gamwith_heuristic_log_lambdas, with_link_state};
 pub use gam_problem::{ensure_finite_scalar, validate_all_finite};
 pub use joint_hyper::{ExternalJointHyperEvaluator, gaussian_identity_outer_response_conditioning};
 pub use null_space_normalizer::null_space_normalizer_metadata;
