@@ -10,7 +10,7 @@ use crate::common::{dataset, marginal_slope::settings, prediction_input, saved};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::inference::model::FittedModel;
-use gam::test_support::rng::{Distributions, TestRng};
+use gam::test_support::rng::TestRng;
 use gam_inference::predict::{PredictOptions, predict_table};
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
 use ndarray::Array1;
