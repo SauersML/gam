@@ -204,65 +204,6 @@ pub(crate) fn build_denested_partition_cells(
     Ok(cells)
 }
 
-pub(crate) struct ObservedDenestedCellPartials {
-    pub(crate) coeff: [f64; 4],
-    pub(crate) dc_da: [f64; 4],
-    pub(crate) dc_db: [f64; 4],
-    pub(crate) dc_daa: [f64; 4],
-    pub(crate) dc_dab: [f64; 4],
-    pub(crate) dc_dbb: [f64; 4],
-}
-
-impl ObservedDenestedCellPartials {
-    /// The index's coefficient cubic on a score span and a link span, with its
-    /// partials in `(a, b)`.
-    pub(crate) fn on_spans(
-        score_span: LocalSpanCubic,
-        link_span: LocalSpanCubic,
-        a: f64,
-        b: f64,
-        scale: f64,
-    ) -> Self {
-        let scaled = |cubic| scale_coeff4(cubic, scale);
-        let (dc_da, dc_db) =
-            cubic_cell_kernel::denested_cell_coefficient_partials(score_span, link_span, a, b);
-        let (dc_daa, dc_dab, dc_dbb) =
-            cubic_cell_kernel::denested_cell_second_partials(score_span, link_span, a, b);
-        Self {
-            coeff: scaled(cubic_cell_kernel::denested_cell_coefficients(score_span, link_span, a, b)),
-            dc_da: scaled(dc_da),
-            dc_db: scaled(dc_db),
-            dc_daa: scaled(dc_daa),
-            dc_dab: scaled(dc_dab),
-            dc_dbb: scaled(dc_dbb),
-        }
-    }
-}
-
-pub(crate) fn observed_denested_cell_partials(
-    z_obs: f64,
-    a: f64,
-    b: f64,
-    score_warp: Option<&crate::bms::DeviationRuntime>,
-    beta_h: Option<&Array1<f64>>,
-    link_dev: Option<&crate::bms::DeviationRuntime>,
-    beta_w: Option<&Array1<f64>>,
-    scale: f64,
-) -> Result<ObservedDenestedCellPartials, String> {
-    let u_obs = a + b * z_obs;
-    let score_span_obs = if let (Some(runtime), Some(beta_h)) = (score_warp, beta_h) {
-        runtime.local_cubic_at(beta_h.view(), z_obs)?
-    } else {
-        zero_local_span_cubic()
-    };
-    let link_span_obs = if let (Some(runtime), Some(beta_w)) = (link_dev, beta_w) {
-        runtime.local_cubic_at(beta_w.view(), u_obs)?
-    } else {
-        zero_local_span_cubic()
-    };
-    Ok(ObservedDenestedCellPartials::on_spans(score_span_obs, link_span_obs, a, b, scale))
-}
-
 pub(crate) fn psi_derivative_location(
     derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
     psi_index: usize,

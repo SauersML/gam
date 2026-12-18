@@ -7,7 +7,6 @@
 //! in this binary do not reach them, and counts only inside the measured regions.
 
 use super::family::*;
-use super::flex_row::CellMomentSource;
 use super::hessian_paths::*;
 use super::*;
 use gam_linalg::matrix::DesignMatrix;
@@ -284,7 +283,6 @@ fn measure_branch(is_score_warp: bool) {
                 beta_h,
                 beta_w,
                 &row_ctx,
-                CellMomentSource::default(),
                 true,
                 scratch,
             )
@@ -347,7 +345,6 @@ fn measure_branch(is_score_warp: bool) {
             beta_h,
             beta_w,
             &cold_ctx,
-            CellMomentSource::default(),
             true,
             &mut cold_scratch,
         )
