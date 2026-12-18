@@ -700,21 +700,24 @@ fn smooth_term_first_derivative_block(
         )));
     }
 
-    let (knots, degree, transform, periodic, anchor_offset_coeffs) = match &term_value.metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            degree,
+    let (knots, degree, transform, anchor_offset_coeffs) = match &term_value.metadata {
+        BasisMetadata::Curve {
+            functions: CurveFunctions::Open { knots, degree },
             identifiability_transform,
-            periodic,
             anchor_offset_coeffs,
-            ..
         } => (
             knots,
             *degree,
             identifiability_transform.as_ref(),
-            periodic,
             anchor_offset_coeffs.as_ref(),
         ),
+        BasisMetadata::Curve { functions: CurveFunctions::Periodic { .. }, .. } => {
+            return Err(BasisError::InvalidInput(format!(
+                "analytic average-derivative design does not support periodic/cyclic B-spline \
+                 term '{}'",
+                termspec.name
+            )));
+        }
         other => {
             return Err(BasisError::InvalidInput(format!(
                 "analytic average-derivative design expected B-spline metadata for term '{}', \
@@ -723,19 +726,6 @@ fn smooth_term_first_derivative_block(
             )));
         }
     };
-    if periodic.is_some() {
-        return Err(BasisError::InvalidInput(format!(
-            "analytic average-derivative design does not support periodic/cyclic B-spline \
-             term '{}'",
-            termspec.name
-        )));
-    }
-    let degree = degree.ok_or_else(|| {
-        BasisError::InvalidInput(format!(
-            "B-spline term '{}' metadata is missing its effective degree",
-            termspec.name
-        ))
-    })?;
 
     // Raw B-spline basis FIRST DERIVATIVE on the frozen knot geometry.
     let (deriv_basis_arc, _) = crate::basis::create_basis::<crate::basis::Dense>(
@@ -894,47 +884,6 @@ fn constraint_block_first_derivative(
         col_start = col_end;
     }
     Ok(out)
-}
-
-/// The chart a basis applied to its own columns, as its metadata has it before the collection
-/// composes `T` onto it. A kind without one is listed, so a new kind has to answer.
-fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Array2<f64>> {
-    match metadata {
-        BasisMetadata::BSpline1D {
-            identifiability_transform,
-            ..
-        }
-        | BasisMetadata::CubicRegression1D {
-            identifiability_transform,
-            ..
-        }
-        | BasisMetadata::ThinPlate {
-            identifiability_transform,
-            ..
-        }
-        | BasisMetadata::Matern {
-            identifiability_transform,
-            ..
-        }
-        | BasisMetadata::Duchon {
-            identifiability_transform,
-            ..
-        }
-        | BasisMetadata::TensorBSpline {
-            identifiability_transform,
-            ..
-        } => identifiability_transform.clone(),
-        BasisMetadata::Sphere {
-            constraint_transform,
-            ..
-        }
-        | BasisMetadata::ConstantCurvature {
-            constraint_transform,
-            ..
-        } => constraint_transform.clone(),
-        BasisMetadata::Pca { .. }
-        | BasisMetadata::FactorSmooth { .. } => None,
-    }
 }
 
 /// The columns `C` a new smooth gives up to other terms of the model, and the chart `T` that
@@ -1179,7 +1128,7 @@ fn along_penalty_axes(
 /// parameters come here, so they build one model.
 fn place_in_collection(
     termspec: &SmoothTermSpec,
-    local: LocalSmoothTermBuild,
+    mut local: LocalSmoothTermBuild,
     frame: Option<(Array2<f64>, ParametricResidualizationChart)>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
@@ -1210,14 +1159,14 @@ fn place_in_collection(
             Some(SmoothCollectionGauge {
                 constraint_block,
                 chart,
-                local_identifiability_transform: basis_local_identifiability_transform(
-                    &local.metadata,
-                ),
+                // The basis's own, before `T` is composed onto it below.
+                local_identifiability_transform: chart_slot(&mut local.metadata)
+                    .and_then(|chart| chart.clone()),
             })
         }
     };
     let transform = collection_gauge.as_ref().map(|gauge| &gauge.chart.coefficient_transform);
-    let metadata = with_identifiability_transform(&local.metadata, transform)?;
+    let metadata = with_identifiability_transform(local.metadata, transform)?;
     let (active_penalties, dropped_penalties) = match demand {
         SmoothPenaltyDemand::Realize => penalties_in_collection_chart(
             termspec,
@@ -1845,10 +1794,9 @@ fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
 /// that of a factor smooth describes the curve of one level. The placed term keeps `T` for every
 /// kind, and a replay reads it there.
 fn with_identifiability_transform(
-    metadata: &BasisMetadata,
+    mut metadata: BasisMetadata,
     transform: Option<&Array2<f64>>,
 ) -> Result<BasisMetadata, BasisError> {
-    let mut metadata = metadata.clone();
     let Some(transform) = transform else {
         return Ok(metadata);
     };
@@ -1890,11 +1838,10 @@ pub(crate) fn with_replaced_identifiability_transform(
     Ok(metadata)
 }
 
-/// Where a basis keeps its chart, for the kinds that have one.
+/// Where a basis keeps its chart. A kind without one is listed, so a new kind has to answer.
 pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Array2<f64>>> {
     match metadata {
-        BasisMetadata::BSpline1D { identifiability_transform: chart, .. }
-        | BasisMetadata::CubicRegression1D { identifiability_transform: chart, .. }
+        BasisMetadata::Curve { identifiability_transform: chart, .. }
         | BasisMetadata::ThinPlate { identifiability_transform: chart, .. }
         | BasisMetadata::Matern { identifiability_transform: chart, .. }
         | BasisMetadata::Duchon { identifiability_transform: chart, .. }

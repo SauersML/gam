@@ -3125,98 +3125,21 @@ pub(crate) fn sparse_columns(
     )))
 }
 
-/// The integrals `∫ b·bᵀ` and `∫ b'·b'ᵀ` of the functions of a curve, over its interval or period.
-/// The second one is only computed when asked for, by a null space of more than one dimension.
-fn factor_smooth_marginal_function_metrics<'a>(
-    metadata: &'a BasisMetadata,
-    fallback_degree: usize,
-    width: usize,
-    term_name: &'a str,
-) -> Result<
-    (
-        Array2<f64>,
-        impl FnOnce() -> Result<Array2<f64>, BasisError> + 'a,
-    ),
-    BasisError,
-> {
-    enum Marginal<'m> {
-        Open(&'m Array1<f64>, usize),
-        Periodic(f64, f64, usize, usize),
-    }
-    let (marginal, transform) = match metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            identifiability_transform,
-            periodic,
-            degree,
-            ..
-        } => {
-            let degree = degree.unwrap_or(fallback_degree);
-            let marginal = match periodic {
-                Some((start, period, num_basis)) => {
-                    Marginal::Periodic(*start, *period, degree, *num_basis)
-                }
-                None => Marginal::Open(knots, degree),
-            };
-            (marginal, identifiability_transform.as_ref())
-        }
-        _ => {
-            crate::bail_invalid_basis!(
-                "factor smooth term '{}' needs the function metric of its marginal to split the \
-                 null space into function components, but the marginal is not a B-spline",
-                term_name
-            );
-        }
-    };
-    let to_chart = move |raw: Array2<f64>| -> Result<Array2<f64>, BasisError> {
-        let chart = match transform {
-            Some(t) => t.t().dot(&raw).dot(t),
-            None => raw,
-        };
-        if chart.dim() != (width, width) {
-            crate::bail_dim_basis!(
-                "factor smooth term '{}': marginal function metric is {:?} but the marginal has {} columns",
-                term_name,
-                chart.dim(),
-                width
-            );
-        }
-        Ok(chart)
-    };
-    let gram = match &marginal {
-        Marginal::Open(knots, degree) => crate::basis::bspline_function_gram(knots, *degree)?,
-        Marginal::Periodic(start, period, degree, num_basis) => {
-            crate::basis::periodic_bspline_function_gram(*start, start + period, *degree, *num_basis)?
-        }
-    };
-    let gram = to_chart(gram)?;
-    let slope_energy = move || {
-        let raw = match marginal {
-            Marginal::Open(knots, degree) => {
-                crate::basis::bspline_derivative_penalty_matrix(knots.view(), degree, 1)?
-            }
-            Marginal::Periodic(_, period, degree, num_basis) => {
-                crate::basis::cyclic_bspline_derivative_penalty_matrix(degree, num_basis, period, 1)?
-            }
-        };
-        to_chart(raw)
-    };
-    Ok((gram, slope_energy))
-}
-
 /// One penalty for each free function of a curve, see
 /// [`crate::basis::null_function_mass_components`].
 fn factor_smooth_null_component_penalties(
     marginal_penalty: &Array2<f64>,
-    metadata: &BasisMetadata,
-    fallback_degree: usize,
-    term_name: &str,
+    functions: &CurveFunctions,
+    chart: Option<&Array2<f64>>,
 ) -> Result<Vec<ConstructiveQuadratic>, BasisError> {
-    let width = marginal_penalty.nrows();
-    let (gram, slope_energy) =
-        factor_smooth_marginal_function_metrics(metadata, fallback_degree, width, term_name)?;
+    let in_chart = |matrix: Array2<f64>| match chart {
+        Some(chart) => chart.t().dot(&matrix).dot(chart),
+        None => matrix,
+    };
+    let mass = functions.mass().map(in_chart)?;
+    let slope_energy = || functions.derivative_energy(1).map(in_chart);
     let context = "factor-smooth null components";
-    crate::basis::null_function_mass_components(marginal_penalty, &gram, slope_energy, context)?
+    crate::basis::null_function_mass_components(marginal_penalty, &mass, slope_energy, context)?
         .into_iter()
         .map(|factor| ConstructiveQuadratic::from_energy_factor(factor, context))
         .collect()
@@ -3293,12 +3216,8 @@ pub(crate) fn build_factor_smooth(
             term_name
         );
     }
-    let BasisMetadata::BSpline1D {
-        knots,
-        periodic,
-        degree,
-        ..
-    } = &marginal.metadata
+    let BasisMetadata::Curve { functions, identifiability_transform: chart, .. } =
+        &marginal.metadata
     else {
         crate::bail_invalid_basis!(
             "factor smooth term '{}' produced an unexpected marginal metadata variant {:?}",
@@ -3309,9 +3228,7 @@ pub(crate) fn build_factor_smooth(
     let metadata = BasisMetadata::FactorSmooth {
         feature_col,
         group_col,
-        knots: knots.clone(),
-        degree: degree.unwrap_or(spec.marginal.degree),
-        periodic: *periodic,
+        functions: functions.clone(),
         group_levels: levels.clone(),
     };
 
@@ -3380,9 +3297,8 @@ pub(crate) fn build_factor_smooth(
             };
             for component in factor_smooth_null_component_penalties(
                 &curvature.matrix,
-                &marginal.metadata,
-                spec.marginal.degree,
-                term_name,
+                functions,
+                chart.as_ref(),
             )? {
                 penalize(&summed, &component, source.clone(), 1.0);
             }

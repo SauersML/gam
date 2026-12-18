@@ -660,9 +660,7 @@ pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
         penalized_resolution_rank(rows, covariates, minimal_embedding_order(covariates))
     };
     match metadata {
-        BasisMetadata::BSpline1D { .. } | BasisMetadata::CubicRegression1D { .. } => {
-            Some(resolved(1))
-        }
+        BasisMetadata::Curve { .. } => Some(resolved(1)),
         BasisMetadata::ThinPlate { centers, .. } => Some(resolved(centers.ncols())),
         // Its penalties can charge the constant and the lines too.
         BasisMetadata::Duchon { centers, .. } => {

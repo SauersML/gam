@@ -13,7 +13,8 @@ use super::{
     TensorBSplineSpec,
 };
 use crate::basis::{
-    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisError, BasisMetadata, OneDimensionalBoundary,
+    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisError, BasisMetadata,
+    CurveFunctions, OneDimensionalBoundary,
 };
 use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
@@ -444,10 +445,8 @@ pub(super) fn shape_constraint_rows(
         (ShapeSpec::None, _) => return Ok(None),
         (
             ShapeSpec::Joint(set),
-            BasisMetadata::BSpline1D {
-                knots,
-                degree: Some(degree),
-                periodic: None,
+            BasisMetadata::Curve {
+                functions: CurveFunctions::Open { knots, degree },
                 identifiability_transform,
                 ..
             },
@@ -459,27 +458,12 @@ pub(super) fn shape_constraint_rows(
             return Err(fail("requires realized open B-spline knot and degree metadata"));
         }
         (
-            ShapeSpec::PerMargin(margins),
-            BasisMetadata::TensorBSpline {
-                knots,
-                degrees,
-                periods,
-                is_cr,
-                identifiability_transform,
-                ..
-            },
-        ) => {
-            let knot_valued: Vec<bool> = (0..margins.len())
-                .map(|j| {
-                    is_cr.get(j).copied().unwrap_or(false)
-                        || periods.get(j).copied().flatten().is_some()
-                })
-                .collect();
-            (
-                tensor_bspline_shape_linear_constraints(knots, degrees, &knot_valued, margins)?,
-                identifiability_transform,
-            )
-        }
+            ShapeSpec::PerMargin(shapes),
+            BasisMetadata::TensorBSpline { margins, identifiability_transform, .. },
+        ) => (
+            tensor_bspline_shape_linear_constraints(margins, shapes)?,
+            identifiability_transform,
+        ),
         (ShapeSpec::PerMargin(_), _) => {
             return Err(fail("requires realized tensor B-spline metadata"));
         }
@@ -552,57 +536,33 @@ pub fn bspline_shape_set_linear_constraints(
 /// those of a B-spline, so the rows are `I ⊗ … ⊗ A_j ⊗ … ⊗ I` with those of the margin, `A_j`. The
 /// functions of the other margins are not negative, so the whole surface has the shape.
 ///
-/// `knot_valued[j]` says that margin `j` has one knot for each coefficient, as a cubic regression
-/// spline or a periodic one has. It can't have a shape and only counts with its width.
-pub fn tensor_bspline_shape_linear_constraints(
-    knots: &[Array1<f64>],
-    degrees: &[usize],
-    knot_valued: &[bool],
-    margins: &[ShapeSet],
+/// A cubic regression spline and a periodic margin can't have a shape and only count with their
+/// width.
+fn tensor_bspline_shape_linear_constraints(
+    margins: &[CurveFunctions],
+    shapes: &[ShapeSet],
 ) -> Result<Option<LinearInequalityConstraints>, BasisError> {
-    if knots.len() != margins.len()
-        || degrees.len() != margins.len()
-        || knot_valued.len() != margins.len()
-    {
+    if margins.len() != shapes.len() {
         return Err(BasisError::DimensionMismatch(format!(
-            "tensor shape request has {} margins but the basis has {} knot vectors, {} degrees \
-             and {} margin kinds",
-            margins.len(),
-            knots.len(),
-            degrees.len(),
-            knot_valued.len()
+            "tensor shape request has {} margins but the basis has {}",
+            shapes.len(),
+            margins.len()
         )));
     }
-    let widths = knots
-        .iter()
-        .zip(degrees)
-        .zip(knot_valued)
-        .map(|((k, &d), &valued)| {
-            if valued {
-                return Ok(k.len());
-            }
-            k.len().checked_sub(d + 1).ok_or_else(|| {
-                BasisError::InvalidKnotVector(format!(
-                    "tensor margin knot vector of length {} is too short for degree {d}",
-                    k.len()
-                ))
-            })
-        })
-        .collect::<Result<Vec<usize>, _>>()?;
+    let widths: Vec<usize> = margins.iter().map(CurveFunctions::count).collect();
     let total: usize = widths.iter().product();
     let mut blocks = Vec::<LinearInequalityConstraints>::new();
-    for (j, set) in margins.iter().enumerate() {
+    for (j, (margin, set)) in margins.iter().zip(shapes).enumerate() {
         if set.is_empty() {
             continue;
         }
-        if knot_valued[j] {
+        let CurveFunctions::Open { knots, degree } = margin else {
             return Err(BasisError::InvalidInput(format!(
                 "tensor margin {j} is not an open B-spline, so its coefficients are not control \
                  points and cannot certify a shape"
             )));
-        }
-        let Some(cone) = bspline_shape_set_linear_constraints(knots[j].view(), degrees[j], *set)?
-        else {
+        };
+        let Some(cone) = bspline_shape_set_linear_constraints(knots.view(), *degree, *set)? else {
             continue;
         };
         if cone.a.ncols() != widths[j] {
@@ -1038,18 +998,17 @@ mod shape_spec_tests {
         let kx = irregular_cubic_knots();
         let kz = array![0.0, 0.0, 0.0, 0.3, 0.55, 1.0, 1.0, 1.0];
         let (qx, qz) = (kx.len() - 4, kz.len() - 3);
-        let knots = [kx.clone(), kz.clone()];
-        let degrees = [3usize, 2];
-        let open = [false, false];
+        let margins = [
+            CurveFunctions::Open { knots: kx.clone(), degree: 3 },
+            CurveFunctions::Open { knots: kz.clone(), degree: 2 },
+        ];
 
         let ax = bspline_shape_linear_constraints(kx.view(), 3, MonotoneIncreasing)
             .unwrap()
             .unwrap()
             .a;
         let along_x = tensor_bspline_shape_linear_constraints(
-            &knots,
-            &degrees,
-            &open,
+            &margins,
             &[set(&[MonotoneIncreasing]), set(&[])],
         )
         .unwrap()
@@ -1061,15 +1020,13 @@ mod shape_spec_tests {
             .unwrap()
             .a;
         let along_z =
-            tensor_bspline_shape_linear_constraints(&knots, &degrees, &open, &[set(&[]), set(&[Concave])])
+            tensor_bspline_shape_linear_constraints(&margins, &[set(&[]), set(&[Concave])])
                 .unwrap()
                 .unwrap();
         assert_eq!(along_z.a, kron(&Array2::eye(qx), &az));
 
         let both = tensor_bspline_shape_linear_constraints(
-            &knots,
-            &degrees,
-            &open,
+            &margins,
             &[set(&[MonotoneIncreasing]), set(&[Concave])],
         )
         .unwrap()
@@ -1077,7 +1034,7 @@ mod shape_spec_tests {
         assert_eq!(both.a.nrows(), along_x.a.nrows() + along_z.a.nrows());
         assert_eq!(both.a.slice(s![..along_x.a.nrows(), ..]), along_x.a);
         assert!(
-            tensor_bspline_shape_linear_constraints(&knots, &degrees, &open, &[set(&[]), set(&[])])
+            tensor_bspline_shape_linear_constraints(&margins, &[set(&[]), set(&[])])
                 .unwrap()
                 .is_none()
         );
@@ -1091,17 +1048,16 @@ mod shape_spec_tests {
         let kx = irregular_cubic_knots();
         let kz = array![0.0, 0.2, 0.5, 0.8, 1.0];
         let qx = kx.len() - 4;
-        let knots = [kx.clone(), kz.clone()];
-        let degrees = [3usize, 3];
-        let kinds = [false, true];
+        let margins = [
+            CurveFunctions::Open { knots: kx.clone(), degree: 3 },
+            CurveFunctions::NaturalCubic { knots: kz.clone() },
+        ];
         let ax = bspline_shape_linear_constraints(kx.view(), 3, MonotoneIncreasing)
             .unwrap()
             .unwrap()
             .a;
         let along_x = tensor_bspline_shape_linear_constraints(
-            &knots,
-            &degrees,
-            &kinds,
+            &margins,
             &[set(&[MonotoneIncreasing]), set(&[])],
         )
         .unwrap()
@@ -1110,9 +1066,7 @@ mod shape_spec_tests {
         assert_eq!(along_x.a, kron(&ax, &Array2::eye(kz.len())));
         assert!(
             tensor_bspline_shape_linear_constraints(
-                &knots,
-                &degrees,
-                &kinds,
+                &margins,
                 &[set(&[]), set(&[MonotoneIncreasing])],
             )
             .is_err()
