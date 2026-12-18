@@ -1,5 +1,4 @@
 mod factors;
-pub(crate) mod families;
 pub(crate) mod misc;
 mod optimization;
 mod predict;

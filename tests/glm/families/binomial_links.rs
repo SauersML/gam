@@ -1,6 +1,7 @@
 //! Binomial fits with each link, as it is, with a flexible part and as a blend.
 
 use crate::common::{config, dataset, fit_standard, prediction_input, saved};
+use gam::FitConfig;
 use gam::estimate::BlockRole;
 use gam::inference::model::FittedModel;
 use gam::predict::FittedModelPredictExt;
@@ -62,6 +63,31 @@ fn a_binomial_fit_uses_the_link_it_was_asked_for() {
         let deviance = deviance(&y, &expected);
         let gap = (fit.deviance - deviance).abs();
         assert!(gap <= 1e-9 * deviance, "{link}: {}, not {deviance}", fit.deviance);
+    }
+}
+
+/// The likelihood of separated classes has no maximum. The Firth correction gives them one, and
+/// was refused for the last two links (#2158). The maxima are from a grid over both coefficients.
+#[test]
+fn separated_classes_have_a_firth_fit_with_every_link_2158() {
+    let x: Vec<f64> = (0..10).map(|i| (2.0 * f64::from(i) - 9.0) / 9.0).collect();
+    let y: Vec<f64> = x.iter().map(|x| f64::from(*x > 0.0)).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let firth = FitConfig { firth: true, ..config("binomial") };
+    for (link, maximum) in [
+        ("logit", [0.0, 4.367923]),
+        ("probit", [0.0, 2.532649]),
+        ("cloglog", [-0.385961, 2.807578]),
+        ("loglog", [0.385961, 2.807578]),
+        ("cauchit", [0.0, 3.086746]),
+    ] {
+        let formula = format!("y ~ linear(x, double_penalty=false) + link(type={link})");
+        let fit = fit_standard(&formula, &data, &firth).fit;
+        for (found, exact) in fit.beta.iter().zip(maximum) {
+            assert!((found - exact).abs() < 1e-4, "{link}: {}, not {maximum:?}", fit.beta);
+        }
+        let errors = fit.beta_standard_errors().expect("standard errors");
+        assert!(errors.iter().all(|&e| 0.0 < e && e.is_finite()), "{link}: errors of {errors}");
     }
 }
 

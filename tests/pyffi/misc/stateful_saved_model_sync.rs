@@ -262,7 +262,7 @@ fn saved_model_group_metadata_is_optional_and_roundtrips() {
 
 #[test]
 fn save_and_load_syncs_standard_beta_logistic_state_from_fit_result() {
-    let shape = gam::types::BetaLogisticState { epsilon: 0.25, log_delta: -0.4 };
+    let shape = gam::types::BetaLogisticState::at(0.25, -0.4);
     let covariance =
         Array2::from_shape_vec((2, 2), vec![0.1, 0.02, 0.02, 0.2]).expect("2x2 covariance");
     let mut payload = FittedModelPayload::new(

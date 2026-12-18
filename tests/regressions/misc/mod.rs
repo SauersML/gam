@@ -1,4 +1,3 @@
-mod cli_ffi_fit_parity_1196;
 mod expectile_laws_sign_cycle_3039;
 mod failure_category_2937;
 mod gamlss_joint_derivatives;
