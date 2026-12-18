@@ -1727,7 +1727,6 @@ mod adaptive_spatial_resolution_tests {
         }
         assert!(apart.is_empty(), "{}", apart.join("\n"));
     }
-    }
 
     /// Smooths whose rows are not banded get their size the same way: a wave their first basis
     /// follows asks for no refit, and a faster one for the size that carries it at once.
