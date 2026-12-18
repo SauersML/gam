@@ -336,10 +336,21 @@ impl JeffreysHalfLogDet {
         Ok(Self { design, link: link.clone() })
     }
 
-    /// The value and its slopes in the coefficients.
-    pub fn with_slopes(&self, eta: &Array1<f64>) -> Result<(f64, Array1<f64>), EstimationError> {
-        FirthDenseOperator::build_from_design_factor(&self.design, &self.link, eta)
-            .map(|term| term.jeffreys_logdet_and_beta_gradient())
+    /// The value and its slopes in the coefficients, for a density of them. `None` where the
+    /// weights leave a direction of the design without information. The term of a fit leaves such a
+    /// direction out, but Jeffreys' density goes to zero with its information. Without that, the
+    /// posterior of separated data would be level out there and have no finite mass.
+    pub fn with_slopes(
+        &self,
+        eta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, EstimationError> {
+        let term = match FirthDenseOperator::build_from_design_factor(&self.design, &self.link, eta)
+        {
+            Err(EstimationError::InnerSolveUnresolvedAtRho { .. }) => return Ok(None),
+            term => term?,
+        };
+        let informed = term.fisher.rows.ncols() == self.design.basis.ncols();
+        Ok(informed.then(|| term.jeffreys_logdet_and_beta_gradient()))
     }
 
     /// The value without what only the slopes need.
@@ -671,10 +682,25 @@ mod tests {
             let link = InverseLink::Standard(link);
             for x in &designs {
                 let prior = JeffreysHalfLogDet::new(&link, x, None).expect("a design");
-                let (value, _) = prior.with_slopes(&eta).expect("a term");
+                let (value, _) = prior.with_slopes(&eta).expect("a term").expect("a density");
                 assert_eq!(prior.at(&eta).expect("its value"), value);
             }
         }
+    }
+
+    /// Along a slope that separates the rows, the weights fall like `e^{−|η|}` at different rates.
+    #[test]
+    fn the_density_falls_until_a_direction_has_no_information() {
+        let x = array![[1.0, -1.0], [1.0, -0.4], [1.0, 0.5], [1.0, 1.1]];
+        let prior = JeffreysHalfLogDet::new(&InverseLink::Standard(StandardLink::Logit), &x, None)
+            .expect("a design");
+        let at = |slope: f64| prior.with_slopes(&(slope * &x.column(1))).expect("a term");
+        let values: Vec<f64> = [5.0, 10.0, 20.0, 40.0]
+            .map(|slope| at(slope).expect("a density").0)
+            .to_vec();
+        assert!(values.windows(2).all(|pair| pair[1] < pair[0] - 1.0), "{values:?}");
+        assert!(at(400.0).is_none());
+        assert!(at(4000.0).is_none());
     }
 
     #[test]

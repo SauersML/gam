@@ -255,32 +255,47 @@ impl FittedJeffreysPrior {
         Ok(Self { specs: designs.into_iter().map(block).collect(), span })
     }
 
-    /// `ℓ + Φ` and its slopes at `states`, from those of the log likelihood `ℓ`.
-    pub fn add_to<F: CustomFamily + Sync>(
+    /// `ℓ + Φ` and its slopes at `states`, from those of the log likelihood `ℓ`. `None` where the
+    /// posterior has no density ([`JointJeffreysPlan::density`]).
+    pub fn add_to<F: CustomFamily>(
         &self,
         family: &F,
         states: &[ParameterBlockState],
         (value, slopes): (f64, Array1<f64>),
-    ) -> Result<(f64, Array1<f64>), CustomFamilyError> {
+    ) -> Result<Option<(f64, Array1<f64>)>, CustomFamilyError> {
         let Some(span) = &self.span else {
-            return Ok((value, slopes));
+            return Ok(Some((value, slopes)));
+        };
+        let refused = |reason: &str| CustomFamilyError::InvalidInput {
+            context: "the Jeffreys prior of a saved fit",
+            reason: reason.to_string(),
         };
         if !family.joint_jeffreys_term_required() {
-            return Err(CustomFamilyError::trial_point(
-                "the family was built without the Jeffreys prior of its fit",
-            ));
+            return Err(refused("the family was built without it"));
         }
-        let information = JeffreysInformation::at(family, states, &self.specs, span)?
-            .ok_or_else(|| CustomFamilyError::trial_point("the family states no information"))?;
-        let value = value + information.value().phi;
-        if !information.is_active() {
-            return Ok((value, slopes));
+        let information = family
+            .joint_jeffreys_information_with_specs(states, &self.specs)?
+            .ok_or_else(|| refused("the family states no information"))?;
+        let information =
+            symmetrized_square_matrix(information, span.nrows(), "joint Jeffreys information")?;
+        let band =
+            family.joint_jeffreys_information_assembly_band_with_specs(states, &self.specs)?;
+        let plan = JointJeffreysPlan::diagnose_with_assembly_band(
+            information.view(),
+            span.view(),
+            band.as_ref().map(|band| band.view()),
+        )?;
+        if !plan.is_active() {
+            return Ok(Some((value, slopes)));
         }
-        let weight = information.plan.contracted_trace_weight();
+        let Some((prior, weight)) = plan.density() else {
+            return Ok(None);
+        };
         let slope = family
             .joint_jeffreys_information_trace_slope_with_specs(states, &self.specs, &weight)?
-            .ok_or_else(|| CustomFamilyError::trial_point("the family's information has no slope"))?;
-        Ok((value, slopes + slope * (0.5 * information.strength)))
+            .ok_or_else(|| refused("the information of the family has no slope"))?;
+        let strength = family.joint_jeffreys_term_strength();
+        Ok(Some((value + strength * prior, slopes + slope * (0.5 * strength))))
     }
 }
 

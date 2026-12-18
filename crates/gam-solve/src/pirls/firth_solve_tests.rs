@@ -69,7 +69,8 @@ fn every_binomial_link_converges_and_stores_the_gradient_of_its_objective() {
             None,
         )
         .and_then(|prior| prior.with_slopes(&fit.final_eta.to_owned()))
-        .expect("the Jeffreys term");
+        .expect("the Jeffreys term")
+        .expect("a density");
         let stored = &fit.penalized_gradient_transformed;
         let without = stored + &jeffreys_score;
         let accepted = TOLERANCE * (1.0 + fit.gradient_natural_scale);

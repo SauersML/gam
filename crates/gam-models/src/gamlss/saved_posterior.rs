@@ -183,12 +183,15 @@ impl LocationScalePosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let likelihood = self.log_likelihood(beta).ok()?;
+        let likelihood = self.log_likelihood(beta).ok()??;
         self.prior.log_posterior(beta, likelihood, gradient)
     }
 
-    /// With the Jeffreys prior of a fit that armed it.
-    fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
+    /// With the Jeffreys prior of a fit that armed it. `None` where that one has no density.
+    fn log_likelihood(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let [location, log_scale] = &self.designs;
         let (first, rest) = beta.view().split_at(Axis(0), location.matrix().ncols());
         let (second, warp) = rest.split_at(Axis(0), log_scale.matrix().ncols());
@@ -237,7 +240,7 @@ impl LocationScalePosterior {
         &self,
         family: &F,
         states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>), String> {
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let loss = family.likelihood_rows(states, 0)?.derivatives(&self.designs)?.gradient()?;
         self.jeffreys
             .add_to(family, states, (family.log_likelihood_only(states)?, -loss))
@@ -263,7 +266,7 @@ mod tests {
             (gaussian, "y ~ s(x)"),
             (binomial, "y ~ s(x)"),
             (binomial, "y ~ s(x) + linkwiggle(internal_knots=4)"),
-            (("binomial", Some("logit"), 1.0), "y ~ x"),
+            (("binomial", Some("logit"), 1.0), "y ~ linear(x, double_penalty=false)"),
             (other("gamma"), "y ~ s(x)"),
             (other("negative-binomial"), "y ~ s(x)"),
             (other("beta"), "y ~ s(x)"),

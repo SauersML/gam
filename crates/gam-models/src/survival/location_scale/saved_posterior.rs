@@ -116,12 +116,15 @@ impl SurvivalLocationScalePosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let likelihood = self.log_likelihood(beta).ok()?;
+        let likelihood = self.log_likelihood(beta).ok()??;
         self.prior.log_posterior(beta, likelihood, gradient)
     }
 
-    /// With the Jeffreys prior of a fit that armed it.
-    fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
+    /// With the Jeffreys prior of a fit that armed it. `None` where that one has no density.
+    fn log_likelihood(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let widths = self.family.joint_block_dims();
         if beta.len() != widths.iter().sum::<usize>() {
             return Err(format!("{} coefficients for blocks of {widths:?}", beta.len()));
@@ -176,9 +179,9 @@ mod tests {
             ("s(x) + linkwiggle(internal_knots=3)", "x", None, None),
             ("x", "x", Some(4), None),
             ("x", "1", None, Some(4)),
-            ("x + g", "1", None, None),
+            ("x + linear(g, double_penalty=false)", "1", None, None),
         ] {
-            let without_events = terms == "x + g";
+            let without_events = terms.contains("linear(g");
             let formula = format!("Surv(entry, exit, event) ~ {terms}");
             let rows = (0..400).map(|i| {
                 let at = f64::from(i);

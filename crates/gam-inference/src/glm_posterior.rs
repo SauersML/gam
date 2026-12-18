@@ -148,7 +148,7 @@ impl<'a> GlmPosterior<'a> {
             }
             gradient.slice_mut(s![..columns]).assign(&fast_atv(glm.x, &score));
             if let Some(jeffreys) = jeffreys {
-                let (half_log_det, slopes) = jeffreys.with_slopes(&eta).ok()?;
+                let (half_log_det, slopes) = jeffreys.with_slopes(&eta).ok()??;
                 value += half_log_det;
                 *gradient += &slopes;
             }

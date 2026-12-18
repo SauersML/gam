@@ -164,7 +164,7 @@ impl HazardPosterior {
                     eta: Array1::zeros(0),
                 };
                 let states: Vec<_> = self.causes.iter().map(state).collect();
-                prior.add_to(family, &states, (value, slopes)).ok()?
+                prior.add_to(family, &states, (value, slopes)).ok()??
             }
         };
         let value = self.prior.log_posterior(&beta, likelihood, gradient)?;
@@ -274,17 +274,17 @@ mod tests {
 
     /// Rows that enter late, are censored, weigh differently and carry offsets, for one hazard and
     /// for two, with a baseline of splines and a Weibull one. In the last fit the group `g` has no
-    /// events of the second type, which arms its Jeffreys prior.
+    /// events of the second type and no penalty, which arms its Jeffreys prior.
     #[test]
     fn saved_hazard_posterior_has_the_slope_and_curvature_of_the_fit() {
         for (likelihood, terms, types) in [
             ("transformation", "x", 1),
             ("weibull", "s(x)", 1),
             ("transformation", "x", 2),
-            ("weibull", "x + g", 2),
+            ("weibull", "x + linear(g, double_penalty=false)", 2),
         ] {
             let name = format!("{likelihood}, {terms}, {types} types of event");
-            let armed = terms == "x + g";
+            let armed = terms.contains("linear(g");
             let rows = (0..400).map(|i| {
                 let at = f64::from(i);
                 let uniform = |step: f64| (0.5 + step * at).fract();

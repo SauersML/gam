@@ -141,12 +141,15 @@ impl LatentSurvivalPosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let likelihood = self.log_likelihood(beta).ok()?;
+        let likelihood = self.log_likelihood(beta).ok()??;
         self.prior.log_posterior(beta, likelihood, gradient)
     }
 
-    /// With the Jeffreys prior of a fit that armed it.
-    fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
+    /// With the Jeffreys prior of a fit that armed it. `None` where that one has no density.
+    fn log_likelihood(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let (time, rest) = beta.view().split_at(Axis(0), self.time.exit.ncols());
         let (mean, log_sd) = rest.split_at(Axis(0), self.mean.ncols());
         let [entry, exit, exit_rate] = self.time.at(time);
@@ -196,7 +199,7 @@ mod tests {
         let learned = FrailtyScale::Learned { initial_sigma: 0.5 };
         let [follow_up, intervals] =
             ["Surv(entry, exit, event) ~ x", "SurvInterval(left, right, event) ~ x"];
-        let grouped = "Surv(entry, exit, event) ~ x + g";
+        let grouped = "Surv(entry, exit, event) ~ x + linear(g, double_penalty=false)";
         for (likelihood, formula, scale) in [
             ("latent", follow_up, given),
             ("latent", follow_up, learned),

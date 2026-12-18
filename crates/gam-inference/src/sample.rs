@@ -1629,6 +1629,90 @@ mod tests {
         }
     }
 
+    /// Two types of event, of which the group `g` never has the second: the likelihood of its effect
+    /// rises without end, and only the Jeffreys prior makes the posterior proper. The hazard's other
+    /// coefficients and this effect have the means and the spreads that a grid over them gives. The
+    /// other hazard shares no coefficient with it, and stays where the fit has it.
+    #[test]
+    fn draws_of_a_group_without_events_match_quadrature() {
+        use gam_models::fit_orchestration::{FitConfig, fit_formula_to_payload};
+
+        let records = (0..60)
+            .map(|i| {
+                let uniform = |step: f64| (0.5 + step * f64::from(i)).fract();
+                let g = i >= 40;
+                let life = |step: f64| (-uniform(step).ln() / 0.2).powf(0.8);
+                let first = life(0.618_033_988_75);
+                let second = if g { f64::INFINITY } else { life(0.754_877_666_25) };
+                let window = 1.0 + 9.0 * uniform(0.569_840_290_99);
+                let time = first.min(second).min(window);
+                let event = if time == window { 0 } else { 1 + i32::from(second < first) };
+                [time, f64::from(event), f64::from(u8::from(g))]
+                    .map(|value| format!("{value:.17e}"))
+                    .to_vec()
+                    .into()
+            })
+            .collect();
+        let headers = ["time", "event", "g"].map(str::to_string).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode");
+        let config =
+            FitConfig { survival_likelihood: Some("weibull".to_string()), ..FitConfig::default() };
+        let formula = "Surv(time, event) ~ linear(g, double_penalty=false)".to_string();
+        let payload = fit_formula_to_payload(formula, &data, &config).expect("a fitted model");
+        let model = SavedModel::from_payload(payload);
+        let fit = fit_result_from_saved_model_for_prediction(&model).expect("a saved fit");
+        assert!(fit.artifacts.jeffreys_arming_evidence.is_some(), "the fit needed the prior");
+
+        let (columns, values) = (data.column_map(), data.values.view());
+        let rows = saved_survival_rows(&model, values, &columns, model.training_headers.as_ref())
+            .expect("the rows of the fit");
+        let events = saved_event_codes(&model, values, &columns, 2).expect("events");
+        let posterior = HazardPosterior::of_saved(&model, rows, &events, &Array1::ones(60))
+            .expect("the density");
+        let mut workspace = posterior.workspace();
+        let mut gradient = Array1::zeros(6);
+        let own = 3..6;
+        let widths = fit.beta_covariance().expect("a covariance").diag().mapv(f64::sqrt);
+        let mut nodes = Vec::new();
+        for shape in -12..=12 {
+            for level in -12..=12 {
+                for effect in -120..=16 {
+                    let mut v = fit.beta.clone();
+                    v[3] += 0.5 * f64::from(shape) * widths[3];
+                    v[4] += 0.5 * f64::from(level) * widths[4];
+                    v[5] += 0.5 * f64::from(effect);
+                    if let Some(log) = posterior.log_density(&v, &mut workspace, &mut gradient) {
+                        posterior.to_coefficients(v.view_mut(), &mut workspace);
+                        nodes.push(([v[3], v[4], v[5]], log));
+                    }
+                }
+            }
+        }
+        let top = nodes.iter().fold(f64::NEG_INFINITY, |top, node| top.max(node.1));
+        let mass: f64 = nodes.iter().map(|node| (node.1 - top).exp()).sum();
+        let expect = |value: &dyn Fn(&[f64; 3]) -> f64| {
+            nodes.iter().map(|(at, log)| value(at) * (log - top).exp()).sum::<f64>() / mass
+        };
+
+        let draws = draws_of(&model, &data, 4000);
+        assert!(draws.sampler.acceptance_rate().is_some(), "they follow a density");
+        assert!(draws.converged, "rhat {}, ess {}", draws.rhat, draws.ess);
+        let error = 5.0 / draws.ess.sqrt();
+        assert!(error < 0.1, "ess {}", draws.ess);
+        for (j, saved) in own.enumerate() {
+            let mean = expect(&|at| at[j]);
+            let sd = expect(&|at| (at[j] - mean).powi(2)).sqrt();
+            let (got, spread) = (draws.posterior_mean[saved], draws.posterior_std[saved]);
+            assert!((got - mean).abs() < error * sd, "{j}: mean {got}, not {mean}");
+            assert!((spread / sd - 1.0).abs() < error, "{j}: sd {spread}, not {sd}");
+        }
+        // The density goes on falling beyond the grid.
+        let mut far = fit.beta.clone();
+        far[5] -= 400.0;
+        let far = posterior.log_density(&far, &mut workspace, &mut gradient);
+        assert!(far.is_none_or(|log| log < top - 100.0), "{far:?} against {top}");
+    }
+
     fn draws_of(
         model: &SavedModel,
         data: &gam_data::EncodedDataset,
