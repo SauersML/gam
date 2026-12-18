@@ -66,15 +66,9 @@ impl Leaf {
             .collect()
     }
 
-    fn rust_application_source_at_order(
-        &self,
-        point: &str,
-        arguments: &[String],
-        order: usize,
-    ) -> Result<String> {
-        if order <= 4 {
-            return Ok(self.rust_application_source(point, arguments));
-        }
+    /// [`Self::rust_application_source`] with a sixth entry, which a Hessian along three
+    /// directions reads.
+    fn six_entry_application_source(&self, point: &str, arguments: &[String]) -> Result<String> {
         match &self.kind {
             LeafKind::Function {
                 fifth: Some(rust), ..
@@ -115,7 +109,6 @@ struct EmissionSurfaces {
     order2: bool,
     third: bool,
     fourth: bool,
-    fifth: bool,
     fifth_contracted: bool,
     full: bool,
     witnesses: bool,
@@ -128,14 +121,13 @@ impl EmissionSurfaces {
             "order2" => &mut self.order2,
             "third" => &mut self.third,
             "fourth" => &mut self.fourth,
-            "fifth" => &mut self.fifth,
             "fifth_contracted" => &mut self.fifth_contracted,
             "full" => &mut self.full,
             "witnesses" => &mut self.witnesses,
             _ => {
                 return Err(syn::Error::new_spanned(
                     surface,
-                    "row_program emission surface must be one of `generic`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`",
+                    "row_program emission surface must be one of `generic`, `order2`, `third`, `fourth`, `fifth_contracted`, `full`, or `witnesses`",
                 ));
             }
         };
@@ -154,7 +146,6 @@ impl EmissionSurfaces {
             || self.order2
             || self.third
             || self.fourth
-            || self.fifth
             || self.fifth_contracted
             || self.full
             || self.witnesses)
@@ -1638,10 +1629,12 @@ impl SymbolicWalk<'_> {
                 // Along three directions the Hessian reads the stack's sixth entry, so
                 // that lowering requires a certified six-entry leaf; the others call
                 // the order-four builder and pay nothing for it.
-                let order = if seeds == 3 { 5 } else { 4 };
                 let point = &input.0[0].value;
-                let application =
-                    leaf.rust_application_source_at_order(point, &leaf_arguments, order)?;
+                let application = if seeds == 3 {
+                    leaf.six_entry_application_source(point, &leaf_arguments)?
+                } else {
+                    leaf.rust_application_source(point, &leaf_arguments)
+                };
                 preludes.push(format!("let {stack} = {application};"));
 
                 let mut entries = leaf.stack_entries(&stack, &leaf_arguments);
@@ -1954,15 +1947,16 @@ struct DenseTaylorJet {
     factors: Vec<Rational>,
 }
 
+/// One slot for each count from zero to four of every primary: the dense surfaces end at order four.
 fn dense_taylor_slot_count(dimension: usize) -> usize {
-    6usize.pow(dimension as u32)
+    5usize.pow(dimension as u32)
 }
 
 fn dense_taylor_counts(mut index: usize, dimension: usize) -> Vec<usize> {
     let mut counts = Vec::with_capacity(dimension);
     for _ in 0..dimension {
-        counts.push(index % 6);
-        index /= 6;
+        counts.push(index % 5);
+        index /= 5;
     }
     counts
 }
@@ -1971,7 +1965,7 @@ fn dense_taylor_index(counts: &[usize]) -> usize {
     counts
         .iter()
         .rev()
-        .fold(0usize, |index, count| index * 6 + count)
+        .fold(0usize, |index, count| index * 5 + count)
 }
 
 fn dense_taylor_component(value: String, index: usize) -> Option<String> {
@@ -2401,8 +2395,7 @@ fn dense_taylor_expression(
             for argument in arguments {
                 leaf_arguments.push(symbolic_scalar(argument, constants)?);
             }
-            let application =
-                leaves[*leaf].rust_application_source_at_order(&point, &leaf_arguments, order)?;
+            let application = leaves[*leaf].rust_application_source(&point, &leaf_arguments);
             preludes.push(format!("let {stack} = {application};"));
             // The dense path composes on the point as written, scaled or
             // not. The order-2 emitter absorbs a scaled point into the outer
@@ -3532,12 +3525,6 @@ fn rust_dense_taylor_uncontracted_body(
              \x20   ]\n\
              }\n",
         );
-    } else if order == 5 {
-        source.push_str(
-            "    std::array::from_fn(|a| std::array::from_fn(|b| \
-             std::array::from_fn(|c| std::array::from_fn(|d| \
-             std::array::from_fn(|e| derivative[a + b + c + d + e])))))\n}\n",
-        );
     } else {
         source.push_str(
             "    [\n\
@@ -3691,7 +3678,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
     } = input;
 
     // The fifth derivative reads one more entry of every stack.
-    let depth: usize = if emissions.fifth || emissions.fifth_contracted { 6 } else { 5 };
+    let depth: usize = if emissions.fifth_contracted { 6 } else { 5 };
     let mut constants = Vec::new();
     let mut constant_parameters = Vec::new();
     let mut parameter_scalars = Vec::new();
@@ -3803,7 +3790,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
     let result = parse_program_expr(&body.result, &bindings, &constant_names, &leaf_indices)?;
     let has_information_surfaces = primaries.len() > 2
         && !(emissions.generic
-            || emissions.fifth
             || emissions.full
             || emissions.witnesses);
     for statement in &statements {
@@ -3962,34 +3948,10 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         quote!()
     };
 
-    let fifth_function = if emissions.fifth {
-        let fifth_name = format_ident!("{}_fifth_full", name);
-        let fifth_body = rust_dense_taylor_uncontracted_body(
-            &primaries,
-            &constant_names,
-            &leaves,
-            &statements,
-            &result,
-            5,
-        )?;
-        let fifth_primaries = primary_parameters(&primaries, &quote!(#fifth_body));
-        quote! {
-            #[inline(always)]
-            #visibility fn #fifth_name(
-                #(#fifth_primaries: f64,)*
-                #(#constant_parameters),*
-            ) -> [[[[[f64; #dimension]; #dimension]; #dimension]; #dimension]; #dimension]
-                #fifth_body
-        }
-    } else {
-        quote!()
-    };
-
     // The fifth derivative contracted along three directions, `Σ ℓ_abcde u_c
     // v_d w_e`, lowered through the same directional algebra as the third and
-    // fourth with a third nilpotent seed. It is the wide-row surface a
-    // Jeffreys-augmented outer Hessian needs, where the full fifth tensor of
-    // `emit [fifth]` is only affordable for two primaries.
+    // fourth with a third nilpotent seed. A Jeffreys-augmented outer Hessian
+    // needs it.
     let fifth_contracted_function = if emissions.fifth_contracted {
         let fifth_name = format_ident!("{}_fifth_contracted", name);
         let fifth_body = symbolic_body(&[], 3)?;
@@ -4118,7 +4080,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         #order2_function
         #third_function
         #fourth_function
-        #fifth_function
         #fifth_contracted_function
         #full_function
         #scalar_witness_function
@@ -4246,31 +4207,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fifth_surface_requires_and_uses_certified_six_entry_leaves() {
-        let source = quote! {
-            fn fifth_example(x, y;)
-            emit [fifth];
-            leaves { curve => curve_four => curve_five }
-            witnesses [];
-            { let product = mul(x, y); return compose(curve, product); }
-        };
-        let generated = emitted_function(source, "fifth_example_fifth_full");
-        assert!(generated.contains("curve_five"));
-        assert!(generated.contains("[5]"));
-        assert!(!generated.contains("JetScalar"));
-        let missing = syn::parse2::<Input>(quote! {
-            fn missing_fifth(x, y;)
-            emit [fifth];
-            leaves { curve => curve_four }
-            witnesses [];
-            { let product = mul(x, y); return compose(curve, product); }
-        })
-        .unwrap();
-        let error = expand(missing).expect_err("a fifth derivative must not silently be zero");
-        assert!(error.to_string().contains("explicit six-entry leaf stack"));
-    }
-
     /// #2677: the wide-row fifth order is the directional lowering with a third
     /// seed. It takes three directions, reads the leaf's sixth entry through
     /// the certified order-five builder, and leaves the lower orders calling
@@ -4344,7 +4280,7 @@ mod tests {
         });
         assert!(
             unknown.contains(
-                "must be one of `generic`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`"
+                "must be one of `generic`, `order2`, `third`, `fourth`, `fifth_contracted`, `full`, or `witnesses`"
             )
         );
 
@@ -4526,7 +4462,7 @@ mod tests {
 
         for formula in [
             "fndirectional_third_contracted(x:f64,y:f64,take:f64,direction_u:&[f64;2usize],)",
-            "let__row_program_product_dense_tmp0_c7:f64=1.0;",
+            "let__row_program_product_dense_tmp0_c6:f64=1.0;",
             "let__row_program_curved_dense_stack1=curve_stack(product_c0);",
             "__row_program_curved_dense_stack1[3]",
             "letdense_derivatives=[",
@@ -4787,7 +4723,7 @@ mod tests {
         let fifth = emitted_function(
             quote! {
                 fn given(x, y; link: stack)
-                emit [fifth];
+                emit [fifth_contracted];
                 leaves {}
                 witnesses [];
                 {
@@ -4795,7 +4731,7 @@ mod tests {
                     return compose(link, product);
                 }
             },
-            "given_fifth_full",
+            "given_fifth_contracted",
         );
         assert!(fifth.contains("link_5] : [f64 ; 6usize]"), "{fifth}");
     }
