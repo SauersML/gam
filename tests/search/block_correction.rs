@@ -1,12 +1,16 @@
 //! The block-local correction of the Laplace criterion (#784). Where the posterior
 //! is too skewed along some directions, the criterion integrates them numerically.
 //!
-//! It has to be the right number, its gradient has to be the gradient of that number,
-//! and whether a fit has it must not depend on the way the search came.
+//! It has to be the right number, its gradient and its Hessian have to be the derivatives of
+//! that number, and whether a fit has it must not depend on the way the search came.
 
+use super::fits_certify::{defaults, load, waves_of_counts};
 use crate::common::outer_criterion::{Optimum, Problem};
 use crate::common::{dataset, numbers, table};
 use gam::data::EncodedDataset;
+use gam::estimate::outer_eval_capture::{
+    QuadratureMarginalAudit, enable_rho_outer_audit, take_rho_outer_audit,
+};
 use gam::smooth::BlockwisePenalty;
 use gam::test_support::coefficient_difference_penalty;
 use gam::types::{ResponseFamily, StandardLink};
@@ -29,18 +33,35 @@ fn exact_cost(rho: f64) -> f64 {
     -(sum / (256.0 * (2.0 * PI).sqrt())).ln()
 }
 
-/// One coefficient, so the marginal likelihood is a one-dimensional integral. The
-/// criterion may differ from it by a constant, so only its shape over `ρ` counts.
-#[test]
-fn it_follows_the_exact_marginal_likelihood_2623() {
-    let y = Array1::from_shape_fn(12, |i| f64::from(i == 0));
-    let problem = Problem::new(
-        (Array2::ones((12, 1)), y),
+/// One success in 12 trials, and a ridge on their one coefficient.
+fn one_success_in_twelve() -> Problem {
+    Problem::new(
+        (Array2::ones((12, 1)), Array1::from_shape_fn(12, |i| f64::from(i == 0))),
         vec![BlockwisePenalty::new(0..1, Array2::eye(1))],
         &[0],
         ResponseFamily::Binomial,
         StandardLink::Logit,
-    );
+    )
+}
+
+/// Two groups of twelve answers, each with a coefficient and a ridge of its own. `shared` lets
+/// the second coefficient move the first group too.
+fn two_groups(shared: f64, yes: impl Fn(usize) -> bool) -> Problem {
+    let x = Array2::from_shape_fn((24, 2), |(i, j)| match (i / 12, j) {
+        (0, 0) | (1, 1) => 1.0,
+        (0, _) => shared,
+        _ => 0.0,
+    });
+    let y = Array1::from_shape_fn(24, |i| f64::from(yes(i)));
+    let ridges = (0..2).map(|j| BlockwisePenalty::new(j..j + 1, Array2::eye(1))).collect();
+    Problem::new((x, y), ridges, &[0, 0], ResponseFamily::Binomial, StandardLink::Logit)
+}
+
+/// One coefficient, so the marginal likelihood is a one-dimensional integral. The
+/// criterion may differ from it by a constant, so only its shape over `ρ` counts.
+#[test]
+fn it_follows_the_exact_marginal_likelihood_2623() {
+    let problem = one_success_in_twelve();
     let (mut corrected, mut plain, mut certified) = (Vec::new(), Vec::new(), 0.0_f64);
     for rho in (-14..=-2).map(|half| 0.5 * f64::from(half)) {
         let (cost, Some(correction)) = problem.audited_cost(&[rho]) else { continue };
@@ -88,6 +109,115 @@ fn its_gradient_is_the_derivative_of_the_criterion_2623() {
     problem.check("two blocks", &[&rho], 1e-3, 1e-4);
 }
 
+/// What `evaluate` gives, and the correction in it.
+#[track_caller]
+fn corrected<T>(
+    evaluate: impl FnOnce() -> Result<T, EstimationError>,
+) -> (T, QuadratureMarginalAudit) {
+    enable_rho_outer_audit();
+    let value = evaluate().expect("the criterion");
+    let audit = take_rho_outer_audit().expect("the evaluation ran on this thread");
+    (value, audit.quadrature_marginal.expect("the criterion is corrected here"))
+}
+
+/// Both derivatives at `rho` against central differences, on a criterion that fixed its
+/// directions at `first`. Every point has to integrate the same directions by the same rules,
+/// or the difference is one of two functions.
+#[track_caller]
+fn check_both_derivatives(
+    case: &str,
+    problem: &Problem,
+    [first, rho]: [&[f64]; 2],
+) -> QuadratureMarginalAudit {
+    const STEP: f64 = 1e-4;
+    const TOLERANCE: f64 = 1e-4;
+    let there = Array1::from(rho.to_vec());
+    problem.on_one_criterion(first, |criterion| {
+        let (gradient, correction) = corrected(|| criterion.gradient(&there));
+        let (hessian, of_hessian) = corrected(|| criterion.hessian(&there));
+        assert_eq!(hessian.dim(), (rho.len(), rho.len()));
+        let same_rules = |other: &QuadratureMarginalAudit| {
+            assert_eq!(other.block_dim, correction.block_dim, "{case} at {rho:?}");
+            assert_eq!(other.axis_orders, correction.axis_orders, "{case} at {rho:?}");
+            assert_eq!(other.truncated_pieces, correction.truncated_pieces, "{case} at {rho:?}");
+            assert_eq!(other.composite_pieces, correction.composite_pieces, "{case} at {rho:?}");
+        };
+        same_rules(&of_hessian);
+        let slope_scale = gradient.iter().fold(1.0_f64, |size, v| size.max(v.abs()));
+        let bend_scale = hessian.iter().fold(0.0_f64, |size, v| size.max(v.abs()));
+        for k in 0..rho.len() {
+            let [above, below] = [STEP, -STEP].map(|by| {
+                let mut moved = there.clone();
+                moved[k] += by;
+                let (cost, of_cost) = corrected(|| criterion.cost(&moved));
+                let (gradient, of_gradient) = corrected(|| criterion.gradient(&moved));
+                same_rules(&of_cost);
+                same_rules(&of_gradient);
+                (cost, gradient)
+            });
+            let slope = (above.0 - below.0) / (2.0 * STEP);
+            assert!(
+                (gradient[k] - slope).abs() <= TOLERANCE * slope_scale,
+                "{case} at {rho:?}: the gradient {k} is {:e}, the difference {slope:e}",
+                gradient[k]
+            );
+            for i in 0..rho.len() {
+                let bend = (above.1[i] - below.1[i]) / (2.0 * STEP);
+                assert!(
+                    (hessian[[i, k]] - bend).abs() <= TOLERANCE * bend_scale,
+                    "{case} at {rho:?}: the Hessian {i}, {k} is {:e}, the difference {bend:e}",
+                    hessian[[i, k]]
+                );
+            }
+        }
+        correction
+    })
+}
+
+/// A search with the Hessian, and the covariance corrected for the smoothing parameters, need
+/// the second derivatives of the correction too. One direction is integrated in pieces.
+#[test]
+fn it_has_both_derivatives_along_one_direction_2623() {
+    let problem = one_success_in_twelve();
+    for rho in [-5.0, -3.0] {
+        let correction = check_both_derivatives("one success", &problem, [&[rho], &[rho]]);
+        assert!(correction.composite_pieces.contains(&true), "{correction:?}");
+    }
+}
+
+/// Where two curvatures are equal, no eigenvector is determined, but the correction still has
+/// derivatives. The directions were fixed where the curvatures are apart.
+#[test]
+fn it_has_both_derivatives_where_two_curvatures_are_equal_2748() {
+    for shared in [0.0, 0.3] {
+        let problem = two_groups(shared, |i| i % 12 == 0);
+        let case = format!("shared {shared}");
+        let correction = check_both_derivatives(&case, &problem, [&[-3.0, -1.0], &[-1.0, -1.0]]);
+        assert_eq!(correction.block_dim, 2, "both groups are skewed");
+    }
+}
+
+/// Rare events; counts on a surface, where several directions are integrated and each depends
+/// on the others; and an inverse Gaussian response, where a direction ends at the point at which
+/// a mean leaves its range, and that point moves with `ρ`.
+#[test]
+fn it_has_both_derivatives_at_the_optimum_of_a_fit() {
+    let any: fn(&QuadratureMarginalAudit) -> bool = |_| true;
+    let several: fn(&QuadratureMarginalAudit) -> bool = |c| c.axis_orders.len() >= 2;
+    let with_an_end: fn(&QuadratureMarginalAudit) -> bool = |c| c.truncated_pieces.contains(&true);
+    let waves = load("pygam_outer_certify/inverse_gaussian_n100.csv");
+    for (formula, data, family, expected) in [
+        ("y ~ factor(student) + s(debt) + s(income)", defaults(1), "binomial", any),
+        ("y ~ te(x, z, k=7)", waves_of_counts(), "poisson", several),
+        ("y ~ s(x0)", waves, "inverse-gaussian", with_an_end),
+    ] {
+        let problem = Problem::from_formula(formula, &data, family);
+        let optimum = problem.fit_from(None).log_lambdas;
+        let correction = check_both_derivatives(formula, &problem, [&optimum, &optimum]);
+        assert!(expected(&correction), "`{formula}` has another correction: {correction:?}");
+    }
+}
+
 /// The curvature `Σ p(1 − p) + λ` at the mode of twelve answers with `events` yes and one
 /// coefficient under the ridge `λ = exp(rho)`.
 fn group_curvature(events: f64, rho: f64) -> f64 {
@@ -105,11 +235,10 @@ fn group_curvature(events: f64, rho: f64) -> f64 {
 /// curvatures cross, the rank names another direction, and the criterion stepped by the
 /// difference of their corrections. A search then certified a point on a slope of 0.52.
 ///
-/// One yes in twelve answers and five in twelve, each group with a coefficient and a ridge
-/// of its own. The first ridge grows until the first group is the stiffer one. Over every
-/// piece of that path the criterion changes by its length times the mean of the slopes at
-/// its ends, up to the cube of the length. `shared` lets the second coefficient move the
-/// first group too, and the curvatures then pass each other without being equal.
+/// One yes in twelve answers and five in twelve. The first ridge grows until the first group
+/// is the stiffer one. Over every piece of that path the criterion changes by its length times
+/// the mean of the slopes at its ends, up to the cube of the length. With a shared coefficient
+/// the curvatures pass each other without being equal.
 #[test]
 fn it_has_no_step_where_two_directions_swap_places_2748() {
     const STEP: f64 = 0.05;
@@ -117,15 +246,7 @@ fn it_has_no_step_where_two_directions_swap_places_2748() {
     let other = group_curvature(5.0, -1.0);
     assert!(group_curvature(1.0, start) < other && other < group_curvature(1.0, end));
     for shared in [0.0, 1e-3, 0.3] {
-        let x = Array2::from_shape_fn((24, 2), |(i, j)| match (i / 12, j) {
-            (0, 0) | (1, 1) => 1.0,
-            (0, _) => shared,
-            _ => 0.0,
-        });
-        let y = Array1::from_shape_fn(24, |i| f64::from(i == 0 || i >= 19));
-        let ridge = |j| BlockwisePenalty::new(j..j + 1, Array2::eye(1));
-        let (response, link) = (ResponseFamily::Binomial, StandardLink::Logit);
-        let problem = Problem::new((x, y), vec![ridge(0), ridge(1)], &[0, 0], response, link);
+        let problem = two_groups(shared, |i| i == 0 || i >= 19);
         let (_, correction) = problem.audited_cost(&[start, -1.0]);
         assert!(correction.is_some(), "the first group is skewed at the start");
         problem.on_one_criterion(&[start, -1.0], |criterion| {
@@ -234,7 +355,7 @@ fn its_admission_does_not_depend_on_the_start_1082() {
         let problem = Problem::from_formula(formula, &data, family).firth(false);
         let (_, correction) = problem.audited_cost(&problem.everywhere(-6.0));
         assert!(correction.is_some(), "`{formula}` is not skewed at the start -6");
-        let [low, high] = [-6.0, 3.0].map(|start| problem.fit_from(start));
+        let [low, high] = [-6.0, 3.0].map(|start| problem.fit_from(Some(start)));
         let rule = |fit: &Optimum| {
             fit.correction.as_ref().map(|c| (c.axis_orders.clone(), c.block_dim))
         };
