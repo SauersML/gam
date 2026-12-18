@@ -130,8 +130,12 @@
   The old one kept falling along shapes that bend the link until the curvature of the likelihood cancels,
   and the search followed them away from the data. The criterion now reads the expected curvature, and
   the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
-  `reml_score` of these fits change. With few events such a fit can be slow: `beta-logistic` took over a
-  minute on one of those tables, with 19 events.
+  `reml_score` of these fits change.
+- **A `beta-logistic` fit is no longer slow with few events.** Where the two ends of the link differ a lot,
+  its tail probabilities came from an integral that ran to its limit of steps and was still wrong in the
+  seventh digit. They now come from a series or a continued fraction. Of those 18 tables one with 27
+  events took about 50 seconds and one with 19 events over a minute. Now each takes at most 0.6 seconds,
+  with the same errors. On 20,000 rows `beta-logistic` takes 5 to 9 seconds, where `probit` takes one.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and

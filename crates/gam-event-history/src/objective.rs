@@ -115,7 +115,8 @@ impl EventHistoryFamily {
 
     /// The log-likelihood and its Hessian over the coefficients (row-major), every
     /// entry carrying the directions `beta` is seeded with: Louis' identity, and
-    /// [`Self::slope_change`] for the free rates.
+    /// [`Self::slope_change`] for the free rates. With a free rate the computed value's
+    /// gradient comes along, because the sweeps of that row carry it.
     ///
     /// One sweep per subject gives both. A reference population's `log M` is a
     /// function of every coefficient, so its slopes at the subject's nodes are
@@ -124,7 +125,7 @@ impl EventHistoryFamily {
     /// scores gathered on the reference grid.
     pub(super) fn louis_joint<S: Jet + Send + Sync>(
         &self, states: &[ParameterBlockState], beta: &[S],
-    ) -> Result<(S, Vec<S>), EventHistoryError> {
+    ) -> Result<(S, Vec<S>, Option<Vec<S>>), EventHistoryError> {
         let marks = self.marks();
         let total = beta.len();
         let latent = &beta[self.block_offsets()[marks]..];
@@ -184,18 +185,21 @@ impl EventHistoryFamily {
                 }
             }
         }
+        let mut gradient = None;
         for q in rate_slots {
-            for (r, entry) in self.slope_change(states, beta, q)?.into_iter().enumerate() {
-                hessian[r * total + q] = entry.clone();
-                hessian[q * total + r] = entry;
+            let slopes = self.slope_change(states, beta, q)?;
+            for (r, slope) in slopes.iter().enumerate() {
+                hessian[r * total + q] = slope.rows[0].clone();
+                hessian[q * total + r] = slope.rows[0].clone();
             }
+            gradient = Some(slopes.into_iter().map(|slope| slope.base).collect());
         }
         let values: Vec<S> = subjects.into_iter().map(|output| output.loglik).collect();
-        Ok((pairwise_sum(&values, &zero), hessian))
+        Ok((pairwise_sum(&values, &zero), hessian, gradient))
     }
 
-    /// How the computed log-likelihood's slope changes along coefficient `q`: one row of
-    /// its Hessian.
+    /// The computed log-likelihood's slope in every coefficient, and how each changes along
+    /// coefficient `q`: one row of its Hessian.
     ///
     /// Louis' identity would read a rate from how far the state moves across each gap,
     /// divided by the gap, and the error of the quadrature is divided with it. For a slow
@@ -204,7 +208,7 @@ impl EventHistoryFamily {
     /// too short by as much.
     fn slope_change<S: Jet + Send + Sync>(
         &self, states: &[ParameterBlockState], beta: &[S], q: usize,
-    ) -> Result<Vec<S>, EventHistoryError> {
+    ) -> Result<Vec<Rows<S, 1>>, EventHistoryError> {
         let starts: Vec<usize> = (0..beta.len()).step_by(TANGENT_WIDTH).collect();
         let sweeps: Vec<Rows<Rows<S, 1>, TANGENT_WIDTH>> = starts.par_iter().map(|&start| {
             let seeded: Vec<_> = beta.iter().enumerate()
@@ -212,7 +216,7 @@ impl EventHistoryFamily {
                 .collect();
             self.path_value(states, &seeded)
         }).collect::<Result<_, EventHistoryError>>()?;
-        Ok(sweeps.iter().flat_map(|sweep| &sweep.rows).map(|slope| slope.rows[0].clone()).take(beta.len()).collect())
+        Ok(sweeps.into_iter().flat_map(|sweep| sweep.rows).take(beta.len()).collect())
     }
 
     /// `log M` on the reference grid with its slopes in the coefficients,
@@ -725,11 +729,13 @@ mod tests {
             let total = family.total_width();
             let u = Array1::from_iter((0..total).map(|q| 1.0 / (q + 1) as f64));
             let v = Array1::from_iter((0..total).map(|q| if q % 2 == 0 { 0.5 } else { -0.25 }));
-            let (value, hessian) = family.evaluate_generic::<f64>(&states, None, None).unwrap();
+            let (value, hessian, swept) = family.evaluate_generic::<f64>(&states, None, None).unwrap();
             let (computed_value, computed_gradient, computed) = pair_replay::<f64>(&family, &states, None, None);
             assert!((value - computed_value).abs() <= 1e-12 * value.abs(), "{value} vs {computed_value}");
             let gradient = family.exact_gradient(&states).unwrap();
-            assert!(apart(&gradient, &computed_gradient) <= 1e-12 * largest(&gradient).max(1.0));
+            for other in std::iter::once(&computed_gradient).chain(&swept) {
+                assert!(apart(&gradient, other) <= 1e-12 * largest(&gradient).max(1.0));
+            }
             let first = family.evaluate_generic::<OneSeed>(&states, Some(&u), None).unwrap().1;
             let computed_first = pair_replay::<OneSeed>(&family, &states, Some(&u), None).2;
             let second = family.evaluate_generic::<TwoSeed>(&states, Some(&u), Some(&v)).unwrap().1;
