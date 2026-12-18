@@ -58,6 +58,8 @@ enum Anchor {
 struct OneScore {
     predictor: BernoulliMarginalSlopePredictor,
     score: Array1<f64>,
+    /// The columns the score was conditioned on (gam#2768).
+    span: Option<Array2<f64>>,
     /// The covariates a local latent law mixes over (gam#2926).
     conditioning: Option<Array2<f64>>,
     /// The coefficients of a score warp and of a link deviation.
@@ -70,11 +72,11 @@ impl OneScore {
     }
 
     /// What the predictor reads of `rows` of the table to place their scores, `design` being
-    /// their marginal designs. The fit conditioned the score on those (gam#2768); one whose
-    /// length-scale search moved them is not saved.
+    /// their marginal designs.
     fn input(&self, rows: &[usize], design: Array2<f64>) -> Result<PredictInput, String> {
-        let span = self.predictor.conditioning_width().map(|_| design.clone());
-        let local = self.conditioning.as_ref().map(|matrix| matrix.select(Axis(0), rows));
+        let of_rows = |matrix: &Array2<f64>| matrix.select(Axis(0), rows);
+        let span = self.span.as_ref().map(of_rows);
+        let local = self.conditioning.as_ref().map(of_rows);
         Ok(PredictInput {
             design: design.into(),
             offset: Array1::zeros(rows.len()),
@@ -232,6 +234,9 @@ impl MarginalSlopeModel {
         let last = slopes.last().ok_or_else(|| missing("slope terms"))?;
         last.require_end("slope", &slope)?;
 
+        let span = model
+            .latent_conditioning_span(req.data, req.col_map, req.training_headers)
+            .map_err(|error| error.to_string())?;
         let anchor = match joint {
             Some(_)
                 if flexible.iter().any(Option::is_some)
@@ -248,8 +253,6 @@ impl MarginalSlopeModel {
             }
             Some(law) => {
                 let conditional = law.conditional.is_some();
-                let span = (conditional || law.calibrates_any_score())
-                    .then(|| covariates.design.to_dense());
                 Anchor::Joint {
                     scores: joint_scores(req, law, span.as_ref())?,
                     probit_scale: crate::marginal_slope_shared::probit_frailty_scale(
@@ -295,6 +298,7 @@ impl MarginalSlopeModel {
                         None,
                     )?,
                     score: crate::inference::ctn::latent_scores(model, req.data, req.col_map)?,
+                    span,
                     conditioning:
                         crate::inference::predict_input::build_marginal_slope_local_auxiliary_matrix(
                             model,
@@ -331,6 +335,7 @@ impl MarginalSlopeModel {
         let scores = match &self.anchor {
             Anchor::OneScore(one) => ScoreRows::One {
                 score: one.score.clone(),
+                span: one.span.clone(),
                 local_law_conditioning: one.conditioning.clone(),
             },
             Anchor::Joint { scores, law, .. } => {
@@ -898,8 +903,8 @@ impl IndexLines<'_> {
     }
 }
 
-/// Each score of a joint law as the fit read it: through its conditional calibration, whose span is
-/// the marginal design (gam#2949), and then the law's unit map (gam#4331).
+/// Each score of a joint law as the fit read it: through its conditional calibration on the rows of
+/// `span` (gam#2949), and then the law's unit map (gam#4331).
 fn joint_scores(
     req: &SurvivalPredictRequest<'_>,
     law: &SurvivalJointLatentLaw,

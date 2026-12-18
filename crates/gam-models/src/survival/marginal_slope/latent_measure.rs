@@ -1044,33 +1044,16 @@ mod persistence_tests {
 
     #[test]
     fn an_unfired_gate_persists_nothing() {
-        let cond = split_persisted_latent_calibrations(&[LatentMeasureCalibration::None], true, false)
+        let cond = split_persisted_latent_calibrations(&[LatentMeasureCalibration::None], false)
             .expect("no calibration is always persistable");
         assert!(cond.is_none());
     }
 
     #[test]
     fn a_conditional_calibration_persists_into_its_field() {
-        let cond = split_persisted_latent_calibrations(&[conditional()], true, false)
+        let cond = split_persisted_latent_calibrations(&[conditional()], false)
             .expect("conditional persists");
         assert!(cond.is_some());
-    }
-
-    /// A conditioning span the resolved marginal spec would NOT rebuild is a
-    /// refusal, not a warning: the saved model would apply a different latent map
-    /// than its coefficients were fitted under, and nothing downstream could tell.
-    #[test]
-    fn an_unreproducible_conditioning_span_refuses_to_persist() {
-        let error = split_persisted_latent_calibrations(&[conditional()], false, false)
-            .expect_err("an unreproducible span must refuse");
-        assert!(
-            error.contains("RESOLVED marginal spec"),
-            "the refusal must name what prediction would rebuild instead; got {error}"
-        );
-        // A fit that calibrated nothing conditions on nothing, so the same state
-        // must NOT refuse it.
-        split_persisted_latent_calibrations(&[LatentMeasureCalibration::None], false, false)
-            .expect("an uncalibrated score is unaffected by the span");
     }
 
     /// The saved contract holds one score surface. A K>1 fit whose SECOND score
@@ -1080,7 +1063,6 @@ mod persistence_tests {
     fn a_calibrated_secondary_score_refuses_to_persist() {
         let error = split_persisted_latent_calibrations(
             &[LatentMeasureCalibration::None, conditional()],
-            true,
             false,
         )
         .expect_err("a calibrated second score must refuse");
@@ -1091,21 +1073,17 @@ mod persistence_tests {
         // An uncalibrated second score carries nothing to lose.
         split_persisted_latent_calibrations(
             &[conditional(), LatentMeasureCalibration::None],
-            true,
             false,
         )
         .expect("only the persisted surface was calibrated");
     }
 
     /// Where the joint latent law carries one map per coordinate, the
-    /// single-surface payload field is empty (gam#2949). The reproducibility
-    /// refusal binds all the same, because the span is rebuilt from the resolved
-    /// marginal spec.
+    /// single-surface payload field is empty (gam#2949).
     #[test]
     fn a_joint_law_that_carries_the_maps_persists_none_of_them_in_the_scalar_field_2949() {
         let carried = split_persisted_latent_calibrations(
             &[LatentMeasureCalibration::None, conditional()],
-            true,
             true,
         )
         .expect("a calibrated second score persists once the law carries its map");
@@ -1113,16 +1091,8 @@ mod persistence_tests {
             carried.is_none(),
             "the scalar field must stay empty so no coordinate is mapped twice"
         );
-        let first_only = split_persisted_latent_calibrations(&[conditional()], true, true)
+        let first_only = split_persisted_latent_calibrations(&[conditional()], true)
             .expect("the primary score's map travels with the law too");
         assert!(first_only.is_none());
-        let error =
-            split_persisted_latent_calibrations(&[conditional()], false, true).expect_err(
-                "an unreproducible span refuses whichever object carries the map",
-            );
-        assert!(
-            error.contains("RESOLVED marginal spec"),
-            "the refusal must name what prediction would rebuild instead; got {error}"
-        );
     }
 }

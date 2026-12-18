@@ -84,6 +84,10 @@
   score. Predictions, their errors, leave-one-out results and the conditional residual of such models change.
   The saved file now carries the first columns as well, so models saved before have to be fitted again. Fits
   without such a search predict as before.
+- **A survival marginal slope whose length scale is searched can be saved.** When the score depends on the
+  covariates and the main formula has a smooth without `length_scale=`, saving was refused, because the saved
+  model could not rebuild the columns its score was standardised on. It now carries them, as the yes/no model
+  does. Survival models saved before have to be fitted again; their predictions stay the same.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.

@@ -108,11 +108,11 @@ pub(super) fn saved_family_of_model(
     let runtime = model.saved_prediction_runtime().map_err(|error| error.to_string())?;
     let n = rows.marginal.nrows();
     let (scores, latent_law, score_covariance) = match &rows.scores {
-        // The fitted coefficients are defined on the calibrated latent axis (gam#2768). The fit
-        // regressed the score on the marginal design.
-        ScoreRows::One { score, local_law_conditioning } => {
+        // The fitted coefficients are defined on the calibrated latent axis (gam#2768).
+        ScoreRows::One { score, span, local_law_conditioning } => {
+            let span = span.as_ref().map(|span| span.view());
             let score = model
-                .fitted_latent_score(score, &rows.marginal, "saved survival marginal-slope model")
+                .fitted_latent_score(score, span, "saved survival marginal-slope model")
                 .map_err(|error| error.to_string())?;
             let kind = payload.latent_measure.as_ref();
             let law = law_of_one_score(kind, local_law_conditioning.as_ref(), n)?;

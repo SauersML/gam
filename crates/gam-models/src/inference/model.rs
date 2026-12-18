@@ -55,7 +55,7 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread. A file
 /// states each fact once, and an unknown field is refused.
-pub const MODEL_PAYLOAD_VERSION: u32 = 58;
+pub const MODEL_PAYLOAD_VERSION: u32 = 59;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -354,15 +354,12 @@ pub struct FittedModelPayload {
     pub declared_latent_law_compression: Option<SavedDeclaredLawCompression>,
     /// Optional conditional location-scale calibration of the latent score
     /// (#905). When `Some`, the marginal-slope predictor replaces the
-    /// (normalized) input `z` by `ζ = (z − m(C))/√v(C)`, as the fit did. A
-    /// Bernoulli model rebuilds the span `a(C)` from
-    /// [`Self::latent_conditioning_spec`]; a survival model from
-    /// [`Self::resolved_termspec`], since a fit whose search moved that surface
-    /// is not saved.
+    /// (normalized) input `z` by `ζ = (z − m(C))/√v(C)`, as the fit did, on the
+    /// span `a(C)` that [`Self::latent_conditioning_spec`] rebuilds.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
-    /// The marginal surface of a Bernoulli marginal-slope fit at the length scales it
-    /// started from, on whose design the law of the score, or the covariance of a residual
-    /// repair, was conditioned. `None` when neither is conditional.
+    /// The marginal surface of a marginal-slope fit at the length scales it started from, on
+    /// whose design the law of its scores, or the covariance of a residual repair, was
+    /// conditioned. `None` when nothing is conditional.
     pub latent_conditioning_spec: Option<TermCollectionSpec>,
     /// The residual genetic repair block (gam#2924, Bernoulli marginal-slope):
     /// column names, the pooled joint `(z, r)` covariance, the conditional
@@ -2587,6 +2584,15 @@ impl FittedModel {
                     }
                     Some("marginal-slope") => {
                         self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
+                        let joint = self.survival_marginal_slope_joint_latent_law.as_ref();
+                        let conditional = self.latent_z_conditional_calibration.is_some()
+                            || joint.is_some_and(|law| {
+                                law.conditional.is_some() || law.calibrates_any_score()
+                            });
+                        require(
+                            !conditional || self.latent_conditioning_spec.is_some(),
+                            "latent_conditioning_spec",
+                        )?;
                     }
                     _ if !matches!(frailty, FrailtySpec::None) => {
                         return Err(FittedModelError::incompatible(
