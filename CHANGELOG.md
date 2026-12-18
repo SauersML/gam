@@ -14,6 +14,9 @@
   `gam fit` ends with the matching exit code. The tables may be of every kind that `gamfit.fit` takes, and
   date columns are refused as there.
 - **Explicit knots work for a covariate whose whole range is below 1e-12.** Every one of them was refused.
+- **`gam predict` writes a limit that is infinite.** Under the links `inverse` and `inverse-squared` the mean
+  has no upper limit where the interval of the linear predictor reaches zero. One such row stopped the whole
+  file. It now holds `inf`, as the table in Python does.
 - **Rust: a basis is described by less.** `BSplineBasisSpec` has no `boundary` and `TensorBSplineSpec` no
   `periods`: a spline goes round when its knots are `PeriodicUniform`. Saved models still load.
   `BasisWorkspace` is gone, with the `..._withworkspace` builders and the last argument of
