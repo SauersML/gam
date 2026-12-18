@@ -3,7 +3,6 @@
 // so `use super::*;` makes the sibling-concern symbols this module references
 // resolve through the parent namespace.
 use super::*;
-use gam_problem::HyperOperator;
 
 #[derive(Clone)]
 pub struct BinomialLocationScaleFamily {
@@ -106,9 +105,9 @@ impl ChannelRowFamily<2> for BinomialLocationScaleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         directions: usize,
-    ) -> Result<Box<dyn JeffreysInformation>, String> {
+    ) -> Result<Box<dyn PointDerivatives>, String> {
         let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, directions)?.information::<2>(&designs)
+        self.information_rows(block_states, directions)?.derivatives(&designs)
     }
 }
 
@@ -248,38 +247,6 @@ impl CustomFamily for BinomialLocationScaleFamily {
 
     joint_hessian_hooks!(stored: threshold_design, log_sigma_design);
 
-    fn joint_jeffreys_information_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 0)?.hessian(&designs).map(Some)
-    }
-
-    fn joint_jeffreys_information_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 1)?.hessian_along(&designs, d_beta_flat).map(Some)
-    }
-
-    fn joint_jeffreys_information_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 2)?
-            .hessian_along_both(&designs, d_beta_u_flat, d_betav_flat)
-            .map(Some)
-    }
-
     jeffreys_information_hooks!();
 
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
@@ -288,10 +255,7 @@ impl CustomFamily for BinomialLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        let rows = self.information_rows(block_states, 2)?;
-        let channels = rows.channels(&designs)?;
-        Ok(Some(channels.trace_curvature::<2, _>(weight, &rows.rows)?.to_dense()))
+        self.jeffreys_information(block_states, specs, 2)?.trace_curvature(weight).map(Some)
     }
 
     fn jeffreys_third_information_derivative(

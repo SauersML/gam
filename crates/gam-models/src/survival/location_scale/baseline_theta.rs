@@ -141,24 +141,14 @@ impl SurvivalLocationScaleFamily {
         axis: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         let (augmented, states) = self.baseline_theta_pseudo_column(block_states, axis)?;
-        let (_, gradients) = augmented.evaluate_log_likelihood_and_block_gradients(&states)?;
-        // Block gradients are ∇ℓ; the ψ objective is the NLL partial.
-        let objective_psi = -gradients[Self::BLOCK_TIME][0];
-        let hessian = CustomFamily::exact_newton_joint_hessian(&augmented, &states)?
-            .ok_or_else(|| "baseline θ hyper terms require the exact joint Hessian".to_string())?;
+        let loss = augmented.derivatives(&states)?;
+        // The pseudo coefficient is the first of the time block, the first of the blocks.
+        let objective_psi = loss.gradient()?[0];
+        let hessian = loss.hessian()?;
         let score_psi = hessian.slice(s![1.., 0]).to_owned();
         let mut pseudo_axis = Array1::<f64>::zeros(hessian.nrows());
         pseudo_axis[0] = 1.0;
-        let d_hessian = augmented
-            .exact_newton_joint_hessian_directional_derivative_rescaled(
-                &states,
-                &pseudo_axis,
-                0.0,
-            )?
-            .ok_or_else(|| {
-                "baseline θ hyper terms require the exact joint Hessian directional derivative"
-                    .to_string()
-            })?;
+        let d_hessian = loss.hessian_along(&pseudo_axis)?;
         let hessian_psi = d_hessian.slice(s![1.., 1..]).to_owned();
         Ok(Some(ExactNewtonJointPsiTerms {
             objective_psi,
@@ -179,28 +169,14 @@ impl SurvivalLocationScaleFamily {
         d_beta_flat: &[f64],
     ) -> Result<Option<Array2<f64>>, String> {
         let (augmented, states) = self.baseline_theta_pseudo_column(block_states, axis)?;
-        let p_augmented = *augmented
-            .joint_block_offsets()
-            .last()
-            .ok_or_else(|| "missing joint block offsets".to_string())?;
-        if d_beta_flat.len() + 1 != p_augmented {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "baseline θ drift direction has length {}, expected {}",
-                    d_beta_flat.len(),
-                    p_augmented - 1
-                ),
-            }
-            .into());
-        }
-        let mut pseudo_axis = Array1::<f64>::zeros(p_augmented);
+        let mut pseudo_axis = Array1::<f64>::zeros(d_beta_flat.len() + 1);
         pseudo_axis[0] = 1.0;
-        let mut direction = Array1::<f64>::zeros(p_augmented);
+        let mut direction = Array1::<f64>::zeros(d_beta_flat.len() + 1);
         direction
             .slice_mut(s![1..])
             .assign(&ndarray::ArrayView1::from(d_beta_flat));
-        let dynamic = augmented.build_dynamic_geometry(&states)?;
-        let second = augmented.joint_hessian_along_pair(&dynamic, 0.0, &pseudo_axis, &direction)?;
+        let loss = augmented.derivatives(&states)?;
+        let second = loss.hessian_along_both(&pseudo_axis, &direction)?;
         Ok(Some(second.slice(s![1.., 1..]).to_owned()))
     }
 }

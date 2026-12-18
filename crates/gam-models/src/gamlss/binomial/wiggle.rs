@@ -354,9 +354,9 @@ impl ChannelRowFamily<6> for BinomialLocationScaleWiggleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         directions: usize,
-    ) -> Result<Box<dyn JeffreysInformation>, String> {
+    ) -> Result<Box<dyn PointDerivatives>, String> {
         let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, directions)?.information::<5>(&designs)
+        self.information_rows(block_states, directions)?.derivatives(&designs)
     }
 }
 

@@ -148,8 +148,7 @@ impl SurvivalLocationScalePosterior {
                 eta: Array1::zeros(self.family.n),
             });
         }
-        let (value, slopes) = self.family.evaluate_log_likelihood_and_block_gradients(&states)?;
-        Ok((value, slopes.into_iter().flatten().collect()))
+        self.family.log_likelihood_and_gradient(&states)
     }
 }
 
