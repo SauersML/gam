@@ -20,9 +20,9 @@ fn assert_matrix_scaled(actual: &Array2<f64>, expected: &Array2<f64>, scale: f64
     }
 }
 
-fn assert_geometry_scaled(
-    actual: &BasisBuildResult,
-    expected: &BasisBuildResult,
+fn assert_geometry_scaled<S>(
+    actual: &BasisBuildResult<S>,
+    expected: &BasisBuildResult<S>,
     scale: f64,
     tolerance: f64,
 ) {

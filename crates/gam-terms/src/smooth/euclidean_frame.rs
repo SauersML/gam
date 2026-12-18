@@ -176,7 +176,10 @@ mod tests {
         ]
     }
 
-    fn build(data: &Array2<f64>, basis: SmoothBasisSpec) -> BasisBuildResult {
+    fn build(
+        data: &Array2<f64>,
+        basis: SmoothBasisSpec,
+    ) -> BasisBuildResult<SmoothBasisSpec> {
         build_single_local_smooth_term(
             data.view(),
             &SmoothTermSpec {

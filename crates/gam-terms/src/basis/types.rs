@@ -312,6 +312,14 @@ impl CenterStrategy {
         }
     }
 
+    /// The centers themselves, once they are chosen, as in the spec of a built smooth.
+    pub fn centers(&self) -> Option<&Array2<f64>> {
+        match realized_center_strategy(self) {
+            Self::UserProvided(centers) => Some(centers),
+            _ => None,
+        }
+    }
+
     /// The number a refinement of this plan changes. Given centers have none, and a grid over
     /// several axes has no single one.
     fn count_mut(&mut self, d: usize) -> Option<&mut usize> {
@@ -806,99 +814,9 @@ impl DuchonOperatorPenaltySpec {
     }
 }
 
-/// What a built basis must remember, so that a prediction builds the same one.
-#[derive(Debug, Clone)]
-pub enum BasisMetadata {
-    /// A smooth of one covariate.
-    Curve {
-        functions: CurveFunctions,
-        identifiability_transform: Option<Array2<f64>>,
-        /// The coefficients `β_p` of the fixed offset `B(x)·β_p` that an end with a value other
-        /// than zero needs beside its design `B(x)·Z` (#2297).
-        anchor_offset_coeffs: Option<Array1<f64>>,
-    },
-    ThinPlate {
-        /// In the STANDARDIZED frame, `x / input_scale`.
-        centers: Array2<f64>,
-        /// In the user's ORIGINAL units, unlike `centers`.
-        /// [`crate::IsotropicScale::to_standardized_units`] brings it into theirs, and the type
-        /// makes forgetting that a compile error (#2636).
-        length_scale: crate::OriginalUnits,
-        periodic: Option<Vec<Option<f64>>>,
-        identifiability_transform: Option<Array2<f64>>,
-        input_scale: crate::IsotropicScale,
-        /// The radial directions of the dense builder, for predictions. A streamed design has none.
-        radial_reparam: Option<Array2<f64>>,
-    },
-    Sphere {
-        centers: Array2<f64>,
-        penalty_order: usize,
-        method: SphereMethod,
-        max_degree: Option<usize>,
-        wahba_kernel: SphereWahbaKernel,
-        constraint_transform: Option<Array2<f64>>,
-    },
-    /// A smooth of geodesic distances on a space of constant curvature (#944).
-    ConstantCurvature {
-        centers: Array2<f64>,
-        kappa: f64,
-        length_scale: f64,
-        constraint_transform: Option<Array2<f64>>,
-    },
-    Matern {
-        /// In the STANDARDIZED frame, `x / input_scale`.
-        centers: Array2<f64>,
-        /// In the user's ORIGINAL units, see [`BasisMetadata::ThinPlate::length_scale`].
-        length_scale: crate::OriginalUnits,
-        periodic: Option<Vec<Option<f64>>>,
-        nu: MaternNu,
-        include_intercept: bool,
-        identifiability_transform: Option<Array2<f64>>,
-        input_scale: crate::IsotropicScale,
-        /// The anisotropy of the axes, as in [`MaternBasisSpec`].
-        aniso_log_scales: Option<Vec<f64>>,
-    },
-    Duchon {
-        /// In the STANDARDIZED frame, `x / input_scale`.
-        centers: Array2<f64>,
-        /// In the user's ORIGINAL units, see [`BasisMetadata::ThinPlate::length_scale`]. `None` for
-        /// a kernel without a scale.
-        length_scale: Option<crate::OriginalUnits>,
-        periodic: Option<Vec<Option<f64>>>,
-        power: f64,
-        nullspace_order: DuchonNullspaceOrder,
-        identifiability_transform: Option<Array2<f64>>,
-        input_scale: crate::IsotropicScale,
-        aniso_log_scales: Option<Vec<f64>>,
-        /// The radial directions `V` of [`DuchonBasisSpec`].
-        radial_reparam: Option<Array2<f64>>,
-        /// The transform from the centers, unlike `V` with the side conditions of the polynomials
-        /// in it.
-        spectral_basis: Option<DuchonSpectralBasis>,
-    },
-    Pca {
-        feature_cols: Vec<usize>,
-        basis_matrix: Array2<f64>,
-        centered: bool,
-        center_mean: Option<Array1<f64>>,
-    },
-    TensorBSpline {
-        feature_cols: Vec<usize>,
-        margins: Vec<CurveFunctions>,
-        identifiability_transform: Option<Array2<f64>>,
-    },
-    /// The functions of each curve and the levels of `s(x, g, bs="fs"|"sz")`.
-    FactorSmooth {
-        feature_col: usize,
-        group_col: usize,
-        functions: CurveFunctions,
-        group_levels: Vec<u64>,
-    },
-}
-
 /// A built basis.
 #[derive(Clone, Debug)]
-pub struct BasisBuildResult {
+pub struct BasisBuildResult<S> {
     pub design: DesignMatrix,
     /// A known function that the basis adds to `design·β`, from an end fixed at a value other than
     /// zero. It joins the offset of the likelihood, in fits and in predictions.
@@ -906,8 +824,54 @@ pub struct BasisBuildResult {
     pub active_penalties: Vec<ActivePenalty>,
     /// Penalties that turned out empty. They get no smoothing parameter.
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
-    pub metadata: BasisMetadata,
+    /// The spec with what the build found in its rows: knots, centers, scales and the chart. It
+    /// builds the same functions on any rows, so predictions and saved models start from it.
+    pub spec: S,
 }
+
+impl<S> BasisBuildResult<S> {
+    /// The same basis with `describe(spec)` for its spec.
+    pub(crate) fn map_spec<T>(self, describe: impl FnOnce(S) -> T) -> BasisBuildResult<T> {
+        BasisBuildResult {
+            design: self.design,
+            affine_offset: self.affine_offset,
+            active_penalties: self.active_penalties,
+            dropped_penalties: self.dropped_penalties,
+            spec: describe(self.spec),
+        }
+    }
+}
+
+/// `chart()` for a policy of identifiability: the matrix that makes the columns of a built smooth
+/// from its raw ones.
+macro_rules! frozen_chart {
+    ($($policy:ty),*) => {$(
+        impl $policy {
+            pub fn chart(&self) -> Option<&Array2<f64>> {
+                match self {
+                    Self::FrozenTransform { transform } => Some(transform),
+                    _ => None,
+                }
+            }
+        }
+    )*};
+}
+pub(crate) use frozen_chart;
+
+/// The policy of a built smooth from its chart, for those that can leave the raw columns alone.
+macro_rules! policy_from_chart {
+    ($($policy:ty),*) => {$(
+        impl From<Option<Array2<f64>>> for $policy {
+            fn from(chart: Option<Array2<f64>>) -> Self {
+                chart.map_or(Self::None, |transform| Self::FrozenTransform { transform })
+            }
+        }
+    )*};
+}
+pub(crate) use policy_from_chart;
+
+frozen_chart!(BSplineIdentifiability, SpatialIdentifiability, MaternIdentifiability);
+policy_from_chart!(BSplineIdentifiability, SpatialIdentifiability, MaternIdentifiability);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PenaltySource {

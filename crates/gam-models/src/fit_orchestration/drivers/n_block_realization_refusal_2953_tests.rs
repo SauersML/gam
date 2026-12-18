@@ -136,19 +136,17 @@ mod n_block_realization_refusal_2953_tests {
             }
             theta
         };
-        // The first rebuild leaves the realizer its own copy of the term, with the centers in it.
         cache.ensure_theta(&moved(0.25)).expect("another length scale realizes");
 
         // The first derivatives of a radial kernel are zero at its center. With every
         // center of the mean term on one point the rebuild has no tension block, the
         // cached one has no matrix at the trial, and the realizer refuses it.
-        let kept = cache.realizers[0].spatial_realization_geometry[0].as_mut();
-        let Some(SmoothBasisSpec::Matern { spec: kept, .. }) = kept.map(|term| &mut term.basis)
-        else {
-            panic!("the realizer keeps a copy of the Matérn term");
+        let kept = &mut cache.realizers[0].spec.smooth_terms[0].basis;
+        let SmoothBasisSpec::Matern { spec: kept, .. } = kept else {
+            panic!("the mean term is a Matérn smooth");
         };
         let CenterStrategy::UserProvided(centers) = &mut kept.center_strategy else {
-            panic!("the copy has its centers");
+            panic!("the frozen term has its centers");
         };
         let point = centers.row(0).to_owned();
         for mut center in centers.rows_mut() {

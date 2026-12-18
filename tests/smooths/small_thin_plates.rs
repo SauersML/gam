@@ -3,8 +3,9 @@
 use crate::common::{config, dataset, eta_at, fit_standard, grid, spectrum, term_spec};
 use faer::Side;
 use gam::faer_ndarray::FaerCholesky;
-use gam::basis::BasisMetadata;
-use gam::smooth::{build_term_collection_design, freeze_term_collection_from_design};
+use gam::smooth::{
+    SmoothBasisSpec, build_term_collection_design, freeze_term_collection_from_design,
+};
 use gam::test_support::rng::{Distributions, TestRng};
 use ndarray::{Array1, Axis, s};
 use std::f64::consts::TAU;
@@ -126,10 +127,10 @@ fn a_thin_plate_stays_one_on_any_centers() {
         let case = format!("s({covariates}, bs=tps, centers={k})");
         let spec = term_spec(&format!("y ~ {case}"), &data).expect(&case);
         let design = build_term_collection_design(data.values.view(), &spec).expect(&case);
-        let BasisMetadata::ThinPlate { centers, .. } = &design.smooth.terms[0].metadata else {
-            panic!("{case} became {:?}", design.smooth.terms[0].metadata);
+        let SmoothBasisSpec::ThinPlate { spec: built, .. } = &design.smooth.terms[0].basis else {
+            panic!("{case} became {:?}", design.smooth.terms[0].basis);
         };
-        assert_eq!(centers.nrows(), k, "{case}");
+        assert_eq!(built.center_strategy.centers().expect(&case).nrows(), k, "{case}");
         let columns = design.smooth.term_designs[0].to_dense();
         let centered = &columns - &(columns.sum_axis(Axis(0)) / 300.0);
         let (least, greatest) = spectrum(&centered.t().dot(&centered));

@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Rust: a built smooth is described by the spec that builds it again.** `BasisBuildResult::spec` and
+  `SmoothTerm::basis` have the knots, centers, scales and chart that the build found, in the types a model is
+  specified and saved in. The enum `BasisMetadata` is gone. `SmoothTerm::placed_chart()` is the chart of the fitted
+  coefficients.
 - **A marginal slope that learns its frailty can be saved and predicts.** With `frailty_kind="gaussian-shift"` and
   no `frailty_sd=`, where the data can tell the two apart, the fit found the standard deviation and then ended
   with "requires a fixed GaussianShift sigma". The model now keeps the one that the fit found.

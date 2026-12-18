@@ -7,7 +7,7 @@
 
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
-    BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, CurveFunctions,
+    BSplineIdentifiability, BSplineKnotSpec, CenterStrategy,
     SpatialIdentifiability, ThinPlateBasisSpec,
 };
 use gam_terms::smooth::{
@@ -58,43 +58,8 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
         level: Default::default(),
     };
 
-    // Build once to recover the realized knots + composed identifiability chart,
-    // then pin them into a frozen spec.
     let value = build_term_collection_design(data.view(), &unfrozen).expect("value design build");
-    let (knots, degree, transform) = match &value.smooth.terms[0].metadata {
-        BasisMetadata::Curve {
-            functions: CurveFunctions::Open { knots, degree },
-            identifiability_transform,
-            ..
-        } => (knots.clone(), *degree, identifiability_transform.clone()),
-        other => panic!("expected B-spline metadata, got {other:?}"),
-    };
-
-    let frozen = TermCollectionSpec {
-        linear_terms: Vec::new(),
-        random_effect_terms: Vec::new(),
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "s(x)".to_string(),
-            basis: SmoothBasisSpec::BSpline1D {
-                feature_col: 0,
-                spec: BSplineBasisSpec {
-                    degree,
-                    penalty_order: 2,
-                    knotspec: BSplineKnotSpec::Provided(knots),
-                    double_penalty: false,
-                    identifiability: match transform {
-                        Some(z) => BSplineIdentifiability::FrozenTransform { transform: z },
-                        None => BSplineIdentifiability::None,
-                    },
-                    boundary_conditions: Default::default(),
-                },
-            },
-            shape: ShapeConstraint::None.into(),
-        }],
-        level: Default::default(),
-    };
-
+    let frozen = freeze_term_collection_from_design(&unfrozen, &value).expect("a frozen spec");
     (frozen, data)
 }
 

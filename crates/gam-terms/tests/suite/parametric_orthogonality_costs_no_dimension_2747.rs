@@ -427,23 +427,11 @@ fn a_moved_curvature_re_derives_the_frozen_correction() {
     );
 }
 
-/// The same two properties on a MATERN smooth, from a spec whose identifiability
-/// is still `CenterSumToZero`.
+/// The same two properties on a Matérn smooth whose identifiability is still `CenterSumToZero`.
 ///
-/// This arm exists to localize a SECOND gap rather than to re-test the first.
-/// Through `fit_from_formula`, a Matern smooth measures `4.15e-1` against the
-/// intercept even with the projection arm landed
-/// (measured under #2747), and this test says why that
-/// cannot be the arm's fault: from an unfrozen spec the same basis comes out
-/// orthogonal at the shipped bar. What differs is the route —
-/// `freeze_geometry_from_metadata` (`spatial_optimization.rs:4849`) freezes the
-/// kappa optimizer's cold-build chart as `MaternIdentifiability::FrozenTransform`,
-/// that chart comes from `realize_single_smooth_term`, whose own comment says it
-/// "never runs the global ownership pass", and
-/// `smooth_requires_parametric_orthogonality`'s doc then excludes
-/// `FrozenTransform` bases on the premise that such a transform "already has the
-/// parametric orthogonalization composed in". For that producer the premise is
-/// false, and it has been since long before #2747.
+/// Fitted through a formula, such a smooth once measured `4.15e-1` against the intercept (#2747).
+/// The projection was not the cause: from an unfrozen spec the same basis is orthogonal at the
+/// shipped bar.
 #[test]
 fn an_unfrozen_matern_smooth_is_orthogonalized_at_no_cost_2747() {
     let data = cloud();

@@ -127,7 +127,6 @@ pub(crate) fn materialize_standard<'a>(
             }
         })
     });
-    let optimize_mixture = mixture_link.is_some();
     // Likewise the beta-logistic shape pair. Without it and `optimize_beta_logistic` the link
     // would stay the logit (#2094).
     let beta_logistic = link_choice
@@ -136,30 +135,38 @@ pub(crate) fn materialize_standard<'a>(
             choice.mixture_components.is_none() && choice.link == LinkFunction::BetaLogistic
         })
         .map(|_| BetaLogisticState::default());
-    let optimize_beta_logistic = beta_logistic.is_some();
-    let mut options = crate::fit_orchestration::canonical_standard_fit_options(
-        config,
-        crate::fit_orchestration::StandardFitOptionsInputs {
-            latent_cloglog,
-            mixture_link,
-            optimize_mixture,
-            beta_logistic,
-            optimize_beta_logistic,
-            firth_bias_reduction: config.firth,
-            ..Default::default()
-        },
-    );
-    // A Gaussian identity fit is exact in its coefficients, so its evidence is
-    // the fit it returns. Under constraints it is not: the moments of the
-    // truncated posterior can cost more than the search. A learned link's joint
-    // fit always ends with its posterior, so it too is the fit it returns.
-    options.evidence_only = config.evidence_only
-        && linkwiggle.is_none()
-        && (!family.is_gaussian_identity() || spec.has_constrained_terms())
-        && spec.smooth_terms.iter().any(|term| {
-            gam_terms::smooth::grows_with_the_rows(&term.basis)
-                && gam_terms::smooth::adaptive_refinement_can_nest(&term.basis)
-        });
+    // The one place that sets them, so that every front end fits a model the same way (#1196).
+    let options = FitOptions {
+        latent_cloglog,
+        optimize_mixture: mixture_link.is_some(),
+        mixture_link,
+        optimize_beta_logistic: beta_logistic.is_some(),
+        beta_logistic,
+        // `predict --uncertainty` needs the posterior covariance of every family.
+        compute_inference: true,
+        // For the loops that still take a count: the negative-binomial alternation, the LAWS
+        // iterations of an expectile and the search of a bounded effect. Each refuses with a typed
+        // error when it runs out without its certificate. The REML search takes none (#2817).
+        max_iter: 200,
+        // Resolves the strengths to the optimizer's precision (a projected gradient of about 1e-7),
+        // so that a weight of `c` selects what `c` copies of the row select (#893).
+        tol: 1e-10,
+        firth_bias_reduction: config.firth,
+        // A Gaussian identity fit is exact in its coefficients, so its evidence is
+        // the fit it returns. Under constraints it is not: the moments of the
+        // truncated posterior can cost more than the search. A learned link's joint
+        // fit always ends with its posterior, so it too is the fit it returns.
+        evidence_only: config.evidence_only
+            && linkwiggle.is_none()
+            && (!family.is_gaussian_identity() || spec.has_constrained_terms())
+            && spec.smooth_terms.iter().any(|term| {
+                gam_terms::smooth::grows_with_the_rows(&term.basis)
+                    && gam_terms::smooth::adaptive_refinement_can_nest(&term.basis)
+            }),
+        start_log_strengths: config.start_log_strengths.clone(),
+        start_likelihood: config.start_likelihood.clone(),
+        ..FitOptions::default()
+    };
     let kappa_options = config.spatial_optimization.clone();
 
     let wiggle = match linkwiggle {
@@ -190,9 +197,7 @@ pub(crate) fn materialize_standard<'a>(
             Some(StandardBinomialWiggleConfig {
                 link_kind,
                 wiggle,
-                refit_options: BlockwiseFitOptions {
-                    ..BlockwiseFitOptions::default()
-                },
+                refit_options: BlockwiseFitOptions::default(),
             })
         }
         _ => None,

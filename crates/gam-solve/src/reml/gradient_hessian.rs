@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::RwLock;
 
 impl<'a> RemlState<'a> {
     pub(crate) const POLISH_NORM_RATIO: f64 = 0.25;
@@ -28,23 +27,24 @@ impl<'a> RemlState<'a> {
             );
             return;
         }
-        let polished_solution_beta = solution_beta - polish_step;
-        let pirls_result = bundle.pirls_result.as_ref();
         // A constrained mode is no free stationary point, so a full-space Newton
         // step from it is not a better start.
-        if self.prices_constrained_laplace(pirls_result) {
-            return;
-        }
-        let beta_original = polished_solution_beta;
-        if beta_original.len() != self.p || beta_original.iter().any(|v| !v.is_finite()) {
+        if self.prices_constrained_laplace(bundle.pirls_result.as_ref()) {
             return;
         }
         // The unified evaluator already paid for w = H^{-1}r, so β - w is a free
         // one-step inner polish. Store it as the next warm start.
-        self.warm_start_beta
-            .write()
-            .expect("warm-start beta lock poisoned")
-            .replace(Coefficients::new(beta_original));
+        let polished = solution_beta - polish_step;
+        if self.is_a_start(polished.view()) {
+            // The step is what the solve's tolerance left, so the product at this mode serves the
+            // polished start too. That of another mode does not.
+            let mut start = held(&self.warm_start);
+            let is_this_mode = |start: &WarmStart| {
+                start.beta.0 == *solution_beta || start.beta.0 == polished
+            };
+            let gram = start.take().filter(is_this_mode).and_then(|start| start.gram);
+            *start = Some(WarmStart { beta: Coefficients::new(polished), gram });
+        }
     }
 
     pub(crate) fn sparse_exact_beta_original(&self, pirls_result: &PirlsResult) -> Array1<f64> {
@@ -191,10 +191,12 @@ impl<'a> RemlState<'a> {
     /// outer-seed restart, on a failed PIRLS solve, and on any other event after
     /// which it no longer belongs to the problem the next solve will see.
     pub(crate) fn clear_warm_start_mode(&self) {
-        self.warm_start_beta
-            .write()
-            .expect("warm-start beta lock poisoned")
-            .take();
+        *held(&self.warm_start) = None;
+    }
+
+    /// Whether `beta` belongs to the present design and is finite.
+    fn is_a_start(&self, beta: ArrayView1<'_, f64>) -> bool {
+        beta.len() == self.p && beta.iter().all(|value| value.is_finite())
     }
 
     /// The mode-response columns, unless the mode is constrained: its response
@@ -361,17 +363,12 @@ impl<'a> RemlState<'a> {
         likelihood: &GlmLikelihoodSpec,
     ) -> Result<f64, EstimationError> {
         let scale = crate::pirls::eta_log_measure_scale(likelihood)?.to_bits();
-        let kept = || {
-            self.scale_log_normalizer_cache
-                .lock()
-                .expect("nothing panics while it holds this lock")
-        };
-        let last = *kept();
+        let last = *held(&self.scale_log_normalizer_cache);
         if let Some((_, value)) = last.filter(|&(at, _)| at == scale) {
             return Ok(value);
         }
         let value = crate::pirls::scale_log_normalizer(self.y, likelihood, self.weights)?;
-        *kept() = Some((scale, value));
+        *held(&self.scale_log_normalizer_cache) = Some((scale, value));
         Ok(value)
     }
 
@@ -602,55 +599,31 @@ impl<'a> RemlState<'a> {
             rho_prior: RhoPrior::Flat,
             cache_manager: EvalCacheManager::new(pirls_cache_budget),
             arena: RemlArena::new(),
-            warm_start_beta: RwLock::new(None),
-            skewed_directions: std::sync::Mutex::new(SkewedDirections::AtNextEvaluation),
+            warm_start: Mutex::new(None),
+            skewed_directions: Mutex::new(SkewedDirections::AtNextEvaluation),
             skewness_corrections: Default::default(),
             warm_start_enabled: AtomicBool::new(true),
             last_inner_iters: Arc::new(AtomicUsize::new(0)),
             last_inner_converged: Arc::new(AtomicBool::new(false)),
             frozen_scale: Arc::new(AtomicU64::new(0)),
-            gaussian_fixed_cache: RwLock::new(None),
-            gaussian_cost_only_frozen_rows: RwLock::new(None),
-            flat_glm_first_step_gram: RwLock::new(None),
-            gaussian_weight_log_sum_half_cache: std::sync::OnceLock::new(),
-            gaussian_dp_floor_scale_cache: std::sync::OnceLock::new(),
-            scale_log_normalizer_cache: std::sync::Mutex::new(None),
-            positive_weight_observation_count_cache: std::sync::OnceLock::new(),
-            rho_weight_anchor_cache: std::sync::OnceLock::new(),
-            penalty_unit_spectra: RwLock::new(None),
+            gaussian_fixed_cache: OnceLock::new(),
+            gaussian_cost_only_frozen_rows: OnceLock::new(),
+            gaussian_weight_log_sum_half_cache: OnceLock::new(),
+            gaussian_dp_floor_scale_cache: OnceLock::new(),
+            scale_log_normalizer_cache: Mutex::new(None),
+            positive_weight_observation_count_cache: OnceLock::new(),
+            rho_weight_anchor_cache: OnceLock::new(),
+            penalty_unit_spectra: OnceLock::new(),
         })
     }
 
     /// The λ-free spectra of `canonical_penalties`, built on first use and
-    /// shared by every evaluation of that list.
-    ///
-    /// The spectra hold the list they were built from, so a list installed
-    /// later by [`Self::reset_surface`] is a different allocation and gets
-    /// fresh spectra here; stale ones can never be read against it.
+    /// shared by every evaluation until [`Self::reset_surface`] replaces that list.
     pub(crate) fn penalty_unit_spectra(&self) -> Arc<super::penalty_logdet::PenaltyUnitSpectra> {
-        if let Some(spectra) = self
-            .penalty_unit_spectra
-            .read()
-            .expect("penalty spectra lock poisoned")
-            .as_ref()
-            .filter(|spectra| spectra.serves(&self.canonical_penalties))
-        {
-            return Arc::clone(spectra);
-        }
-        let mut slot = self
-            .penalty_unit_spectra
-            .write()
-            .expect("penalty spectra lock poisoned");
-        match slot.as_ref() {
-            Some(spectra) if spectra.serves(&self.canonical_penalties) => Arc::clone(spectra),
-            _ => {
-                let spectra = Arc::new(super::penalty_logdet::PenaltyUnitSpectra::new(Arc::clone(
-                    &self.canonical_penalties,
-                )));
-                *slot = Some(Arc::clone(&spectra));
-                spectra
-            }
-        }
+        Arc::clone(self.penalty_unit_spectra.get_or_init(|| {
+            let penalties = Arc::clone(&self.canonical_penalties);
+            Arc::new(super::penalty_logdet::PenaltyUnitSpectra::new(penalties))
+        }))
     }
 
     pub(in crate::estimate) fn reset_surface(
@@ -672,18 +645,8 @@ impl<'a> RemlState<'a> {
         self.p = p;
         self.skewness_corrections = Default::default();
         self.linear_constraints = linear_constraints;
-        // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the
-        // design invalidates it. The new surface will repopulate it on demand.
-        *self
-            .gaussian_fixed_cache
-            .write()
-            .expect("Gaussian fixed-design cache lock poisoned") = None;
-        // The flat-warm-start GLM first-step Gram is keyed to the previous
-        // surface's design and warm β; a surface reset invalidates both.
-        *self
-            .flat_glm_first_step_gram
-            .write()
-            .expect("flat-GLM first-step Gram cache lock poisoned") = None;
+        self.penalty_unit_spectra = OnceLock::new();
+        self.gaussian_fixed_cache = OnceLock::new();
         self.forget_solves();
         // The frozen nuisances stay: they define the criterion for the whole search, a moving
         // design included (`ExternalJointHyperEvaluator::anchor_fit_nuisance`, #1074, #1082, #1477,
@@ -961,124 +924,66 @@ impl<'a> RemlState<'a> {
         Ok(())
     }
 
-    pub(super) fn updatewarm_start_from(&self, pr: &PirlsResult) {
+    /// Start the next solve at the converged mode of `pr`.
+    fn updatewarm_start_from(&self, pr: &PirlsResult) {
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
         }
-        match pr.status {
-            pirls::PirlsStatus::Converged => {
-                self.update_flat_glm_first_step_gram_from(pr);
-                let beta_original = match pr.coordinate_frame {
-                    pirls::PirlsCoordinateFrame::Original => {
-                        pr.beta_transformed.as_ref().clone()
-                    }
-                    pirls::PirlsCoordinateFrame::TransformedQs => {
-                        pr.reparam_result.qs.dot(pr.beta_transformed.as_ref())
-                    }
-                };
-                self.warm_start_beta
-                    .write()
-                    .expect("warm-start beta lock poisoned")
-                    .replace(Coefficients::new(beta_original));
-            }
-            _ => {
-                // The iteration feedback is recorded by `execute_pirls_if_needed`'s
-                // failure branch, where the count is known.
-                self.clear_warm_start_mode();
-            }
-        }
+        let governor = gam_runtime::resource::MemoryGovernor::global();
+        let gram = self.data_gram_at(pr).and_then(|gram| {
+            let bytes = governor.try_reserve_dense_f64(self.p, self.p, "reml::WarmStart::gram");
+            Some(Arc::new(bytes.ok()?.bind(gram)))
+        });
+        let beta = Coefficients::new(self.sparse_exact_beta_original(pr));
+        *held(&self.warm_start) = Some(WarmStart { beta, gram });
     }
 
-    fn update_flat_glm_first_step_gram_from(&self, pr: &PirlsResult) {
+    /// `XᵀWX` of the converged solve `pr` in the original basis, unless the fit has better products
+    /// (Gaussian), a further term in its curvature (Jeffreys) or no longer the arrays.
+    fn data_gram_at(&self, pr: &PirlsResult) -> Option<Array2<f64>> {
+        let penalty = &pr.reparam_result.s_transformed;
+        let hessian = &pr.penalized_hessian_transformed;
         if self.config.firth_bias_reduction
             || matches!(self.config.likelihood.spec.response, ResponseFamily::Gaussian)
             || pr.cache_compacted
-            || pr.reparam_result.s_transformed.nrows() != pr.penalized_hessian_transformed.nrows()
-            || pr.reparam_result.s_transformed.ncols() != pr.penalized_hessian_transformed.ncols()
+            || penalty.dim() != (hessian.nrows(), hessian.ncols())
         {
-            *self
-                .flat_glm_first_step_gram
-                .write()
-                .expect("flat-GLM first-step Gram cache lock poisoned") = None;
-            return;
+            return None;
         }
-
-        let mut gram_transformed = pr.penalized_hessian_transformed.to_dense();
-        gram_transformed -= &pr.reparam_result.s_transformed;
-        gam_linalg::matrix::symmetrize_in_place(&mut gram_transformed);
-
-        let mut gram_original = match pr.coordinate_frame {
-            pirls::PirlsCoordinateFrame::Original => gram_transformed,
-            pirls::PirlsCoordinateFrame::TransformedQs => {
-                let left =
-                    gam_linalg::faer_ndarray::fast_ab(&pr.reparam_result.qs, &gram_transformed);
-                gam_linalg::faer_ndarray::fast_ab(&left, &pr.reparam_result.qs.t().to_owned())
-            }
-        };
-        gam_linalg::matrix::symmetrize_in_place(&mut gram_original);
-        if gram_original.nrows() == self.p
-            && gram_original.ncols() == self.p
-            && gram_original.iter().all(|value| value.is_finite())
-        {
-            // The entry outlives the trial, so its bytes are charged for as long as it lives. If
-            // they are refused, nothing is stored and the next trial forms the product again.
-            let governor = gam_runtime::resource::MemoryGovernor::global();
-            *self
-                .flat_glm_first_step_gram
-                .write()
-                .expect("flat-GLM first-step Gram cache lock poisoned") = governor
-                .try_reserve_dense_f64(self.p, self.p, "reml::flat_glm_first_step_gram")
-                .ok()
-                .map(|reservation| reservation.bind(Arc::new(gram_original)));
-        } else {
-            *self
-                .flat_glm_first_step_gram
-                .write()
-                .expect("flat-GLM first-step Gram cache lock poisoned") = None;
-        }
+        let mut gram = hessian.to_dense();
+        gram -= penalty;
+        gam_linalg::matrix::symmetrize_in_place(&mut gram);
+        let mut gram = self.bundle_matrix_in_original_basis(pr, &gram);
+        gam_linalg::matrix::symmetrize_in_place(&mut gram);
+        (gram.dim() == (self.p, self.p) && gram.iter().all(|value| value.is_finite()))
+            .then_some(gram)
     }
 
+    /// Start the next solve at a caller's β. All that belonged to the old solve goes with the old
+    /// start, also where β is refused. `None` means no new start, and the present one stays.
     pub(crate) fn setwarm_start_original_beta(&self, beta_original: Option<ArrayView1<'_, f64>>) {
+        let Some(beta) = beta_original else { return };
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
         }
-        // A caller's β replaces the stored mode, and all that belonged to the old solve goes with
-        // it. `None` means no new start, and the present one stays.
-        if let Some(beta) = beta_original {
-            self.clear_warm_start_mode();
-            self.clear_warm_start_adaptive_signals();
-            if beta.len() == self.p {
-                if !beta.iter().all(|v: &f64| v.is_finite()) {
-                    // Not finite: refused and named, before it reaches the next solve.
-                    log::debug!(
-                        "[warm-start] external β setter rejected non-finite seed (len={}); slot left empty",
-                        beta.len(),
-                    );
-                    return;
-                }
-                self.warm_start_beta
-                    .write()
-                    .expect("warm-start beta lock poisoned")
-                    .replace(Coefficients::new(beta.to_owned()));
-            } else {
-                // Of another basis: refused and named.
-                log::debug!(
-                    "[warm-start] external β setter rejected length mismatch: got {}, expected {}",
-                    beta.len(),
-                    self.p,
-                );
-            }
+        self.clear_warm_start_adaptive_signals();
+        let taken = self.is_a_start(beta);
+        if !taken {
+            log::debug!(
+                "[warm-start] a start of {} coefficients for {}, or one that is not finite, was \
+                 refused; the next solve starts cold",
+                beta.len(),
+                self.p,
+            );
         }
+        *held(&self.warm_start) =
+            taken.then(|| WarmStart { beta: Coefficients::new(beta.to_owned()), gram: None });
     }
 
     pub(crate) fn current_original_basis_beta(&self) -> Option<Array1<f64>> {
-        let beta_guard = self.warm_start_beta.read().ok()?;
-        let beta = beta_guard.as_ref()?;
-        if beta.0.len() == self.p && beta.0.iter().all(|v: &f64| v.is_finite()) {
-            Some(beta.0.clone())
-        } else {
-            None
-        }
+        let start = held(&self.warm_start);
+        let beta = start.as_ref().map(|start| &start.beta.0);
+        beta.filter(|beta| self.is_a_start(beta.view())).cloned()
     }
 
     /// The inner problem an evaluation at ρ solves and prices, besides ρ itself
@@ -1136,19 +1041,11 @@ impl<'a> RemlState<'a> {
         let Some(eval) = self.cache_manager.cached_outer_eval(rho_key) else {
             return Ok(None);
         };
-        let no_warm_start = self
-            .warm_start_beta
-            .read()
-            .expect("warm-start beta lock poisoned")
-            .is_none();
+        let no_warm_start = held(&self.warm_start).is_none();
         if no_warm_start && let Some(key) = rho_key {
             let problem = self.inner_problem_identity();
             let solved = {
-                let mut cache = self
-                    .cache_manager
-                    .pirls_cache
-                    .write()
-                    .expect("PIRLS result cache lock poisoned");
+                let mut cache = held(&self.cache_manager.pirls_cache);
                 if cache.is_seed_independent_solve_of(key, &problem) {
                     cache.get(key)
                 } else {
@@ -1196,14 +1093,6 @@ impl<'a> RemlState<'a> {
             && self.linear_constraints.is_none()
     }
 
-    pub(crate) fn flat_glm_first_step_gram(&self) -> Option<Arc<ndarray::Array2<f64>>> {
-        self.flat_glm_first_step_gram
-            .read()
-            .expect("flat-GLM first-step Gram cache lock poisoned")
-            .as_ref()
-            .map(|governed| Arc::clone(governed.as_ref()))
-    }
-
     /// The least-squares fit, each coefficient held by `√u` of its own curvature so that it
     /// exists at any rank. Its residual is formed over the rows, and need only be small.
     fn gaussian_reference_fit(
@@ -1227,71 +1116,48 @@ impl<'a> RemlState<'a> {
         })
     }
 
+    /// The products of a Gaussian fit with the identity link. A solve without them passes over the
+    /// rows.
     pub(crate) fn gaussian_fixed_cache_if_eligible(
         &self,
     ) -> Option<Arc<crate::pirls::GaussianFixedCache>> {
-        // Static eligibility — these only depend on data the outer loop
-        // never mutates, so the gate is correct once and stays correct.
         if !self.gaussian_fixed_cache_eligible() {
             return None;
         }
-        // Fast path — already populated.
-        {
-            let guard = self
-                .gaussian_fixed_cache
-                .read()
-                .expect("Gaussian fixed-design cache lock poisoned");
-            if let Some(cache) = guard.as_ref() {
-                return Some(Arc::clone(cache));
-            }
-        }
-        // First-call construction. Re-check under the write lock so two
-        // concurrent callers cannot both pay the O(N·p²) bill.
-        let mut guard = self
-            .gaussian_fixed_cache
-            .write()
-            .expect("Gaussian fixed-design cache lock poisoned");
-        if let Some(cache) = guard.as_ref() {
-            return Some(Arc::clone(cache));
-        }
+        kept_or_made(&self.gaussian_fixed_cache, || self.gaussian_products().map(Arc::new))
+            .inspect_err(|error| log::debug!("[gaussian-fixed-cache] not built: {error}"))
+            .ok()
+    }
+
+    fn gaussian_products(&self) -> Result<crate::pirls::GaussianFixedCache, EstimationError> {
         let build_start = std::time::Instant::now();
-        let weights_owned = self.weights.to_owned();
-        // wz_minus_offset = (y - offset) elementwise; cache stores XᵀW(y−offset).
-        let mut wz = self.y.to_owned();
-        wz -= &self.offset;
-        wz *= &weights_owned;
-        if gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned).is_err() {
-            return None;
+        let weights = self.weights.to_owned();
+        if gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights).is_err() {
+            crate::bail_invalid_estim!("a weight is not finite");
         }
         // The sparse path keeps the product in sparse storage too, and one pass over
         // the rows gives both.
-        let products = match self.x.as_sparse() {
-            Some(x) => x.xt_diag_x_upper(&weights_owned).map(|upper| {
+        let (xtwx, xtwx_sparse_orig) = match self.x.as_sparse() {
+            Some(x) => x.xt_diag_x_upper(&weights).map(|upper| {
                 let kept = Arc::new(upper.clone());
                 (gam_linalg::matrix::SymmetricMatrix::Sparse(upper).to_dense(), Some(kept))
             }),
-            None => gam_linalg::matrix::LinearOperator::diag_xtw_x(&self.x, &weights_owned)
+            None => gam_linalg::matrix::LinearOperator::diag_xtw_x(&self.x, &weights)
                 .map(|dense| (dense, None)),
+        }
+        .map_err(EstimationError::InvalidInput)?;
+        let xtwy =
+            self.x.transpose_vector_multiply(&((self.y.to_owned() - &self.offset) * &weights));
+        let Some(reference) = self.gaussian_reference_fit(&xtwx, &xtwy) else {
+            crate::bail_invalid_estim!("XᵀWX has no factorization");
         };
-        let (xtwx, xtwx_sparse_orig) = match products {
-            Ok(products) => products,
-            Err(e) => {
-                log::debug!("[gaussian-fixed-cache] disabling cache: failed to build XᵀWX: {e}");
-                return None;
-            }
-        };
-        let xtwy = self.x.transpose_vector_multiply(&wz);
-        let reference = self.gaussian_reference_fit(&xtwx, &xtwy)?;
-        let cache =
-            Arc::new(crate::pirls::GaussianFixedCache::new(xtwx, xtwy, reference, xtwx_sparse_orig));
         log::debug!(
             "[gaussian-fixed-cache] built p={} n={} in {:.3} ms",
             self.p,
             self.y.len(),
             build_start.elapsed().as_secs_f64() * 1e3
         );
-        *guard = Some(Arc::clone(&cache));
-        Some(cache)
+        Ok(crate::pirls::GaussianFixedCache::new(xtwx, xtwy, reference, xtwx_sparse_orig))
     }
 
     /// Placeholders for the row arrays of a Gaussian result that was solved from its products. The
@@ -1303,30 +1169,16 @@ impl<'a> RemlState<'a> {
         if !self.gaussian_fixed_cache_eligible() {
             return Ok(None);
         }
-        {
-            let guard = self
-                .gaussian_cost_only_frozen_rows
-                .read()
-                .expect("Gaussian cost-only frozen-row cache lock poisoned");
-            if let Some(rows) = guard.as_ref() {
-                return Ok(Some(Arc::clone(rows)));
-            }
-        }
-        let mut guard = self
-            .gaussian_cost_only_frozen_rows
-            .write()
-            .expect("Gaussian cost-only frozen-row cache lock poisoned");
-        if let Some(rows) = guard.as_ref() {
-            return Ok(Some(Arc::clone(rows)));
-        }
-        let rows = Arc::new(crate::pirls::GaussianFrozenRows::build(
-            self.offset.view(),
-            self.y,
-            self.weights,
-            &self.config.likelihood,
-        )?);
-        *guard = Some(Arc::clone(&rows));
-        Ok(Some(rows))
+        kept_or_made(&self.gaussian_cost_only_frozen_rows, || {
+            crate::pirls::GaussianFrozenRows::build(
+                self.offset.view(),
+                self.y,
+                self.weights,
+                &self.config.likelihood,
+            )
+            .map(Arc::new)
+        })
+        .map(Some)
     }
 
     pub(crate) fn canonical_penalties(&self) -> &[gam_terms::construction::CanonicalPenalty] {
@@ -1387,10 +1239,10 @@ impl<'a> RemlState<'a> {
             sparse_exact: None,
             firth_dense_operator,
             expected_curvature,
-            penalty_pseudologdet: std::sync::OnceLock::new(),
-            penalized_root: std::sync::OnceLock::new(),
-            criterion_rank_decision: std::sync::OnceLock::new(),
-            applied_canonical_penalties: std::sync::OnceLock::new(),
+            penalty_pseudologdet: OnceLock::new(),
+            penalized_root: OnceLock::new(),
+            criterion_rank_decision: OnceLock::new(),
+            applied_canonical_penalties: OnceLock::new(),
         })
     }
 
@@ -1467,12 +1319,12 @@ impl<'a> RemlState<'a> {
             firth_dense_operator,
             // A link with a shape takes the dense builder.
             expected_curvature: None,
-            penalty_pseudologdet: std::sync::OnceLock::new(),
-            penalized_root: std::sync::OnceLock::new(),
-            criterion_rank_decision: std::sync::OnceLock::new(),
+            penalty_pseudologdet: OnceLock::new(),
+            penalized_root: OnceLock::new(),
+            criterion_rank_decision: OnceLock::new(),
             // From the same penalty as the rest of this bundle (#2454).
             applied_canonical_penalties: {
-                let cell = std::sync::OnceLock::new();
+                let cell = OnceLock::new();
                 cell.get_or_init(|| applied_penalties);
                 cell
             },
@@ -1493,19 +1345,11 @@ impl<'a> RemlState<'a> {
         // With no warm start held, the solve this call would run is a cold one
         // (#4595), so a cached seed-independent solve of the current problem IS
         // that solve; see `adopt_seed_independent_solve`.
-        let cold_problem = self
-            .warm_start_beta
-            .read()
-            .expect("warm-start beta lock poisoned")
-            .is_none()
-            .then(|| self.inner_problem_identity());
+        let no_warm_start = held(&self.warm_start).is_none();
+        let cold_problem = no_warm_start.then(|| self.inner_problem_identity());
         if let Some(key) = &key_opt
             && let Some((cached, replays_cold_solve)) = {
-                let mut cache = self
-                    .cache_manager
-                    .pirls_cache
-                    .write()
-                    .expect("PIRLS result cache lock poisoned");
+                let mut cache = held(&self.cache_manager.pirls_cache);
                 let replays_cold_solve = cold_problem
                     .as_ref()
                     .is_some_and(|problem| cache.is_seed_independent_solve_of(key, problem));
@@ -1538,15 +1382,8 @@ impl<'a> RemlState<'a> {
         };
         let mut seed_independent_problem: Option<InnerProblemIdentity> = None;
         let pirls_result = {
-            let warm_start_holder = self
-                .warm_start_beta
-                .read()
-                .expect("warm-start beta lock poisoned");
-            let warm_start_ref = if self.warm_start_enabled.load(Ordering::Relaxed) {
-                warm_start_holder.as_ref()
-            } else {
-                None
-            };
+            let enabled = self.warm_start_enabled.load(Ordering::Relaxed);
+            let warm_start = held(&self.warm_start).clone().filter(|_| enabled);
             let mut pirls_config = self.config.as_pirls_config();
             // Every solve is as exact as the outer derivatives need, with the whole budget (#3536).
             // A looser mode puts an error of the order of its residual into the gradient, and a
@@ -1560,20 +1397,10 @@ impl<'a> RemlState<'a> {
             // links this returns None and the inner solver falls back to the
             // streaming GEMM.
             let cache_handle = self.gaussian_fixed_cache_if_eligible();
-            // At a flat warm start the first PIRLS curvature build evaluates at the
-            // previous solve's η, so its data-fit Gram is already known.
-            let glm_first_step_handle = if !self.config.firth_bias_reduction
-                && warm_start_ref.is_some()
-            {
-                self.flat_glm_first_step_gram()
-            } else {
-                None
-            };
-            // A solve that starts from no warm start and no first-step Gram
-            // reads nothing the search path left behind: it is a function of ρ
-            // and the problem alone (#4595). The problem is read here, before
+            // A solve without a warm start reads nothing the search path left behind: it is a
+            // function of ρ and the problem alone (#4595). The problem is read here, before
             // the solve can freeze a λ-search scale.
-            if warm_start_ref.is_none() && glm_first_step_handle.is_none() {
+            if warm_start.is_none() {
                 seed_independent_problem = Some(self.inner_problem_identity());
             }
             let problem = pirls::PirlsProblem {
@@ -1582,7 +1409,10 @@ impl<'a> RemlState<'a> {
                 y: self.y,
                 priorweights: self.weights,
                 gaussian_fixed_cache: cache_handle.as_deref(),
-                glm_first_step_gram: glm_first_step_handle.as_deref(),
+                glm_first_step_gram: warm_start
+                    .as_ref()
+                    .and_then(|start| start.gram.as_deref())
+                    .map(|gram| gram.as_ref()),
             };
             let penalty = pirls::PenaltyConfig {
                 canonical_penalties: &self.canonical_penalties,
@@ -1596,7 +1426,7 @@ impl<'a> RemlState<'a> {
                 problem,
                 penalty,
                 &pirls_config,
-                warm_start_ref,
+                warm_start.as_ref().map(|start| &start.beta),
                 // REML cost eval: never re-profile the family dispersion (Gamma
                 // shape / Beta precision) against the trial λ's residuals — that
                 // would couple the scale to λ and bias selection (#678, #769).
@@ -1689,11 +1519,12 @@ impl<'a> RemlState<'a> {
                 {
                     let solved = Arc::new(pirls_result.compact_for_reml_cache());
                     let bytes = pirls_result_cache_bytes(&solved);
-                    self.cache_manager
-                        .pirls_cache
-                        .write()
-                        .expect("PIRLS result cache lock poisoned")
-                        .insert(key, solved, bytes, seed_independent_problem);
+                    held(&self.cache_manager.pirls_cache).insert(
+                        key,
+                        solved,
+                        bytes,
+                        seed_independent_problem,
+                    );
                 }
                 Ok((pirls_result, realised_rows))
             }

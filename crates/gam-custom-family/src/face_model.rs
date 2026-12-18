@@ -980,11 +980,15 @@ mod tests {
         }
     }
 
-    /// A wall 1e-6 away closes the direction of a strong negative curvature. The step ends on it
-    /// and goes all the way along it, as far as without that curvature (gam#2765).
+    /// Two walls, each 1e-6 away, close the direction of a strong negative curvature. The step ends
+    /// on the one it is pulled to and goes all the way along it, as far as without that curvature
+    /// (gam#2765). With one wall the model would fall without end on the other side.
     #[test]
     fn a_wall_before_a_negative_curvature_does_not_shorten_the_rest_2765() {
-        let set = walls(array![[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], array![0.0, -0.25]);
+        let set = walls(
+            array![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+            array![0.0, -2e-6, -0.25],
+        );
         let hessian = array![[-1e6, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let beta = array![1e-6, 0.0, 0.0];
         for (rhs, expected) in [

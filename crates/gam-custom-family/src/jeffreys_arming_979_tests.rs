@@ -252,6 +252,31 @@ fn a_refusal_arms_one_refit_on_its_evidence_2995() {
     }
 }
 
+/// A fit that stopped on a likelihood ray has no mode for its refit to start from.
+#[test]
+fn a_point_on_a_likelihood_ray_starts_no_refit() {
+    let member = quartic_family().with_jeffreys_armed(None);
+    let mut unarmed = fit_custom_family(&member, &quartic_specs(), &quartic_options())
+        .expect("the unarmed quartic fit must certify");
+    unarmed.artifacts.improper_penalty_null_posterior = Some(
+        gam_problem::jeffreys_arming::JeffreysArmingEvidence::ImproperPenaltyNullPosterior {
+            unreached_dim: 1,
+            information_min: 0.0,
+            information_floor: 1e-12,
+        },
+    );
+    let outcome = arm_on_evidence(
+        Ok(unarmed),
+        |fit| fit,
+        |_: &String| None,
+        |_, certified| {
+            assert!(certified.is_none(), "the refit was given a point on the ray");
+            Err("the armed route was asked".to_string())
+        },
+    );
+    assert_eq!(outcome.err().as_deref(), Some("the armed route was asked"));
+}
+
 /// Two coupled quartic coefficients, one block each, so the solve takes the joint path. The
 /// family has no contracted-trace completion hook: its armed Jeffreys completion is assembled
 /// from the second directional information derivative.

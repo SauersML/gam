@@ -1,7 +1,7 @@
 //! The columns and the penalties of `te`, `ti` and `t2`.
 
 use crate::common::{dataset, term_spec};
-use gam::basis::{BasisMetadata, PenaltySource, build_bspline_basis_1d};
+use gam::basis::{PenaltySource, build_bspline_basis_1d};
 use gam::data::EncodedDataset;
 use gam::linalg::matrix::{DesignMatrix, LinearOperator};
 use gam::smooth::{SmoothBasisSpec, TermCollectionDesign, build_term_collection_design};
@@ -109,13 +109,8 @@ fn a_tensor_product_without_a_constraint_stays_sparse() {
     let mut expected = Array2::from_shape_fn((SIDE * SIDE, x.ncols() * z.ncols()), |(i, j)| {
         x[[i, j / z.ncols()]] * z[[i, j % z.ncols()]]
     });
-    let BasisMetadata::TensorBSpline { identifiability_transform, .. } =
-        &built.smooth.terms[0].metadata
-    else {
-        panic!("no tensor product");
-    };
-    if let Some(transform) = identifiability_transform {
-        expected = expected.dot(transform);
+    if let Some(transform) = built.smooth.terms[0].placed_chart() {
+        expected = expected.dot(&transform);
     }
     let mut rng = TestRng::new(3);
     let mut draw = |n: usize| -> Array1<f64> { (0..n).map(|_| 0.1 + rng.unit()).collect() };

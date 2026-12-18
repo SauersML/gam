@@ -6,7 +6,7 @@
 //! rebuild `Z` from the RAW frozen centers and apply that `V`. With the RRQR pivots depending on the coordinate
 //! location, an offset domain rotated `Z` under the frozen `V`.
 use crate::basis::{
-    BasisMetadata, CenterStrategy, PenaltySource, SpatialIdentifiability,
+    CenterStrategy, PenaltySource, SpatialIdentifiability,
     ThinPlateBasisSpec, build_thin_plate_basis, build_thin_plate_penalty_matrices,
     from_mean_of, thin_plate_side_conditions,
 };
@@ -65,15 +65,9 @@ fn a_thin_plate_penalty_times_its_scale_is_the_penalty() {
         radial_reparam: None,
     };
     let built = build_thin_plate_basis(data.view(), &spec).expect("thin-plate build");
-    let BasisMetadata::ThinPlate {
-        centers,
-        identifiability_transform: Some(chart),
-        radial_reparam: Some(radial),
-        ..
-    } = &built.metadata
-    else {
-        panic!("a thin-plate build records its charts");
-    };
+    let centers = built.spec.center_strategy.centers().expect("a built smooth has its centers");
+    let chart = built.spec.identifiability.chart().expect("and its chart");
+    let radial = built.spec.radial_reparam.as_ref().expect("and its radial directions");
     let (order, side_conditions) =
         thin_plate_side_conditions(centers.view()).expect("side conditions");
     let kernel = side_conditions.dot(radial);

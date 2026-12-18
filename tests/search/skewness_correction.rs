@@ -296,22 +296,28 @@ fn four_groups() -> EncodedDataset {
 }
 
 /// The directions were once chosen where the search first met a skewed posterior, so two starts
-/// could optimize two criteria. They are chosen at the optimum of Laplace's criterion. Both models
-/// are skewed at the start -6, and only the second one at that optimum.
+/// could optimize two criteria. They are chosen at the optimum of Laplace's criterion. At the start
+/// -6 the counts are skewed along more directions than there.
 #[test]
 fn its_directions_do_not_depend_on_the_start_1082() {
-    for (data, family, formula, integrated) in [
-        (waving_counts(7, 160, 0.7, 1.0), "poisson", "y ~ s(x, k=8) + s(z, k=8)", false),
-        (four_groups(), "binomial", "y ~ x + group(g)", true),
+    for (data, family, formula, more_at_start) in [
+        (waving_counts(7, 160, 0.7, 1.0), "poisson", "y ~ s(x, k=8) + s(z, k=8)", true),
+        (four_groups(), "binomial", "y ~ x + group(g)", false),
     ] {
         let resolution = 0.5 / data.values.nrows() as f64;
         let problem = Problem::from_formula(formula, &data, family).firth(false);
         let (_, at_start) = problem.audited_cost(&problem.everywhere(-6.0));
         eprintln!("`{formula}` at the start -6: {at_start:?}");
+        let at_start = at_start.map(|found| found.directions);
         assert!(at_start.is_some(), "`{formula}` is not skewed at the start -6");
         let [low, high] = [-6.0, 3.0].map(|start| problem.fit_from(Some(start)));
         let directions = |fit: &Optimum| fit.correction.as_ref().map(|found| found.directions);
-        assert_eq!(directions(&high).is_some(), integrated, "`{formula}`: {:?}", high.correction);
+        assert!(directions(&high).is_some(), "`{formula}` is not skewed at the optimum");
+        assert!(
+            !more_at_start || at_start > directions(&high),
+            "`{formula}`: {at_start:?} directions at the start, {:?} at the optimum",
+            directions(&high)
+        );
         assert_eq!(directions(&low), directions(&high), "`{formula}`: the starts choose differently");
         // A certified optimum is within the resolution of the minimum, and each value is known to
         // the resolution as well.
