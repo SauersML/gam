@@ -204,7 +204,6 @@ mod spatial_search_tests {
             factors_match(moved, &at);
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &blocks(moved),
-                &moved.nullspace_dims,
                 &ranks,
                 width,
                 &at,
@@ -322,7 +321,6 @@ mod spatial_search_tests {
                 evaluator,
                 self.cache.design(),
                 theta,
-                self.rho_dim,
                 directions,
                 None,
                 order,

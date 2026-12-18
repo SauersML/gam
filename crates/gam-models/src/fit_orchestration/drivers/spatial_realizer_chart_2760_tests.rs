@@ -212,14 +212,8 @@ mod spatial_realizer_chart_2760_tests {
             .expect("joint evaluator");
             let joint_on_replay = evaluator
                 .evaluate_cost_only(
-                    &replay.design,
-                    &replay.penalties,
-                    &replay.nullspace_dims,
-                    replay.linear_constraints.as_ref(),
+                    trial_surface(&replay, None, "gam#2760 replay pin"),
                     &theta,
-                    rho_dim,
-                    None,
-                    "gam#2760 replay pin",
                     None,
                 )
                 .expect("joint criterion on the replay");

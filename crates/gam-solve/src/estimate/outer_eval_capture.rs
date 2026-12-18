@@ -15,6 +15,7 @@
 use crate::estimate::EstimationError;
 use crate::estimate::reml::reml_outer_engine::RemlLamlResult;
 use crate::model_types::ProjectedKktResidual;
+use gam_problem::OuterEvalOrder;
 use ndarray::{Array1, Array2};
 use std::any::Any;
 use std::cell::RefCell;
@@ -31,14 +32,6 @@ fn if_armed<T: 'static>(slot: &'static Slot<T>, change: impl FnOnce(&mut T)) {
             change(held);
         }
     });
-}
-
-/// What a probe evaluation computes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OuterSeedOrder {
-    Value,
-    ValueAndGradient,
-    ValueGradientHessian,
 }
 
 /// The seed a probe is lent at, and the box its evaluations have to stay inside.
@@ -81,7 +74,7 @@ pub trait OuterSeedProbe {
     fn evaluate(
         &mut self,
         theta: &Array1<f64>,
-        order: OuterSeedOrder,
+        order: OuterEvalOrder,
     ) -> Result<OuterSeedEvaluation, EstimationError>;
 }
 

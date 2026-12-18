@@ -1,12 +1,8 @@
-//! Scores of predictions (accuracy, discrimination, calibration) and two helpers for the messages
-//! of the outer optimizer and the custom-family fitter. Nothing here runs a computation of its own
-//! on the model: a diagnostic reads what the fit has already computed.
+//! Scores of predictions (accuracy, discrimination, calibration) and a helper for the messages of
+//! the outer optimizer. Nothing here runs a computation of its own on the model: a diagnostic reads
+//! what the fit has already computed.
 
 use ndarray::Array1;
-use std::sync::atomic::{AtomicI32, Ordering};
-
-/// The decade of the smallest Hessian eigenvalue that was last reported.
-pub(crate) static H_MIN_EIG_LOG_BUCKET: AtomicI32 = AtomicI32::new(i32::MIN);
 
 /// The `max_items` entries of `values` with the largest absolute value, as
 /// `label=[i:value, ...]`.
@@ -27,17 +23,6 @@ pub fn format_top_abs(values: &Array1<f64>, label: &str, max_items: usize) -> St
         .map(|(idx, value)| format!("{idx}:{value:.3e}"))
         .collect();
     format!("{label}=[{}]", parts.join(", "))
-}
-
-/// Whether to report the smallest Hessian eigenvalue `min_eig`. Always if it is not positive or not
-/// finite, else when its decade differs from the last one reported. So a fit does not report it at
-/// every evaluation.
-pub fn should_emit_h_min_eig_diag(min_eig: f64) -> bool {
-    if !min_eig.is_finite() || min_eig <= 0.0 {
-        return true;
-    }
-    let bucket = min_eig.log10().floor() as i32;
-    H_MIN_EIG_LOG_BUCKET.swap(bucket, Ordering::Relaxed) != bucket
 }
 
 /// Errors of predicted means against observed values.

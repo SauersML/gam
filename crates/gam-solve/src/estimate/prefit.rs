@@ -364,7 +364,7 @@ pub(crate) fn reject_prefit_binomial_separation(
     let read = matches!(cfg.likelihood.spec.response, ResponseFamily::Binomial)
         && !cfg.firth_bias_reduction
         && matches!(
-            cfg.link_kind,
+            cfg.likelihood.spec.link,
             InverseLink::Standard(
                 StandardLink::Logit | StandardLink::Probit | StandardLink::CLogLog
             ) | InverseLink::LatentCLogLog(_)

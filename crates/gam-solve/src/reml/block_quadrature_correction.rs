@@ -195,17 +195,14 @@ impl<'a> RemlState<'a> {
     /// does. Each reason reads only the configured family, so it holds at every
     /// ρ of the fit.
     fn block_correction_family_decline(&self) -> Option<&'static str> {
-        if reml_is_gaussian_identity(&self.config.likelihood) {
+        if self.config.likelihood.spec.is_gaussian_identity() {
             return Some("Laplace is exact for the Gaussian-identity model");
         }
         // The exact score channel relies on the exponential-family unit-
         // deviance identity dD/dμ = −2w(y−μ)/V(μ), which does not hold for
         // the Beta pseudo-family parameterization. Decline rather than splice
         // a gradient that is not the derivative of the spliced value.
-        if matches!(
-            reml_spec(&self.config.likelihood).response,
-            ResponseFamily::Beta { .. }
-        ) {
+        if matches!(self.config.likelihood.spec.response, ResponseFamily::Beta { .. }) {
             return Some(
                 "the Beta family has no exponential-family score identity for the exact \
                  gradient channels",
@@ -217,7 +214,7 @@ impl<'a> RemlState<'a> {
         // scaled by `h_total`, which carries −H_Φ. On separated data such a Δ_b is orders of
         // magnitude above 1/n_eff and no search certifies. So value and gradient decline together
         // until the Jeffreys term is integrated.
-        if reml_robust_jeffreys_link(&self.config).is_some() {
+        if self.config.carries_jeffreys() {
             return Some(
                 "Firth/Jeffreys bias reduction is active and the block target integrates \
                  the plain penalized likelihood, not the Jeffreys-penalized one",
@@ -488,7 +485,7 @@ impl<'a> RemlState<'a> {
         // made `log E_q[e^{−ΔF}]` climb past 4.4 without converging, where the solve's own shape
         // gives −4.5e-3.
         let likelihood = &pirls_result.likelihood;
-        let phi = match reml_spec(likelihood).response {
+        let phi = match &likelihood.spec.response {
             ResponseFamily::Gaussian | ResponseFamily::Beta { .. } => 1.0,
             _ => reml_fixed_glm_dispersion(likelihood)?,
         };
@@ -503,12 +500,10 @@ impl<'a> RemlState<'a> {
             .map_err(EstimationError::InvalidInput)?;
 
         let eta_hat = pirls_result.final_eta.to_owned();
-        let inverse_link = self.runtime_inverse_link();
         let base_rows = crate::pirls::deviance_eta_rows_with_log_measure_scale(
             self.y.view(),
             &eta_hat,
             likelihood,
-            &inverse_link,
             self.weights.view(),
             -phi.ln(),
         )?;
@@ -533,7 +528,6 @@ impl<'a> RemlState<'a> {
 
         let closed_rows = super::closed_rows::ClosedRows::new(
             likelihood,
-            &inverse_link,
             eta_hat.view(),
             self.y.view(),
             self.weights.view(),
@@ -553,7 +547,6 @@ impl<'a> RemlState<'a> {
             row_measures: crate::pirls::DevianceRowMeasure::rows(self.weights.view(), -phi.ln()),
             closed_rows,
             likelihood: likelihood.clone(),
-            inverse_link,
             phi,
             penalty_scores,
             penalties: transformed_penalties,
@@ -1162,7 +1155,6 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
         closed_rows: target.closed_rows.clone(),
         prior_weights: target.prior_weights.clone(),
         likelihood: target.likelihood.clone(),
-        inverse_link: target.inverse_link.clone(),
         phi: target.phi,
         penalty_scores: std::sync::Arc::clone(&target.penalty_scores),
         penalties: target.penalties,
