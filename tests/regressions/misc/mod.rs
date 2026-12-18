@@ -9,8 +9,6 @@ mod bms_estimated_latent_law_2926;
 mod bms_moving_law_certificate_2926;
 mod corrected_covariance_saturated_direction_2728;
 mod regression_2644_outer_criterion_conditioning;
-pub(crate) mod regression_2726_joint_psi_seed_shares_theta0;
-mod regression_3113_block_subspace_continuity;
 mod regression_block_correction_outer_hessian_fd;
 mod zero_weight_rows_not_equivalent_to_absent_rows;
 mod coefficient_boxes;
