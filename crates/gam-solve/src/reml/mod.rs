@@ -28,7 +28,6 @@ pub(crate) mod laml_logdet;
 pub(crate) mod penalized_root;
 pub mod outer_eval;
 pub mod penalty_logdet;
-pub mod per_atom_efs;
 pub mod reml_outer_engine;
 pub mod reparameterized_inner;
 mod rho_key;
@@ -243,7 +242,6 @@ mod tests {
             drift: super::reml_outer_engine::HyperCoordDrift::none(),
             ld_s: 0.0,
             b_depends_on_beta: false,
-            is_penalty_like: false,
         }];
         state
             .assemble_and_evaluate(rho, bundle, mode, assembly)
@@ -737,7 +735,6 @@ mod tests {
             let eval = state.compute_outer_eval_with_order(&rho, order);
             named(&format!("{order:?}"), eval.map(|eval| eval.cost));
         }
-        named("the fixed-point step", state.compute_efs_steps(&rho).map(|eval| eval.cost));
     }
 
     #[test]
@@ -2454,7 +2451,6 @@ pub(crate) enum DerivativeMatrixStorage {
 trait DerivativeStorageBackend {
     fn design_nrows(&self) -> usize;
     fn design_ncols(&self) -> usize;
-    fn any_nonzero(&self) -> bool;
     fn materialize(&self) -> Array2<f64>;
     fn implicit_axis_count_hint(&self) -> Option<usize>;
     fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError>;
@@ -2609,9 +2605,6 @@ impl DerivativeStorageBackend for Array2<f64> {
     fn design_ncols(&self) -> usize {
         Array2::ncols(self)
     }
-    fn any_nonzero(&self) -> bool {
-        self.iter().any(|v| *v != 0.0)
-    }
     fn materialize(&self) -> Array2<f64> {
         self.clone()
     }
@@ -2653,9 +2646,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
     }
     fn design_ncols(&self) -> usize {
         self.total_dim
-    }
-    fn any_nonzero(&self) -> bool {
-        self.local.iter().any(|v| *v != 0.0)
     }
     fn materialize(&self) -> Array2<f64> {
         let mut dense = Array2::<f64>::zeros((self.local.nrows(), self.total_dim));
@@ -2704,9 +2694,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
     }
     fn design_ncols(&self) -> usize {
         self.ncols()
-    }
-    fn any_nonzero(&self) -> bool {
-        true
     }
     fn materialize(&self) -> Array2<f64> {
         self.materialize_dense().clone()
@@ -2841,10 +2828,6 @@ impl HyperDesignDerivative {
 
     pub(crate) fn materialize(&self) -> Array2<f64> {
         storage_dispatch!(&self.storage, b => b.materialize())
-    }
-
-    pub(crate) fn any_nonzero(&self) -> bool {
-        storage_dispatch!(&self.storage, b => b.any_nonzero())
     }
 
     pub(crate) fn forward_mul_original(
@@ -3069,10 +3052,6 @@ pub struct DirectionalHyperParam {
                 + 'static,
         >,
     >,
-    /// Whether this coordinate is penalty-like (B_i = ∂H/∂τ_i is PSD).
-    /// True for τ (penalty scaling) coordinates; false for ψ (design-moving,
-    /// anisotropic length-scale) coordinates. Controls EFS eligibility.
-    pub(crate) is_penalty_like: bool,
 }
 
 impl DirectionalHyperParam {
@@ -3101,7 +3080,6 @@ impl DirectionalHyperParam {
         x_tau_tau_original: Option<Vec<Option<HyperDesignDerivative>>>,
         penaltysecond_components: Option<Vec<Option<Vec<(usize, HyperPenaltyDerivative)>>>>,
     ) -> Result<Self, EstimationError> {
-        let is_penalty_like = !x_tau_original.any_nonzero();
         let penalty_first_components =
             Self::canonicalize_penalty_components(penalty_first_components)?;
         let penaltysecond_components = match penaltysecond_components {
@@ -3125,15 +3103,7 @@ impl DirectionalHyperParam {
             x_tau_tau_original,
             penaltysecond_components,
             penaltysecond_component_provider: None,
-            is_penalty_like,
         })
-    }
-
-    /// Mark this coordinate as non-penalty-like (design-moving).
-    /// EFS will skip it; use Newton/BFGS for these coordinates.
-    pub fn not_penalty_like(mut self) -> Self {
-        self.is_penalty_like = false;
-        self
     }
 
     pub fn with_penaltysecond_component_provider(
@@ -3355,7 +3325,7 @@ pub(crate) struct EvalShared {
     /// fixed `canonical_penalties` — never on which ρ-coordinate or eval
     /// mode the assembly is running — so they are computed exactly once per
     /// inner solution and shared by every assemble call that reuses the
-    /// bundle (cost + gradient evaluations at the same ρ, EFS, synthetic-ext
+    /// bundle (cost + gradient evaluations at the same ρ, synthetic-ext
     /// value probes). Exact hoist, not an approximation: every consumer sees
     /// literally the same vectors it previously recomputed. Initialized via
     /// plain ndarray matvecs (no rayon inside the `OnceLock` closure — the

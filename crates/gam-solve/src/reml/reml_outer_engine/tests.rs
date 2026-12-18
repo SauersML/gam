@@ -95,7 +95,7 @@ pub(crate) fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
     assert_relative_eq!(analytic, exact, epsilon = 1e-12, max_relative = 1e-12);
 
     // Positive control: `−tr(H⁺Ḣ_s H⁺Ḣ_t)` alone is a different number.
-    let kept_only = mean - op.trace_hinv_product_cross(&h_s, &h_t);
+    let kept_only = mean - trace(&op.solve_multi(&h_s).dot(&op.solve_multi(&h_t)));
     assert!(
         (kept_only - exact).abs() > 1e-2,
         "the fixture must separate the two: kept-only {kept_only}, exact {exact}"
@@ -1528,7 +1528,6 @@ fn the_residual_correction_of_a_design_coordinate_is_exact_to_third_order() {
             drift: HyperCoordDrift::from_dense(drift),
             ld_s: 0.0,
             b_depends_on_beta: true,
-            is_penalty_like: false,
         }];
         solution.beta = beta;
         let corrected = reml_laml_evaluate(&solution, &[], EvalMode::ValueAndGradient, None)
@@ -1696,9 +1695,7 @@ impl crate::rho_optimizer::OuterObjective for TripwireOuterObjective {
             hessian: gam_problem::Derivative::Unavailable,
             n_params: 1,
             psi_dim: 0,
-            fixed_point_available: false,
             prefer_gradient_only: false,
-            disable_fixed_point: true,
         }
     }
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, gam_problem::EstimationError> {
@@ -1833,7 +1830,6 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
             })),
             ld_s: 0.07,
             b_depends_on_beta: false,
-            is_penalty_like: false,
         }],
         ext_coord_pair_fn: Some(Arc::new(|_, _| {
             Ok(HyperCoordPair {
@@ -1963,7 +1959,6 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
                     })),
                     ld_s: 0.07 * scale,
                     b_depends_on_beta: false,
-                    is_penalty_like: false,
                 })
                 .collect(),
             ext_coord_pair_fn: Some(Arc::new(move |i, j| Ok(psi_pair(i, j)))),
@@ -2154,7 +2149,6 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
             })),
             ld_s: 0.07,
             b_depends_on_beta: false,
-            is_penalty_like: false,
         }],
         ext_coord_pair_fn: Some(Arc::new(|_, _| {
             Ok(HyperCoordPair {
@@ -2228,7 +2222,6 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
             })),
             ld_s: 0.07,
             b_depends_on_beta: false,
-            is_penalty_like: false,
         }],
         ext_coord_pair_fn: Some(Arc::new(move |_, _| {
             Ok(HyperCoordPair {
@@ -2257,152 +2250,6 @@ pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_ba
     assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
     solution.hessian_op = Arc::new(sparse_operator(&h, true));
     assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
-}
-
-/// Scalar EFS counterexample: at z=2, λ=1/3 in a one-coefficient
-/// Gaussian/Laplace surrogate, the REML/LAML gradient is exactly zero
-/// (β̂² λ + λ/(1+λ) − 1 = 0.75 + 0.25 − 1 = 0). The Wood–Fasiolo
-/// multiplicative EFS update must therefore return Δρ ≈ 0.
-///
-/// The previous Frobenius/Gram-norm formula returned `(2a − tr(H⁻¹B)) /
-/// tr(H⁻¹BH⁻¹B) = 0.5 / 0.0625 = 8`, which then clamped to `+5` — a
-/// huge spurious step at the exact optimum.
-#[test]
-pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
-    // β̂ = z / (1 + λ) = 2 / (4/3) = 1.5, H = 1 + λ = 4/3.
-    let lambda = 1.0 / 3.0;
-    let beta_hat = 1.5_f64;
-    let h = Array2::from_shape_vec((1, 1), vec![1.0 + lambda]).unwrap();
-    let op = DenseSpectralOperator::from_symmetric(&h).unwrap();
-
-    // S = R^T R with R = [[1]] gives S = [[1]]. Pseudoinverse log-det
-    // derivative tr(S⁺ · λS) = 1 (full-rank, scale cancels).
-    let penalty_root = Array2::from_shape_vec((1, 1), vec![1.0]).unwrap();
-
-    let solution = InnerSolution {
-        log_likelihood: 0.0,
-        penalty_quadratic: 0.0,
-        hessian_op: Arc::new(op),
-        beta: array![beta_hat],
-        penalty_coords: vec![PenaltyCoordinate::from_dense_root(penalty_root)],
-        penalty_logdet: PenaltyLogdetDerivs {
-            value_error: 0.0,
-            value: 0.0,
-            first: array![1.0],
-            second: None,
-        },
-        n_observations: 10,
-        // Use Fixed dispersion so the gradient is exactly the
-        // Laplace/REML form `½(λβ̂²S β̂ + tr(H⁻¹λS) − tr(S⁺λS))`
-        // without the smooth-floor / profiling factors the test
-        // would otherwise have to track.
-        dispersion: DispersionHandling::Fixed {
-            phi: 1.0,
-            include_logdet_h: true,
-            include_logdet_s: true,
-        },
-        ..plain_solution()
-    };
-    let rho = [lambda.ln()];
-
-    // At the optimum the full outer gradient is identically 0; the
-    // universal form `Δρ = log(1 − 2·g_full/q_eff)` collapses to
-    // `log(1) = 0`.
-    let gradient_at_optimum = [0.0_f64];
-    let steps = compute_efs_update(&solution, &rho, &gradient_at_optimum).expect("valid EFS rho");
-    assert_eq!(steps.len(), 1);
-    assert!(
-        steps[0].abs() < 1e-12,
-        "EFS step at scalar optimum should be exactly 0, got {} (old buggy formula returned ~+5)",
-        steps[0]
-    );
-
-    // Off-optimum: simulate `g_full = +0.1` with the same q_eff. The
-    // multiplicative target `1 − 2·0.1/0.75 = 0.733` ⇒ Δρ = log(0.733).
-    let q_eff = lambda * beta_hat * beta_hat; // 0.75
-    let g_off = 0.1_f64;
-    let steps_off = compute_efs_update(&solution, &rho, &[g_off]).expect("valid EFS rho");
-    let expected = (1.0_f64 - 2.0 * g_off / q_eff).ln();
-    assert!(
-        (steps_off[0] - expected).abs() < 1e-12,
-        "off-optimum EFS step {} != expected {}",
-        steps_off[0],
-        expected
-    );
-}
-
-/// `efs_log_step_from_grad` recovers the canonical
-/// `log((d − t)/q_eff)` Wood–Fasiolo step when the gradient is the
-/// pure REML/LAML stationarity gradient `g_base = (q_eff + t − d)/2`,
-/// and shifts by exactly the right amount when out-of-band terms
-/// `g_extra` enter the gradient.
-#[test]
-pub(crate) fn efs_log_step_from_grad_recovers_canonical_form() {
-    // Canonical agreement on stable cases: g_base = (q_eff − target)/2
-    // ⇒ universal = log((d − t)/q_eff).
-    let cases = [
-        (1.0_f64, 0.5),
-        (2.0, 1.5),
-        (0.75, 0.75),
-        (4.0, 0.1),
-        (1.0, 0.999),
-    ];
-    for (q_eff, target) in cases {
-        let g_base = (q_eff - target) / 2.0;
-        let universal = efs_log_step_from_grad(q_eff, g_base).unwrap();
-        let canonical = (target / q_eff).ln();
-        assert!(
-            (universal - canonical).abs() < 1e-12,
-            "universal {universal} ≠ canonical {canonical} at q={q_eff}, t={target}"
-        );
-    }
-
-    // Augmented stationarity: g_full = g_base + g_extra = 0 ⇒
-    // q_eff = (d − t) − 2·g_extra. The universal form must return ≈ 0
-    // *with the same q_eff value the iteration actually has*.
-    let target = 0.6_f64;
-    let g_extra = -0.7_f64;
-    let augmented_q = target - 2.0 * g_extra;
-    let g_full_at_aug_opt = (augmented_q - target) / 2.0 + g_extra;
-    assert!(g_full_at_aug_opt.abs() < 1e-12);
-    let s_at_opt = efs_log_step_from_grad(augmented_q, g_full_at_aug_opt).unwrap();
-    assert!(
-        s_at_opt.abs() < 1e-12,
-        "Δρ at augmented optimum != 0: {s_at_opt}"
-    );
-
-    // Stable: log ratio.
-    let s = efs_log_step_from_grad(2.0, 0.75).expect("stable regime");
-    assert!((s - (0.25_f64).ln()).abs() < 1e-12);
-
-    // Optimum: g_full = 0 ⇒ Δρ = 0.
-    let s = efs_log_step_from_grad(0.75, 0.0).expect("zero gradient");
-    assert!(s.abs() < 1e-12);
-
-    // A far root is taken whole (#2902): d − t = 1000·q_eff puts the
-    // root at log(1000) ≈ 6.91, which the removed ±5 box truncated.
-    let s = efs_log_step_from_grad(1.0, -499.5).expect("far stable root");
-    assert!((s - 1000.0_f64.ln()).abs() < 1e-12, "far root truncated: {s}");
-    let s = efs_log_step_from_grad(1.0, 0.5 - 1e-9).expect("near-singular root");
-    assert!((s - (2e-9_f64).ln()).abs() < 1e-6, "near-singular root: {s}");
-
-    // Over-correction (2·g_full ≥ q_eff): the multiplicative model has no
-    // root, so the step is its Newton step −2·g_full/q_eff.
-    for &(q_eff, g) in &[(1.0_f64, 0.6), (2.0, 1.5), (0.5, 1e6), (1.0, 0.5)] {
-        let s = efs_log_step_from_grad(q_eff, g).expect("over-correction");
-        let newton = -2.0 * g / q_eff;
-        assert!(
-            (s - newton).abs() <= 1e-12 * newton.abs(),
-            "over-correction step {s} ≠ Newton {newton} at q={q_eff}, g={g}"
-        );
-    }
-
-    // Pathological: q_eff ≤ 0, non-finite inputs.
-    assert!(efs_log_step_from_grad(0.0, 0.0).is_none());
-    assert!(efs_log_step_from_grad(-1.0, 0.0).is_none());
-    assert!(efs_log_step_from_grad(f64::NAN, 0.0).is_none());
-    assert!(efs_log_step_from_grad(1.0, f64::NAN).is_none());
-    assert!(efs_log_step_from_grad(1.0, f64::INFINITY).is_none());
 }
 
 #[test]
@@ -2702,9 +2549,7 @@ pub(crate) fn sparse_takahashi_block_root_traces_match_dense_reference() {
     let h_sparse = gam_linalg_test_support::dense_to_upper_csc(&h);
     let factor =
         std::sync::Arc::new(gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap());
-    let sfactor = gam_linalg::sparse_exact::factorize_simplicial(&h_sparse).unwrap();
-    let taka =
-        std::sync::Arc::new(gam_linalg::sparse_exact::TakahashiInverse::compute(&sfactor).unwrap());
+    let taka = std::sync::Arc::new(factor.selected_inverse().unwrap());
     let sparse = SparseCholeskyOperator::new(factor, 0.0, h.nrows()).with_takahashi(taka);
     let dense = DenseSpectralOperator::from_symmetric(&h).unwrap();
 
@@ -2785,9 +2630,7 @@ pub(crate) fn sparse_cholesky_publishes_its_logdet_forward_error_3294() {
         .expect("the factored H and its selected inverse give the bound");
     assert_relative_eq!(solved, reference, max_relative = 1e-12);
 
-    let sfactor = gam_linalg::sparse_exact::factorize_simplicial(&h_sparse).unwrap();
-    let taka =
-        std::sync::Arc::new(gam_linalg::sparse_exact::TakahashiInverse::compute(&sfactor).unwrap());
+    let taka = std::sync::Arc::new(factor.selected_inverse().unwrap());
     let cached = SparseCholeskyOperator::new(factor, 0.0, p)
         .with_hessian(std::sync::Arc::new(h_sparse))
         .with_takahashi(taka)
@@ -2858,10 +2701,8 @@ pub(crate) fn sparse_block_root_logdet_cross_matches_dense_reference() {
     for (hessian, (root_a, start_a), (root_b, start_b), schur_applies) in cases {
         let p = hessian.nrows();
         let dense = DenseSpectralOperator::from_symmetric(hessian).unwrap();
-        let reference = dense.trace_hinv_product_cross(
-            &embedded(p, root_a, start_a),
-            &embedded(p, root_b, start_b),
-        );
+        let solved = |root, start| dense.solve_multi(&embedded(p, root, start));
+        let reference = solved(root_a, start_a).dot(&solved(root_b, start_b)).diag().sum();
         let a = drift(root_a, start_a, 1.0);
         let b = drift(root_b, start_b, 1.0);
         let sparse = sparse_operator(hessian, true);
@@ -3880,29 +3721,10 @@ pub(crate) fn dense_cholesky_exact_algebra_matches_positive_definite_spectral() 
         epsilon = 1e-10
     );
 
-    let b = array![
-        [1.5, 0.0, 0.25, 0.0],
-        [0.0, 0.75, 0.0, 0.1],
-        [0.25, 0.0, 1.25, 0.2],
-        [0.0, 0.1, 0.2, 0.5],
-    ];
-    assert_relative_eq!(
-        cholesky.trace_hinv_product_cross(&a, &b),
-        spectral.trace_hinv_product_cross(&a, &b),
-        epsilon = 1e-10,
-        max_relative = 1e-10
-    );
     let a_operator = DenseMatrixHyperOperator { matrix: a.clone() };
-    let b_operator = DenseMatrixHyperOperator { matrix: b.clone() };
     assert_relative_eq!(
         cholesky.trace_hinv_operator(&a_operator),
         spectral.trace_hinv_operator(&a_operator),
-        epsilon = 1e-10,
-        max_relative = 1e-10
-    );
-    assert_relative_eq!(
-        cholesky.trace_hinv_operator_cross(&a_operator, &b_operator),
-        spectral.trace_hinv_operator_cross(&a_operator, &b_operator),
         epsilon = 1e-10,
         max_relative = 1e-10
     );
@@ -3916,16 +3738,6 @@ pub(crate) fn dense_cholesky_exact_algebra_matches_positive_definite_spectral() 
     );
     assert!(block.logdet_traces_match_hinv_kernel());
     assert_relative_eq!(block.logdet(), cholesky.logdet(), epsilon = 1e-12);
-    assert_relative_eq!(
-        block.trace_hinv_product_cross(&a, &b),
-        cholesky.trace_hinv_product_cross(&a, &b),
-        epsilon = 1e-12
-    );
-    assert_relative_eq!(
-        block.trace_hinv_operator_cross(&a_operator, &b_operator),
-        cholesky.trace_hinv_operator_cross(&a_operator, &b_operator),
-        epsilon = 1e-12
-    );
 }
 
 #[test]
@@ -5066,7 +4878,6 @@ fn priced_cone_solution(
             include_logdet_s: true,
         },
         rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         hessian_logdet_correction: 0.0,
         penalty_subspace_trace: None,
         free_curvature: None,

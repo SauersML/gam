@@ -470,8 +470,7 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
             s_components,
             Some(xsecond),
             Some(ssecond_components),
-        )?
-        .not_penalty_like();
+        )?;
         if let Some(provider) = penaltysecond_component_provider {
             dir = dir.with_penaltysecond_component_provider(provider);
         }

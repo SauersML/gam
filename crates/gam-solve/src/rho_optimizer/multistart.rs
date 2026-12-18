@@ -707,13 +707,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         Ok(eval)
     }
 
-    fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
-        self.admit()?;
-        let eval = self.inner.eval_efs(rho)?;
-        self.note_value(eval.cost);
-        Ok(eval)
-    }
-
     fn rail_face_limit(
         &mut self,
         rho: &Array1<f64>,

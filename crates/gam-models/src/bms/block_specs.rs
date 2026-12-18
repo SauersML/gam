@@ -1,6 +1,6 @@
 use super::empirical_measure_sensitivity::{
-    EmpiricalGeneratedRegressorChannel, classify_empirical_generated_regressor_channel,
-    rigid_empirical_score_zeta_channels,
+    EmpiricalGeneratedRegressorChannel, EmpiricalZGridBuild, ScoreZetaChannels,
+    classify_empirical_generated_regressor_channel, rigid_empirical_score_zeta_channels,
 };
 use super::family::*;
 use super::gradient_paths::*;
@@ -15,6 +15,35 @@ use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
 use gam_linalg::roundoff::{accumulation_growth, factor_singular_band};
 use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
+
+/// The whole sensitivity of the score in every row's `ζ` under an estimated law, its nodes' move
+/// included (gam#2484), and the law's own sampling error in the score, row by row: at the true
+/// first stage the nodes are still built from `n` draws, and their error is a function of the same
+/// `ζ_i` the first stage's influence is (gam#3452).
+fn through_estimated_law(
+    channels: ScoreZetaChannels,
+    build: &EmpiricalZGridBuild,
+) -> Result<(Array2<f64>, Option<Array2<f64>>), String> {
+    let ScoreZetaChannels { direct, node } = channels;
+    let cross_row = build.node_zeta_vjp(node.view())?;
+    if cross_row.dim() != direct.dim() {
+        return Err(format!(
+            "bms generated-regressor: the empirical cross-row channel is {:?} against the fit's {:?}",
+            cross_row.dim(),
+            direct.dim()
+        ));
+    }
+    let largest = |m: &Array2<f64>| m.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    log::debug!(
+        "[BMS latent-z] empirical generated-regressor channels: nodes={} |S_direct|_max={:.6e} \
+         |D^T U_Q^T|_max={:.6e}",
+        node.nrows(),
+        largest(&direct),
+        largest(&cross_row),
+    );
+    let influence = build.node_sampling_influence(node.view())?;
+    Ok((direct + cross_row, Some(influence)))
+}
 
 /// Sup-norm of the FITTED marginal linear predictor `η = X·β` at which the
 /// probit model becomes numerically degenerate. This is the decisive
@@ -3123,7 +3152,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             use gam_problem::EvalMode;
             // One-shot row-measure waypoint. This closure runs on EVERY outer
             // objective evaluation (value/gradient/Hessian probes, line-search
-            // cost-only probes, EFS evals), so an unconditional per-eval line
+            // cost-only probes), so an unconditional per-eval line
             // floods the biobank fit log with thousands of near-identical
             // entries. The bridge already emits a timed `[STAGE] outer eval`
             // marker per eval; this one records the row-measure exactly once.
@@ -3584,8 +3613,9 @@ fn fit_bernoulli_marginal_slope_terms_under(
     //
     //   d score_β/d ζ_j = s_j + Σ_b u_b·D_{bj}   ⇒   S_eff = S + Dᵀ·U_Qᵀ
     //
-    // `S`/`U_Q` come from `rigid_empirical_score_zeta_channels` and `D` from the
-    // build record; everything downstream (`G = S_effᵀ·J`, `Vb·G`, the `V₁`
+    // `S`/`U_Q` come from `rigid_empirical_score_zeta_channels`, or from
+    // `flex_score_zeta_channels` with a score warp or a link deviation, and `D` from
+    // the build record; everything downstream (`G = S_effᵀ·J`, `Vb·G`, the `V₁`
     // congruence) is untouched and stays PSD.
     //
     // The covariance is withheld for the shapes that have no channel, with the
@@ -3598,7 +3628,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let empirical_channel = classify_empirical_generated_regressor_channel(
         &latent_measure,
         latent_measure_build.as_ref(),
-        flex_active,
     );
     // Without `covariance_conditional.is_some()` a caller who declined inference (so there is no covariance to begin with) would be told
     // one was *withheld*, which is a different claim and a false one: `Some` on
@@ -3686,26 +3715,36 @@ fn fit_bernoulli_marginal_slope_terms_under(
         }
         let correction_family =
             make_family(&marginal_design, &slope_design, final_sigma_cell.get());
+        // The record of the estimated law, whose nodes move with the scores it was built from.
+        let build = match &empirical_channel {
+            EmpiricalGeneratedRegressorChannel::ClosedForm => None,
+            EmpiricalGeneratedRegressorChannel::Empirical(build) => Some(*build),
+            // Its covariance was withheld above.
+            EmpiricalGeneratedRegressorChannel::Unavailable {
+                latent_measure: measure,
+                unavailable_channel: channel,
+            } => {
+                return Err(FitFailure::raised(
+                    gam_problem::FailureCategory::Invariant,
+                    format!(
+                        "bms generated-regressor: reached the correction with a {measure} \
+                         measure whose channel is unavailable ({channel})"
+                    ),
+                ));
+            }
+        };
         // `grid_influence` is the empirical grid's own sampling error pushed to
         // the outcome score (gam#3452); only an empirical measure has one.
         let (s, grid_influence) = if flex_active {
-            let s = correction_family
-                .flex_score_zeta_sensitivity(&solved_fit.block_states, p_beta)
+            let channels = correction_family
+                .flex_score_zeta_channels(&solved_fit.block_states, p_beta)
                 .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
-            (s, None)
+            match build {
+                Some(build) => through_estimated_law(channels, build)
+                    .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?,
+                None => (channels.direct, None),
+            }
         } else if residual_runtime.is_some() {
-            let build = match &empirical_channel {
-                EmpiricalGeneratedRegressorChannel::ClosedForm => None,
-                EmpiricalGeneratedRegressorChannel::Empirical(build) => Some(*build),
-                EmpiricalGeneratedRegressorChannel::Unavailable { .. } => {
-                    return Err(FitFailure::raised(
-                        gam_problem::FailureCategory::Invariant,
-                        "bms generated-regressor: a residual repair correction on a measure \
-                         without a generated-regressor channel"
-                            .to_string(),
-                    ));
-                }
-            };
             let s = super::residual_repair_kernel::ResidualDriveKernel::new(
                 correction_family,
                 solved_fit.block_states.clone(),
@@ -3724,8 +3763,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             }
             // gam#3452: the residual kernel folds the grid's NODE channel into
             // `s` through `node_zeta_vjp`, but derives no separate node
-            // SAMPLING influence, so this arm carries none -- as the flex arm
-            // above does on the same measure.
+            // SAMPLING influence, so this arm carries none.
             (s, None)
         } else {
             // Use the FAMILY designs here, not the raw reporting designs: they
@@ -3752,26 +3790,19 @@ fn fit_bernoulli_marginal_slope_terms_under(
             let marginal_eta = &solved_fit.block_states[0].eta;
             let slope_eta = &solved_fit.block_states[1].eta;
             let probit_scale = probit_frailty_scale(final_sigma_cell.get());
-            match &empirical_channel {
+            match build {
                 // gam#2484: the empirical kernel's row is
                 // `-w·logΦ(σ·(a(m,g) + s·g·ζ_i))` around an implicitly solved
                 // intercept, so neither channel is the closed-form kernel's.
-                // `direct` replaces `S` (it is not the same number), and the
-                // grid channel is pulled back to the rows through `D`. The two
-                // are returned by one pass because they share the per-row
-                // intercept solve.
-                EmpiricalGeneratedRegressorChannel::Empirical(build) => {
-                    let grid = match &latent_measure {
-                        LatentMeasureKind::GlobalEmpirical { grid } => grid,
-                        _ => {
-                            return Err(FitFailure::raised(
-                                gam_problem::FailureCategory::Invariant,
-                                "bms generated-regressor: an empirical build record without a \
-                                 global-empirical measure",
-                            ));
-                        }
+                Some(build) => {
+                    let LatentMeasureKind::GlobalEmpirical { grid } = &latent_measure else {
+                        return Err(FitFailure::raised(
+                            gam_problem::FailureCategory::Invariant,
+                            "bms generated-regressor: an empirical build record without a \
+                             global-empirical measure",
+                        ));
                     };
-                    let channels = rigid_empirical_score_zeta_channels(
+                    rigid_empirical_score_zeta_channels(
                         &spec.base_link,
                         marginal_eta,
                         slope_eta,
@@ -3784,41 +3815,10 @@ fn fit_bernoulli_marginal_slope_terms_under(
                         score_slope_dense.view(),
                         p_beta,
                     )
-                    .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
-                    let cross_row = build
-                        .node_zeta_vjp(channels.node.view())
-                        .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
-                    if cross_row.nrows() != channels.direct.nrows() {
-                        return Err(FitFailure::raised(
-                            gam_problem::FailureCategory::Invariant,
-                            format!(
-                                "bms generated-regressor: the empirical cross-row channel has {} \
-                                 rows against the fit's {}",
-                                cross_row.nrows(),
-                                channels.direct.nrows()
-                            ),
-                        ));
-                    }
-                    log::debug!(
-                        "[BMS latent-z] empirical generated-regressor channels: nodes={} \
-                         |S_direct|_max={:.6e} |D^T U_Q^T|_max={:.6e}",
-                        grid.nodes.len(),
-                        channels
-                            .direct
-                            .iter()
-                            .fold(0.0_f64, |acc, v| acc.max(v.abs())),
-                        cross_row.iter().fold(0.0_f64, |acc, v| acc.max(v.abs())),
-                    );
-                    // gam#3452: at the true θ₁ the grid is still built from n
-                    // draws, and its nodes' sampling error is a function of the
-                    // same ζ_i the first stage's influence is. `U_Q` pulls it to
-                    // the outcome score exactly as it pulls `D`.
-                    let grid_influence = build
-                        .node_sampling_influence(channels.node.view())
-                        .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
-                    (channels.direct + cross_row, Some(grid_influence))
+                    .and_then(|channels| through_estimated_law(channels, build))
+                    .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?
                 }
-                EmpiricalGeneratedRegressorChannel::ClosedForm => {
+                None => {
                     let s = rigid_standard_normal_score_zeta_sensitivity(
                         &spec.base_link,
                         marginal_eta,
@@ -3833,20 +3833,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     )
                     .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
                     (s, None)
-                }
-                // Unreachable: the withholding block above cleared
-                // `covariance_conditional`, so this `if let` did not fire.
-                EmpiricalGeneratedRegressorChannel::Unavailable {
-                    latent_measure: measure,
-                    unavailable_channel: channel,
-                } => {
-                    return Err(FitFailure::raised(
-                        gam_problem::FailureCategory::Invariant,
-                        format!(
-                            "bms generated-regressor: reached the correction with a {measure} \
-                             measure whose channel is unavailable ({channel})"
-                        ),
-                    ));
                 }
             }
         };
