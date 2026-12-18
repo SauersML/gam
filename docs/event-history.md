@@ -97,7 +97,7 @@ calls a trait an atom.
 
 | | |
 | --- | --- |
-| `model.covariance` | How the logarithms of the rates vary together between people at one time. A variance of 0.25 means that a person one standard deviation above the average has 1.65 times the rate. |
+| `model.covariance` | How the logarithms of the rates vary together between people at one time. A variance of 0.25 means that a person one standard deviation above the average has 1.65 times the rate. A measured mark counts in standard deviations of its readings. |
 | `model.loadings` | How strongly each trait (column) moves each kind of event (row). It has no columns if the model found no trait. |
 | `model.rates` | How fast each trait changes: over a time `t` its correlation with itself falls to `exp(-rate * t)`. Where `model.rate_held` is true, the data cannot tell the rate. |
 | `model.latent_state(id)` | The traits of one person over the follow-up, given all that is known of them: `time`, `mean` and `covariance`. |
