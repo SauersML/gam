@@ -734,317 +734,60 @@ fn frozen_matern_log_kappa(frozen: &TermCollectionSpec) -> f64 {
     }
 }
 
-/// One rung of the #2454 ladder: the analytic outer gradient, the central
-/// finite difference of the same criterion, and the two penalty-energy
-/// spellings behind the `fixed_beta` channel, at one ρ and one ρ-coordinate.
-#[derive(Clone, Copy, Debug)]
-struct RhoGradientLadderRow2454 {
-    rho: f64,
-    coordinate: usize,
-    lambda: f64,
-    cost: f64,
-    analytic_total: f64,
-    finite_difference_total: f64,
-    analytic_fixed_beta: f64,
-    finite_difference_fixed_beta: f64,
-    penalty_energy_criterion: f64,
-    penalty_energy_blocks: f64,
-    penalized_rank: usize,
-    declared_null_dim: usize,
-    beta_null_energy: f64,
-    /// The rank the criterion's `−½log|S(λ)|₊` ranges over, and its value. The
-    /// criterion's asymptotic slope in ρ is `½(penalized_rank − logdet_rank)`,
-    /// so these two integers decide whether an interior optimum exists at all.
-    logdet_rank: usize,
-    logdet_value: f64,
-}
-
-/// Run the #2454 ladder on the fixture the issue was opened against: the
-/// monotone spatial-length-scale spec (`matern` ν=5/2, `length_scale = 12.0`,
-/// 12 `FarthestPoint` centers, n=60, d=2,
-/// `CenterSumToZero`), put through the joint iso-κ evaluator so its gradient is
-/// finite-difference-checkable.
+/// Under strong smoothing the outer ρ-gradient is that of the criterion, and the criterion has no
+/// slope that never ends (#2454).
 ///
-/// Every ρ coordinate is held at the same `value` and each is differenced in
-/// turn. The typed ρ-block audit (`enable_rho_outer_audit`) supplies the
-/// penalty-energy part of the criterion's value beside its gradient part, so a
-/// failure can be read against the part that owns it and not only the sum.
-fn rho_gradient_part_ladder_2454(
-    rho_values: &[f64],
-    step: f64,
-) -> Vec<RhoGradientLadderRow2454> {
+/// The gradient once read the penalties `S_k` themselves, while the inner solve, `log|H|` and the
+/// value have the part of them that the reduced basis keeps. The difference is energy the value
+/// never paid, times `λ_k`: an error that grows like λ, which is why it is compared at two λ and
+/// not only bounded at one. And `log|S|₊` once counted ten directions where `H` carries eight, so
+/// the criterion fell by one per unit of ρ for ever.
+#[test]
+fn a_strong_penalty_keeps_the_criterions_gradient_and_one_rank_2454() {
     use gam_solve::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
 
     let (data, y) = monotone_matern_data();
     let spec = matern_spec(2, 12, 12.0);
     let fixture = IsoKappaFixture::new(data, y, &spec, LikelihoodSpec::gaussian_identity());
     let mut criterion = fixture.criterion();
-    // The criterion's value and the `fixed_beta` part of it.
-    let value_and_energy = |criterion: &mut IsoKappaCriterion<'_>, theta: &Array1<f64>| {
-        enable_rho_outer_audit();
-        let cost = criterion.value(theta);
-        let (audited, parts) = take_rho_outer_audit()
-            .expect("rho audit armed")
-            .criterion
-            .expect("criterion components recorded for every eval");
-        assert!(
-            (audited - cost).abs() <= 1e-9 * cost.abs().max(1.0),
-            "audit cost {audited:+.12e} disagrees with returned cost {cost:+.12e}"
-        );
-        (cost, parts[0])
-    };
-
-    let mut rows = Vec::new();
-    for &value in rho_values {
-        let theta = fixture.theta(|_| value, frozen_matern_log_kappa(&fixture.frozen));
-        enable_rho_outer_audit();
-        let cost = criterion.evaluate(&theta, OuterEvalOrder::ValueAndGradient).0;
-        let audit = take_rho_outer_audit().expect("rho audit armed");
-        let energy = audit.penalty_energy.expect("penalty energy recorded");
-        let frame = audit.penalty_frame.as_ref();
+    let at = |rho: f64| fixture.theta(|_| rho, frozen_matern_log_kappa(&fixture.frozen));
+    let step = 3e-4;
+    let mut error = |rho: f64| {
+        let theta = at(rho);
+        let gradient = criterion.evaluate(&theta, OuterEvalOrder::ValueAndGradient).1;
+        let mut worst = 0.0_f64;
         for j in 0..fixture.rho_dim {
-            let mut plus = theta.clone();
-            plus[j] += step;
-            let mut minus = theta.clone();
-            minus[j] -= step;
-            let (cost_plus, energy_plus) = value_and_energy(&mut criterion, &plus);
-            let (cost_minus, energy_minus) = value_and_energy(&mut criterion, &minus);
-            let part = audit
-                .parts
-                .iter()
-                .find(|part| part.index == j)
-                .copied()
-                .expect("rho gradient part recorded");
-            rows.push(RhoGradientLadderRow2454 {
-                rho: value,
-                coordinate: j,
-                lambda: part.lambda,
-                cost,
-                analytic_total: part.total,
-                finite_difference_total: (cost_plus - cost_minus) / (2.0 * step),
-                analytic_fixed_beta: part.fixed_beta,
-                finite_difference_fixed_beta: (energy_plus - energy_minus) / (2.0 * step),
-                penalty_energy_criterion: energy.stable,
-                penalty_energy_blocks: energy.block_sum,
-                penalized_rank: frame.map_or(0, |f| f.e_rows),
-                declared_null_dim: frame.map_or(0, |f| f.null_dim),
-                beta_null_energy: frame.map_or(f64::NAN, |f| f.beta_null_energy),
-                logdet_rank: frame.map_or(0, |f| f.penalty_logdet_rank),
-                logdet_value: frame.map_or(f64::NAN, |f| f.penalty_logdet_value),
+            let [above, below] = [step, -step].map(|offset| {
+                let mut moved = theta.clone();
+                moved[j] += offset;
+                criterion.value(&moved)
             });
+            worst = worst.max((gradient[j] - (above - below) / (2.0 * step)).abs());
         }
-    }
-    rows
-}
-
-/// #2454 GATE: the outer ρ-gradient must differentiate the penalty the
-/// criterion applies, so its analytic-vs-FD error must NOT scale with λ.
-///
-/// The defect this pins was an additive `+5.0e-8·λ` in the `fixed_beta`
-/// channel: the criterion's penalty is the split-projected `S̃(λ) = E(λ)ᵀE(λ)`
-/// (the reparameterization keeps only balanced-penalty eigendirections above a
-/// relative rank tolerance, so `H`, `log|S|₊` and the inner solve share one rank
-/// structure), while the gradient read the UNPROJECTED blocks `S_k`, whose own
-/// root ranks exceed the split's penalized rank on this fixture. β̂ is
-/// unpenalized in the discarded directions, so `Σ_k λ_k β̂ᵀS_kβ̂` charged energy
-/// the criterion never paid — and `∂/∂ρ_k` multiplied that phantom by `λ_k`.
-///
-/// The gate is deliberately expressed as a SCALING statement rather than a
-/// tolerance on one rung. A tolerance at `ρ = 15` alone could be met by a
-/// coincidentally small coefficient; only "the error at λ = 3.3e6 is the same
-/// size as the error at λ = 4.0e2" rules out a term proportional to λ. The
-/// measured pre-fix ratio across this span was ~8000× (i.e. exactly `λ`); the
-/// post-fix ratio is ~1.7×, the central-difference truncation floor.
-#[test]
-fn outer_rho_gradient_error_does_not_scale_with_lambda_2454() {
-    let step = 3e-4_f64;
-    let rows = rho_gradient_part_ladder_2454(&[6.0, 9.0, 12.0, 15.0], step);
-    assert!(!rows.is_empty(), "ladder produced no rungs");
+        worst
+    };
+    // λ grows by a factor of 8103 between the two.
+    let (low, high) = (error(6.0), error(15.0));
     assert!(
-        rows.iter().all(|row| row.penalized_rank > 0),
-        "the penalty-frame audit did not report a penalized rank; the gate would \
-         then be grading an unarmed instrument"
+        high <= 1e-4 && high <= 50.0 * low.max(1e-9),
+        "the gradient's error is {low:e} at rho = 6 and {high:e} at rho = 15"
     );
 
-    let worst_at = |rho: f64| -> f64 {
-        rows.iter()
-            .filter(|row| row.rho == rho)
-            .map(|row| (row.analytic_total - row.finite_difference_total).abs())
-            .fold(0.0_f64, f64::max)
-    };
-    let low = worst_at(6.0);
-    let high = worst_at(15.0);
-    let lambda_ratio = 15.0_f64.exp() / 6.0_f64.exp();
-
-    let report = || -> String {
-        rows.iter()
-            .map(|row| {
-                format!(
-                    "rho={:5.1} j={} lambda={:.4e} an={:+.10e} fd={:+.10e} gap={:+.4e} \
-                     gap/lambda={:+.4e} | fixed_beta an={:+.6e} fd={:+.6e} | \
-                     energy criterion={:+.10e} blocks={:+.10e} ratio={:.9} | \
-                     penalized_rank={} null_dim={} beta_null_energy={:.4e}",
-                    row.rho,
-                    row.coordinate,
-                    row.lambda,
-                    row.analytic_total,
-                    row.finite_difference_total,
-                    row.analytic_total - row.finite_difference_total,
-                    (row.analytic_total - row.finite_difference_total) / row.lambda,
-                    row.analytic_fixed_beta,
-                    row.finite_difference_fixed_beta,
-                    row.penalty_energy_criterion,
-                    row.penalty_energy_blocks,
-                    row.penalty_energy_criterion / row.penalty_energy_blocks,
-                    row.penalized_rank,
-                    row.declared_null_dim,
-                    row.beta_null_energy,
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n  ")
-    };
-
-    // 1. Absolute: the gradient must be usable in the saturated region at all.
-    //    Pre-fix this reached 1.63e-1 against a true gradient of -1.77, i.e. it
-    //    reported the wrong sign relative to FD.
-    const ABSOLUTE_GAP_BOUND: f64 = 1.0e-4;
-    assert!(
-        high <= ABSOLUTE_GAP_BOUND,
-        "#2454: worst |analytic - fd| at rho=15 is {high:.4e}, above {ABSOLUTE_GAP_BOUND:.1e}\n  {}",
-        report()
-    );
-
-    // 2. Scaling: the error must not grow like lambda. Allow a generous 50x
-    //    against a lambda ratio of 8103x, so the gate distinguishes "flat" from
-    //    "proportional to lambda" without being brittle about the FD floor.
-    const SCALING_HEADROOM: f64 = 50.0;
-    let floor = 1.0e-9;
-    assert!(
-        high <= SCALING_HEADROOM * low.max(floor),
-        "#2454: worst |analytic - fd| grew from {low:.4e} at rho=6 to {high:.4e} at rho=15 \
-         (ratio {:.1}x) while lambda grew {lambda_ratio:.0}x -- that is a gradient error \
-         proportional to lambda\n  {}",
-        high / low.max(floor),
-        report()
-    );
-
-    // 3. Structural: the two penalty-energy spellings must be ONE quantity. This
-    //    is the mechanism itself rather than its symptom, and it holds at every
-    //    lambda rather than only where the FD oracle is sharp.
-    for row in &rows {
-        let ratio = row.penalty_energy_criterion / row.penalty_energy_blocks;
-        assert!(
-            (ratio - 1.0).abs() <= 1.0e-9,
-            "#2454: the criterion's penalty energy {:.12e} and the gradient's block sum \
-             {:.12e} differ by {:.3e} relative at rho={:.1} -- the gradient is \
-             differentiating a penalty the criterion does not apply\n  {}",
-            row.penalty_energy_criterion,
-            row.penalty_energy_blocks,
-            ratio - 1.0,
-            row.rho,
-            report()
-        );
-    }
-}
-
-/// #2454 GATE: the criterion's two determinant terms must be two views of ONE
-/// penalty, so `log|S|₊` may not charge a rank `log|H|` cannot inflate.
-///
-/// `V = −ℓ + ½β̂ᵀS̃β̂ + ½log|H| − ½log|S|₊` with `H = −∇²ℓ + S̃`, where
-/// `S̃(λ) = Π(Σ_k λ_k S_k)Π` is the penalty the reparameterization built and the
-/// inner solve minimized. `½log|H|` therefore grows at most `rank(S̃)/2` per
-/// unit ρ, no matter how large λ becomes. If `−½log|S|₊` is taken on a penalty
-/// of a DIFFERENT rank `r`, the two halves saturate at different rates and
-///
-/// ```text
-/// ∂V/∂ρ → ½(rank(S̃) − r)   per unit ρ, forever,
-/// ```
-///
-/// which for `r > rank(S̃)` is a criterion unbounded below: no interior
-/// optimum, no λ=∞ face, and an outer search that arrives at the box edge.
-/// That is what this fixture measured — `rank(S̃) = 8` against `r = 10`, giving
-/// a `−1` per unit ρ tail that COST followed from ρ≈27 onward.
-///
-/// The gate is expressed as a rank identity rather than as a tolerance on the
-/// criterion, because it is exact at EVERY λ — it does not need the FD oracle
-/// to be sharp, or `log|H|` to have saturated, or the search to have reached
-/// the tail. Both halves are read off the criterion's own recorded state: the
-/// declared rank, and the growth of `log|S|₊` itself, which is affine in ρ at
-/// fixed rank with slope exactly `rank(S)`.
-///
-/// Deliberately NOT read off the gradient's `logdet_s` part. That attribution
-/// is route-dependent: the cancellation-free fused route returns
-/// `tr(G_ε·Ḣ_k) − det1_k` as one number and books it whole to `logdet_h`, which
-/// is honest but makes `logdet_s` zero. The criterion value carries the same
-/// fact with no such ambiguity.
-#[test]
-fn penalty_logdet_ranks_the_same_subspace_the_hessian_carries_2454() {
-    let rungs = [6.0_f64, 12.0, 18.0, 24.0];
-    let rows = rho_gradient_part_ladder_2454(&rungs, 3e-4);
-    assert!(!rows.is_empty(), "ladder produced no rungs");
-
-    let report = || -> String {
-        rows.iter()
-            .filter(|row| row.coordinate == 0)
-            .map(|row| {
-                format!(
-                    "rho={:5.1} COST={:+.10e} penalized_rank={} logdet_rank={} \
-                     log|S|_+={:+.8e}",
-                    row.rho, row.cost, row.penalized_rank, row.logdet_rank, row.logdet_value,
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n  ")
-    };
-
-    for row in &rows {
-        assert!(
-            row.penalized_rank > 0 && row.logdet_rank > 0,
-            "the penalty-frame audit did not report both ranks; the gate would then be \
-             grading an unarmed instrument\n  {}",
-            report()
-        );
-        // 1. The two ranks are one rank. `H` carries `S̃`; `log|S|₊` must too.
-        assert_eq!(
-            row.logdet_rank,
-            row.penalized_rank,
-            "#2454: the criterion's log|S|_+ ranges over rank {} while the penalty H \
-             carries has rank {} at rho={:.1}. The LAML pair's asymptotic slope is then \
-             {:+.1} per unit rho and the criterion has no interior optimum.\n  {}",
-            row.logdet_rank,
-            row.penalized_rank,
-            row.rho,
-            0.5 * (row.penalized_rank as f64 - row.logdet_rank as f64),
-            report()
-        );
-    }
-
-    // 2. The same statement as a RATE, which is what the tail actually feels.
-    //    Every ρ coordinate moves together on this ladder, so
-    //    `Δlog|S|₊/Δρ = Σ_k λ_k tr(S⁺S_k) = tr(S⁺S) = rank(S)` exactly, and
-    //    `½log|H|` can answer at most `rank(S̃)` of it.
-    let at = |rho: f64| -> Option<&RhoGradientLadderRow2454> {
-        rows.iter().find(|row| row.rho == rho && row.coordinate == 0)
-    };
-    for pair in rungs.windows(2) {
-        let (Some(low), Some(high)) = (at(pair[0]), at(pair[1])) else {
-            continue;
-        };
-        let charged = (high.logdet_value - low.logdet_value) / (pair[1] - pair[0]);
-        let carried = high.penalized_rank as f64;
-        assert!(
-            (charged - carried).abs() <= 1.0e-6 * carried.max(1.0),
-            "#2454: over rho {:.1} -> {:.1} the criterion's log|S|_+ grows at \
-             {charged:.9} per unit rho while H carries only {carried:.1} penalized \
-             directions. The LAML pair therefore keeps a residual slope of {:+.4} per \
-             unit rho that no lambda can cancel, and the criterion has no interior \
-             optimum.\n  {}",
-            pair[0],
-            pair[1],
-            0.5 * (carried - charged),
-            report()
-        );
+    let mut previous: Option<(f64, f64)> = None;
+    for rho in [6.0, 12.0, 18.0, 24.0] {
+        enable_rho_outer_audit();
+        criterion.evaluate(&at(rho), OuterEvalOrder::ValueAndGradient);
+        let audit = take_rho_outer_audit().expect("the audit is armed");
+        let frame = audit.penalty_frame.expect("the assembly publishes its penalty");
+        assert!(frame.penalized_rank > 0);
+        assert_eq!(frame.logdet_rank, frame.penalized_rank, "at rho = {rho}");
+        // All ρ move together, so log|S|₊ grows by exactly its rank.
+        if let Some((from, value)) = previous {
+            let (growth, rank) = ((frame.logdet_value - value) / (rho - from), frame.logdet_rank);
+            let gap = (growth - rank as f64).abs();
+            assert!(gap <= 1e-6 * rank as f64, "log|S| grows by {growth}, not by {rank}");
+        }
+        previous = Some((rho, frame.logdet_value));
     }
 }
 

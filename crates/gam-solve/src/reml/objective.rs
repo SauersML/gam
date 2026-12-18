@@ -503,32 +503,13 @@ impl<'a> RemlState<'a> {
             .iter()
             .map(|coord| null_split.project_coordinate(coord, PenaltyFrame::Original))
             .collect();
-        if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-            let reparam = &pirls_result.reparam_result;
-            // The sparse-native solve has no `Qs`: its two frames coincide.
-            let rotated = if reparam.qs.dim() == (beta.len(), beta.len()) {
-                reparam.qs.t().dot(&beta)
-            } else {
-                beta.clone()
-            };
-            let declared_null = &reparam.u_truncated;
-            crate::estimate::outer_eval_capture::record_rho_penalty_frame(
-                crate::estimate::outer_eval_capture::PenaltyFrameAudit {
-                    e_rows: reparam.e_transformed.nrows(),
-                    null_dim: declared_null.ncols(),
-                    beta_null_energy: if declared_null.nrows() == rotated.len() {
-                        declared_null.t().dot(&rotated).mapv(|part| part * part).sum()
-                    } else {
-                        f64::NAN
-                    },
-                    // The rank of `log|S(λ)|₊` itself. `beta.len() − nullspace_dim` would mix a
-                    // null space measured on `H` with a length from another frame: it once said 10
-                    // where the criterion charged 9 (gam#2454).
-                    penalty_logdet_rank: penalty_rank,
-                    penalty_logdet_value: penalty_logdet.value,
-                },
-            );
-        }
+        crate::estimate::outer_eval_capture::if_audited(|audit| {
+            audit.penalty_frame = Some(crate::estimate::outer_eval_capture::PenaltyFrameAudit {
+                penalized_rank: pirls_result.reparam_result.e_transformed.nrows(),
+                logdet_rank: penalty_rank,
+                logdet_value: penalty_logdet.value,
+            });
+        });
         Ok(super::assembly::InnerAssembly {
             // The dense builder sets it for a Firth fit and for one with a learned link, which
             // price their log-determinant on another curvature than their inner solve's.
@@ -981,15 +962,6 @@ impl<'a> RemlState<'a> {
             laplace,
         )?;
         let result = self.add_correction(result, "block quadrature", &block)?;
-        crate::estimate::outer_eval_capture::record_outer_criterion_components(
-            result.cost,
-            [
-                result.criterion_components.fixed_beta,
-                result.criterion_components.logdet_h,
-                result.criterion_components.logdet_s,
-                result.criterion_components.kkt,
-            ],
-        );
         Ok((solution, result))
     }
 
@@ -1004,7 +976,6 @@ impl<'a> RemlState<'a> {
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
         crate::estimate::outer_eval_capture::begin_rho_outer_audit_eval();
         let (solution, result) = self.evaluate_corrected(rho, bundle, mode, assembly)?;
-        let components = &result.criterion_components;
         // The mode and its response, for whoever armed the capture (#2460). An ordinary fit pays
         // one thread-local read and copies nothing.
         if crate::estimate::outer_eval_capture::outer_seed_capture_armed() {
@@ -1016,26 +987,12 @@ impl<'a> RemlState<'a> {
                 solution.beta.clone(),
                 ext_cols,
             );
+            crate::estimate::outer_eval_capture::record_outer_criterion_components(
+                result.cost,
+                result.criterion_components.parts(),
+            );
         }
-        crate::estimate::outer_eval_capture::record_rho_outer_criterion(
-            result.cost,
-            [
-                components.fixed_beta,
-                components.logdet_h,
-                components.logdet_s,
-                components.kkt,
-            ],
-        );
-        crate::estimate::outer_eval_capture::record_certificate_criterion(
-            crate::estimate::outer_eval_capture::CertificateCriterion {
-                cost: result.cost,
-                fixed_beta: components.fixed_beta,
-                logdet_h: components.logdet_h,
-                logdet_s: components.logdet_s,
-                kkt: components.kkt,
-                inner_residual_energy: result.ift_residual_energy,
-            },
-        );
+        crate::estimate::outer_eval_capture::record_criterion(&result);
         // This is the criterion, and nothing may be added to it for an optimizer's sake. A term
         // that came in above a leverage threshold made it jump there, and no optimum existed
         // (#1867).

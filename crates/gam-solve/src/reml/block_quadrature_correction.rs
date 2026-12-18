@@ -77,16 +77,9 @@ impl<'a> RemlState<'a> {
         want_hessian: bool,
         laplace: LaplaceValue,
     ) -> Result<CriterionCorrection, EstimationError> {
-        // The ONE seam every spliced evaluation passes through, integrated or
-        // stored, so it is where the quadrature's certified error is published to
-        // the certificate (#3004).
-        let publish = |quadrature_error: f64| {
-            crate::estimate::outer_eval_capture::record_certificate_quadrature(
-                crate::estimate::outer_eval_capture::QuadratureCharge {
-                    error: quadrature_error,
-                },
-            );
-        };
+        use crate::estimate::outer_eval_capture as capture;
+        let publish =
+            |error| capture::record_certificate_quadrature(capture::QuadratureCharge { error });
         // A deferred search prices the Laplace criterion, which is not the
         // correction once the admission is decided, so it is not stored.
         let key = if self.block_correction_admission_deferred() {
@@ -99,12 +92,8 @@ impl<'a> RemlState<'a> {
                 .find(&self.inner_problem_identity(), key, n_ext, want_hessian, laplace)
         });
         if let Some(entry) = stored {
-            // Re-publish the audit record the integrating call wrote: the window
-            // was cleared at the start of THIS assemble call, so without this a
-            // ρ whose splice engaged reads back as declined on every assemble
-            // after the first (#2623).
             if let Some(record) = entry.audit {
-                crate::estimate::outer_eval_capture::record_quadrature_marginal(record);
+                capture::if_audited(|audit| audit.quadrature_marginal = Some(record));
             }
             publish(entry.quadrature_error);
             return Ok((*entry.terms).clone());
@@ -128,7 +117,7 @@ impl<'a> RemlState<'a> {
                     laplace,
                     terms: Arc::new(terms.clone()),
                     carries_hessian: want_hessian,
-                    audit: crate::estimate::outer_eval_capture::last_quadrature_marginal_record(),
+                    audit: capture::last_quadrature_marginal_record(),
                     quadrature_error,
                 },
             );
@@ -740,8 +729,8 @@ impl<'a> RemlState<'a> {
         let mut axis_orders: Vec<usize> = Vec::with_capacity(m);
         let mut piece_rules: Vec<LatchedPieceRule> = Vec::with_capacity(m);
         let mut every_axis_open = true;
-        let mut truncated_pieces: Vec<bool> = Vec::new();
-        let mut composite_pieces: Vec<bool> = Vec::new();
+        let mut truncated_pieces: Vec<bool> = Vec::with_capacity(m);
+        let mut composite_pieces: Vec<bool> = Vec::with_capacity(m);
         for k in 0..m {
             let piece_target = &block_axis_target(&target, k);
             // Name a refused search's axis and orders in the block's frame.
@@ -831,16 +820,12 @@ impl<'a> RemlState<'a> {
                     (selected, rule, None)
                 }
             };
-            if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-                composite_pieces.push(matches!(piece_rule, LatchedPieceRule::Composite { .. }));
-            }
+            composite_pieces.push(matches!(piece_rule, LatchedPieceRule::Composite { .. }));
             piece_rules.push(piece_rule);
             axis_orders.extend_from_slice(&quadrature.axis_orders);
-            if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-                truncated_pieces.push(piece_target.axis_truncation().is_some_and(|truncation| {
-                    truncation.lower().is_some() || truncation.upper().is_some()
-                }));
-            }
+            truncated_pieces.push(piece_target.axis_truncation().is_some_and(|truncation| {
+                truncation.lower().is_some() || truncation.upper().is_some()
+            }));
             let Some(moments) = quadrature.moments.take() else {
                 // The corrector's contract reserves absent moments for the empty
                 // block, and every piece has at least one axis.
@@ -882,10 +867,6 @@ impl<'a> RemlState<'a> {
 
         let delta_b = pieces.iter().map(|piece| piece.quadrature.value).sum::<f64>()
             + mixed.as_ref().map_or(0.0, |term| term.posterior.value);
-        let axis_quadrature_errors: Vec<f64> = pieces
-            .iter()
-            .flat_map(|piece| piece.quadrature.axis_quadrature_errors.iter().copied())
-            .collect();
         // The pieces' errors and what Ψ leaves out add in Δ_b, so their sum bounds its error.
         let quadrature_error: f64 = pieces
             .iter()
@@ -1181,19 +1162,18 @@ impl<'a> RemlState<'a> {
         let xq = x.dot(&q_mat); // n × p
         let rowq = (&xq * x).sum_axis(ndarray::Axis(1)); // n
 
-        // Per-coordinate contraction.
-        //
-        // The splice ran, so channels (b), (c) and (d) below are real on this
-        // evaluation. Each channel is retained per coordinate and published into
-        // the ρ-block audit after the loop, so an FD row can ASSERT engagement
-        // and then compare the channels SEPARATELY; without the assertion the
-        // comparison is vacuous whenever the splice declines, and without the
-        // split it can only compare the total, which on a near-cancelling fit
-        // cannot say which channel is wrong (#2623).
-        let audit_armed = crate::estimate::outer_eval_capture::rho_outer_audit_enabled();
-        let mut audit_a: Vec<f64> = Vec::new();
-        let mut audit_trace: Vec<f64> = Vec::new();
-        let mut audit_mode: Vec<f64> = Vec::new();
+        crate::estimate::outer_eval_capture::if_audited(|audit| {
+            audit.quadrature_marginal =
+                Some(crate::estimate::outer_eval_capture::QuadratureMarginalAudit {
+                    delta_b,
+                    quadrature_error,
+                    node_count,
+                    axis_orders,
+                    block_cols: block_cols.clone(),
+                    truncated_pieces,
+                    composite_pieces,
+                });
+        });
 
         // Every channel is on the cost side: `gradient[j]` is ∂(−Δ_b)/∂ρ_j, the
         // derivative of the `value: −Δ_b` this function returns. The engaged
@@ -1220,29 +1200,6 @@ impl<'a> RemlState<'a> {
             let trace_j = lam_j * tr_sq - tr_cq;
             let mode_j = -v_j.dot(&g_d);
             gradient[j] = -explicit_gradient[j] + trace_j + mode_j;
-            if audit_armed {
-                audit_a.push(explicit_gradient[j]);
-                audit_trace.push(trace_j);
-                audit_mode.push(mode_j);
-            }
-        }
-        if audit_armed {
-            crate::estimate::outer_eval_capture::record_quadrature_marginal(
-                crate::estimate::outer_eval_capture::QuadratureMarginalAudit {
-                    delta_b,
-                    quadrature_error,
-                    node_count,
-                    axis_orders,
-                    axis_quadrature_errors,
-                    max_abs_skewness: verdict.max_abs_skewness,
-                    block_cols: block_cols.clone(),
-                    truncated_pieces,
-                    composite_pieces,
-                    explicit_a: audit_a,
-                    trace_bc: audit_trace,
-                    mode_d: audit_mode,
-                },
-            );
         }
         if let Some(second_order) = cost_hessian.as_ref() {
             log::trace!(
@@ -2381,10 +2338,7 @@ impl LaplaceValue {
     ) -> Self {
         let components = &result.criterion_components;
         let rounding = gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients)
-            * (components.fixed_beta.abs()
-                + components.logdet_h.abs()
-                + components.logdet_s.abs()
-                + components.kkt.abs());
+            * components.parts().map(f64::abs).iter().sum::<f64>();
         let inner_residual = result
             .ift_residual_energy
             .filter(|energy| energy.is_finite())
@@ -2419,8 +2373,7 @@ struct BlockCorrectionEntry {
     /// ρ-Hessian. Its `hessian` is then the correction's exact ρ-Hessian, or
     /// `None` because the correction declined or has none on this fit.
     carries_hessian: bool,
-    /// The #2623 ρ-block audit record of the integration. `None` when the splice
-    /// declined or the audit was disarmed.
+    /// What the integration recorded for an armed audit.
     audit: Option<crate::estimate::outer_eval_capture::QuadratureMarginalAudit>,
     /// The certified paired-rule error of the quadrature in `V`'s own units
     /// (#3004), `0.0` when the splice declined.

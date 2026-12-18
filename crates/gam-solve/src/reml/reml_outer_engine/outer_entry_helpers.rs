@@ -237,6 +237,12 @@ pub struct RemlCriterionComponents {
     pub kkt: f64,
 }
 
+impl RemlCriterionComponents {
+    pub fn parts(&self) -> [f64; 4] {
+        [self.fixed_beta, self.logdet_h, self.logdet_s, self.kkt]
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  Soft floor for penalized deviance (Gaussian profiled scale)
 // ═══════════════════════════════════════════════════════════════════════════

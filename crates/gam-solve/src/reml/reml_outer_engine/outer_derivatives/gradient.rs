@@ -3,8 +3,8 @@
 use super::assembly::first_then_parallel;
 use super::*;
 use crate::estimate::outer_eval_capture::{
-    RhoGradientParts, certificate_parts_capture_enabled, record_certificate_parts,
-    record_rho_gradient_parts, rho_outer_audit_enabled,
+    RhoGradientParts, certificate_parts_capture_enabled, if_audited, record_certificate_parts,
+    rho_outer_audit_enabled,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -358,7 +358,7 @@ impl<'a> OuterFirstOrder<'a> {
             })
             .collect();
         record_certificate_parts(&parts);
-        record_rho_gradient_parts(parts);
+        if_audited(|audit| audit.parts = parts);
     }
 }
 
