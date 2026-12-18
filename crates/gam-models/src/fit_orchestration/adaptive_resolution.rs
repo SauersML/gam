@@ -1681,7 +1681,8 @@ mod adaptive_spatial_resolution_tests {
     /// rows. The functions stay, and so does the score. Two of these smooths make the constant
     /// themselves, the others stand beside it. With 600 functions the matrices are badly
     /// conditioned: a penalized function that rounding takes for a free one changes the value, and
-    /// a failed factorization leaves no score.
+    /// a failed factorization leaves no score. Sizes can be compared only if the penalty leaves the
+    /// same number of functions free in each.
     #[test]
     fn a_score_does_not_depend_on_the_coefficients() {
         let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
@@ -1704,9 +1705,15 @@ mod adaptive_spatial_resolution_tests {
                 AdaptiveResolution::PeriodicBasis(_) => AdaptiveResolution::PeriodicBasis(600),
                 _ => AdaptiveResolution::Centers(600),
             };
+            let mut free = Vec::new();
             for size in [start, large] {
                 let model = model_alone(fit, basis, 0, &data, &size).expect("a model");
                 let alone = LoneSmooth::build(data.values.view(), &model).expect("a smooth");
+                let shape = alone.smooth.active_penalties.iter().find(|penalty| {
+                    matches!(penalty.info.source, gam_terms::basis::PenaltySource::Primary)
+                });
+                let rank = shape.expect("a penalty on the shape").info.effective_rank;
+                free.push(alone.smooth.design.ncols() - rank);
                 let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
                 let mut placed = alone.clone();
                 placed.smooth.design = design.smooth.term_designs[0].clone();
@@ -1723,6 +1730,9 @@ mod adaptive_spatial_resolution_tests {
                 if !same {
                     apart.push(format!("{formula}, {size}: {scores:?}"));
                 }
+            }
+            if free[0] != free[1] {
+                apart.push(format!("{formula}: {free:?} functions free of the penalty"));
             }
         }
         assert!(apart.is_empty(), "{}", apart.join("\n"));
