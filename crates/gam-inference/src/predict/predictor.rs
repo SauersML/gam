@@ -349,11 +349,12 @@ pub struct CredibleBand {
 pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
-    /// `E[μ]` under the conditional posterior, whatever bands are asked for. Not a number, like
+    /// `E[μ]`, whatever bands are asked for: under the conditional posterior where the mean is curved,
+    /// else under the published one, averaged over the smoothing parameters. Not a number, like
     /// every band of the row, where the variance of the mean is past the range of `f64`.
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
-    /// `None` for a point that integrates no covariance.
+    /// The law the point is the mean of, `None` where that is the plug-in.
     pub point_covariance: Option<InferenceCovarianceMode>,
     pub credible: Option<CredibleBand>,
     /// `None` when it was not asked for, and for a family without one.
@@ -365,8 +366,11 @@ pub struct Posterior<'a> {
     predictor: &'a dyn Predictor,
     fit: &'a UnifiedFitResult,
     law: ResolvedFamilyStrategy,
-    /// The centre of the coefficient posterior less the published coefficients.
+    /// The centre of the published law less the fitted coefficients. Where the mean is straight, that
+    /// centre is the point estimate; a curved mean is averaged over the conditional law.
     shift: Option<&'a Array1<f64>>,
+    /// The same for the law of each of the `covariances`.
+    shifts: Vec<Option<&'a Array1<f64>>>,
     /// The point's covariance first and the bands' last, one entry when they are the same. In a
     /// constrained fit each has the inequality-truncated law of the active coefficients beside it.
     covariances: Vec<(PredictionCovarianceBackend<'a>, Option<ConstrainedProjectionLaw<'a>>)>,
@@ -393,7 +397,8 @@ pub fn with_posterior<T>(
     let label = format!("{} prediction", spec.name());
     fit.require_posterior_mean(&label)?;
     let integrates = spec.has_curved_mean();
-    let shift = fit.posterior_shift()?;
+    let shift = fit.posterior_shift(fit.published_covariance_mode())?;
+    let mut shifts = Vec::new();
     let conditional = InferenceCovarianceMode::Conditional;
     let constrained = fit
         .geometry
@@ -407,6 +412,7 @@ pub fn with_posterior<T>(
             .filter(|posterior| posterior.unconstrained_center().is_ok())
             .map(|_| fit.constrained_law(conditional))
             .transpose()?;
+        shifts.push(fit.posterior_shift(conditional)?);
         covariances.push((covariance, law));
     }
     if let Some(bands) = bands {
@@ -414,6 +420,7 @@ pub fn with_posterior<T>(
         let law = constrained
             .map(|_| fit.constrained_law(bands.covariance))
             .transpose()?;
+        shifts.push(fit.posterior_shift(bands.covariance)?);
         covariances.push((covariance, law));
     }
     let (covariances, laws): (Vec<_>, Vec<_>) = covariances.into_iter().unzip();
@@ -443,6 +450,7 @@ pub fn with_posterior<T>(
         fit,
         law,
         shift,
+        shifts,
         covariances,
         integrates,
         bands,
@@ -457,8 +465,11 @@ impl Posterior<'_> {
     ) -> Result<PosteriorPrediction, EstimationError> {
         let eta = self.predictor.linear_predictor(input)?;
         let mean_plugin = self.law.inverse_link_array(eta.view())?;
-        let shifted = self.shift.map(|shift| &eta + &input.design.dot(shift));
-        let center = shifted.as_ref().unwrap_or(&eta);
+        let moved = |shift: Option<&Array1<f64>>| match shift {
+            Some(shift) => &eta + &input.design.dot(shift),
+            None => eta.clone(),
+        };
+        let centers: Vec<_> = self.shifts.iter().map(|&shift| moved(shift)).collect();
         if let Some(extra) = terms.extrapolation_variance
             && extra.len() != eta.len()
         {
@@ -483,9 +494,10 @@ impl Posterior<'_> {
         let mut posteriors: Vec<_> = variances
             .into_iter()
             .zip(&self.covariances)
-            .map(|([[variance]], (covariance, law))| EtaPosterior {
+            .zip(&centers)
+            .map(|(([[variance]], (covariance, law)), eta)| EtaPosterior {
                 input,
-                eta: center,
+                eta,
                 standard_error: match (terms.extrapolation_variance, law) {
                     (Some(extra), None) => (variance + extra).mapv_into(f64::sqrt),
                     _ => variance.mapv_into(f64::sqrt),
@@ -519,7 +531,7 @@ impl Posterior<'_> {
             Some(posterior) if self.integrates => {
                 self.predictor.posterior_mean(posterior)?
             }
-            _ => (mean_plugin.clone(), None),
+            _ => (self.law.inverse_link_array(moved(self.shift).view())?, None),
         };
         let (mut credible, mut observation) = match (&self.bands, posteriors.pop()) {
             (Some(bands), Some(posterior)) => {
@@ -551,9 +563,11 @@ impl Posterior<'_> {
             mean_plugin,
             mean,
             score_derivative,
-            point_covariance: self
-                .integrates
-                .then_some(InferenceCovarianceMode::Conditional),
+            point_covariance: if self.integrates {
+                Some(InferenceCovarianceMode::Conditional)
+            } else {
+                self.shift.map(|_| self.fit.published_covariance_mode())
+            },
             credible,
             observation,
             eta,

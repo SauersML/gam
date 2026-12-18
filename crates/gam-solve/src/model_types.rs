@@ -165,7 +165,7 @@ pub use result_types::{
     FacePositivityRoute, RailFaceKind,
     OuterHessianAbsence, OuterStationarityCertificate, OuterWarmStartRecord, RailCoordinate,
     RailTailEvidence,
-    PosteriorCenter, RailedCoordinateFact, RankConstancyNotEvaluated,
+    NormalLaw, PosteriorCenter, RailedCoordinateFact, RankConstancyNotEvaluated,
     SmoothingCorrectionAbsence,
     SmoothingCorrectionMethod, SmoothingFactors, UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry,
     ensure_finite_scalar, is_zero_dispersion_boundary,

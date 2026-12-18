@@ -42,8 +42,7 @@ impl QuadraticFit<'_> {
     ) -> Result<AveragedCorrection, String> {
         let averages = self.averages(inverse_root, rho_covariance.nrows(), walls, None);
         let law = averages.and_then(|averages| self.combined(averages, rho_covariance, slopes));
-        let law = law.map_err(|error| error.to_string())?.about_the_coefficients();
-        law.correction(inverse_root, walls)
+        law.map_err(|error| error.to_string())?.correction(inverse_root, walls)
     }
 }
 
@@ -439,6 +438,9 @@ fn one_strength_gets_its_average() {
         assert_close(&(&inverse * 0.4 + &correction.matrix), &law, 1e-8);
         let root = correction.covariance_root(&inverse_root);
         assert_close(&root.dot(&root.t()), &law, 1e-8);
+        let (root, moved) = correction.root_and_shift(&inverse_root);
+        assert_close(&(root.dot(&root.t()) + shift.dot(&shift.t())), &law, 1e-8);
+        assert_close(&moved.insert_axis(Axis(1)), &shift.to_owned(), 1e-8);
     }
     assert!(narrowed > 0, "no strength narrowed a direction");
 }

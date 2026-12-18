@@ -11,8 +11,8 @@
 //! starts from, those of a constant curve, which no strength can take away. For a fit that knows its
 //! strengths this is the accepted fit itself or one beside it.
 //!
-//! The published coefficients stay where they are. How far they are from the average's mean belongs
-//! to their uncertainty.
+//! The published coefficients stay where they are, and how far they are from the average's mean
+//! belongs to their uncertainty. The fit's own law under uncertain strengths is about that mean.
 
 use super::inference::AcceptedFit;
 use super::inference_factor::InverseHessian;
@@ -21,7 +21,7 @@ use super::posterior_center::{NearestLaw, nearest_law, row_spreads};
 use super::*;
 use crate::estimate::penalty::map_hessian_to_original_basis;
 use crate::estimate::smoothing_correction::with_parabola;
-use crate::model_types::SmoothingCorrectionMethod;
+use crate::model_types::{NormalLaw, SmoothingCorrectionMethod};
 use crate::strength_average::{QuadraticFit, root_of_the_sum};
 use gam_linalg::faer_ndarray::fast_ata;
 use gam_linalg::matrix::LinearOperator;
@@ -188,6 +188,14 @@ fn profiled_ratio(at: &PirlsResult, fit: &PirlsResult) -> f64 {
 }
 
 impl AveragedLaw {
+    /// The average of a likelihood that is a parabola, from the accepted fit alone.
+    pub(super) fn of_a_parabola(
+        method: SmoothingCorrectionMethod,
+        (root, shift): (Array2<f64>, Array1<f64>),
+    ) -> Self {
+        Self { method, reference: None, root, shift }
+    }
+
     /// `R` with `R·Rᵀ` its covariance about the coefficients of the accepted fit.
     pub(super) fn root_about_the_mode(&self, fit: &AcceptedFit<'_, '_>) -> Array2<f64> {
         let away = match &self.reference {
@@ -199,17 +207,16 @@ impl AveragedLaw {
         root_of_the_sum(self.root.clone(), &away.insert_axis(Axis(1)))
     }
 
-    /// `R` with `R·Rᵀ` the second moment of the normal nearest to this law about the centre of `law`, the
-    /// normal nearest to the posterior of the accepted `fit`.
-    pub(super) fn root_about_the_centre(
+    /// The normal nearest to this law. `law` is the one nearest to the posterior of the accepted `fit`.
+    pub(super) fn nearest(
         &self,
         fit: &AcceptedFit<'_, '_>,
         law: &NearestLaw<'_>,
         scale: f64,
-    ) -> Result<Array2<f64>, String> {
-        let centre = coefficients(fit.pirls) + &law.shift;
+    ) -> Result<NormalLaw, String> {
         let at = self.reference.as_ref().map_or(*fit, |reference| reference.place.accepted(fit));
-        let own = self.reference.as_ref().map(|Reference { inverse_root, .. }| {
+        let curved = fit.config.likelihood.spec.has_curved_mean();
+        let own = self.reference.as_ref().filter(|_| curved).map(|Reference { inverse_root, .. }| {
             let scale = scale * profiled_ratio(at.pirls, fit.pirls);
             let inverse = InverseHessian::Root(inverse_root);
             let covariance = fast_ata(&inverse_root.t()) * scale;
@@ -226,7 +233,7 @@ impl AveragedLaw {
         });
         let law = own.as_ref().unwrap_or(law);
         let shift = law.carry(&self.shift.clone().insert_axis(Axis(1)))?;
-        let away = coefficients(at.pirls) + &law.shift + &shift.column(0) - &centre;
-        Ok(root_of_the_sum(law.carry(&self.root)?, &away.insert_axis(Axis(1))))
+        let shift = coefficients(at.pirls) - coefficients(fit.pirls) + &law.shift + &shift.column(0);
+        Ok(NormalLaw { shift: Some(shift), root: Some(law.carry(&self.root)?) })
     }
 }

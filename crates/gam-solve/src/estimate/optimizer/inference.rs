@@ -297,7 +297,7 @@ pub(super) struct CoefficientCovariance {
     /// The conditional standard errors of a fit that forms no covariance.
     pub(super) standard_errors: Option<Array1<f64>>,
     pub(super) correction: Option<Array2<f64>>,
-    /// The average behind the correction, where the likelihood is no parabola.
+    /// The average behind the correction, where no constraint cuts it.
     pub(super) averaged: Option<AveragedLaw>,
     pub(super) correction_method: Option<SmoothingCorrectionMethod>,
     pub(super) first_order_correction: Option<Array2<f64>>,
@@ -534,6 +534,10 @@ impl CoefficientCovariance {
                     return Ok(None);
                 };
                 let root = constrained.is_none().then(|| averaged.covariance_root(inverse.root()));
+                if constrained.is_none() {
+                    let own = averaged.root_and_shift(inverse.root());
+                    self.averaged = Some(AveragedLaw::of_a_parabola(averaged.method, own));
+                }
                 (averaged.matrix, averaged.method, root)
             }
         };

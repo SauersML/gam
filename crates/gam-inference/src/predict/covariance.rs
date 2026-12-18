@@ -95,7 +95,7 @@ pub(crate) fn conditional_covariance<'a>(
     label: &str,
 ) -> Result<PredictionCovarianceBackend<'a>, EstimationError> {
     fit.require_posterior_mean(label)?;
-    if let Some(root) = fit.nearest_normal().and_then(|nearest| nearest.conditional.as_ref()) {
+    if let Some(root) = fit.posterior_root(InferenceCovarianceMode::Conditional) {
         return of_nearest_normal(root, expected_dim, label);
     }
     let mut rejected = String::new();
@@ -156,12 +156,8 @@ pub fn reported_covariance<'a>(
         return conditional_covariance(fit, expected_dim, label);
     }
     fit.require_posterior_mean(label)?;
-    let corrected = match (fit.nearest_normal(), fit.beta_covariance_corrected()) {
-        (Some(nearest), _) => nearest
-            .corrected
-            .as_ref()
-            .map(|root| of_nearest_normal(root, expected_dim, label))
-            .transpose()?,
+    let corrected = match (fit.posterior_root(mode), fit.beta_covariance_corrected()) {
+        (Some(root), _) => Some(of_nearest_normal(root, expected_dim, label)?),
         (None, Some(covariance)) => {
             validate_dense_prediction_covariance(covariance.view(), expected_dim, label)
                 .map_err(EstimationError::InvalidInput)?;
