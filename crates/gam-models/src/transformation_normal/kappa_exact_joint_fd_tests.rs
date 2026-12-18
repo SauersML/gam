@@ -22,9 +22,9 @@
 #![cfg(test)]
 
 use super::*;
-use gam_linalg_test_support::fd_checker::{FdVerdict, RiddersConfig, ridders_derivative};
-use gam_linalg_test_support::numeric_derivative::{StencilErrorPowers, ridders_from_stencil};
-use gam_test_support::FdDerivativeJudgement;
+use gam_test_support::numeric_derivative::{
+    FdVerdict, RiddersConfig, StencilErrorPowers, ridders_derivative, ridders_from_stencil,
+};
 use gam_terms::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
     OneDimensionalBoundary, SpatialIdentifiability,

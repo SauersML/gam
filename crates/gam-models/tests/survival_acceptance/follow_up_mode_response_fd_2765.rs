@@ -5,7 +5,7 @@
 //! channel of the slope only. The Jeffreys term is built from the derivative of that Hessian,
 //! so the response belonged to another model.
 
-use gam_linalg_test_support::numeric_derivative::{
+use gam_test_support::numeric_derivative::{
     RiddersConfig, StencilErrorPowers, ridders_from_stencil,
 };
 use gam_models::fit_orchestration::{FitConfig, fit_from_formula};

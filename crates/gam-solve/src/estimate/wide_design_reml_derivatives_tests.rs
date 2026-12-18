@@ -64,7 +64,7 @@ fn double_penalty(k: usize) -> [Array2<f64>; 2] {
     t /= t.dot(&t).sqrt();
     let null_projector =
         Array2::from_shape_fn((k, k), |(i, j)| ones[i] * ones[j] + t[i] * t[j]);
-    [gam_linalg_test_support::coefficient_difference_penalty(k, 2), null_projector]
+    [gam_test_support::coefficient_difference_penalty(k, 2), null_projector]
 }
 
 /// The wide design, its response, and its twelve penalties.

@@ -65,7 +65,7 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
     let offset = Array1::<f64>::zeros(ROWS);
     let specs = vec![PenaltySpec::from_blockwise_ref(&BlockwisePenalty::new(
         0..BASIS,
-        gam_linalg_test_support::coefficient_difference_penalty(BASIS, 2),
+        gam_test_support::coefficient_difference_penalty(BASIS, 2),
     ))];
     let ext = ExternalOptimOptions {
         family: LikelihoodSpec::new(family, InverseLink::Standard(link)),
