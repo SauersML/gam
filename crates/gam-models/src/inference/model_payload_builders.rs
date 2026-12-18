@@ -1747,7 +1747,6 @@ mod survival_payload_decline_tests {
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
             outer_iterations: 0,
-            outer_converged: true,
             outer_gradient_norm: None,
             standard_deviation: 1.0,
             covariance_conditional: (!declined).then(|| Array2::eye(2)),

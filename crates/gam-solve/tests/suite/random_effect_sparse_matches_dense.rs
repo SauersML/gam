@@ -88,9 +88,7 @@ fn many_level_random_effect_sparse_fit_matches_the_dense_fit() {
             None,
             &options,
         );
-        let fit = fit.expect("a fit");
-        assert!(fit.outer_converged);
-        fit
+        fit.expect("a fit")
     });
     let close = |what: &str, [dense, sparse]: [f64; 2], limit: f64| {
         assert!((sparse - dense).abs() <= limit, "{what}: sparse {sparse:e}, dense {dense:e}");

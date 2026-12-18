@@ -1766,7 +1766,6 @@ fn survival_unified_fit_result(
         // The counts are the selection's, not those of the inner solve (#2301). A fit without a
         // smoothing coordinate has only the inner residual to report.
         outer_iterations,
-        outer_converged: true,
         outer_gradient_norm: criterion_certificate
             .as_ref()
             .map(|certificate| certificate.stationarity.projected_norm())

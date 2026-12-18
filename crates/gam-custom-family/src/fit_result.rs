@@ -341,8 +341,7 @@ pub struct BlockwiseFitResultParts {
     pub penalized_objective: f64,
     pub outer_iterations: usize,
     /// `None` = no gradient measured at termination (cache-hit, gradient-free,
-    /// or trivial early-exit); `Some(g)` = measured norm. `outer_converged`
-    /// is the authoritative convergence signal.
+    /// or trivial early-exit); `Some(g)` = measured norm.
     pub outer_gradient_norm: Option<f64>,
     /// First-order optimality certificate from the outer smoothing solve
     /// (#934). `None` is valid only when no outer iteration ran (for example,
@@ -698,7 +697,6 @@ pub fn blockwise_fit_from_parts(
         stable_penalty_term,
         penalized_objective: Some(penalized_objective),
         outer_iterations,
-        outer_converged: true,
         outer_gradient_norm,
         standard_deviation: 1.0,
         covariance_conditional,

@@ -117,7 +117,6 @@ fn the_search_of_every_family_takes_newton_steps() {
             &options,
         )
         .unwrap_or_else(|error| panic!("{label}: {error:?}"));
-        assert!(fit.outer_converged, "{label}");
         assert!(fit.iterations <= 30, "{label}: {} outer iterations", fit.iterations);
     }
 }
@@ -489,7 +488,6 @@ fn searched() -> UnifiedFitResultParts {
         stable_penalty_term: 0.3,
         penalized_objective: Some(0.7),
         outer_iterations: 3,
-        outer_converged: true,
         outer_gradient_norm: Some(0.05),
         standard_deviation: 1.1,
         covariance_conditional: None,
@@ -555,16 +553,10 @@ fn assembled(parts: UnifiedFitResultParts) -> UnifiedFitResult {
 /// A fit is the end of a search that converged and has the certificate to show for it.
 #[test]
 fn only_a_certified_search_gives_a_fit() {
-    let cases: [(&str, fn(&mut UnifiedFitResultParts)); 2] = [
-        ("stopped", |parts| parts.outer_converged = false),
-        ("uncertified", |parts| parts.artifacts.criterion_certificate = None),
-    ];
-    for (what, change) in cases {
-        let mut parts = searched();
-        change(&mut parts);
-        let error = UnifiedFitResult::try_from_parts(parts).expect_err(what);
-        assert!(matches!(error, EstimationError::FitDidNotConverge { .. }), "{what}: {error:?}");
-    }
+    let mut parts = searched();
+    parts.artifacts.criterion_certificate = None;
+    let error = UnifiedFitResult::try_from_parts(parts).expect_err("no certificate");
+    assert!(matches!(error, EstimationError::FitDidNotConverge { .. }), "{error:?}");
 }
 
 /// Two stores of one uncertainty once drifted apart (#1789). A fit that carries both is the

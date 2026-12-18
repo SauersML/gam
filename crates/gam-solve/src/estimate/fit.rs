@@ -130,7 +130,6 @@ fn fit_penalized_design(
         stable_penalty_term: result.stable_penalty_term,
         penalized_objective: result.reml_score,
         outer_iterations: result.iterations,
-        outer_converged: result.outer_converged,
         outer_gradient_norm: Some(result.finalgrad_norm),
         standard_deviation: result.standard_deviation,
         covariance_conditional: result.covariance_conditional,

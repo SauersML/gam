@@ -1991,7 +1991,6 @@ pub struct UnifiedFitResultParts {
     /// rejects any other pairing.
     pub penalized_objective: Option<f64>,
     pub outer_iterations: usize,
-    pub outer_converged: bool,
     pub outer_gradient_norm: Option<f64>,
     pub standard_deviation: f64,
     pub covariance_conditional: Option<Array2<f64>>,
@@ -2117,13 +2116,6 @@ impl FitConvergenceEvidence {
                     .to_string(),
             ));
         }
-        if !parts.outer_converged {
-            return Err(Self::assembly_error(
-                parts,
-                "optimizer reported non-convergence".to_string(),
-            ));
-        }
-
         let (outer_iterations, outer) = FitOuterConvergenceEvidence::of(
             parts.outer_iterations,
             &parts.log_lambdas,

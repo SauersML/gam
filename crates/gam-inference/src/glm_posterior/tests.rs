@@ -797,7 +797,6 @@ fn hmc_test_fit(
         // exercised an outer search; declaring them fixed-ρ fits states
         // what they actually are.
         outer_iterations: 0,
-        outer_converged: true,
         outer_gradient_norm: None,
         standard_deviation: 1.0,
         covariance_conditional: None,
@@ -914,7 +913,6 @@ fn hmc_whitening_rejects_covariance_only_fit_without_synthesizing_hessian() {
         // exercised an outer search; declaring them fixed-ρ fits states
         // what they actually are.
         outer_iterations: 0,
-        outer_converged: true,
         outer_gradient_norm: None,
         standard_deviation: 1.0,
         covariance_conditional: Some(array![[0.5]]),

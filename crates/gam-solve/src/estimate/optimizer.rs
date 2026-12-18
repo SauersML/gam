@@ -458,7 +458,6 @@ pub(crate) fn optimize_external_design_with_specs(
         // zero is a measured count (#2622).
         iterations: outer.iterations,
         finalgrad_norm,
-        outer_converged: true,
         pirls_status: accepted.status,
         deviance,
         stable_penalty_term: penalty,

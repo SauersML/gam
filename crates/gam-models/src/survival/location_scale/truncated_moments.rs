@@ -506,7 +506,6 @@ mod tests {
                 outer_iterations: 0,
                 outer_gradient_norm: None,
                 criterion_certificate: None,
-                outer_converged: true,
                 covariance_conditional: Some(sigma_pi.clone()),
                 covariance_corrected: None,
                 smoothing_correction: None,
@@ -690,7 +689,6 @@ mod tests {
             outer_iterations: 0,
             outer_gradient_norm: None,
             criterion_certificate: None,
-            outer_converged: true,
             covariance_conditional: Some(conditional.clone()),
             covariance_corrected: Some(law.covariance(&ambient).expect("its covariance")),
             smoothing_correction: Some((

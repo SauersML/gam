@@ -1400,7 +1400,6 @@ fn fit_bounded_term_collection_with_design(
         penalized_objective: criterion,
         outer_iterations: fit.outer_iterations,
         // `fit_custom_family` returns only a fit whose searches both ended with a certificate.
-        outer_converged: true,
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         outer_gradient_norm: fit.outer_gradient_norm,
         standard_deviation,

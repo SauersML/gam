@@ -818,7 +818,6 @@ mod unseen_level_prior_scale_tests {
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
             outer_iterations: 0,
-            outer_converged: true,
             outer_gradient_norm: None,
             standard_deviation,
             covariance_conditional: Some(Array2::zeros((2, 2))),

@@ -95,7 +95,6 @@ fn saved_fit(blocks: Vec<FittedBlock>) -> UnifiedFitResult {
         stable_penalty_term: 0.0,
         penalized_objective: Some(0.0),
         outer_iterations: 0,
-        outer_converged: true,
         outer_gradient_norm: None,
         standard_deviation: 1.0,
         covariance_conditional: Some(Array2::zeros((p, p))),

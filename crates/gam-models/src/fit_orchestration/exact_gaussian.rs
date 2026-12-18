@@ -530,7 +530,6 @@ fn deterministic_gaussian_standard_fit(
             stable_penalty_term: 0.0,
             penalized_objective: None,
             outer_iterations: 0,
-            outer_converged: true,
             outer_gradient_norm: Some(0.0),
             standard_deviation: 0.0,
             covariance_conditional: Some(ndarray::Array2::<f64>::zeros((p, p))),
