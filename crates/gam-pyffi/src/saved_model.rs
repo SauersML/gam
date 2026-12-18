@@ -12,7 +12,7 @@ use crate::PyObject;
 use crate::response_geometry::PyResponseGeometryModel;
 use crate::table::PyEncodedTable;
 use gam::event_history::EVENT_HISTORY_MODEL_KIND;
-use gam::families::fit_orchestration::schema_factor_columns;
+use gam::families::fit_orchestration::{FitFailure, schema_factor_columns};
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label,
     saved_model_summary,
@@ -346,7 +346,9 @@ fn report_html(
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
     let table = table.map(|table| table.training_rows(py, &model)).transpose()?;
-    detach_py_result(py, "report_html", move || {
-        render_html(&saved_model_report(&model, "<in-memory>".to_string(), table.as_ref())?)
-    })
+    let report = move || {
+        let input = saved_model_report(&model, "<in-memory>".to_string(), table.as_ref())?;
+        Ok(render_html(&input).map_err(FitFailure::invariant)?)
+    };
+    detach_typed_py_result(py, "report_html", report, workflow_error_to_pyerr)
 }
