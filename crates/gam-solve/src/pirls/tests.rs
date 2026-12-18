@@ -8,7 +8,7 @@ use gam_math::probability::standard_normal_quantile;
 use gam_math::special::trigamma;
 use gam_problem::{
     LikelihoodScaleMetadata, LinkComponent, LogSmoothingParamsView, MixtureLinkSpec,
-    PRIMAL_FEASIBILITY_TOL, SasLinkState,
+    PRIMAL_FEASIBILITY_TOL, BetaLogisticState,
 };
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::array;
@@ -600,13 +600,8 @@ fn the_observed_beta_weight_keeps_its_order_in_the_tails() {
 fn a_row_has_the_curvature_of_its_score() {
     let log = standard(StandardLink::Log);
     let logit = standard(StandardLink::Logit);
-    let state = |epsilon: f64, log_delta: f64| SasLinkState {
-        epsilon,
-        log_delta,
-        delta: log_delta.exp(),
-    };
-    let beta_logistic = InverseLink::BetaLogistic(state(0.35, 0.6));
-    let sas = InverseLink::Sas(state(-0.3, 0.25));
+    let beta_logistic =
+        InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.35, log_delta: 0.6 });
     let mixture = InverseLink::Mixture(
         crate::mixture_link::state_fromspec(&MixtureLinkSpec {
             components: vec![LinkComponent::Logit, LinkComponent::Probit],
@@ -627,9 +622,6 @@ fn a_row_has_the_curvature_of_its_score() {
         (ResponseFamily::Binomial, &beta_logistic, 1.0, 300.0),
         (ResponseFamily::Binomial, &beta_logistic, 0.0, 764.0),
         (ResponseFamily::Binomial, &beta_logistic, 0.25, -900.0),
-        (ResponseFamily::Binomial, &sas, 1.0, 8.0),
-        (ResponseFamily::Binomial, &sas, 0.0, 60.0),
-        (ResponseFamily::Binomial, &sas, 0.25, -60.0),
         (ResponseFamily::Binomial, &mixture, 1.0, -2.0),
         (ResponseFamily::Binomial, &mixture, 0.0, 2.0),
     ] {
@@ -650,7 +642,7 @@ fn a_row_has_the_curvature_of_its_score() {
                 .eta_score
         };
         // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
-        // rounding over `h`. The sinh-arcsinh score at 8 falls by `e^26` for each unit.
+        // rounding over `h`.
         let h = 0.001;
         let slope = (8.0 * (score(eta + h) - score(eta - h))
             - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
@@ -989,7 +981,7 @@ fn a_cold_start_is_the_constant_mean() {
     let (y, phi) = (array![0.6_f64, 1.4, 0.9, 2.2], 0.7);
     let config = config(
         canonical(ResponseFamily::InverseGaussian, &standard(StandardLink::InverseSquared))
-            .with_dispersion_phi_frozen_for_search(phi),
+            .with_scale_held(phi),
         100,
     );
     let offset = Array1::zeros(4);

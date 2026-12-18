@@ -779,11 +779,6 @@ impl ActiveConstraintFaceGeometry {
         self.rank
     }
 
-    /// Largest singular value of the row-normalized face.
-    pub fn largest_singular_value(&self) -> f64 {
-        self.singular.iter().fold(0.0_f64, |largest, &s| largest.max(s))
-    }
-
     /// Smallest singular value retained by the rank decision. `0.0` for an
     /// empty rank, which `active_constraint_face_geometry` already refuses.
     pub fn smallest_retained_singular_value(&self) -> f64 {
@@ -797,11 +792,6 @@ impl ActiveConstraintFaceGeometry {
     /// Tangent geometry of the face, decided by the same rank rule.
     pub fn tangent(&self) -> &ActiveConstraintTangentGeometry {
         &self.tangent
-    }
-
-    /// Consume the geometry for its tangent basis.
-    pub fn into_tangent(self) -> ActiveConstraintTangentGeometry {
-        self.tangent
     }
 
     /// Minimum-Euclidean-norm solution of `A δ = rhs` over the numerically
@@ -1020,7 +1010,7 @@ mod active_constraint_tangent_geometry_tests {
         else {
             panic!("rank-two face in three dimensions must have a tangent");
         };
-        let ActiveConstraintTangentGeometry::Tangent(shared) = geometry.into_tangent() else {
+        let ActiveConstraintTangentGeometry::Tangent(shared) = geometry.tangent() else {
             panic!("face geometry must agree that the face has a tangent");
         };
         assert_eq!(direct.dim(), shared.dim());

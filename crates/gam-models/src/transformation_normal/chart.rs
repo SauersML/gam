@@ -19,8 +19,7 @@
 //! (gam#2680).
 
 use super::{
-    ISplineBoundary, ispline_modelling_interval,
-    ispline_value_and_first_derivative, standard_normal_quantile,
+    ispline_modelling_interval, ispline_value_and_first_derivative, standard_normal_quantile,
 };
 use gam_terms::basis::{quantile_knot_support, quantile_knots};
 use ndarray::{Array1, Array2, ArrayView1};
@@ -199,9 +198,9 @@ impl CtnResponseChart {
     /// The value basis `[1, I_k(y)]` and slope basis `[0, M_k(y)]` at arbitrary
     /// responses.
     ///
-    /// Past the knots both continue affinely ([`ISplineBoundary::LinearTails`]).
+    /// Past the knots both continue affinely.
     /// The fitted density is `φ(h)·h'` on the whole line, so `h` has to reach
-    /// `±∞`; with the evaluator's default, constant continuation the tails of the
+    /// `±∞`; with a constant continuation the tails of the
     /// model would be the numerical floor `ε·(y − median)` alone (gam#2600). The
     /// price is that a positive response can be extrapolated below zero; a model
     /// that has to respect a bound belongs on a transformed scale.
@@ -213,13 +212,9 @@ impl CtnResponseChart {
         if let Some((i, y)) = response.iter().enumerate().find(|(_, y)| !y.is_finite()) {
             return Err(format!("CTN response[{i}] is not finite: {y}"));
         }
-        let (value, slope) = ispline_value_and_first_derivative(
-            response,
-            self.knots.view(),
-            self.degree,
-            ISplineBoundary::LinearTails,
-        )
-        .map_err(|error| format!("CTN response basis failed: {error}"))?;
+        let (value, slope) =
+            ispline_value_and_first_derivative(response, self.knots.view(), self.degree)
+                .map_err(|error| format!("CTN response basis failed: {error}"))?;
         Ok((
             self.with_location(value, 1.0)?,
             self.with_location(slope, 0.0)?,

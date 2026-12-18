@@ -95,9 +95,9 @@ pub(crate) fn optimize_external_design_with_specs(
     let x_fit = conditioning.apply_to_design(&x);
     let mut constraints =
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
-    let (mut cfg, sas_link) = resolved_external_config(opts)?;
+    let (mut cfg, beta_logistic) = resolved_external_config(opts)?;
     reject_prefit_unidentifiable_unpenalized_space(w, p, &canonical)?;
-    let shape = ShapeSearch::of(opts, sas_link, &cfg, y, offset, w)?;
+    let shape = ShapeSearch::of(opts, beta_logistic, &cfg, y, offset, w)?;
     if let Some(shape) = &shape {
         cfg = shape.config_at(&cfg, ArrayView1::from(&shape.start()))?;
     }
@@ -184,12 +184,16 @@ pub(crate) fn optimize_external_design_with_specs(
     };
 
     let mut cfg = cfg;
+    let refused = |error| {
+        if opts.family.is_binomial() { with_too_few_cases(error, y, w, p) } else { error }
+    };
     let mut restart: Option<Array1<f64>> = None;
     let mut lower_face_probe = None;
     let mut outer = loop {
         let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
-                let (mut outer, probe) = search.over_rho_and_shape(&mut state, shape)?;
+                let (mut outer, probe) =
+                    search.over_rho_and_shape(&mut state, shape).map_err(refused)?;
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
                 install_shape(&mut state, &cfg);
@@ -207,7 +211,8 @@ pub(crate) fn optimize_external_design_with_specs(
                 outer
             }
             _ => {
-                let (outer, probe) = search.over_rho(&mut state, restart.as_ref())?;
+                let (outer, probe) =
+                    search.over_rho(&mut state, restart.as_ref()).map_err(refused)?;
                 lower_face_probe = probe.or(lower_face_probe);
                 outer
             }
@@ -215,9 +220,10 @@ pub(crate) fn optimize_external_design_with_specs(
         // An admitted correction changes the criterion, so the search goes on
         // under it from this optimum (#1082), unless the optimum is that of the
         // corrected criterion too (#4595). The band the certificate judged the
-        // criterion in is what the correction is resolved to (#3004).
+        // criterion in is what the correction is resolved to (#3004). A fit that only
+        // starts another search leaves the correction to that one.
         let rho = outer.rho.slice(s![..k]).to_owned();
-        if !opts.fit.evidence_only
+        if !(opts.fit.evidence_only || opts.fit.preliminary)
             && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
@@ -237,7 +243,7 @@ pub(crate) fn optimize_external_design_with_specs(
         break outer;
     };
     if !outer.rho.is_empty() && !certified_optimum(&outer) {
-        return Err(EstimationError::RemlDidNotConverge {
+        return Err(refused(EstimationError::RemlDidNotConverge {
             context: "standard REML".to_string(),
             reason: format!(
                 "the outer search ended without a certified optimum (converged={}, \
@@ -250,7 +256,7 @@ pub(crate) fn optimize_external_design_with_specs(
             projected_grad_norm: outer.final_grad_norm.filter(|norm| norm.is_finite()),
             stationarity_standard: gam_problem::StationarityStandard::NoComparison,
             rho_checkpoint: outer.rho.to_vec(),
-        });
+        }));
     }
 
     // The rest reads the criterion and its inner state at the certified point
@@ -441,7 +447,7 @@ pub(crate) fn optimize_external_design_with_specs(
     drop(memory);
 
     let standard_deviation = dispersion.response.phi().sqrt();
-    // The shape of a blended, SAS or beta-logistic link is fitted too, and the likelihood belongs
+    // The shape of a blended or beta-logistic link is fitted too, and the likelihood belongs
     // to the fitted one.
     let mut likelihood = accepted.likelihood.clone();
     likelihood.spec.link = cfg.link_kind.clone();
@@ -515,6 +521,27 @@ pub(crate) fn optimize_external_design_with_specs(
     conditioning.backtransform_external_result(result)
 }
 
+/// A yes/no response with fewer cases of its rarer outcome than the model has coefficients leaves
+/// the curve open. A search that is refused there says so first, and names what has an answer.
+fn with_too_few_cases(
+    mut error: EstimationError,
+    y: ArrayView1<'_, f64>,
+    w: ArrayView1<'_, f64>,
+    p: usize,
+) -> EstimationError {
+    let (cases, all) = (y.dot(&w), w.sum());
+    let rarer = cases.min(all - cases);
+    if rarer < p as f64
+        && let EstimationError::RemlDidNotConverge { reason, .. } = &mut error
+    {
+        *reason = format!(
+            "the rarer of the two outcomes has only {rarer} of {all} cases, too few for the {p} \
+             coefficients of this model; use a simpler one, such as a straight line. {reason}"
+        );
+    }
+    error
+}
+
 /// The reported fit: the solve at the certified ρ, with the family's own dispersion
 /// refined at the converged predictor (#678, #769). λ is fixed, so the two cannot
 /// chase each other. A Gaussian fit solves from the search's own sufficient statistics.
@@ -552,7 +579,7 @@ fn fit_from(
     // The outer search estimated `θ`, so every solve holds it.
     let held = match cfg.likelihood.scale {
         LikelihoodScaleMetadata::EstimatedNegBinTheta { theta } => {
-            config.likelihood = cfg.likelihood.clone().with_negbin_theta_frozen_for_search(theta);
+            config.likelihood = cfg.likelihood.clone().with_scale_held(theta);
             true
         }
         _ => false,
@@ -625,5 +652,33 @@ fn identity_residual_sum_of_squares(
         0.0
     } else {
         sum
+    }
+}
+
+#[cfg(test)]
+mod too_few_cases_tests {
+    use super::{Array1, EstimationError, with_too_few_cases};
+
+    #[test]
+    fn a_refused_search_says_when_the_cases_are_too_few() {
+        let refusal = || EstimationError::RemlDidNotConverge {
+            context: "standard REML".to_string(),
+            reason: "the slope is not zero".to_string(),
+            iterations: 23,
+            final_value: 5.6,
+            projected_grad_norm: Some(4.6),
+            stationarity_standard: gam_problem::StationarityStandard::NoComparison,
+            rho_checkpoint: vec![-16.5],
+        };
+        let said = |cases: usize| {
+            let y = Array1::from_shape_fn(50, |row| f64::from(u8::from(row < cases)));
+            with_too_few_cases(refusal(), y.view(), Array1::ones(50).view(), 10).to_string()
+        };
+        for cases in [1, 49] {
+            let said = said(cases);
+            assert!(said.contains("only 1 of 50 cases, too few for the 10"), "{said}");
+            assert!(said.contains("the slope is not zero"), "{said}");
+        }
+        assert_eq!(said(20), refusal().to_string());
     }
 }

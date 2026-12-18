@@ -93,14 +93,12 @@ impl CustomFamily for ArmableQuarticFamily {
         Ok(Some(array![[2.0 * self.curvature * beta * d_beta_flat[0]]]))
     }
 
-    fn exact_newton_hessian_second_directional_derivative(
+    fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_eq!(block_idx, 0, "the quartic family has one block");
         assert!(
             block_states[0].beta.iter().all(|value| value.is_finite()),
             "the quartic second directional derivative owes a finite mode"

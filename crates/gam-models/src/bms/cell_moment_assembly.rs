@@ -13,29 +13,9 @@ use crate::latent_anchor::{
     AnchorGridOwned, AnchorTaylor, anchor_taylor_in_slot, solve_anchor, solve_anchor_in_slot,
 };
 
-/// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
-///
-/// The exact-cache (`BernoulliMarginalSlopeExactEvalCache`) — per-row solved
-/// intercept contexts plus the batched per-row cell-moment partition/moments
-/// — is a *pure* function of the family/data identity and the current coefficient
-/// state (`block_states` betas + etas).
-/// The outer BFGS issues a `Value` eval immediately followed by a
-/// `ValueAndGradient` eval at the SAME ρ (hence the same converged β̂), and the
-/// line search re-probes ρ values that map back to an already-evaluated β̂; each
-/// such revisit reconstructs a fresh Hessian workspace which rebuilds this
-/// exact-cache from scratch (`build_exact_eval_cache` →
-/// `Arc::new`). Together with the joint-Hessian build this O(n·cells) rebuild is
-/// the bulk of biobank-fit wall-clock.
-///
-/// It is a module-level `OnceLock<Mutex<..>>` with FIFO capacity 2, here keyed by a
-/// content fingerprint over EXACTLY the build inputs. Reuse is gated on exact
-/// byte-equality of that fingerprint, so a hit returns an `Arc` to a cache that
-/// is bit-identical to a fresh rebuild — identical row contexts, cell moments,
-/// gradient, Hessian, and LAML cost. A miss builds, stores (evicting the older
-/// of the two retained entries), and returns. Memory is bounded to the last two
-/// distinct β̂ exact-caches (each O(n·cells); at biobank scale ≈ a few hundred
-/// MB, well within the box's headroom, and the FIFO-2 cap is the same bound the
-/// assembled-operator cache uses one layer up).
+/// The exact caches of the last points that were evaluated, by a fingerprint of what they are
+/// built from. The solver, its Jeffreys prior and the ψ terms read one point many times, and the
+/// outer search comes back to the last mode.
 pub(super) struct SharedExactCacheStore {
     /// `(fingerprint, exact-cache)` for at most the last two distinct β̂ builds.
     entries: Vec<(u64, Arc<BernoulliMarginalSlopeExactEvalCache>)>,
@@ -198,7 +178,7 @@ impl BernoulliMarginalSlopeFamily {
         grid: &EmpiricalZGrid,
     ) -> Result<S, String> {
         let observed_slope = p[1].scale(self.probit_frailty_scale());
-        let observed_slope_value = gam_math::nested_dual::JetField::value(&observed_slope);
+        let observed_slope_value = gam_math::jet_scalar::JetField::value(&observed_slope);
         let taylor = match self
             .intercept_warm_starts
             .as_ref()
@@ -234,7 +214,7 @@ impl BernoulliMarginalSlopeFamily {
         let observed_slope = p[1].scale(self.probit_frailty_scale());
         let eta = a_jet.add(&observed_slope.scale(self.z[row]));
         let signed = eta.scale(2.0 * self.y[row] - 1.0);
-        let m_signed = gam_math::nested_dual::JetField::value(&signed);
+        let m_signed = gam_math::jet_scalar::JetField::value(&signed);
         if !(m_signed.is_finite() || m_signed == f64::INFINITY) {
             return Err(format!(
                 "empirical rigid jet: non-finite signed margin {m_signed} at row {row}"
@@ -294,25 +274,6 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// Content fingerprint of every input that determines the per-row
-    /// cell-moment exact-cache, for same-β reuse via [`shared_exact_cache_store`].
-    ///
-    /// The exact-cache is `cache(family/data, β-state, want_primary_hessians)`.
-    /// Reuse is gated on exact equality of this
-    /// fingerprint, so a hit means a bit-identical cache. The canonicalization
-    /// reuses the shared [`Fnv1a`] hasher (`mix_f64` maps `-0.0 → +0.0` so
-    /// numerically equal coefficients hash equal; `mix_opt_beta` is unused here
-    /// because we hash every block's β and η directly).
-    ///
-    /// Family/data identity is the content [`Self::mix_data_and_law`] folds: the
-    /// `y`/`z`/`weights` values, the probit-frailty SD, the base link and the
-    /// latent law's own nodes and weights. The β-state is pinned by hashing, for every block, the full β
-    /// coefficient vector AND the linear-predictor η (the moments consume η, and
-    /// the flex deviation bases consume the score-warp / link-deviation β slices;
-    /// hashing all blocks' β and η covers both without per-block special-casing).
-    /// `want_primary_hessians` is in the key because the build optionally
-    /// materializes `row_primary_hessians`, which a consumer expecting it must
-    /// observe.
     /// Mixes the content of everything a row kernel reads besides the β-state:
     /// the `y`/`z`/`weights` values, the probit-frailty SD, the base link, and
     /// the latent law itself — an empirical law's nodes and weights, and a local
@@ -386,81 +347,49 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    fn shared_exact_cache_fingerprint(
-        &self,
-        block_states: &[ParameterBlockState],
-        want_primary_hessians: bool,
-    ) -> u64 {
+    /// A fingerprint of all that the exact cache at `block_states` is built from: the data and the
+    /// latent law, the deviations' bases, and every block's coefficients and predictor.
+    fn exact_cache_fingerprint(&self, block_states: &[ParameterBlockState]) -> u64 {
         let mut hash = Fnv1a::new();
-        // Domain separator for the exact-cache fingerprint stream.
         hash.mix_byte(0xe0);
         self.mix_data_and_law(&mut hash);
-        // Deviation-runtime presence flags; their coefficients are in the
-        // β-state below.
-        hash.mix_byte(0xe2);
-        hash.mix_byte(u8::from(self.score_warp.is_some()));
-        hash.mix_byte(u8::from(self.link_dev.is_some()));
-        // β-state: every block's β coefficients and linear predictor η.
-        hash.mix_byte(0xe3);
-        for b in (block_states.len() as u64).to_le_bytes() {
-            hash.mix_byte(b);
+        for deviation in [&self.score_warp, &self.link_dev] {
+            hash.mix_byte(0xe2);
+            if let Some(runtime) = deviation {
+                hash.mix_f64s(runtime.breakpoints().iter());
+                for powers in runtime.power_tables() {
+                    hash.mix_f64s(powers.iter());
+                }
+            }
         }
         for state in block_states {
-            for b in (state.beta.len() as u64).to_le_bytes() {
-                hash.mix_byte(b);
-            }
-            for &v in state.beta.iter() {
-                hash.mix_f64(v);
-            }
-            for b in (state.eta.len() as u64).to_le_bytes() {
-                hash.mix_byte(b);
-            }
-            for &v in state.eta.iter() {
-                hash.mix_f64(v);
-            }
+            hash.mix_byte(0xe3);
+            hash.mix_f64s(state.beta.iter());
+            hash.mix_f64s(state.eta.iter());
         }
-        // Whether the build materializes `row_primary_hessians`.
-        hash.mix_byte(0xe5);
-        hash.mix_byte(u8::from(want_primary_hessians));
         hash.finish_nonzero()
     }
 
-    /// Build the per-row cell-moment exact-cache for the current β-state, or
-    /// reuse a bit-identical one already built at the same β (same ρ → same
-    /// converged β̂ across the BFGS `Value`/`ValueAndGradient` pair, or a
-    /// line-search ρ that maps back to a seen β̂).
-    ///
-    /// On a fingerprint hit the stored `Arc<...>` is returned directly; on a
-    /// miss the full cache is built (optionally materializing
-    /// `row_primary_hessians`), stored in the FIFO-2 [`shared_exact_cache_store`],
-    /// and returned. Because reuse is gated on exact byte-equality of every
-    /// build input (see [`Self::shared_exact_cache_fingerprint`]), a hit is
-    /// bit-identical to a fresh build, so the downstream gradient, Hessian, and
-    /// LAML cost are unchanged. The lazily built `surface_*` tables fill each row once, so
-    /// sharing one `Arc` across the paired evals is safe and yields the same values.
-    pub(super) fn build_or_reuse_shared_exact_cache(
+    /// The exact cache at `block_states`, with the rows' primary Hessians where the memory budget
+    /// holds them. It is built once for each of the last points: every later reader gets the same
+    /// one, with the row tensors that earlier readers filled in.
+    pub(super) fn exact_eval_cache(
         &self,
         block_states: &[ParameterBlockState],
-        want_primary_hessians: bool,
     ) -> Result<Arc<BernoulliMarginalSlopeExactEvalCache>, String> {
-        let fingerprint = self.shared_exact_cache_fingerprint(block_states, want_primary_hessians);
-        if let Some(cache) = exact_cache_store(self)
-            .lock()
-            .map_err(|e| format!("BMS exact-cache store mutex poisoned on read: {e}"))?
-            .get(fingerprint)
-        {
+        let store = || {
+            exact_cache_store(self)
+                .lock()
+                .map_err(|error| format!("BMS exact cache store: {error}"))
+        };
+        let fingerprint = self.exact_cache_fingerprint(block_states);
+        if let Some(cache) = store()?.get(fingerprint) {
             return Ok(cache);
         }
         let mut cache = self.build_exact_eval_cache(block_states)?;
-        if want_primary_hessians {
-            cache.row_primary_hessians =
-                self.build_row_primary_hessian_cache(block_states, &cache)?;
-        }
+        cache.row_primary_hessians = self.build_row_primary_hessian_cache(block_states, &cache)?;
         let cache = Arc::new(cache);
-        exact_cache_store(self)
-            .lock()
-            .map_err(|e| format!("BMS exact-cache store mutex poisoned on write: {e}"))?
-            .insert(fingerprint, Arc::clone(&cache));
+        store()?.insert(fingerprint, Arc::clone(&cache));
         Ok(cache)
     }
 
@@ -923,7 +852,6 @@ mod empirical_rigid_jet_oracle_tests {
         grid: EmpiricalZGrid,
     ) -> BernoulliMarginalSlopeFamily {
         let n = y.len();
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         let dummy = || {
             DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
                 (n, 1),
@@ -943,7 +871,6 @@ mod empirical_rigid_jet_oracle_tests {
             slope_design: dummy(),
             score_warp: None,
             link_dev: None,
-            policy: policy.clone(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         }

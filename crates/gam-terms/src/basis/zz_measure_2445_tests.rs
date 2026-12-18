@@ -108,16 +108,16 @@ fn duchon_trend_ridge_topology_is_kappa_invariant_2445() {
     let mut counts = Vec::new();
     for octave in 0..6 {
         let length_scale = f64::from(1u32 << octave);
-        let candidates = duchon_native_penalty_candidates(
+        let kernel = DuchonKernel::new(
             centers.view(),
             Some(length_scale),
             spec.power,
             spec.nullspace_order,
             None,
-            &z,
-            transform.as_ref(),
         )
-        .expect("native penalty candidates");
+        .expect("the kernel");
+        let candidates = duchon_native_penalty_candidates(&kernel, &z, transform.as_ref(), None)
+            .expect("native penalty candidates");
         let filtered = filter_penalty_candidates(candidates).expect("filter penalty candidates");
         let trend_retained = filtered
             .active

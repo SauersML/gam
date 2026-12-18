@@ -16,8 +16,6 @@ pub struct BinomialMeanWiggleFamily {
     pub weights: Array1<f64>,
     pub link_kind: InverseLink,
     pub warp: CentredWarp,
-    /// The memory policy of the designs that the length scales move.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Whether the joint Hessian takes `q` as straight in the coefficients. See
     /// [`CustomFamily::criterion_curvature_family`].
     pub(crate) straight: bool,
@@ -520,7 +518,6 @@ mod learned_link_tests {
             weights: Array1::ones(n),
             link_kind: InverseLink::Standard(StandardLink::Logit),
             warp,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             straight: false,
         };
         let spec = ParameterBlockSpec {
@@ -839,6 +836,9 @@ mod learned_link_tests {
     /// The row's third and fourth derivatives against the hand factorizations
     /// they replaced, in value and in speed (#932). The entries that
     /// `TAYLOR_ORDER` rules out are exactly zero.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, derived / by hand: third
+    /// 1008 / 968, fourth 1734 / 1191. Both lose.
     #[test]
     fn mean_wiggle_rows_match_and_are_not_slower_than_hand_932() {
         let mut draw = random_rows();

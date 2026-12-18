@@ -24,19 +24,8 @@ pub struct FixedDuchonBasis {
 
 enum Kernel {
     PerAxis(AxisSumKernel),
-    /// `α·r^(2(m + power) − d)`, with a logarithm where that exponent is an even whole number.
-    Power {
-        power: f64,
-        kernel: PolyharmonicBlockCoeff,
-        amplification: f64,
-    },
-    /// The kernel with the spectrum `|w|^(2m)·(1/length_scale² + |w|²)^power`.
-    Blended {
-        length_scale: f64,
-        power: usize,
-        coefficients: DuchonPartialFractionCoeffs,
-        amplification: f64,
-    },
+    /// A function of the distance.
+    Radial(DuchonKernel),
 }
 
 impl FixedDuchonBasis {
@@ -86,49 +75,9 @@ impl FixedDuchonBasis {
                 Some(_) => odd.floor(),
             }
         });
-        validate_duchon_kernel_orders(length_scale, m, power, dim)?;
-        let kernel = match length_scale {
-            Some(length_scale) => {
-                // The blended kernel refuses a fractional power (#3541).
-                let power = duchon_hybrid_s_order(power)?;
-                let kappa = duchon_inverse_length_scale(length_scale, "Duchon basis")?;
-                let coefficients = duchon_partial_fraction_coeffs(m, power, kappa);
-                Kernel::Blended {
-                    length_scale,
-                    power,
-                    amplification: duchon_kernel_amplification(
-                        centers,
-                        Some(length_scale),
-                        m,
-                        power,
-                        dim,
-                        None,
-                        Some(&coefficients),
-                        None,
-                    ),
-                    coefficients,
-                }
-            }
-            None => {
-                let kernel =
-                    PolyharmonicBlockCoeff::new(pure_duchon_block_order(m, power), dim);
-                Kernel::Power {
-                    power,
-                    amplification: duchon_kernel_amplification(
-                        centers,
-                        None,
-                        m,
-                        duchon_power_to_usize(power),
-                        dim,
-                        None,
-                        None,
-                        Some(&kernel),
-                    ),
-                    kernel,
-                }
-            }
-        };
-        let z = duchon_kernel_constraint_nullspace(centers, duchon_nullspace_order_from_m(m))?;
+        let order = duchon_nullspace_order_from_m(m);
+        let kernel = Kernel::Radial(DuchonKernel::new(centers, length_scale, power, order, None)?);
+        let z = duchon_kernel_constraint_nullspace(centers, order)?;
         Ok(Self::assemble(centers.to_owned(), &closed, m, kernel, z))
     }
 
@@ -141,9 +90,7 @@ impl FixedDuchonBasis {
     ) -> Self {
         let origin = match kernel {
             Kernel::PerAxis(_) => Array1::zeros(closed.len()),
-            Kernel::Power { .. } | Kernel::Blended { .. } => {
-                centers.sum_axis(Axis(0)) / centers.nrows() as f64
-            }
+            Kernel::Radial(_) => centers.sum_axis(Axis(0)) / centers.nrows() as f64,
         };
         Self {
             centers,
@@ -168,11 +115,9 @@ impl FixedDuchonBasis {
     /// Whether the kernel has a gradient at its center: near it the kernel is `r^(2(m + s) − d)`,
     /// or `r^(2m − 1)` along each axis.
     pub fn is_differentiable(&self) -> bool {
-        let exponent = |power: f64| 2.0 * (self.order as f64 + power) - self.dim() as f64;
         match &self.kernel {
             Kernel::PerAxis(_) => self.order > 1,
-            Kernel::Power { power, .. } => exponent(*power) > 1.0,
-            Kernel::Blended { power, .. } => exponent(*power as f64) > 1.0,
+            Kernel::Radial(kernel) => kernel.exponent() > 1.0,
         }
     }
 
@@ -189,14 +134,9 @@ impl FixedDuchonBasis {
                 if let Some(length) = axes.circle() {
                     kernel /= length.powi(2 * self.order as i32 - 1);
                 }
-                symmetrize_penalty(&fast_ab(&fast_atb(&self.z, &kernel), &self.z))
+                symmetrize(&fast_ab(&fast_atb(&self.z, &kernel), &self.z))
             }
-            Kernel::Power { power, .. } => self.radial_penalty(None, *power)?,
-            Kernel::Blended {
-                length_scale,
-                power,
-                ..
-            } => self.radial_penalty(Some(*length_scale), *power as f64)?,
+            Kernel::Radial(kernel) => kernel.bending_penalty(&self.z)?,
         };
         let kernel_columns = self.z.ncols();
         let mut penalty = Array2::<f64>::zeros((self.columns(), self.columns()));
@@ -204,21 +144,6 @@ impl FixedDuchonBasis {
             .slice_mut(s![..kernel_columns, ..kernel_columns])
             .assign(&bending);
         Ok(penalty)
-    }
-
-    fn radial_penalty(
-        &self,
-        length_scale: Option<f64>,
-        power: f64,
-    ) -> Result<Array2<f64>, BasisError> {
-        duchon_constrained_bending_penalty(
-            self.centers.view(),
-            length_scale,
-            power,
-            duchon_nullspace_order_from_m(self.order),
-            None,
-            &self.z,
-        )
     }
 
     /// The design at the rows of `t`, `(rows, columns)`.
@@ -310,7 +235,7 @@ impl FixedDuchonBasis {
             .map(|(point, center)| (point - center).powi(2))
             .sum::<f64>()
             .sqrt();
-        let (amplification, (value, slope, bend)) = match &self.kernel {
+        let radial = match &self.kernel {
             Kernel::PerAxis(kernel) => {
                 for (axes, partial) in axes.iter().zip(&mut out) {
                     *partial = match axes[..] {
@@ -321,35 +246,13 @@ impl FixedDuchonBasis {
                 }
                 return Ok(());
             }
-            Kernel::Power {
-                kernel,
-                amplification,
-                ..
-            } => {
-                let [value, slope, bend] = kernel.derivatives(r)?;
-                (*amplification, (value, slope, bend))
-            }
-            Kernel::Blended {
-                length_scale,
-                power,
-                coefficients,
-                amplification,
-            } => {
-                let jets = duchon_radial_jets(
-                    r,
-                    *length_scale,
-                    self.order,
-                    *power,
-                    self.dim(),
-                    coefficients,
-                )?;
-                (*amplification, (jets.phi, jets.phi_r, jets.phi_rr))
-            }
+            Kernel::Radial(kernel) => kernel,
         };
+        let [value, slope, bend] = radial.derivatives(r)?;
         let direction = |axis: usize| (point[axis] - center[axis]) / r;
         let across = slope / r;
         for (axes, partial) in axes.iter().zip(&mut out) {
-            *partial = amplification
+            *partial = radial.chart.scale
                 * match axes[..] {
                     [] => value,
                     // On a center the gradient is zero and the second derivative is `φ''(0)·I`.
@@ -374,7 +277,11 @@ impl FixedDuchonBasis {
 }
 
 /// The derivative of `Π point[a]^exponents[a]` in `axes`.
-fn monomial_partial(exponents: &[usize], point: ArrayView1<'_, f64>, axes: &[usize]) -> f64 {
+pub(super) fn monomial_partial(
+    exponents: &[usize],
+    point: ArrayView1<'_, f64>,
+    axes: &[usize],
+) -> f64 {
     exponents
         .iter()
         .zip(point)

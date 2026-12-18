@@ -4,7 +4,6 @@ use super::dense_design::DenseDesignMatrix;
 use super::design::DesignMatrix;
 use super::gram::certify_signed_weights;
 use super::operator::{DenseDesignOperator, LinearOperator};
-use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
@@ -215,9 +214,7 @@ impl LinearOperator for RowwiseKroneckerOperator {
                     .and(&time_t1)
                     .and(&time_t2)
                     .for_each(|g, &w, &a, &b| *g = w * a * b);
-                self.cov
-                    .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(&gamma)?)
-                    .map(|block| (t1, t2, block))
+                self.cov.diag_xtw_x(&gamma).map(|block| (t1, t2, block))
             })
             .collect();
         let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();

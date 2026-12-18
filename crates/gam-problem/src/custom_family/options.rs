@@ -1,13 +1,11 @@
-//! The options of a custom-family fit, its warm start, which outer derivatives a family offers,
-//! and the argument checks that the family hooks share.
+//! The options of a custom-family fit, its warm start and the argument checks that the family
+//! hooks share.
 
 use crate::custom_family::psi_design::CustomFamilyHyperLayout;
 use crate::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::Array1;
 use std::ops::Range;
 use std::sync::Arc;
-
-pub use crate::ExactOuterDerivativeOrder;
 
 // There is no damping option: the solver derives any transient shift from the current
 // curvature and must converge the undamped score equation.
@@ -104,8 +102,7 @@ pub(crate) fn assert_block_index_matches_spec(
     );
 }
 
-/// Check a direction in the coefficient space of its block
-/// (`exact_newton_hessian_directional_derivative`, `max_feasible_step_size`, ...).
+/// Check a direction in the coefficient space of its block.
 pub(crate) fn assert_block_local_beta_direction(
     states: &[ParameterBlockState],
     block_index: usize,
@@ -125,31 +122,6 @@ pub(crate) fn assert_block_local_beta_direction(
     assert!(
         direction.iter().all(|v| !v.is_nan()),
         "{context}: NaN entry in block {block_index} coefficient direction"
-    );
-}
-
-/// Check a direction in the predictor space of its block
-/// (`diagonalworking_weights_directional_derivative`). `dw` has one entry per row, so a vector of
-/// coefficients would give a weight derivative of the wrong length.
-pub(crate) fn assert_block_local_eta_direction(
-    states: &[ParameterBlockState],
-    block_index: usize,
-    d_eta: &Array1<f64>,
-    context: &str,
-) {
-    assert!(
-        block_index < states.len(),
-        "{context}: block index {block_index} out of range for {} blocks",
-        states.len()
-    );
-    assert_eq!(
-        d_eta.len(),
-        states[block_index].eta.len(),
-        "{context}: direction is not in block {block_index}'s predictor space"
-    );
-    assert!(
-        d_eta.iter().all(|v| !v.is_nan()),
-        "{context}: NaN entry in block {block_index} predictor direction"
     );
 }
 
@@ -176,44 +148,6 @@ pub(crate) fn assert_hyper_layout_matches_specs(
         specs.len(),
         "{context}: hyper-layout/spec block count mismatch"
     );
-}
-
-/// The outer derivatives a family offers, as the outer planner asks for them.
-///
-/// Only the family's capability decides whether an exact Hessian is declared. A large problem
-/// keeps it and takes an operator in place of a dense matrix; it does not fall back to BFGS here.
-#[derive(Clone, Copy, Debug)]
-pub struct OuterDerivativePolicy {
-    /// The exact derivatives that the family can produce.
-    pub capability: ExactOuterDerivativeOrder,
-}
-
-impl OuterDerivativePolicy {
-    /// The highest order the family can give for `requested`: a Hessian only if it declares one.
-    /// The value and the gradient are always there.
-    pub fn order_for_evaluation(&self, requested: crate::OuterEvalOrder) -> crate::OuterEvalOrder {
-        use crate::OuterEvalOrder;
-        match requested {
-            OuterEvalOrder::Value => OuterEvalOrder::Value,
-            OuterEvalOrder::ValueAndGradient => OuterEvalOrder::ValueAndGradient,
-            OuterEvalOrder::ValueGradientHessian => {
-                if self.declared_hessian().is_analytic() {
-                    OuterEvalOrder::ValueGradientHessian
-                } else {
-                    OuterEvalOrder::ValueAndGradient
-                }
-            }
-        }
-    }
-
-    /// Whether the family has an exact outer Hessian.
-    pub fn declared_hessian(&self) -> crate::Derivative {
-        if self.capability.has_hessian() {
-            crate::Derivative::Analytic
-        } else {
-            crate::Derivative::Unavailable
-        }
-    }
 }
 
 /// The column range of each spec in the concatenated β, in order and without gaps. A spec without

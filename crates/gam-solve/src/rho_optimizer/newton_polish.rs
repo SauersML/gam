@@ -34,37 +34,27 @@ pub(super) struct MintPolish<'a> {
     pub(super) bound_source: StationarityBoundSource,
 }
 
-/// #2954 Newton polish. The mint's decrement verdict is stricter than any
-/// search stop: a search told to stop on a gradient band hands over a point
-/// where a Newton step still buys a decrease the arithmetic resolves, and the
-/// verdict refuses it. The analytic Hessian that decided is in hand, so the
-/// mint takes that Newton step on the free coordinates, clamped to the model
-/// box, and re-certifies the point it reaches by the same verdict: the
-/// recursion re-owns it with a value, gradient and Hessian evaluation. A step
-/// is kept only when it lowers the criterion by more than `band_f`, and a full
-/// step that does not is damped (`damped_newton_step`). Where the decrease left,
-/// `λ̂²`, is resolvable but the full step's own `½λ̂²` is not, the full step is a
-/// settling step whose point must certify. The walk ends because the criterion
-/// is bounded below and each kept step buys more than `band_f` of it, not
-/// because the decrement contracts: a resolvable decrease is progress even
-/// where `λ̂²` grew after it. Where the decrement contracts slower than Newton's
-/// quadratic rate the polish tries the limit faces its step heads to first
-/// (#3012).
+/// Take the Newton steps a refused point still has in it, and return the certificate at the point
+/// they reach (#2954).
 ///
-/// When polishing stops with the decrement still above its band, the optimum
-/// may lie on the box instead: along an exponential tail `V ≈ V∞ + a·e^(−ρ)`
-/// every Newton step moves ρ by exactly one, `λ̂²` contracts by `e^(−1)`, and
-/// the infimum is at the bound. That is projected Newton's case, so the
-/// coordinate carrying the step toward its bound is railed there when that
-/// lowers the criterion by more than `band_f`, as a kept Newton step must, and
-/// the recursion judges the free coordinates by the decrement and the railed
-/// one by its bound's KKT sign (`outer_decrement_verdict` releases it again if
-/// its inward descent is resolvable). Otherwise the point is refused by name
-/// and never reaches the first-order ladder below.
+/// A search stops on a band of the gradient. The decrement is stricter and may resolve a decrease
+/// that is left. The Hessian is at hand, so a step is taken on the free coordinates within the
+/// model's box, and the point it reaches is judged by the same rule, in recursion. A step is kept
+/// only where it lowers the criterion by more than `band_f`, and is damped where the full one does
+/// not (`damped_newton_step`). Where the decrease left, `λ̂²`, is resolvable but the full step's
+/// `½λ̂²` is not, it is a settling step, whose point must certify. The walk ends because the
+/// criterion is bounded below, not because the decrement shrinks: a kept step is progress even
+/// where `λ̂²` grew after it.
 ///
-/// Called where the verdict's decrement is resolvable
-/// ([`resolvable_decrease_evidence`]). It returns the certificate the recursion
-/// mints at the point the polish reaches, or the named refusal.
+/// The optimum may also lie on the box. Along a tail `V ≈ V∞ + a·e^{−ρ}` every Newton step moves ρ
+/// by one and `λ̂²` falls by `e^{−1}` only. So where the decrement falls slower than quadratically,
+/// the limit faces the step heads to are tried first (#3012). A coordinate is railed where that
+/// lowers the criterion by more than `band_f`; the recursion then judges it by the sign of its
+/// slope at the bound and releases it if it can still descend (`outer_decrement_verdict`).
+///
+/// Called where a decrease is resolvable ([`resolvable_decrease_evidence`]). An error is a refusal
+/// by name. `None` says that the criterion contradicts the decrement, and the first-order rules
+/// decide.
 pub(super) fn polish_the_mint(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -101,19 +91,14 @@ pub(super) fn polish_the_mint(
     // A rail changes the face, so the rate is measured from the first verdict on
     // the new face.
     let face_start = record.rails.last().map_or(0, |rail| rail.steps_before);
-    // The decrement where the last Newton step on this face began, when one did.
-    // A decrement that grew after a step is no reason to stop: that step lowered
-    // the criterion by more than `band_f`, and the walk's bound is the criterion's
-    // lower bound, not the decrement's contraction (#3012).
+    // The decrement before the last Newton step on this face. If it grew after that step, the step
+    // has still lowered the criterion, and the walk goes on (#3012).
     let previous_lambda_sq =
         (record.decreases.len() > face_start).then_some(record.lambda_sq_after);
-    // Newton's quadratic rate, `λ₊ ≤ 2λ²`: the rate of a criterion
-    // self-concordant with constant 2 (`|V'''| ≤ 2·V''^(3/2)`) once `λ ≤ 1/4`
-    // (Boyd & Vandenberghe, *Convex Optimization*, §9.6.3), measured on the step
-    // just taken rather than predicted from the first decrement. An exponential
-    // tail `V∞ + a·e^(−ρ)` has `|V'''|/V''^(3/2) = V''^(−1/2)`, large exactly
-    // where the tail is flat, and there Newton contracts `λ̂²` by `e^(−1)` per
-    // step, a linear rate, with the infimum at the bound.
+    // Newton's quadratic rate `λ₊ ≤ 2λ²`, which holds for `λ ≤ ¼` where `|V'''| ≤ 2·V''^{3/2}`
+    // (Boyd & Vandenberghe, *Convex Optimization*, §9.6.3), measured on the step just taken. On a
+    // tail `V∞ + a·e^{−ρ}` that ratio is `V''^{−1/2}`, large where the tail is flat, and the rate
+    // is linear.
     let quadratic = previous_lambda_sq
         .is_none_or(|previous| evidence.lambda_sq.sqrt() <= 2.0 * previous);
     let settled = record.settled;
@@ -123,10 +108,7 @@ pub(super) fn polish_the_mint(
         .as_ref()
         .and_then(|hessian| free_newton_step(hessian, &projected_gradient, &decision.face));
     let mut trial_ran = false;
-    // Whether a backtrack along the Newton step found no step that lowers the
-    // criterion by more than `band_f`: the decrement promises a decrease the
-    // criterion does not deliver along its Newton direction, and the refusal is
-    // typed by it (#3012).
+    // Whether no step along Newton's direction lowered the criterion by more than `band_f` (#3012).
     let mut backtrack_unresolved = false;
     let mut stopped = if settled {
         format!(
@@ -242,9 +224,8 @@ pub(super) fn polish_the_mint(
             }
         }
         RailPlan::Representability { index, bound } => {
-            // Box-KKT certifies only at a face that belongs to the model (#2627):
-            // a literal bound says where the arithmetic stops, not where the
-            // term's limit holds, so the mint refuses by that type.
+            // A bound certifies only where it is the limit of the term. A literal one says where
+            // the arithmetic ends (#2627).
             let native = native_coordinate(config.native_coordinate_order.as_deref(), index);
             refusal_source = StationarityBoundSource::RepresentabilityFace;
             stopped = format!(
@@ -255,16 +236,11 @@ pub(super) fn polish_the_mint(
         }
         RailPlan::None => {}
     }
-    // A linear rate ends the quadratic phase, not the polish (#3012): on an
-    // exact-fit `y ~ s(x)` a polish that stopped there refused a sequence that one
-    // more step certified. So once no limit face lowers the criterion, the polish
-    // keeps taking Newton steps, each of which must again lower the criterion by
-    // more than `band_f`, or settle where only the
-    // decrease left is resolvable. That bounds the walk, since the criterion is
-    // bounded below and a settling step's point must certify. Along a tail `λ̂²`
-    // is the whole decrease left, so the walk certifies once that decrease is
-    // below the band. The walk is never moved onto a representability face
-    // (`damped_newton_step`), so box-KKT is never taken at one.
+    // Where no limit face is lower, a linear rate does not end the polish (#3012): an exact fit of
+    // `y ~ s(x)` certified after one more step. Each step has to lower the criterion by more than
+    // `band_f`, or settle, so the walk ends. Along a tail `λ̂²` is the whole decrease left, and the
+    // walk certifies once that is below the band. No step enters a face that only keeps numbers
+    // representable.
     if !quadratic
         && !settled
         && let Some(step) = newton_step.as_ref()
@@ -310,39 +286,12 @@ pub(super) fn polish_the_mint(
                 ))
             })?;
     }
-    if backtrack_unresolved
-        && !matches!(
-            refusal_source,
-            StationarityBoundSource::RepresentabilityFace
-        )
-    {
-        refusal_source = StationarityBoundSource::NewtonBacktrackUnresolved;
-    }
     result.final_hessian = analytic_hessian.clone();
-    if matches!(
-        refusal_source,
-        StationarityBoundSource::NewtonBacktrackUnresolved
-    ) {
-        // #3228 — the decrement promised a decrease the criterion does not deliver
-        // along the Newton direction, so it is not evidence about this iterate and
-        // must not refuse it. The caller's first-order ladder decides instead.
-        //
-        // #3012 typed this refusal by the backtrack, on the reading that the
-        // decrement is the trustworthy party and the criterion failed to deliver.
-        // The measured line says otherwise. On the #3228 face fixture the polish
-        // produced a contracting Newton sequence — ΔV per step 9.513e-7, 2.378e-7,
-        // 1.486e-8, 3.716e-9, falling 4.0x, 16.0x, 4.0x and stopping at 1.85x
-        // `band_f` — on a positive-definite reduced Hessian with zero rails, while
-        // the model promised `½λ̂² = 4.988e-1` and the full step RAISED the
-        // criterion by 7.307e-1. A model whose step goes uphill by more than it
-        // promised to go down is falsified at the point it is judging, and a
-        // certificate minted from it is evidence about the model, not the iterate.
-        //
-        // Falling through cannot certify anything the gradient contradicts: a
-        // genuinely non-stationary point refuses on `|Pg|` against the coordinate
-        // band, which is the standard it should have been held to once the
-        // decrement went mute. What changes is only that the fit stops being
-        // refused by a number the criterion has already contradicted.
+    if backtrack_unresolved && refusal_source != StationarityBoundSource::RepresentabilityFace {
+        // The decrement promised a decrease that the criterion does not have along Newton's
+        // direction, so it says nothing about this point, and the caller's first-order rules
+        // decide (#3228). In one fit it promised 0.499, and the full step raised the criterion by
+        // 0.731. A point that is not stationary is still refused there, by its gradient.
         log::debug!(
             "[CERTIFICATE] {context}: the Newton decrement is not evidence here \
              (λ̂²={:.3e} > tolerance={:.3e}, band_f={:.3e}, {} step(s) on this face, \
@@ -473,13 +422,10 @@ pub(super) fn settle_the_mint(
     Ok(None)
 }
 
-/// The evidence of a verdict whose Newton decrement the arithmetic resolves as
-/// a decrease still to buy (#2954): `DecrementAboveTolerance`, and a
-/// `DecrementUnresolved` whose `λ̂²` exceeds its own rounding `band_λ²` by more
-/// than the verdict's tolerance. The latter's certificate is undecidable, but its
-/// decrease is not: the decrease left to the minimum is more than the tolerance,
-/// which is never below the rounding band `band_f`. So both are polished, or
-/// refused by name, and neither certifies.
+/// The evidence of a verdict with a decrease still to gain (#2954): a decrement above the
+/// tolerance, or an undecided one whose `λ̂²` exceeds its own rounding by more than the tolerance.
+/// The second certifies nothing, but more than the tolerance is left either way, and that is never
+/// below `band_f`.
 pub(super) fn resolvable_decrease_evidence(
     verdict: &opt::DecrementVerdict,
 ) -> Option<&opt::DecrementEvidence> {
@@ -494,9 +440,8 @@ pub(super) fn resolvable_decrease_evidence(
     }
 }
 
-/// A polish step the criterion accepted: the point `t·p` along the Newton step
-/// `p` reached, the criterion there, that evaluation's certificate evidence, and
-/// whether it was a settling step.
+/// An accepted step: the point `t·p` it reached, the criterion and its evidence there, and whether
+/// it was a settling step.
 struct DampedNewtonStep {
     point: Array1<f64>,
     cost: f64,
@@ -505,30 +450,18 @@ struct DampedNewtonStep {
     settling: bool,
 }
 
-/// The first step along the Newton step `p`, halving `t` from one, that lowers
-/// the criterion by more than `band_f` (#3012).
+/// The first step `t·p`, with `t` halved from one, that lowers the criterion by more than `band_f`
+/// (#3012).
 ///
-/// A verdict refuses on the decrease left to the minimum, `λ̂²`, against its
-/// tolerance, while the full step's quadratic model promises `½λ̂²`. Where
-/// `½λ̂² ≤ band_f` although `λ̂²` is above the tolerance, which can happen only
-/// where the tolerance is below `2·band_f`, no step's decrease is resolvable
-/// against the rounding band `band_f`, so no step can show the decrease a kept
-/// step must. There the full step is a settling
-/// step: it is taken where it does not raise the criterion by more than
-/// `band_f`, and the point it reaches must certify (`polish_the_mint` refuses a
-/// settled point that does not).
+/// The verdict refuses on the decrease left, `λ̂²`, and the full step promises `½λ̂²`. Where
+/// `½λ̂² ≤ band_f` no step can show that it gains anything. The full step is then taken as a
+/// settling step if it does not raise the criterion by more than `band_f`, and `polish_the_mint`
+/// refuses its point unless it certifies.
 ///
-/// A full step outside the quadratic region can raise the criterion while the
-/// decrement still promises a resolvable decrease; it is damped rather than
-/// refused. The quadratic model predicts the decrease `t·(1 − t/2)·λ̂²` along the
-/// Newton step, and once that prediction itself reaches `band_f` no shorter step
-/// is predicted to buy a resolvable decrease, so the halving ends there: the
-/// decrement against the band sets how far it goes. Each trial is judged at the
-/// certificate's order ([`judged_cost`]). A trial whose evaluation fails is a
-/// step too long for the objective, and is halved like one that raises the
-/// criterion. So is one that would move a coordinate onto a representability
-/// face: that would rail it at a face that is not the term's limit model, which
-/// the polish never does (#2627).
+/// Outside the quadratic region the full step can raise the criterion. The model promises
+/// `t·(1 − t/2)·λ̂²` for a shorter one, and the halving ends where that reaches `band_f`. Each
+/// trial is evaluated at the certificate's order ([`judged_cost`]). One that fails, or that would
+/// enter a face which only keeps numbers representable (#2627), is too long and is halved as well.
 fn damped_newton_step(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -546,9 +479,8 @@ fn damped_newton_step(
         let unclamped = rho + &(step * t);
         let point =
             Array1::from_iter((0..rho.len()).map(|k| unclamped[k].max(lower[k]).min(upper[k])));
-        // A coordinate within its rail margin of a bound is railed there by the
-        // certificate (`coordinate_rail_margin`), so entering that margin is
-        // moving onto the face.
+        // Within the rail margin (`coordinate_rail_margin`) the certificate takes the coordinate as
+        // railed.
         let literal = (0..rho.len()).find(|&k| {
             let margin = super::bridges::coordinate_rail_margin(lower[k], upper[k]);
             let toward_upper = step[k] > 0.0;
@@ -654,10 +586,8 @@ fn take_polish_step(
     )
 }
 
-/// The Newton step `−H_F⁻¹·g_F` on the coordinates `railed` leaves free, zero on
-/// the railed ones, through a lower Cholesky factor of the symmetrized free
-/// block (#2954). `None` when the free block is empty, not positive definite, or
-/// a quantity is not finite.
+/// The Newton step `−H_F⁻¹·g_F` on the free coordinates and zero on the railed ones (#2954). `None`
+/// where the free block is empty, not positive definite or not finite.
 pub(super) fn free_newton_step(
     hessian: &Array2<f64>,
     gradient: &Array1<f64>,
@@ -731,29 +661,21 @@ pub(super) enum RailPlan {
     Faces(Vec<(Vec<(usize, f64)>, Option<Array1<f64>>)>),
 }
 
-/// Which faces a stopped Newton polish tries to rail (#2954).
+/// Which faces a stopped polish tries (#2954): of the free log strengths not railed before, those
+/// whose step heads to a bound while the criterion falls that way, `−g_k·p_k > 0`. The one with the
+/// largest share of `λ̂² = −gᵀp` leads, and if its bound only keeps numbers representable, the
+/// polish refuses by that name. Otherwise, in this order:
 ///
-/// A coordinate is eligible when it is a free log-smoothing coordinate this
-/// polish has not railed before, whose step heads to one of its box bounds with
-/// the criterion descending that way (`−g_k·p_k > 0`). The one carrying the
-/// largest share `−g_k·p_k` of the Newton decrease `λ̂² = −gᵀp` leads: when its
-/// bound is a representability face the polish refuses by that type. Otherwise
-/// the faces tried are, in order: the leader alone; projected Newton's path
-/// `P[ρ + t·p]` to the first limit-model face an outgoing coordinate reaches,
-/// railing the coordinates that reach it and moving the rest along the step;
-/// every eligible coordinate heading to its λ → ∞ limit together; and those
-/// without the leader. An exponential tail can be carried by several penalties
-/// at once (the margins of one tensor term shrink away together), and railing
-/// one of them alone moves the criterion off that tail (#2349 round 7); an
-/// interior coordinate with a large share can lead while the tail is the rest. Each face costs one
-/// evaluation, and the recursion's KKT check releases any coordinate a face
-/// railed that its bound does not hold.
+/// - the leader alone;
+/// - the path `P[ρ + t·p]` to the first limit face that one of them reaches;
+/// - all that head to λ → ∞ together, and the same without the leader.
 ///
-/// Only a ρ coordinate is eligible: its box is a proxy for `λ = ∞` (or `0`),
-/// which an exponential tail approaches without reaching, while a ψ box is a
-/// real constraint the ordinary projection already decides (#2453). A
-/// coordinate railed once is not railed again, so a rail released by its
-/// bound's KKT sign cannot cycle.
+/// Several penalties can carry one tail, as the margins of a tensor term do, and railing one alone
+/// leaves it (#2349). An interior coordinate with a large share can lead while the others are the
+/// tail. Each face costs one evaluation, and the recursion releases what its bound does not hold.
+///
+/// A ψ is never tried: its box is a real constraint, which the projection decides (#2453). A
+/// coordinate is railed once only, so that a released one cannot cycle.
 pub(super) fn polish_rail_plan(
     rho: &Array1<f64>,
     projected_gradient: &Array1<f64>,
@@ -816,9 +738,8 @@ pub(super) fn polish_rail_plan(
         .copied()
         .filter(|&(k, _)| k != leader)
         .collect();
-    // Projected Newton's path `P[ρ + t·p]` to the first limit-model face an
-    // outgoing coordinate reaches: every coordinate moves along the step, and
-    // those that reach their bound there are railed on it.
+    // Every coordinate moves along the step to where the first one reaches its limit face, and
+    // those that reach theirs there are railed.
     let limit_faces: Vec<(usize, f64)> = eligible
         .iter()
         .filter(|&&(.., kind)| kind == RailFaceKind::LimitModel)
@@ -854,11 +775,8 @@ pub(super) fn polish_rail_plan(
     RailPlan::Faces(faces)
 }
 
-/// One optimizer walk's Newton polish so far (#2954): the record its
-/// certificate publishes, and the evidence the trial that reached the current
-/// point published. The certificate recursion of that one walk owns it and drops
-/// it on return, so no other walk, concurrent or later, can read it, whatever
-/// point either visits.
+/// One walk's polish so far (#2954): the record for the certificate and the evidence of the trial
+/// that reached the current point. The recursion owns it, so that no other walk can read it.
 #[derive(Clone)]
 pub(super) struct PolishWalk {
     pub(super) record: NewtonPolishRecord,
@@ -873,17 +791,13 @@ struct JudgedEvidence {
     evidence: crate::estimate::outer_eval_capture::CertificateEvidence,
 }
 
-/// The criterion at a polish trial, from an evaluation of the order the
-/// certificate judged the current point at (#2954). `band_f` bounds the error of
-/// that evaluation's channels, factor and inner mode; a value-only probe may take
-/// other paths (the Gram-statistic Gaussian value lane, its own inner warm start)
-/// whose error `band_f` does not bound, so a decrease is read only between
-/// evaluations of one kind.
+/// The criterion at a trial, evaluated at the order the certificate judged the current point at
+/// (#2954). `band_f` bounds the error of that kind of evaluation. A value alone may take another
+/// path, whose error it does not bound, so only values of one kind are compared.
 ///
-/// The evaluation's certificate evidence comes back with it for
-/// [`terminal_certificate_evidence`]: an objective that caches its evaluations
-/// answers the certificate's own evaluation at an accepted trial from that cache
-/// and publishes nothing the second time.
+/// The evidence comes with it, since an objective that keeps its evaluations answers the
+/// certificate's own request from there and publishes nothing the second time
+/// ([`terminal_certificate_evidence`]).
 fn judged_cost(
     obj: &mut dyn OuterObjective,
     point: &Array1<f64>,
@@ -902,10 +816,8 @@ fn judged_cost(
     })
 }
 
-/// The evidence the certificate's own evaluation at `rho` stands on (#2954): what
-/// that evaluation published, or, when it published nothing because it was
-/// answered from the objective's cache, what this walk's polish trial published
-/// evaluating the same point at the same order.
+/// The evidence of the certificate's own evaluation at `rho`, or, where that was answered from a
+/// stored one, of the trial that evaluated the same point at the same order (#2954).
 pub(super) fn terminal_certificate_evidence(
     rho: &Array1<f64>,
     walk: Option<&PolishWalk>,

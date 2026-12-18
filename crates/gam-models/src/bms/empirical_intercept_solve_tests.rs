@@ -54,20 +54,11 @@ fn empirical_intercept_solve_converges_on_the_captured_gam_cli_node() {
         1.6361279751596505,
     ];
     let weights = [1.0 / 12.0; 12];
-    let (slope, target_q, target_mu) = (
-        1.06531872907183569e1,
-        9.33588375376590118e-1,
-        8.24741868009762014e-1,
-    );
+    let (slope, target_q) = (1.06531872907183569e1, 9.33588375376590118e-1);
     let root = empirical_intercept(target_q, slope, 1.0, &nodes, &weights)
         .unwrap_or_else(|e| panic!("the captured node's intercept must solve: {e}"));
     let reference = bisection_root(target_q, slope, &nodes, &weights);
     let bound = reference_resolution(reference, target_q, slope, &nodes, &weights);
-    eprintln!(
-        "[gam#2927 node] production root {root:+.12} vs bisection {reference:+.12} \
-         (|Δa| {:.2e}, bound {bound:.2e}); μ★={target_mu}",
-        (root - reference).abs()
-    );
     assert!(
         (root - reference).abs() <= bound,
         "root {root} is {:e} from the bisection root {reference}, beyond the {bound:e} the \
@@ -134,7 +125,8 @@ fn bisection_root(target_q: f64, observed_slope: f64, nodes: &[f64], weights: &[
 }
 
 /// The production solve reaches the calibration root for either sign of the
-/// slope and at `b = 0`, at interior marginal indices and far into both tails:
+/// slope and at `b = 0`, with and without a frailty that shrinks the slope, at
+/// interior marginal indices and far into both tails:
 /// `q = ±7.66, ±12.31, ±32.84` are the indices the refusing seeds of gam#2978
 /// stalled at, where `Φ(q)` rounds to one on the upper side and the retired
 /// probability clamp pinned the target.
@@ -142,22 +134,20 @@ fn bisection_root(target_q: f64, observed_slope: f64, nodes: &[f64], weights: &[
 fn empirical_intercept_solve_matches_bisection_at_every_slope_sign_and_both_tails() {
     let (nodes, weights) = fixture_law();
     for &target_q in &[-32.84, -12.31, -7.66, -0.524, 0.0, 0.933, 7.66, 12.31, 32.84] {
-        for &slope in &[-12.0, -3.7, -0.6, 0.0, 0.6, 3.7, 12.0] {
-            let root = empirical_intercept(target_q, slope, 1.0, &nodes, &weights)
-                .unwrap_or_else(|e| panic!("q={target_q}, b={slope}: {e}"));
-            let reference = bisection_root(target_q, slope, &nodes, &weights);
-            let bound = reference_resolution(reference, target_q, slope, &nodes, &weights);
-            eprintln!(
-                "[intercept solve] q={target_q:+.3} b={slope:+5.1}: a={root:+.12} vs bisection \
-                 {reference:+.12} (|Δa| {:.2e}, bound {bound:.2e})",
-                (root - reference).abs()
-            );
-            assert!(
-                (root - reference).abs() <= bound,
-                "q={target_q}, b={slope}: root {root} is {:e} from the bisection root \
-                 {reference}, beyond the {bound:e} the reference resolves",
-                (root - reference).abs()
-            );
+        for slope in [-12.0, -3.7, -0.6, 0.0, 0.6, 3.7, 12.0] {
+            for scale in [1.0, 0.82] {
+                let root = empirical_intercept(target_q, slope, scale, &nodes, &weights)
+                    .unwrap_or_else(|e| panic!("q={target_q}, b={slope}, s={scale}: {e}"));
+                let shrunk = scale * slope;
+                let reference = bisection_root(target_q, shrunk, &nodes, &weights);
+                let bound = reference_resolution(reference, target_q, shrunk, &nodes, &weights);
+                assert!(
+                    (root - reference).abs() <= bound,
+                    "q={target_q}, b={slope}, s={scale}: root {root} is {:e} from the bisection \
+                     root {reference}, beyond the {bound:e} the reference resolves",
+                    (root - reference).abs()
+                );
+            }
         }
     }
 }

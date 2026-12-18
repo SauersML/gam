@@ -3,6 +3,7 @@
 // so `use super::*;` makes the sibling-concern symbols this module references
 // resolve through the parent namespace.
 use super::*;
+use gam_linalg::matrix::LinearOperator;
 
 jeffreys_information_forms!(BinomialLocationScaleWiggleFamily);
 
@@ -179,7 +180,9 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
                 },
                 BlockWorkingSet::ExactNewton {
                     gradient: fast_atv(&basis[0], &score_w),
-                    hessian: SymmetricMatrix::Dense(xt_diag_x_dense(&basis[0], &curvature_w)?),
+                    hessian: SymmetricMatrix::Dense(
+                        DesignMatrix::from(basis[0].clone()).diag_xtw_x(&curvature_w)?,
+                    ),
                 },
             ],
         })

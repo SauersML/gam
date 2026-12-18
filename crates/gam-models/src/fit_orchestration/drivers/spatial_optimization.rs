@@ -914,7 +914,7 @@ fn run_exact_joint_spatial_optimization(
     // response.
     let y = inputs.response(y);
     let offset = inputs.offset.view();
-    use gam_problem::{Derivative, OuterEval};
+    use gam_problem::OuterEval;
     use gam_solve::rho_optimizer::OuterEvalOrder;
 
     let theta_dim = theta0.len();
@@ -940,8 +940,6 @@ fn run_exact_joint_spatial_optimization(
         rho_dim,
     )?;
 
-    // Priming is part of search, so it must stop at the order-three gradient
-    // lane. The only `ValueGradientHessian` request belongs to the mint audit.
     // The priming eval is the joint criterion AT THE SEED, and it is the only
     // number that can tell a solver regression apart from a cross-route
     // criterion disagreement at the acceptance gate downstream: that gate grades
@@ -965,12 +963,7 @@ fn run_exact_joint_spatial_optimization(
         rho_dim,
         coord_dim,
         theta_dim,
-        Derivative::Analytic,
-        if analytic_outer_hessian_available {
-            Derivative::Analytic
-        } else {
-            Derivative::Unavailable
-        },
+        analytic_outer_hessian_available,
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
         // Calibrate the outer to the n-scaled profiled REML/LAML objective for
@@ -1024,9 +1017,7 @@ fn run_exact_joint_spatial_optimization(
             eval_outer(
                 ctx,
                 theta,
-                // The legacy gradient bridge is first-order by definition.
-                // Exact curvature is reachable only through the order-aware hook
-                // below, which terminal certification invokes once.
+                // Exact curvature is asked for through the order-aware hook below.
                 OuterEvalOrder::ValueAndGradient,
             )
         },
@@ -2872,8 +2863,7 @@ pub(crate) fn exact_joint_outer_problem(
     rho_dim: usize,
     auxiliary_dim: usize,
     n_params: usize,
-    gradient: gam_problem::Derivative,
-    hessian: gam_problem::Derivative,
+    has_hessian: bool,
     tolerance: f64,
     max_iter: usize,
     // `Some((n_obs, p_cols))` declares the profiled REML/LAML criterion's size,
@@ -2883,6 +2873,7 @@ pub(crate) fn exact_joint_outer_problem(
     // sum over rows.
     profiled_objective_size: Option<(usize, usize)>,
 ) -> Result<gam_solve::rho_optimizer::OuterProblem, EstimationError> {
+    use gam_problem::Derivative;
     if rho_dim > theta0.len() {
         crate::bail_invalid_estim!(
             "exact joint outer problem declares {rho_dim} smoothing coordinates for theta length {}",
@@ -2898,15 +2889,8 @@ pub(crate) fn exact_joint_outer_problem(
     // anchor would clamp to the domain's upper face (#2902 row 9, #2765).
     let seed_heuristic = theta0.to_vec();
     let mut problem = gam_solve::rho_optimizer::OuterProblem::new(n_params)
-        .with_gradient(gradient)
-        .with_hessian(hessian)
-        // Exact REML/LAML curvature consumes the fourth-order family tower,
-        // while BFGS search needs only exact gradients. Hessian availability is
-        // a terminal-certification capability, not a warrant to rebuild that
-        // tower at every accepted iterate (#979). Keep the Hessian declared so
-        // the mint still requires exact curvature, but reserve it for that one
-        // terminal evaluation.
-        .with_prefer_gradient_only(true)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(if has_hessian { Derivative::Analytic } else { Derivative::Unavailable })
         // Exact joint spatial callers publish a selected coefficient mode as a
         // certified local minimum. Declare that second-order requirement here,
         // at the actual outer-problem construction boundary, so a raw-negative
@@ -2915,7 +2899,7 @@ pub(crate) fn exact_joint_outer_problem(
         //
         // Only where a Hessian was declared: a problem that both withholds the analytic Hessian and
         // requires a measured one can never be satisfied.
-        .with_require_measured_psd(hessian.is_analytic())
+        .with_require_measured_psd(has_hessian)
         .with_psi_dim(auxiliary_dim)
         .with_tolerance(tolerance)
         .with_max_iter(max_iter)
@@ -2936,7 +2920,7 @@ pub(crate) fn exact_joint_outer_problem(
 #[cfg(test)]
 mod exact_joint_outer_step_budget_tests {
     use super::*;
-    use gam_problem::{Derivative, OuterEval};
+    use gam_problem::OuterEval;
 
     #[test]
     fn a_distant_kernel_scale_is_reached_without_a_per_iteration_step_budget() {
@@ -2948,8 +2932,7 @@ mod exact_joint_outer_step_budget_tests {
             1,
             1,
             2,
-            Derivative::Analytic,
-            Derivative::Unavailable,
+            false,
             1e-8,
             200,
             None,
@@ -3008,10 +2991,8 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     block_term_indices: &[Vec<usize>],
     kappa_options: &SpatialLengthScaleOptimizationOptions,
     joint_setup: &ExactJointHyperSetup,
-    analytic_joint_gradient_available: bool,
-    analytic_joint_hessian_available: bool,
+    outer_hessian_available: bool,
     walk_signals: Option<crate::exact_mode_branch::OuterWalkSignals>,
-    outer_derivative_policy: gam_problem::custom_family::OuterDerivativePolicy,
     mut fit_fn: FitFn,
     mut exact_fn: ExactFn,
 ) -> Result<SpatialLengthScaleOptimizationResult<FitOut>, FitFailure>
@@ -3125,17 +3106,6 @@ where
         upper.iter().take(rho_dim).copied().collect::<Vec<_>>(),
         theta0.iter().take(rho_dim).copied().collect::<Vec<_>>(),
     );
-    // Capability vs realized policy: the family may *advertise* an exact
-    // analytic outer Hessian, but at this realized (n, psi_dim, rho_dim,
-    // p_total) the predicted per-eval cost can still exceed the universal
-    // outer-Hessian work budget. In that regime we route the outer optimizer
-    // through gradient-only BFGS / L-BFGS, which is **convergent** to the
-    // exact MLE — it just takes more line-search iterations. This is **not**
-    // a feature drop: quasi-Newton picks up curvature from successive
-    // analytic gradients, and the per-eval cost saving (`O(p)` instead of
-    // `O(p²)`) more than pays for the iteration overhead at large scale.
-    let analytic_outer_hessian_available = analytic_joint_hessian_available
-        && outer_derivative_policy.declared_hessian().is_analytic();
     let theta_dim = theta0.len();
     let psi_dim = theta_dim - rho_dim;
 
@@ -3214,7 +3184,7 @@ where
     let clock =
         SearchClock::start(n_total, theta_dim, log_kappa_dim, state.cache.design_revision());
 
-    use gam_problem::{Derivative, OuterEval};
+    use gam_problem::OuterEval;
     use gam_solve::rho_optimizer::OuterEvalOrder;
 
     // Joint design width across blocks → the `p` reported to the outer solver's
@@ -3233,22 +3203,18 @@ where
         rho_dim,
         psi_dim,
         theta_dim,
-        if analytic_joint_gradient_available {
-            Derivative::Analytic
-        } else {
-            Derivative::Unavailable
-        },
-        if analytic_outer_hessian_available {
-            Derivative::Analytic
-        } else {
-            Derivative::Unavailable
-        },
+        outer_hessian_available,
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
         // n-scaled profiled-criterion calibration for every family (#1053 /
         // #1066 / #1069 iso-κ non-convergence cure).
         Some((n_total, joint_p_cols)),
-    )?;
+    )?
+    // The exact curvature of several predictors consumes the fourth-order family tower, and a search
+    // by gradients doesn't need it. It stays declared for the certificate, which evaluates it once
+    // (#979). The search of one model above follows the exact curvature: over 19 Matérn fits it took
+    // 37 s of 63 where gradients alone took 77 of 103, to the same scores.
+    .with_prefer_gradient_only(true);
     let problem =
         crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
 
@@ -3281,15 +3247,13 @@ where
             ctx.ensure_theta(theta)?;
             let specs = collect_specs(&ctx.cache);
             let designs = collect_designs(&ctx.cache);
-            // Clamp the requested order against the realized outer derivative
-            // policy, so the optimizer and the evaluator never disagree on what
-            // was requested. A line-search probe asks for the value alone: the
-            // gradient costs ≈ 6.5·10⁹ FLOPs per CTN step at n=320 000,
-            // n_grid=293, p_resp=32, p_cov=23.
+            // The evaluator is never asked for a Hessian that the model doesn't have. A
+            // line-search probe asks for the value alone: the gradient costs ≈ 6.5·10⁹ FLOPs
+            // per CTN step at n=320 000, n_grid=293, p_resp=32, p_cov=23.
             use gam_solve::estimate::reml::reml_outer_engine::EvalMode;
-            let eval_mode = match outer_derivative_policy.order_for_evaluation(order) {
+            let eval_mode = match order {
                 OuterEvalOrder::Value => EvalMode::ValueOnly,
-                OuterEvalOrder::ValueGradientHessian if analytic_outer_hessian_available => {
+                OuterEvalOrder::ValueGradientHessian if outer_hessian_available => {
                     EvalMode::ValueGradientHessian
                 }
                 OuterEvalOrder::ValueGradientHessian | OuterEvalOrder::ValueAndGradient => {
@@ -3368,13 +3332,13 @@ where
             // missed anyway: `certify_outer_optimality_at_terminal_fidelity` asks
             // for `ValueGradientHessian` iff the capability reports an analytic
             // Hessian, and this problem declares one
-            // from the same `analytic_outer_hessian_available` flag.
+            // from the same `outer_hessian_available` flag.
             //
             // The `reset_fn` above drops a mode only where the walk followed it without
             // solving the other starts. Finalization solves them, so the reset that
             // fires AFTER it keeps the installed mode and does not re-open the hole
             // this closes.
-            .with_terminal_eval_order(if analytic_outer_hessian_available {
+            .with_terminal_eval_order(if outer_hessian_available {
                 OuterEvalOrder::ValueGradientHessian
             } else {
                 OuterEvalOrder::ValueAndGradient

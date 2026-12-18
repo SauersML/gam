@@ -738,40 +738,38 @@ fn location_scale_refuses_an_active_frailty_it_cannot_realize() {
     }
 }
 
+/// A formula's beta-logistic link is fitted with its two shape parameters. Without both options it
+/// silently stayed the logit (#2094).
 #[test]
-fn issue_2094_sas_and_beta_logistic_links_enable_optimize_sas_on_formula_path() {
-    // #2094: the learnable `sas` (sinh-arcsinh) and `beta-logistic` links carry
-    // a shape pair `(epsilon, log_delta)` that the standard fit only estimates
-    // when `optimize_sas=true` AND a `sas_link` spec is threaded into the fit
-    // options. Before the fix, `materialize_standard` left both at their
-    // defaults (`sas_link=None`, `optimize_sas=false`), so the outer optimizer
-    // set `sas_dim=0`, the shape stayed frozen at its init, and `link(type=sas)`
-    // silently collapsed to plain probit / `link(type=beta-logistic)` to plain
-    // logit on the formula/Python path — while the `gam` CLI fit them correctly.
-    // This mirrors the CLI's `sas_linkspec` / `optimize_sas` wiring in
-    // run_fit.rs and is the SAS analogue of the mixture-link freeze fixed in
-    // #1598. This test fails before the fix (both assertions false) and passes
-    // after.
+fn a_formula_asks_for_the_shape_of_a_beta_logistic_link_2094() {
+    let formula = "event ~ bmi + link(type=beta-logistic)";
     let data = workflow_test_dataset();
-    for (formula, label) in [
-        ("event ~ bmi + link(type=sas)", "sas"),
-        ("event ~ bmi + link(type=beta-logistic)", "beta-logistic"),
+    let materialized = materialize(formula, &data, &FitConfig::default())
+        .unwrap_or_else(|error| panic!("{formula}: {error}"));
+    let FitRequest::Standard(request) = materialized.request else {
+        panic!("expected a standard fit request");
+    };
+    assert!(request.options.beta_logistic.is_some());
+    assert!(request.options.optimize_beta_logistic);
+}
+
+/// The `sas` link is gone, and its refusal names the link that learns the same properties, for a
+/// formula, for the `link` argument and for a survival fit.
+#[test]
+fn the_removed_sas_link_names_its_replacement() {
+    let data = workflow_test_dataset();
+    let argument = FitConfig { link: Some("sas".to_string()), ..FitConfig::default() };
+    for (formula, config) in [
+        ("event ~ bmi + link(type=sas)", FitConfig::default()),
+        ("event ~ bmi + link(type=flexible(sas))", FitConfig::default()),
+        ("event ~ bmi", argument.clone()),
+        ("Surv(age_entry, age_exit, event) ~ bmi", argument),
     ] {
-        let materialized = materialize(formula, &data, &FitConfig::default())
-            .unwrap_or_else(|e| panic!("{label}: materialize failed: {e}"));
-        let FitRequest::Standard(request) = materialized.request else {
-            panic!("{label}: expected a standard fit request");
+        let error = match materialize(formula, &data, &config) {
+            Ok(_) => panic!("`{formula}` must be refused"),
+            Err(error) => error.to_string(),
         };
-        assert!(
-            request.options.sas_link.is_some(),
-            "{label}: sas_link must be populated so the standard path can rebuild \
-             and fit the learnable link state (#2094)"
-        );
-        assert!(
-            request.options.optimize_sas,
-            "{label}: optimize_sas must be true or the SAS shape stays frozen at \
-             its init and the link degrades to its plain base link (#2094)"
-        );
+        assert!(error.contains("unknown link `sas`; use `beta-logistic`"), "`{formula}`: {error}");
     }
 }
 
@@ -1047,13 +1045,8 @@ fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
     let FitRequest::SurvivalLocationScale(mut request) = request else {
         panic!("expected survival location-scale request");
     };
-    request.spec.inverse_link = InverseLink::Sas(
-        state_from_sasspec(SasLinkSpec {
-            initial_epsilon: 0.1,
-            initial_log_delta: 0.0,
-        })
-        .expect("valid SAS state"),
-    );
+    request.spec.inverse_link =
+        InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.1, log_delta: 0.0 });
 
     // Through the fit boundary: the refusal keeps its category (#2937).
     let err = match fit_model(FitRequest::SurvivalLocationScale(request)) {
@@ -2064,7 +2057,6 @@ fn marginal_slope_base_link_accepts_only_probit() {
 
     for formula in [
         "y ~ x + link(type=logit)",
-        "y ~ x + link(type=sas, sas_init=\"0.1,-0.2\")",
         "y ~ x + link(type=beta-logistic, beta_logistic_init=\"0.3,0.7\")",
         "y ~ x + link(type=blended(logit,probit,cloglog), rho=\"0.4,-0.1\")",
         "y ~ x + link(type=flexible(logit))",
@@ -2132,7 +2124,6 @@ fn marginal_slope_link_arguments_are_honoured_or_refused_by_name_2999() {
     for (formula, link) in [
         ("y ~ x", "logit"),
         ("y ~ x", "cloglog"),
-        ("y ~ x", "sas"),
         ("y ~ x", "cauchit"),
         ("y ~ x", "flexible(logit)"),
         ("y ~ x + link(type=probit)", "logit"),
@@ -2385,7 +2376,7 @@ fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014()
         );
     }
     // A link the joint wiggle cannot flex is refused.
-    assert!(resolve("y ~ x + link(type=flexible(sas))", None).is_err());
+    assert!(resolve("y ~ x + link(type=flexible(beta-logistic))", None).is_err());
 }
 
 fn with_precision_hyperprior(config: FitConfig) -> FitConfig {

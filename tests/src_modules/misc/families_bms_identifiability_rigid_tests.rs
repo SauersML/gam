@@ -3,8 +3,6 @@ use super::family::*;
 use super::empirical_measure_sensitivity::build_empirical_z_grid_with_alpha;
 use super::gradient_paths::*;
 
-use super::hessian_paths::*;
-
 use super::install_flex::validate_spec;
 
 use super::test_support::rigid_standard_normal_tower;
@@ -43,25 +41,6 @@ fn test_family_with_dense_designs(
     }
 }
 
-fn test_family_with_zero_primary_designs(
-    y: Array1<f64>,
-    weights: Array1<f64>,
-    z: Array1<f64>,
-) -> BernoulliMarginalSlopeFamily {
-    let n = z.len();
-    test_family_with_dense_designs(y, weights, z, Array2::zeros((n, 0)), Array2::zeros((n, 0)))
-}
-
-fn test_family_with_intercept_designs(
-    y: Array1<f64>,
-    weights: Array1<f64>,
-    z: Array1<f64>,
-) -> BernoulliMarginalSlopeFamily {
-    let n = z.len();
-    let ones_col = Array2::ones((n, 1));
-    test_family_with_dense_designs(y, weights, z, ones_col.clone(), ones_col)
-}
-
 fn default_test_family() -> BernoulliMarginalSlopeFamily {
     let empty_design = dense_design(Array2::zeros((0, 0)));
     BernoulliMarginalSlopeFamily {
@@ -78,7 +57,6 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         base_link: InverseLink::Standard(gam_problem::StandardLink::Probit),
         score_warp: None,
         link_dev: None,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     }
@@ -109,121 +87,6 @@ fn dummy_blockspec(p: usize, n_rows: usize) -> ParameterBlockSpec {
         initial_beta: Some(Array1::zeros(p)),
         ..ParameterBlockSpec::defaults()
     }
-}
-
-fn dummy_block_state(beta: Array1<f64>, n_rows: usize) -> ParameterBlockState {
-    ParameterBlockState {
-        beta,
-        eta: Array1::zeros(n_rows),
-    }
-}
-
-fn scalar_block_state(value: f64, n_rows: usize) -> ParameterBlockState {
-    ParameterBlockState {
-        beta: array![value],
-        eta: Array1::from_elem(n_rows, value),
-    }
-}
-
-/// Name, score warp, link deviation, and whether the marginal and slope
-/// designs carry an intercept column or no column.
-const FLEX_LAYOUTS: [(&str, bool, bool, bool); 5] = [
-    ("score warp and link", true, true, true),
-    ("score warp only", true, false, true),
-    ("link only", false, true, true),
-    ("score warp only, empty designs", true, false, false),
-    ("link only, empty designs", false, true, false),
-];
-
-fn flex_layout(
-    score_warp: bool,
-    link_dev: bool,
-    intercepts: bool,
-) -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-    let (mut family, mut states, link_seed, warp_step, link_step) = if intercepts {
-        (
-            test_family_with_intercept_designs(
-                array![0.0, 1.0, 1.0],
-                array![1.0, 0.7, 1.3],
-                array![-0.8, 0.2, 1.1],
-            ),
-            vec![scalar_block_state(0.25, 3), scalar_block_state(0.6, 3)],
-            array![-2.0, -0.5, 0.0, 0.5, 2.0],
-            0.015,
-            0.01,
-        )
-    } else {
-        let z = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-        (
-            test_family_with_zero_primary_designs(
-                array![0.0, 1.0, 0.0, 1.0, 0.0],
-                Array1::ones(5),
-                z.clone(),
-            ),
-            vec![dummy_block_state(array![0.0], 5); 2],
-            z,
-            0.04,
-            0.05,
-        )
-    };
-    let cfg = DeviationBlockConfig {
-        num_internal_knots: 4,
-        ..DeviationBlockConfig::default()
-    };
-    let n = family.z.len();
-    let ramp = |prepared: &DeviationPrepared, step: f64| {
-        let width = prepared.block.design.ncols();
-        dummy_block_state(Array1::from_shape_fn(width, |at| step * (at as f64 + 1.0)), n)
-    };
-    if score_warp {
-        let prepared =
-            build_score_warp_deviation_block_from_seed(&family.z, &cfg).expect("score warp block");
-        states.push(ramp(&prepared, warp_step));
-        family.score_warp = Some(prepared.runtime);
-    }
-    if link_dev {
-        let prepared =
-            build_test_link_deviation_block_from_seed(&link_seed, &cfg).expect("link block");
-        states.push(ramp(&prepared, link_step));
-        family.link_dev = Some(prepared.runtime);
-    }
-    (family, states)
-}
-
-/// Checks that the third and fourth derivatives contracted along `[u, v, w]`
-/// are finite symmetric matrices, vanish along zero, and are linear and
-/// symmetric in their directions. Returns the largest entry of each.
-fn assert_contractions_are_multilinear(
-    label: &str,
-    [u, v, w]: &[Array1<f64>; 3],
-    third: impl Fn(&Array1<f64>) -> Array2<f64>,
-    fourth: impl Fn(&Array1<f64>, &Array1<f64>) -> Array2<f64>,
-) -> (f64, f64) {
-    let close = |rule: &str, left: &Array2<f64>, right: &Array2<f64>| {
-        assert_eq!(left.dim(), (u.len(), u.len()), "{label}: {rule}");
-        assert!(
-            left.iter().zip(right).all(|(l, r)| (l - r).abs() < 1e-8),
-            "{label}: {rule}\n{left}\nagainst\n{right}"
-        );
-    };
-    let (along_u, along_uv) = (third(u), fourth(u, v));
-    close("the third is symmetric", &along_u, &along_u.t().to_owned());
-    close("the fourth is symmetric", &along_uv, &along_uv.t().to_owned());
-    let zero = Array1::zeros(u.len());
-    assert!(
-        third(&zero).iter().all(|value| value.abs() <= 0.0)
-            && fourth(&zero, &zero).iter().all(|value| value.abs() <= 0.0),
-        "{label}: a zero direction must give an exact zero"
-    );
-    close("the third is odd", &third(&-u), &-&along_u);
-    close("the fourth is odd in u", &fourth(&-u, v), &-&along_uv);
-    close("the fourth is even in (u, v)", &fourth(&-u, &-v), &along_uv);
-    close("the fourth is symmetric in (u, v)", &fourth(v, u), &along_uv);
-    let sum = u + v;
-    close("the third is additive", &third(&sum), &(&along_u + &third(v)));
-    close("the fourth is additive in u", &fourth(&sum, w), &(fourth(u, w) + fourth(v, w)));
-    let largest = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |top, x| top.max(x.abs()));
-    (largest(&along_u), largest(&along_uv))
 }
 
 /// A link-deviation block and the linear predictor it is trained on.
@@ -345,101 +208,43 @@ fn bernoulli_marginal_link_map_is_exact_on_every_tail_2978() {
     assert!(bernoulli_marginal_link_map(&link, f64::NAN).is_err());
 }
 
-/// #932 exactness contract for compiler-emitted rigid full tensors.
-///
-/// Production emits the four/five distinct symmetric third/fourth components
-/// directly from the canonical row program. The dense `Tower4<2>` evaluation of
-/// that same program remains an independent exact oracle, so every generated
-/// component must agree to floating-point roundoff across the full stress grid.
+/// The third and fourth derivatives of a rigid row, generated from its program, are what the jet
+/// tower computes by evaluating that program (gam#932).
 #[test]
 fn rigid_standard_normal_generated_full_tensors_match_tower_oracle_932() {
     let link = bernoulli_marginal_slope_probit_link();
-    let eta_grid: [f64; 7] = [-6.0, -2.0, -0.4, 0.0, 0.75, 2.25, 6.0];
-    let g_grid = [-1.4, -0.55, 0.0, 0.8, 1.7];
-    let z_grid = [-2.25, -0.35, 0.4, 2.1];
-    for eta in eta_grid {
-        let marginal = bernoulli_marginal_link_map(&link, eta)
-            .expect("marginal map");
-        for g in g_grid {
-            for z in z_grid {
-                for y in [0.0, 1.0] {
-                    for weight in [1.0, 1.3] {
-                        for probit_scale in [1.0, 0.7] {
-                            let tower = rigid_standard_normal_tower(
-                                marginal,
-                                g,
-                                z,
-                                y,
-                                weight,
-                                probit_scale,
-                            )
-                            .expect("tower");
-                            let third = rigid_standard_normal_third_full(
-                                marginal,
-                                g,
-                                z,
-                                y,
-                                weight,
-                                probit_scale,
-                            )
-                            .expect("third");
-                            let fourth = rigid_standard_normal_fourth_full(
-                                marginal,
-                                g,
-                                z,
-                                y,
-                                weight,
-                                probit_scale,
-                            )
-                            .expect("fourth");
-                            for a in 0..2 {
-                                for b in 0..2 {
-                                    for c in 0..2 {
-                                        let third_band = 3e-12
-                                            * third[a][b][c]
-                                                .abs()
-                                                .max(tower.t3[a][b][c].abs())
-                                                .max(1.0);
-                                        assert!(
-                                            (third[a][b][c] - tower.t3[a][b][c]).abs()
-                                                <= third_band,
-                                            "third[{a}][{b}][{c}] generated={} tower={} \
-                                             (eta={eta} g={g} z={z} y={y} w={weight} scale={probit_scale})",
-                                            third[a][b][c],
-                                            tower.t3[a][b][c],
-                                        );
-                                        for d in 0..2 {
-                                            let fourth_band = 3e-12
-                                                * fourth[a][b][c][d]
-                                                    .abs()
-                                                    .max(tower.t4[a][b][c][d].abs())
-                                                    .max(1.0);
-                                            assert!(
-                                                (fourth[a][b][c][d] - tower.t4[a][b][c][d]).abs()
-                                                    <= fourth_band,
-                                                "fourth[{a}][{b}][{c}][{d}] generated={} tower={} \
-                                                 (eta={eta} g={g} z={z} y={y} w={weight} \
-                                                 scale={probit_scale})",
-                                                fourth[a][b][c][d],
-                                                tower.t4[a][b][c][d],
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+    let assert_row = |eta: f64, g: f64, z: f64, y: f64, weight: f64, scale: f64| {
+        let marginal = bernoulli_marginal_link_map(&link, eta).expect("marginal map");
+        let tower = rigid_standard_normal_tower(marginal, g, z, y, weight, scale).expect("tower");
+        let third =
+            rigid_standard_normal_third_full(marginal, g, z, y, weight, scale).expect("third");
+        let fourth =
+            rigid_standard_normal_fourth_full(marginal, g, z, y, weight, scale).expect("fourth");
+        let thirds = third.iter().flatten().flatten().zip(tower.t3.iter().flatten().flatten());
+        let fourths = fourth
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .zip(tower.t4.iter().flatten().flatten().flatten());
+        for (entry, (got, want)) in thirds.chain(fourths).enumerate() {
+            assert!(
+                (got - want).abs() <= 3e-12 * got.abs().max(want.abs()).max(1.0),
+                "entry {entry} of the third, then the fourth: generated {got}, tower {want} \
+                 (eta={eta} g={g} z={z} y={y} weight={weight} scale={scale})"
+            );
+        }
+    };
+    for eta in [-6.0, -2.0, -0.4, 0.0, 0.75, 2.25, 6.0] {
+        for g in [-1.4, -0.55, 0.0, 0.8, 1.7] {
+            for z in [-2.25, -0.35, 0.4, 2.1] {
+                for (weight, scale) in [(1.0, 1.0), (1.0, 0.7), (1.3, 1.0), (1.3, 0.7)] {
+                    assert_row(eta, g, z, 0.0, weight, scale);
+                    assert_row(eta, g, z, 1.0, weight, scale);
                 }
             }
         }
     }
-}
-
-fn build_test_link_deviation_block_from_seed(
-    seed: &Array1<f64>,
-    cfg: &DeviationBlockConfig,
-) -> Result<DeviationPrepared, String> {
-    build_link_deviation_block_from_knots_design_seed_and_weights(seed, seed, cfg)
 }
 
 /// The deviation bases leave out the null space of their highest-order
@@ -461,10 +266,8 @@ fn deviation_basis_smoothness_penalty_is_full_rank() {
     assert!(order > 0);
     let warp =
         build_score_warp_deviation_block_from_seed(&array![-2.0, -1.0, 0.0, 1.0, 2.0], &cfg);
-    let link = build_test_link_deviation_block_from_seed(
-        &array![-2.0, -0.8, -0.1, 0.4, 1.3, 2.1],
-        &cfg,
-    );
+    let seed = array![-2.0, -0.8, -0.1, 0.4, 1.3, 2.1];
+    let link = build_link_deviation_block_from_knots_design_seed_and_weights(&seed, &seed, &cfg);
     for (label, prepared) in [("score warp", warp), ("link", link)] {
         let (penalty, nullity) = prepared
             .expect("deviation block")
@@ -518,68 +321,6 @@ fn bernoulli_marginal_slope_rejects_nonprobit_base_link() {
 }
 
 #[test]
-fn deviation_penalties_are_integrated_function_penalties() {
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_score_warp_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            penalty_order: 2,
-            penalty_orders: vec![1, 2, 3],
-            double_penalty: true,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build deviation block");
-
-    let expected_orders = [1, 2, 3, 0];
-    assert_eq!(prepared.block.penalties.len(), expected_orders.len());
-
-    for ((penalty, &nullity), &order) in prepared
-        .block
-        .penalties
-        .iter()
-        .zip(prepared.block.nullspace_dims.iter())
-        .zip(expected_orders.iter())
-    {
-        let gam_solve::estimate::PenaltySpec::Dense(actual) = penalty else {
-            panic!("deviation penalties should be dense local Gram matrices");
-        };
-        let (expected, expected_nullity) = prepared
-            .runtime
-            .integrated_derivative_penalty_with_nullity(order)
-            .expect("integrated function penalty");
-        assert_eq!(nullity, expected_nullity);
-        assert_eq!(actual.dim(), expected.dim());
-        for i in 0..actual.nrows() {
-            for j in 0..actual.ncols() {
-                assert!(
-                    (actual[[i, j]] - expected[[i, j]]).abs() <= 1e-10,
-                    "penalty order {order} mismatch at ({i},{j}): got {}, expected {}",
-                    actual[[i, j]],
-                    expected[[i, j]]
-                );
-            }
-        }
-    }
-
-    let gam_solve::estimate::PenaltySpec::Dense(l2_penalty) = &prepared.block.penalties[1] else {
-        panic!("deviation double penalty should be dense");
-    };
-    let mut max_identity_diff = 0.0_f64;
-    for i in 0..l2_penalty.nrows() {
-        for j in 0..l2_penalty.ncols() {
-            let identity = if i == j { 1.0 } else { 0.0 };
-            max_identity_diff = max_identity_diff.max((l2_penalty[[i, j]] - identity).abs());
-        }
-    }
-    assert!(
-        max_identity_diff > 1e-6,
-        "deviation double penalty must be integrated L2, not coefficient identity"
-    );
-}
-
-#[test]
 fn validate_spec_rejects_nonfinite_or_negative_weights() {
     let data = Array2::<f64>::zeros((3, 0));
     let y = array![0.0, 1.0, 0.0];
@@ -630,193 +371,6 @@ fn validate_spec_rejects_nonfinite_z_values() {
     )
     .expect_err("non-finite z should be rejected");
     assert!(err.contains("finite z values"));
-}
-
-#[test]
-fn rigid_fast_path_matches_the_exact_row_derivatives() {
-    let family = test_family_with_intercept_designs(array![1.0], array![1.2], array![0.3]);
-    let states = vec![scalar_block_state(0.4, 1), scalar_block_state(0.7, 1)];
-    let eval = family.evaluate(&states).expect("rigid family evaluation");
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("rigid exact eval cache");
-    let context = family
-        .build_row_exact_context(0, &states)
-        .expect("rigid row context");
-    let (_, gradient, hessian) = family
-        .compute_row_primary_gradient_hessian(0, &states, &cache.primary, &context)
-        .expect("rigid exact row derivatives");
-    assert_eq!(eval.blockworking_sets.len(), 2);
-    for (block, working_set) in eval.blockworking_sets.iter().enumerate() {
-        let BlockWorkingSet::ExactNewton {
-            gradient: score,
-            hessian: SymmetricMatrix::Dense(curvature),
-        } = working_set
-        else {
-            panic!("block {block} should be exact Newton with a dense Hessian");
-        };
-        let expected = -gradient[block];
-        assert!((score[0] - expected).abs() < 1e-10, "block {block}: {score} {expected}");
-        assert!(
-            (curvature[[0, 0]] - hessian[[block, block]]).abs() < 1e-10,
-            "block {block}: {curvature} {hessian}"
-        );
-    }
-}
-
-#[test]
-fn flex_row_hessian_is_finite_and_symmetric_in_every_layout() {
-    for (label, score_warp, link_dev, intercepts) in FLEX_LAYOUTS {
-        let (family, states) = flex_layout(score_warp, link_dev, intercepts);
-        let slices = block_slices(&family);
-        let primary = primary_slices(&slices);
-        assert_eq!((slices.h.is_some(), slices.w.is_some()), (score_warp, link_dev), "{label}");
-        assert_eq!((primary.h.is_some(), primary.w.is_some()), (score_warp, link_dev), "{label}");
-        let deviations: usize = states[2..].iter().map(|state| state.beta.len()).sum();
-        assert_eq!(primary.total, 2 + deviations, "{label}");
-        for row in 0..family.z.len() {
-            let context = family
-                .build_row_exact_context(row, &states)
-                .expect("row context");
-            let (_, gradient, hessian) = family
-                .compute_row_primary_gradient_hessian(row, &states, &primary, &context)
-                .expect("row gradient and Hessian");
-            assert_eq!(gradient.len(), primary.total, "{label}, row {row}");
-            assert_eq!(hessian.dim(), (primary.total, primary.total), "{label}, row {row}");
-            assert!(gradient.iter().all(|value| value.is_finite()), "{label}, row {row}");
-            assert!(
-                hessian
-                    .indexed_iter()
-                    .all(|((a, b), value)| (value - hessian[[b, a]]).abs() < 1e-10),
-                "{label}, row {row}: {hessian}"
-            );
-        }
-    }
-}
-
-/// The third and fourth derivatives, both summed over the data in the
-/// coefficients and row by row in the primaries.
-#[test]
-fn flex_contractions_are_symmetric_and_multilinear_in_every_layout() {
-    // Leading entries in the marginal, slope, score-warp and link blocks.
-    const DIRECTIONS: [[[f64; 2]; 4]; 3] = [
-        [[0.7, 0.0], [-0.2, 0.0], [0.1, -0.05], [0.08, 0.0]],
-        [[-0.4, 0.0], [0.3, 0.0], [-0.03, 0.0], [0.06, -0.02]],
-        [[0.11, 0.0], [-0.09, 0.0], [0.04, 0.0], [-0.05, 0.0]],
-    ];
-    let directions = |total: usize, blocks: [std::ops::Range<usize>; 4]| {
-        DIRECTIONS.map(|entries| {
-            let mut direction = Array1::zeros(total);
-            for (block, values) in blocks.iter().zip(entries) {
-                for (at, value) in block.clone().zip(values) {
-                    direction[at] = value;
-                }
-            }
-            direction
-        })
-    };
-    for (label, score_warp, link_dev, intercepts) in FLEX_LAYOUTS {
-        let (family, states) = flex_layout(score_warp, link_dev, intercepts);
-        let slices = block_slices(&family);
-        let summed = assert_contractions_are_multilinear(
-            label,
-            &directions(
-                slices.total,
-                [
-                    slices.marginal.clone(),
-                    slices.slope.clone(),
-                    slices.h.clone().unwrap_or_default(),
-                    slices.w.clone().unwrap_or_default(),
-                ],
-            ),
-            |u| {
-                family
-                    .exact_newton_joint_hessian_directional_derivative(&states, u)
-                    .expect("third derivative")
-                    .expect("third derivative matrix")
-            },
-            |u, v| {
-                family
-                    .exact_newton_joint_hessiansecond_directional_derivative(&states, u, v)
-                    .expect("fourth derivative")
-                    .expect("fourth derivative matrix")
-            },
-        );
-        // At a zero slope the score warp enters the likelihood only through the
-        // slope direction, which an empty design cannot express.
-        assert!(
-            !intercepts || (summed.0 > 1e-10 && summed.1 > 1e-10),
-            "{label}: the derivatives vanish, {summed:?}"
-        );
-
-        let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
-        let primary = &cache.primary;
-        let along = directions(
-            primary.total,
-            [
-                primary.q..primary.q + 1,
-                primary.slope..primary.slope + 1,
-                primary.h.clone().unwrap_or_default(),
-                primary.w.clone().unwrap_or_default(),
-            ],
-        );
-        let mut largest = (0.0_f64, 0.0_f64);
-        for row in 0..family.z.len() {
-            let (third, fourth) = assert_contractions_are_multilinear(
-                &format!("{label}, row {row}"),
-                &along,
-                |u| {
-                    family
-                        .row_thirds(row, &states, &cache, std::slice::from_ref(u))
-                        .expect("row third derivative")
-                        .remove(0)
-                },
-                |u, v| {
-                    family
-                        .row_fourths(row, &states, &cache, &[(u, v)])
-                        .expect("row fourth derivative")
-                        .remove(0)
-                },
-            );
-            largest = (largest.0.max(third), largest.1.max(fourth));
-        }
-        assert!(
-            largest.0 > 1e-10 && largest.1 > 1e-10,
-            "{label}: the row derivatives vanish, {largest:?}"
-        );
-    }
-}
-
-#[test]
-fn flex_block_gradients_match_loglik_finite_differences() {
-    for (label, score_warp, link_dev, intercepts) in FLEX_LAYOUTS {
-        if !intercepts {
-            continue;
-        }
-        let (family, states) = flex_layout(score_warp, link_dev, intercepts);
-        let eval = family.evaluate(&states).expect("family evaluation");
-        assert_eq!(eval.blockworking_sets.len(), states.len(), "{label}");
-        for (block, working_set) in eval.blockworking_sets.iter().enumerate() {
-            let BlockWorkingSet::ExactNewton { gradient, .. } = working_set else {
-                panic!("{label}: block {block} should be exact Newton");
-            };
-            for (at, &analytic) in gradient.iter().enumerate() {
-                let value = |step: f64| {
-                    let mut moved = states.clone();
-                    moved[block].beta[at] += step;
-                    if block < 2 {
-                        moved[block].eta += step;
-                    }
-                    family.log_likelihood_only(&moved).expect("log likelihood")
-                };
-                let numeric = (value(1e-5) - value(-1e-5)) / 2e-5;
-                assert!(
-                    (analytic - numeric).abs() < 2e-4,
-                    "{label}, block {block}, entry {at}: {analytic} against {numeric}"
-                );
-            }
-        }
-    }
 }
 
 fn decide_latent_law(
@@ -914,30 +468,6 @@ fn auto_latent_measure_anchors_a_tied_score_on_its_discrete_law() {
     );
 }
 
-#[test]
-fn skewed_rigid_empirical_grid_calibrates_marginal_probability() {
-    let z = array![-1.15, -1.05, -0.95, -0.8, -0.65, -0.45, 0.1, 0.9, 2.4, 4.7];
-    let weights = array![1.0, 1.0, 1.0, 0.9, 0.9, 0.8, 0.5, 0.35, 0.2, 0.1];
-    let grid = build_empirical_z_grid_with_alpha(z.view(), weights.view(), 7, "test skewed grid")
-        .expect("grid")
-        .grid;
-    let target_q = 0.25;
-    let target_mu = normal_cdf(target_q);
-    let slope = 1.35;
-    let scale = 0.82;
-
-    let intercept = empirical_intercept(target_q, slope, scale, &grid.nodes, &grid.weights)
-        .expect("empirical intercept");
-    let calibrated = grid
-        .nodes
-        .iter()
-        .zip(grid.weights.iter())
-        .map(|(&node, &weight)| weight * normal_cdf(intercept + scale * slope * node))
-        .sum::<f64>();
-
-    assert!((calibrated - target_mu).abs() <= 1e-10);
-}
-
 /// A skewed finite law.
 fn skewed_empirical_measure() -> LatentMeasureKind {
     let nodes = array![-1.15, -1.05, -0.95, -0.8, -0.65, -0.45, 0.1, 0.9, 2.4, 4.7];
@@ -946,45 +476,6 @@ fn skewed_empirical_measure() -> LatentMeasureKind {
         .expect("grid")
         .grid;
     LatentMeasureKind::GlobalEmpirical { grid }
-}
-
-/// Pathological warm-start: a stale cached intercept buried so deep in
-/// the left tail that every quadrature node `ηᵢ = a + b·zᵢ` underflows
-/// `φ(ηᵢ)` and `Φ(ηᵢ)` to exactly zero in linear arithmetic. The legacy
-/// linear-space evaluator computed `f' = Σ wᵢ φᵢ = 0.0` and rejected the
-/// state as invalid; the log-space reformulation evaluates `log Φ(η)` via
-/// `erfcx` with full precision in any tail and produces a globally
-/// monotone, finite-derivative residual that the monotone-root solver
-/// can drive back to the basin from any seed. This exercises that path
-/// directly so a regression to the linear-space formulation breaks here.
-#[test]
-fn empirical_intercept_recovers_from_deep_tail_warm_start() {
-    let nodes = vec![-2.0, -0.25, 0.5, 3.0];
-    let weights = vec![0.2, 0.3, 0.1, 0.4];
-    let target_q = -0.35;
-    let target_mu = normal_cdf(target_q);
-    let slope = 0.8;
-    let scale = 0.9;
-    // Warm start at a = -100: every η = -100 + 0.72·z lies in the deep
-    // left tail, where linear-space φ and Φ both round to 0.0 in IEEE-754.
-    let stale_warm_start = -100.0_f64;
-    let grid = crate::latent_anchor::AnchorGridOwned::new(nodes.clone(), weights.clone());
-    let intercept = crate::latent_anchor::solve_anchor_from(
-        target_q,
-        scale * slope,
-        grid.view(),
-        stale_warm_start,
-    )
-    .expect("empirical intercept must recover from deep-tail warm start");
-    let calibrated = nodes
-        .iter()
-        .zip(weights.iter())
-        .map(|(&node, &weight)| weight * normal_cdf(intercept + scale * slope * node))
-        .sum::<f64>();
-    assert!(
-        (calibrated - target_mu).abs() <= 1e-10,
-        "calibrated mu={calibrated} should match target_mu={target_mu} from any seed"
-    );
 }
 
 /// Weighted covariance of two equal-length vectors. Test helper for the
@@ -1040,15 +531,10 @@ fn conditional_latent_gate_detects_and_removes_conditional_mean_shift() {
     assert!(cal.post_mean.abs() < 1.0e-6, "post_mean={}", cal.post_mean);
 }
 
-/// Regression test: the Murphy–Topel first-stage sandwich must be FINITE on a
-/// wide rank-deficient conditioning basis. The large-scale benchmarks tripped
-/// "conditional latent calibration sandwich covariance is non-finite" whenever
-/// the marginal design (smooth + 16-D duchon + linkwiggle) contributed a
-/// near-null direction to the conditioning span — the explicit `M⁻¹` of the
-/// near-singular normal matrix blew the sandwich through f64 range. Replacing
-/// it with the SPD pseudo-inverse `M⁺` makes the non-identified directions
-/// contribute zero variance (the correct asymptotic answer for parameters not
-/// identified by the first-stage data) and the sandwich finite.
+/// The Murphy–Topel first-stage sandwich is finite on a wide rank-deficient
+/// conditioning basis: a direction the first stage does not identify, such as a
+/// near-null one of a rich marginal design, contributes zero variance through the
+/// pseudo-inverse `M⁺`, where `M⁻¹` leaves the range of the numbers.
 #[test]
 fn conditional_latent_gate_handles_rank_deficient_conditioning_basis() {
     let n = 2_000usize;
@@ -1080,10 +566,6 @@ fn conditional_latent_gate_handles_rank_deficient_conditioning_basis() {
         .expect("conditional gate must not error on a rank-deficient conditioning basis")
         .expect("conditional Rao gate must fire on a clear conditional mean shift");
 
-    // gam#2484: the two per-stage sandwiches became one joint `theta1_cov`, so
-    // these assertions now cover the whole first-stage covariance -- including
-    // the cross-block, which the block-diagonal pair could not express. Same
-    // properties, strictly wider subject.
     assert!(
         cal.theta1_cov.iter().all(|v| v.is_finite()),
         "joint first-stage sandwich covariance must be finite on rank-deficient conditioning"
@@ -1324,11 +806,4 @@ fn a_standard_normal_score_passes_the_gaussian_declaration() {
         )
     };
     assert!(adequacy.passes(), "the recorded evidence must be the passing ledger");
-    let slope = 0.7;
-    let scale = 0.85;
-    let target_q = 0.4;
-    assert_eq!(
-        rigid_intercept_from_marginal(target_q, slope, scale),
-        target_q * (1.0 + (scale * slope).powi(2)).sqrt()
-    );
 }

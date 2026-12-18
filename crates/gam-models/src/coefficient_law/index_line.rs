@@ -35,6 +35,64 @@ pub(crate) struct CutGaussian<'a> {
     pub(crate) constraints: &'a LinearInequalityConstraints,
 }
 
+/// The lines on which one contrast of the coefficients changes and all that is independent of it under
+/// a cut Gaussian stays. On each of them the contrast is normal with the same mean and deviation,
+/// inside the stretch that the constraints leave.
+pub(crate) struct CutLine {
+    /// What one unit of the contrast adds to the coefficients.
+    direction: Array1<f64>,
+    pub(crate) deviation: f64,
+    /// What one unit of the contrast adds to the slack of each constraint.
+    slack_slopes: Vec<f64>,
+    /// Relative rounding of an inner product of the coefficients.
+    rounding: f64,
+}
+
+impl CutLine {
+    /// `None` where the contrast has no spread, so that there is no line.
+    pub(crate) fn new(gaussian: CutGaussian<'_>, contrast: ArrayView1<'_, f64>) -> Option<Self> {
+        let covariance = gaussian.covariance.dot(&contrast);
+        let variance = contrast.dot(&covariance);
+        if !(variance.is_finite() && variance > 0.0) {
+            return None;
+        }
+        let mut line = Self {
+            direction: covariance / variance,
+            deviation: variance.sqrt(),
+            slack_slopes: Vec::new(),
+            rounding: accumulation_growth(2 * contrast.len() + 2),
+        };
+        // What rounding leaves of a constraint that the contrast does not move would cut the line
+        // anywhere.
+        line.slack_slopes =
+            gaussian.constraints.a.outer_iter().map(|row| line.slope(row)).collect();
+        Some(line)
+    }
+
+    /// What one unit of the contrast adds to `row·β`, zero where that is rounding.
+    pub(crate) fn slope(&self, row: ArrayView1<'_, f64>) -> f64 {
+        let slope = row.dot(&self.direction);
+        let size: f64 = row.iter().zip(&self.direction).map(|(a, d)| (a * d).abs()).sum();
+        if slope.abs() <= self.rounding * size { 0.0 } else { slope }
+    }
+
+    /// Between which values of the contrast the constraints hold, on the line through a node where it
+    /// is `at` and the constraints have this `slack`.
+    pub(crate) fn stretch(&self, at: f64, slack: ArrayView1<'_, f64>) -> (f64, f64) {
+        let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (&slack, &slope) in slack.iter().zip(&self.slack_slopes) {
+            // The slack of a node on its bound is zero up to rounding.
+            let distance = slack.max(0.0) / slope.abs();
+            if slope > 0.0 {
+                low = low.max(at - distance);
+            } else if slope < 0.0 {
+                high = high.min(at + distance);
+            }
+        }
+        (low, high)
+    }
+}
+
 /// Integrals over a stretch of `w`, each with the normal density of `w`. With `c = w − mean`, `g` the
 /// weight `e^w·S` of the event density, and `q` the survival or its distance from one:
 /// `1, q, q², g, c·g, g², c·g², c²·g²`.
@@ -48,16 +106,12 @@ fn add(total: &mut Sums, part: &Sums) {
 
 /// The law of `w` along the lines of one cell, and the moments of `S` and `f = w'·e^w·S` over it.
 pub(crate) struct HazardLine {
+    cut: CutLine,
     mean: f64,
-    deviation: f64,
-    /// What one unit of `w` adds to the slack of each constraint.
-    slack_slopes: Vec<f64>,
     /// What one unit of `w` adds to `w'`.
     rate_slope: f64,
     /// The survival is nearer to one than to zero, so `1 − S` is what is integrated.
     early: bool,
-    /// Relative rounding of an inner product of the coefficients.
-    rounding: f64,
     points: Vec<f64>,
     weights: Vec<f64>,
     edges: Vec<f64>,
@@ -106,32 +160,18 @@ impl HazardLine {
         rate: ArrayView1<'_, f64>,
         early: bool,
     ) -> Option<Self> {
-        let covariance = gaussian.covariance.dot(&index);
-        let variance = index.dot(&covariance);
-        if !(variance.is_finite() && variance > 0.0) {
-            return None;
-        }
-        let direction = covariance / variance;
-        let rounding = accumulation_growth(2 * index.len() + 2);
-        // What rounding leaves of a constraint that `w` does not move would cut the line anywhere.
-        let slope = |row: ArrayView1<'_, f64>| {
-            let slope = row.dot(&direction);
-            let size: f64 = row.iter().zip(&direction).map(|(a, d)| (a * d).abs()).sum();
-            if slope.abs() <= rounding * size { 0.0 } else { slope }
-        };
+        let cut = CutLine::new(gaussian, index)?;
         let (points, weights) = gauss_legendre(PANEL_POINTS);
-        let (mean, deviation) = (index.dot(gaussian.center) + offset, variance.sqrt());
+        let mean = index.dot(gaussian.center) + offset;
         let mut line = Self {
             mean,
-            deviation,
-            slack_slopes: gaussian.constraints.a.outer_iter().map(slope).collect(),
-            rate_slope: slope(rate),
+            rate_slope: cut.slope(rate),
             early,
-            rounding,
             points,
             weights,
-            edges: panel_edges(mean, deviation),
+            edges: panel_edges(mean, cut.deviation),
             panels: Vec::new(),
+            cut,
         };
         line.panels = line.edges.windows(2).map(|ends| line.panel(ends[0], ends[1])).collect();
         Some(line)
@@ -139,7 +179,7 @@ impl HazardLine {
 
     fn integrands(&self, w: f64) -> Sums {
         let centered = w - self.mean;
-        let density = (-0.5 * (centered / self.deviation).powi(2)).exp();
+        let density = (-0.5 * (centered / self.cut.deviation).powi(2)).exp();
         let (survival, gone, weight) = if w < TURN.1 {
             let hazard = w.exp();
             let survival = (-hazard).exp();
@@ -207,16 +247,7 @@ impl HazardLine {
         rate: f64,
         slack: ArrayView1<'_, f64>,
     ) -> Option<[PosteriorMoment; 2]> {
-        let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
-        for (&slack, &slope) in slack.iter().zip(&self.slack_slopes) {
-            // The slack of a node on its bound is zero up to rounding.
-            let distance = slack.max(0.0) / slope.abs();
-            if slope > 0.0 {
-                low = low.max(index - distance);
-            } else if slope < 0.0 {
-                high = high.min(index + distance);
-            }
-        }
+        let (low, high) = self.cut.stretch(index, slack);
         let sums = self.between(low, high);
         let mass = sums[0];
         if !(mass * f64::EPSILON >= f64::MIN_POSITIVE) {
@@ -239,7 +270,7 @@ impl HazardLine {
             let step = slope * (end - index);
             let at_end = rate + step;
             let at_end =
-                if at_end.abs() <= self.rounding * (rate.abs() + step.abs()) { 0.0 } else { at_end };
+                if at_end.abs() <= self.cut.rounding * (rate.abs() + step.abs()) { 0.0 } else { at_end };
             let rise = (lever - (end - self.mean) * weight) * slope.signum();
             at_end * weight + slope.abs() * rise.max(0.0)
         };
@@ -346,7 +377,7 @@ mod tests {
         let gaussian = CutGaussian { center: &center, covariance: &covariance, constraints: &still };
         let index = array![0.0, 1.0];
         let line = HazardLine::new(gaussian, index.view(), 0.0, index.view(), true).expect("a line");
-        assert_eq!(line.slack_slopes, vec![0.0]);
+        assert_eq!(line.cut.slack_slopes, vec![0.0]);
         let none = array![1.0, 0.0];
         let flat = array![[0.0, 0.0], [0.0, 1.0]];
         let gaussian = CutGaussian { center: &center, covariance: &flat, constraints: &still };

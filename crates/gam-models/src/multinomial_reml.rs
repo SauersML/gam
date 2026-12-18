@@ -1,64 +1,19 @@
-//! `MultinomialFamily` — the `CustomFamily` adapter that lifts the inner
-//! penalized multinomial-logit driver in [`crate::multinomial`]
-//! into the joint exact-Newton outer REML/LAML surface.
+//! The multinomial logit as a [`CustomFamily`]: `K − 1` coefficient blocks on one shared design.
 //!
-//! # Geometry
-//!
-//! For `K` classes with class `K − 1` as the reference, the parameter space
-//! is partitioned into `K − 1` blocks, one per active class:
+//! Class `K − 1` is the reference, `η_{K−1} ≡ 0`, which takes out the common shift that the softmax
+//! does not see. The coefficients are stacked class after class, `β[a·P + i]`, as in
+//! [`dense_block_xtwx`], and the information is
 //!
 //! ```text
-//!     β = [ β_0 ; β_1 ; … ; β_{K-2} ],     β_a ∈ ℝ^P
+//! H(β) = Σ_row W_row ⊗ x_row x_rowᵀ,     W_row = w (diag(p) − p pᵀ) on the active classes.
 //! ```
 //!
-//! Each block shares the same design matrix `X ∈ ℝ^{N×P}` and the same
-//! list of per-smooth-term penalty components `S_t ∈ ℝ^{P×P}` (one `S_t` per
-//! smooth term `t`, each embedded at the term's `col_range` within the shared
-//! `P`-column coefficient space). Every active class block receives the FULL
-//! list, and the outer REML/LAML loop selects an **independent** smoothing
-//! parameter `λ_{a,t} = exp(ρ_{a,t})` per `(class a, term t)` — matching
-//! mgcv/VGAM per-term smoothing. The full per-class penalty is therefore
-//! `Σ_t λ_{a,t} S_t`, and the block-replicated penalty is
-//! `I_{K-1} ⊗ (Σ_t λ_{a,t} S_t)`. Pre-summing the terms into one fused `S`
-//! scaled by a single `λ_a` per class is exactly the multi-term fusion that
-//! over-smooths a rough term while under-smoothing a smooth one (#561), so the
-//! per-term list is carried through verbatim. The single-term case (`n_terms =
-//! 1`) degenerates to the classic `I_{K-1} ⊗ (λ_a S)` Kronecker form, which a
-//! matrix-free Kronecker penalty operator can apply once the outer solve
-//! switches to matrix-free penalty application.
+//! The logit is the canonical link, so observed and expected information agree row by row, and these
+//! blocks serve the inner Newton step and the outer criterion alike.
 //!
-//! # Likelihood
-//!
-//! The per-row log-likelihood, gradient, and dense Fisher / observed-information
-//! block all flow through [`MultinomialLogitLikelihood`], which is the canonical
-//! softmax-with-implicit-reference implementation. Because the logit is the
-//! canonical link of the multinomial family, observed = expected information
-//! row-wise, so the same Fisher blocks that drive the inner Newton
-//! step also serves the outer Laplace / REML curvature.
-//!
-//! Stacked-coefficient ordering uses output-major layout
-//! `flat[a · P + i] = β[i, a]`, matching [`gam_solve::pirls::dense_block_xtwx`].
-//! The joint Hessian is then exactly
-//!
-//! ```text
-//!     H(β) = block( dense_block_xtwx(X, fisher_blocks(η)) )
-//!          + diag_a( λ_a · S )
-//! ```
-//!
-//! and its β-dependence is genuine: row weights inside the blocks are
-//! `w_n · (δ_ab p_a − p_a p_b)`, so `D_β H` along a direction `d_β`
-//! contracts the softmax derivative `∂p_a/∂η_c = p_a (δ_ac − p_c)` against
-//! the row of `X d_β`. The directional-derivative kernels below implement
-//! this analytically.
-//!
-//! # Reference-class gauge
-//!
-//! Fixing `η_{K-1} ≡ 0` removes the softmax invariance under shifting all
-//! `η_a` by a common constant. No additional sum-to-zero projection is
-//! required at the η level. The cross-block gauge audit invoked by
-//! `fit_custom_family_with_rho_prior` still sees `K − 1` block designs that
-//! all share the same column span; the canonicaliser assigns ownership
-//! deterministically via the per-block `gauge_priority` listed below.
+//! The blocks carry no penalty. The smoothing is in [`MultinomialFamily::class_penalty_specs`]: every
+//! smooth has a strength of its own for every class. One strength for all smooths of a class would
+//! over-smooth a rough one and under-smooth a smooth one (#561).
 
 use crate::block_layout::block_count::validate_block_count;
 use crate::custom_family::{
@@ -73,8 +28,6 @@ use crate::vector_response::{
 };
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_xt_diag_x};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
-use gam_math::jet_scalar::JetScalar;
-use gam_math::nested_dual::JetField;
 use gam_problem::penalty_matrix::kronecker_product;
 use gam_problem::{HyperOperator, PseudoLogdetMode};
 use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan;
@@ -88,12 +41,11 @@ fn multinomial_stable_shift(eta: &[f64]) -> f64 {
     eta.iter().copied().fold(0.0_f64, f64::max)
 }
 
-/// Canonical stable normalization for active logits plus an implicit zero
-/// reference logit. Every probability consumer, including prediction and the
-/// higher-order Fisher schedule, receives its base state from this function.
-/// The returned `(shift, log_centered_denominator)` keeps scalar likelihood
-/// lowerings in the same cancellation-free coordinates without repeating the
-/// exponential pass.
+/// The probabilities of the active logits `eta` and, in the last place, of the reference with its
+/// logit zero.
+///
+/// Returns the largest logit `s`, the reference's zero included, and `log Σ_b e^{η_b − s}`. In these
+/// a likelihood needs neither the difference of two large numbers nor a second pass of exponentials.
 #[inline(always)]
 pub(crate) fn multinomial_logit_probabilities_into(
     eta: &[f64],
@@ -117,105 +69,24 @@ pub(crate) fn multinomial_logit_probabilities_into(
     (shift, denominator.ln())
 }
 
-/// Production [`gam_math::jet_tower::RowProgram`] for one reference-coded
-/// multinomial-logit row.
-///
-/// Active-class logits are the `M` primaries and class `M` is the implicit
-/// reference with logit zero. The generic row NLL is the mechanical tower
-/// oracle for the retained normalized-softmax/Fisher lowerings in this module;
-/// production parity tests invoke this type directly rather than restating its
-/// expression under `cfg(test)`.
+/// One row of the likelihood with its active logits.
 #[derive(Clone, Copy, Debug)]
-pub struct MultinomialLogitRowProgram<'row> {
-    eta: &'row [f64],
-    response: &'row [f64],
-    weight: f64,
+pub(crate) struct MultinomialLogitRow<'row> {
+    pub(crate) eta: &'row [f64],
+    /// A point of the simplex over all classes, the reference last.
+    pub(crate) response: &'row [f64],
+    pub(crate) weight: f64,
 }
 
-impl<'row> MultinomialLogitRowProgram<'row> {
-
-    fn require_row(row: usize) -> Result<(), String> {
-        if row != 0 {
-            return Err(format!(
-                "MultinomialLogitRowProgram holds exactly one row; got row {row}"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Stable shift shared by the semantic row expression and its compiled
-    /// probability/Fisher schedule. Including the reference logit zero keeps
-    /// every exponential argument non-positive.
-    #[inline]
-    fn stable_shift(&self) -> f64 {
-        multinomial_stable_shift(self.eta)
-    }
-
-    /// The one semantic row NLL over an arbitrary scalar field. Constants enter
-    /// through `constant`, allowing the same body to evaluate plain `f64` and
-    /// every fixed Taylor scalar selected by [`gam_math::jet_tower::RowProgram`].
+impl MultinomialLogitRow<'_> {
+    /// The row's negative log likelihood from what [`multinomial_logit_probabilities_into`] returned.
+    /// The response sums to one, so
     ///
-    /// Centering the response term before adding the reference-class share avoids
-    /// the catastrophic `shift - observed_logit` cancellation that a conventional
-    /// `shift + log(sum(exp(eta-shift))) - y'eta` spelling suffers in saturated
-    /// tails. The identity uses `sum(response) = 1`:
+    /// ```text
+    /// NLL / w = log Σ_b e^{η_b − s} − Σ_active y_a (η_a − s) + y_ref·s.
+    /// ```
     ///
-    /// `NLL/w = log(D) - sum_active y_a(eta_a-shift) + y_ref*shift`.
-    fn eval_expression<S: JetField>(&self, primaries: &[S], constant: impl Fn(f64) -> S) -> S {
-        assert_eq!(primaries.len(), self.eta.len());
-        if self.weight == 0.0 {
-            return constant(0.0);
-        }
-        let shift = self.stable_shift();
-        let mut denominator = constant((-shift).exp());
-        let mut centered_response = constant(0.0);
-        for (axis, primary) in primaries.iter().enumerate() {
-            let centered = primary.add(&constant(-shift));
-            let exponential_value = centered.value().exp();
-            let exponential = centered.compose_unary([
-                exponential_value,
-                exponential_value,
-                exponential_value,
-                exponential_value,
-                exponential_value,
-            ]);
-            denominator = denominator.add(&exponential);
-            let response = self.response[axis];
-            if response != 0.0 {
-                centered_response = centered_response.add(&centered.scale(response));
-            }
-        }
-        let denominator_value = denominator.value();
-        let reciprocal = 1.0 / denominator_value;
-        let log_denominator = denominator.compose_unary([
-            denominator_value.ln(),
-            reciprocal,
-            -reciprocal * reciprocal,
-            2.0 * reciprocal * reciprocal * reciprocal,
-            -6.0 * reciprocal * reciprocal * reciprocal * reciprocal,
-        ]);
-        let reference_response = self.response[self.eta.len()];
-        let nll = log_denominator.sub(&centered_response);
-        let nll = if reference_response == 0.0 {
-            nll
-        } else {
-            nll.add(&constant(reference_response * shift))
-        };
-        nll.scale(self.weight)
-    }
-
-    /// Compile the semantic normalized-softmax row into probabilities. The
-    /// returned shift and centered log-denominator use the same representation as
-    /// [`Self::eval_expression`]; no probability clamp or alternate tail policy
-    /// exists anywhere in the live likelihood.
-    #[inline(always)]
-    pub(crate) fn probabilities_into(&self, probabilities: &mut [f64]) -> (f64, f64) {
-        assert_eq!(probabilities.len(), self.response.len());
-        multinomial_logit_probabilities_into(self.eta, probabilities)
-    }
-
-    /// Scalar structure-compiled lowering of [`Self::eval_expression`] from a
-    /// normalization already produced for gradient/Hessian channels.
+    /// The usual `s + log Σ_b e^{η_b − s} − yᵀη` loses `s − η_a` in a saturated row.
     #[inline]
     fn negative_log_likelihood_from_normalization(
         &self,
@@ -240,10 +111,7 @@ impl<'row> MultinomialLogitRowProgram<'row> {
         self.weight * (log_centered_denominator - centered_response + reference_term)
     }
 
-    /// Structure-compiled value/gradient lowering of the semantic row. The
-    /// gradient is the NLL gradient; callers needing the log-likelihood negate
-    /// both channels. `inline(always)` so the const-hinted V/G/H shapes see
-    /// through to the normalization loops.
+    /// The value and the gradient of the row's negative log likelihood.
     #[inline(always)]
     pub(crate) fn value_gradient_into(
         &self,
@@ -252,7 +120,7 @@ impl<'row> MultinomialLogitRowProgram<'row> {
     ) -> f64 {
         let active_classes = self.eta.len();
         assert_eq!(gradient.len(), active_classes);
-        let (shift, log_centered_denominator) = self.probabilities_into(probabilities);
+        let (shift, log_centered_denominator) = multinomial_logit_probabilities_into(self.eta, probabilities);
         for axis in 0..active_classes {
             gradient[axis] = self.weight * (probabilities[axis] - self.response[axis]);
         }
@@ -278,86 +146,6 @@ impl<'row> MultinomialLogitRowProgram<'row> {
         value
     }
 
-    /// Construct one validated row. `eta` contains the active-class logits and
-    /// `response` contains the complete simplex row, including the implicit
-    /// reference class in its last slot.
-    pub fn new(eta: &'row [f64], response: &'row [f64], weight: f64) -> Result<Self, String> {
-        let active_classes = eta.len();
-        if active_classes == 0 {
-            return Err("MultinomialLogitRowProgram requires at least one active class".into());
-        }
-        if response.len() != active_classes + 1 {
-            return Err(format!(
-                "MultinomialLogitRowProgram response length {} must equal active classes + reference = {}",
-                response.len(),
-                active_classes + 1,
-            ));
-        }
-        if !weight.is_finite() || weight < 0.0 {
-            return Err(format!(
-                "MultinomialLogitRowProgram weight must be finite and non-negative, got {weight}"
-            ));
-        }
-        if let Some((axis, value)) = eta
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(format!(
-                "MultinomialLogitRowProgram eta[{axis}] must be finite, got {value}"
-            ));
-        }
-        if let Some((class, value)) = response
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite() || *value < 0.0)
-        {
-            return Err(format!(
-                "MultinomialLogitRowProgram response[{class}] must be finite and non-negative, got {value}"
-            ));
-        }
-        let response_mass: f64 = response.iter().sum();
-        let simplex_tolerance = 1.0e-10 * (1.0 + response.len() as f64);
-        if (response_mass - 1.0).abs() > simplex_tolerance {
-            return Err(format!(
-                "MultinomialLogitRowProgram response must sum to one, got {response_mass}"
-            ));
-        }
-        Ok(Self {
-            eta,
-            response,
-            weight,
-        })
-    }
-}
-
-impl<const M: usize> gam_math::jet_tower::RowProgram<M> for MultinomialLogitRowProgram<'_> {
-    fn n_rows(&self) -> usize {
-        1
-    }
-
-    fn primaries(&self, row: usize) -> Result<[f64; M], String> {
-        Self::require_row(row)?;
-        self.eta.try_into().map_err(|_| {
-            format!(
-                "MultinomialLogitRowProgram has {} active logits but RowProgram dimension is {M}",
-                self.eta.len()
-            )
-        })
-    }
-
-    fn eval<S: JetScalar<M>>(&self, row: usize, p: &[S; M]) -> Result<S, String> {
-        Self::require_row(row)?;
-        if self.eta.len() != M {
-            return Err(format!(
-                "MultinomialLogitRowProgram has {} active logits but RowProgram dimension is {M}",
-                self.eta.len()
-            ));
-        }
-        Ok(self.eval_expression(p, S::constant))
-    }
 }
 
 /// The derivative of a row's Fisher block `W_ab = w (δ_ab p_a − p_a p_b)` along one, two or three
@@ -529,10 +317,8 @@ pub(crate) fn centered_class_coefficient_metric(m: usize, k: usize, p: usize) ->
     kronecker_product(&class_metric, &Array2::eye(p))
 }
 
-/// The reference-symmetric class-space metric `M = I_m − J_m/K` (`m = K−1`
-/// active classes, `J` = all-ones), the closed-form CLR whitening factor of
-/// the softmax gauge (gam#1587). Symmetric positive-definite with eigenvalues
-/// `1` (multiplicity `m−1`) and `1/K` (once).
+/// `I − J/K` on the active classes: the squared length of a class function about its mean, whichever
+/// class is the reference (#1587).
 pub(crate) fn centered_class_metric(m: usize, k: usize) -> Array2<f64> {
     let inv_k = 1.0 / k as f64;
     let mut metric = Array2::<f64>::from_elem((m, m), -inv_k);
@@ -542,45 +328,18 @@ pub(crate) fn centered_class_metric(m: usize, k: usize) -> Array2<f64> {
     metric
 }
 
-/// The multinomial's per-class output-channel declaration, LOCKED to the raw
-/// coefficient width.
+/// Says which logit a class' block drives, so that the identifiability audit does not take the
+/// `K − 1` copies of the shared design for aliases of each other (#363).
 ///
-/// [`MultinomialFamily`] materialises its own shared design `X` at construction
-/// and every quantity it serves — the per-block working sets, the stacked joint
-/// gradient and Hessian, the Jeffreys/Firth information and all of their
-/// directional derivatives — is assembled from that captured `X` at the RAW
-/// width `P`, with the flat layout `(K−1)·P` ([`MultinomialFamily::beta_flat_dim`])
-/// as its single definition. The [`AdditiveBlockJacobian`] wrapped here exists
-/// only to tell the identifiability audit WHICH softmax output channel a block
-/// drives, so the audit does not mistake the `K−1` copies of the shared `X` for
-/// aliases (#363); it is not the source of the family's geometry.
-///
-/// That distinction is exactly what [`BlockEffectiveJacobian::locks_raw_width_reduction`]
-/// exists to express. Without it the canonicaliser took the `#933`
-/// gauge-composed reduction path, which is sound only for a family whose
-/// geometry is DERIVED from its callback: it column-reduced each class block to
-/// a full-rank subset (a rank-deficient shared design — `s(x) + s(z) +
-/// te(x, z)`, where the tensor term re-spans its own marginals — reduces to
-/// `15` of `19` columns per class) while the family kept assembling at `P = 19`.
-/// The two layouts then disagreed at the family's own guard,
-///
-/// ```text
-/// MultinomialFamily joint gradient: 2 block specs carry 30 coefficients but the
-/// family's flat layout is 2 classes x 19 columns = 38
-/// ```
-///
-/// and the fit refused every trial point (#2744). Locking the width makes the
-/// family's design the ONE layout definition again: the specs, the assemblies
-/// and the guard all read `P`. The weak directions the audit finds are handled
-/// where every other raw-width family handles them — by the penalty nullspace
-/// and the Levenberg-damped / Firth inner solve — not by design surgery the
-/// family cannot see.
+/// The family assembles everything from the design it holds, at that design's width, and never from
+/// this callback. A block reduced to fewer columns would carry coefficients the family has no place
+/// for, so the width is locked (#2744). Columns that the data leave open are the penalty's and the
+/// prior's to bound.
 struct MultinomialClassChannelJacobian {
     inner: AdditiveBlockJacobian,
 }
 
 impl MultinomialClassChannelJacobian {
-
     fn new(inner: AdditiveBlockJacobian) -> Self {
         Self { inner }
     }
@@ -604,54 +363,22 @@ impl BlockEffectiveJacobian for MultinomialClassChannelJacobian {
     }
 }
 
-/// Joint-coupled multinomial-logit family with shared design and shared
-/// smoothing penalty across active classes.
-///
-/// # Block layout
-///
-/// `K − 1` parameter blocks, indexed `a = 0..K-1`, each carrying coefficient
-/// vector `β_a ∈ ℝ^P`. Class `K − 1` is the reference (`β_{K-1} ≡ 0`) and
-/// does not appear in the block list.
-///
-/// # Invariants
-///
-/// * `y_one_hot.dim() == (N, K)`, with `K = total_classes ≥ 2`.
-/// * `weights.len() == N`, finite and non-negative.
-/// * `design.nrows() == N`, `design.ncols() == P`.
-/// * every penalty in `penalties` has shape `(P, P)` (symmetric, PSD).
-///
-/// All are validated by [`MultinomialFamily::new`].
+/// The multinomial logit on one design, which all classes share. [`Self::new`] checks the shapes and
+/// that every number is finite.
 #[derive(Clone, Debug)]
 pub struct MultinomialFamily {
-    /// Categorical response matrix `Y ∈ ℝ^{N × K}`. Each row must be a point on
-    /// the probability simplex (`y_c ≥ 0`, `Σ_c y_c = 1`): a one-hot indicator
-    /// or a label-smoothed probability vector. Rows whose mass departs from 1
-    /// are rejected by [`MultinomialFamily::new`] — the softmax residual and
-    /// Fisher block are the derivatives of `Σ_c y_c log p_c` only under the
-    /// simplex constraint. Column `K − 1` is the reference class.
+    /// `(N, K)`, the reference last. Every row is a point of the simplex, one class or shares of
+    /// several: only then are the residual and the Fisher block derivatives of `Σ_c y_c log p_c`.
     pub y_one_hot: Array2<f64>,
-    /// Per-row weights `w ∈ ℝ^N`, finite and non-negative.
+    /// One weight per row, finite and not negative.
     pub weights: Array1<f64>,
-    /// Total class count `K ≥ 2`. Active classes are `0..K-1`; class
-    /// `K − 1` is the reference.
+    /// `K ≥ 2`, the reference included.
     pub total_classes: usize,
-    /// Shared design matrix `X ∈ ℝ^{N × P}`, identical across all active
-    /// classes. Carried as `Arc<Array2<f64>>` so the per-block specs and the
-    /// family share storage with zero copies.
+    /// `X`, `(N, P)`.
     pub design: Arc<Array2<f64>>,
-    /// Per-smooth-term penalty components, each a `P × P` operator expressed in
-    /// block-local form (`PenaltyMatrix::Blockwise` embedding the term's local
-    /// `S_t` at its `col_range` within the shared `P`-column coefficient
-    /// space). **Every active class block receives this entire list**, so the
-    /// outer REML/LAML loop selects an *independent* smoothing parameter per
-    /// `(class, term)` — matching mgcv/VGAM per-term smoothing. The full
-    /// block-replicated penalty is `I_{K-1} ⊗ (Σ_t λ_{a,t} S_t)`; pre-summing
-    /// the terms (one fused λ per class) is exactly the multi-term fusion that
-    /// over-smooths one term while under-smoothing another (#561). Carried as
-    /// `Arc<Vec<…>>` so per-block specs share storage with zero copies.
+    /// One penalty per smooth on the `P` columns.
     pub penalties: Arc<Vec<PenaltyMatrix>>,
-    /// Cached likelihood evaluator. Constructed once with the same row
-    /// weights as `weights` and reused across every `evaluate` call.
+    /// With the weights of the rows.
     likelihood: MultinomialLogitLikelihood,
     /// Whether this family instance contributes the full-span Jeffreys/Firth
     /// correction to the coupled custom-family solve.
@@ -665,11 +392,7 @@ pub struct MultinomialFamily {
     /// for EVERY ρ — only a proper prior on that quotient-null subspace can
     /// bound it, never a smoothing parameter.
     joint_jeffreys_term_strength: f64,
-    /// Warm-start seed `log λ` for the reference-symmetric joint smoothing
-    /// penalties (gam#1587). The formula REML driver overrides this from its
-    /// `init_lambda` so the joint-penalty outer ρ starts at the same seed the
-    /// per-block path used historically; the outer loop then selects the true
-    /// optimum. Defaults to `0.0` (`λ = 1`).
+    /// Where the search for every smoothing parameter starts, as `log λ`.
     initial_log_lambda: f64,
     /// Optional PER-SPEC warm-start seeds for the joint smoothing penalties,
     /// overriding the shared `initial_log_lambda` (one entry per joint spec, in
@@ -759,10 +482,7 @@ impl MultinomialFamily {
         self
     }
 
-    /// Seed the warm-start `log λ` carried into the reference-symmetric joint
-    /// smoothing penalties (gam#1587). The formula REML driver sets this from its
-    /// `init_lambda` so the joint-penalty outer ρ starts at the same seed the
-    /// per-block path used historically; the outer loop then selects the optimum.
+    /// Start the search for every smoothing parameter at `log_lambda`.
     pub fn with_initial_log_lambda(mut self, log_lambda: f64) -> Self {
         self.initial_log_lambda = log_lambda;
         self
@@ -775,43 +495,16 @@ impl MultinomialFamily {
         self
     }
 
-    /// Build the canonical block specs for this family.
-    ///
-    /// One [`ParameterBlockSpec`] per active class, all sharing the same
-    /// design (zero-copy through `Arc<Array2<f64>>`) and an independent
-    /// `PenaltyMatrix::Dense` copy of `S`. The `gauge_priority` is set so
-    /// that the active class **closest to the reference** owns shared
-    /// affine / null-space directions: class `a` gets priority
-    /// `100 + (M − a)`. Class `0` (farthest from the reference) is the most
-    /// likely to retain a shared direction in canonicalisation; class
-    /// `M − 1` is the least likely. This matches the task's
-    /// "descending priorities" gauge convention.
-    ///
-    /// `initial_log_lambdas` is initialised to zeros (one entry per penalty
-    /// term per block: each block carries one `λ_{a,t}` per smooth term `t`).
-    /// Callers that want a custom warm start override per-block before passing
-    /// to `fit_custom_family_with_rho_prior`.
+    /// One block per active class on the shared design, without a penalty: the smoothing is in
+    /// [`Self::class_penalty_specs`]. A direction that the blocks share stays with the class
+    /// farthest from the reference, whose priority is the highest.
     pub fn build_block_specs(&self) -> Vec<ParameterBlockSpec> {
         let m = self.active_classes();
         (0..m)
             .map(|a| {
                 let priority = 100u8.saturating_add(u8::try_from(m - a).unwrap_or(u8::MAX));
-                // Each active class drives a *separate* softmax channel
-                // `η_a = X β_a`. The K−1 blocks share the identical design `X`,
-                // but they are **not** gauge-redundant aliases: the true joint
-                // Jacobian is block-diagonal `blkdiag(X, …, X)` with full rank
-                // `(K−1)·P`. Supplying an `AdditiveBlockJacobian` that places
-                // block `a`'s design in its own output channel says so; without it
-                // the audit would see `[X | X | … | X]` over the same N rows and
-                // strip every block past `class_0` to width 0 (#363). The declaration
-                // is wrapped in `MultinomialClassChannelJacobian` so it ALSO
-                // says the block owns its geometry at raw width: this family
-                // assembles from the `X` it captured, never from the callback,
-                // so a column-reduced block would denominate β in a width the
-                // family's flat layout does not know about (#2744).
-                //
-                // The blocks carry no penalty: all of the smoothing is in
-                // `class_penalty_specs`, on the functions about their mean.
+                // The blocks have one design and are still no aliases: each drives a logit of its own,
+                // so their joint Jacobian is `blkdiag(X, …, X)`. The callback says so.
                 let mut spec = ParameterBlockSpec {
                     name: format!("class_{a}"),
                     design: DesignMatrix::Dense(DenseDesignMatrix::from(self.design.clone())),
@@ -841,16 +534,8 @@ impl MultinomialFamily {
         self.active_classes() * self.design.ncols()
     }
 
-    /// Cross-check the caller's per-block specs against this family's flat
-    /// coefficient layout.
-    ///
-    /// Every exact-Newton joint quantity we hand back (gradient, Hessian
-    /// operator) is laid out as `m` contiguous `p`-wide blocks in spec order,
-    /// so a spec list whose combined coefficient width disagrees with
-    /// [`Self::beta_flat_dim`] would silently misalign the caller's flattened
-    /// `β`. Callers are allowed to omit the specs entirely (the trait passes an
-    /// empty slice when it has none to offer); an empty list carries no layout
-    /// claim and is accepted.
+    /// Refuses specs whose widths don't add up to the stacked coefficients: the caller's `β` would be
+    /// read shifted. A caller without specs passes none.
     fn check_spec_coefficient_width(
         &self,
         specs: &[ParameterBlockSpec],
@@ -922,8 +607,7 @@ impl MultinomialFamily {
         Ok(specs)
     }
 
-    /// Reshape the K-1 per-block `ParameterBlockState.eta` slices into the
-    /// `(N, M)` matrix the likelihood expects. Validates lengths.
+    /// The predictors of the blocks as one `(N, M)` matrix.
     fn collect_eta_matrix(
         &self,
         block_states: &[ParameterBlockState],
@@ -953,10 +637,7 @@ impl MultinomialFamily {
         Ok(eta)
     }
 
-    /// Evaluate likelihood, per-row Fisher block, and per-row residual at
-    /// the current `η`. Centralises the softmax-driven kernel so every
-    /// downstream assembly (gradient, dense Hessian, directional derivative)
-    /// reads from the same source.
+    /// The log-likelihood at the logits `eta`, every row's Fisher block and every row's score.
     fn evaluate_row_kernels(
         &self,
         eta: ArrayView2<'_, f64>,
@@ -996,19 +677,13 @@ impl MultinomialFamily {
         Ok(leverage * (0.5 * self.total_classes as f64 / self.active_classes() as f64))
     }
 
-    /// Assemble the per-block gradient `∂(−log L)/∂β_a = X^T (p_a − y_a)`
-    /// and the per-block dense Hessian `X^T diag_n(w_n · p_a(1 − p_a)) X`
-    /// (= the block-diagonal piece of `−∇²log L`).
-    ///
-    /// Off-diagonal block coupling (`X^T diag_n(−w_n p_a p_b) X` for
-    /// `a ≠ b`) lives in [`Self::exact_newton_joint_hessian`] — see the
-    /// `ExactNewton` working-set contract on [`BlockWorkingSet`].
+    /// Every class' own gradient of `−log L` and its own diagonal block of the Hessian. The blocks
+    /// between classes are in [`Self::exact_newton_joint_hessian`].
     fn assemble_block_diagonal_working_sets(
         &self,
         fisher: &Array3<f64>,
         grad_eta_logl: &Array2<f64>,
     ) -> Vec<BlockWorkingSet> {
-        // The gradient is that of −log L.
         let gradients = -fast_atb(self.design.as_ref(), grad_eta_logl);
         let set = |a: usize| {
             let weights = fisher.slice(ndarray::s![.., a, a]);
@@ -1020,17 +695,13 @@ impl MultinomialFamily {
         (0..self.active_classes()).map(set).collect()
     }
 
-    /// Assemble the full joint stacked Hessian `H ∈ ℝ^{(M·P) × (M·P)}` via
-    /// the canonical [`dense_block_xtwx`] helper. The ordering matches
-    /// `flat[a · P + i] = β[i, a]` — output-major.
+    /// The Hessian of `−log L` over the stacked coefficients.
     fn assemble_joint_hessian(&self, fisher: &Array3<f64>) -> Result<Array2<f64>, String> {
         dense_block_xtwx(self.design.view(), fisher.view(), None)
             .map_err(|e| format!("MultinomialFamily joint Hessian assembly: {e}"))
     }
 
-    /// Stacked log-likelihood gradient `∂log L / ∂β_a = X^T (y − p)_a`,
-    /// laid out in the same output-major flat order used by
-    /// [`Self::assemble_joint_hessian`].
+    /// The gradient `Xᵀ(y − p)` of `log L` over the stacked coefficients.
     fn assemble_joint_gradient(&self, grad_eta_logl: &Array2<f64>) -> Array1<f64> {
         stacked(&fast_atb(self.design.as_ref(), grad_eta_logl))
     }
@@ -1054,9 +725,7 @@ impl MultinomialFamily {
         })
     }
 
-    /// Apply a coefficient-space direction `d_β` to the design to obtain
-    /// the per-row η-direction `(N × M)` matrix
-    /// `d_η[n, a] = (X · d_β_a)[n]`.
+    /// How the logits move along a direction of the stacked coefficients, `(N, M)`.
     fn d_eta_from_d_beta(&self, d_beta_flat: &Array1<f64>) -> Result<Array2<f64>, String> {
         let p = self.design.ncols();
         let m = self.active_classes();
@@ -1070,8 +739,7 @@ impl MultinomialFamily {
         Ok(fast_ab(self.design.as_ref(), &by_class(d_beta_flat, m)))
     }
 
-    /// Compute the per-row softmax probabilities `p[n, c]` over all `K`
-    /// classes. The reference class column lives at index `K − 1`.
+    /// `(N, K)`, the reference last.
     fn row_probabilities(&self, eta: ArrayView2<'_, f64>) -> Array2<f64> {
         self.likelihood.probabilities(eta)
     }
@@ -1131,78 +799,107 @@ impl MultinomialFamily {
         })
     }
 
-    /// Exact one-pass assembly of
-    /// `∇²_β tr(A H_Fisher(β))` for a fixed coefficient-space trace weight
-    /// `A`.
+    /// `{Σ ⟨T, D W[…, e_a]⟩}`, `(N, M)`, and `{Σ ⟨T, D² W[…, e_a, e_b]⟩}`, `(N, M, M)`, for the
+    /// Fisher block `W` of every row and its predictors `a`, `b`. `T` is the row's `M × M` block in
+    /// `tables`. With `moved` there is one table per class, which meets the derivative along that
+    /// class' predictor.
+    fn contracted_fisher_derivatives(
+        &self,
+        probabilities: &Array2<f64>,
+        tables: &[Array3<f64>],
+        moved: bool,
+    ) -> (Array2<f64>, Array3<f64>) {
+        let (n, m) = (self.weights.len(), self.active_classes());
+        assert!(tables.len() == if moved { m } else { 1 }, "one table for each derivative it meets");
+        let mut slope = Array2::<f64>::zeros((n, m));
+        let mut curvature = Array3::<f64>::zeros((n, m, m));
+        slope
+            .axis_iter_mut(ndarray::Axis(0))
+            .into_par_iter()
+            .zip(curvature.axis_iter_mut(ndarray::Axis(0)))
+            .enumerate()
+            .filter(|(row, _)| self.weights[*row] != 0.0)
+            .for_each_init(
+                || {
+                    let first = 1 + usize::from(moved);
+                    let kernel = |directions| FisherDerivative::new(m, directions);
+                    (kernel(first), kernel(first + 1), vec![0.0_f64; m * m])
+                },
+                |(lower, upper, fisher), (row, (mut slope, mut curvature))| {
+                    let mut met = |kernel: &mut FisherDerivative, of: usize, classes: [usize; 3]| {
+                        kernel.write(
+                            self.weights[row],
+                            |class| probabilities[[row, class]],
+                            |class, d| f64::from(class == classes[d]),
+                            fisher,
+                        );
+                        let table = tables[of].index_axis(ndarray::Axis(0), row);
+                        table.iter().zip(fisher.iter()).map(|(x, y)| x * y).sum::<f64>()
+                    };
+                    for of in 0..tables.len() {
+                        // The derivative the table meets comes first, where there is one.
+                        let along = |a: usize, b: usize| if moved { [of, a, b] } else { [a, b, b] };
+                        for a in 0..m {
+                            slope[a] += met(lower, of, along(a, a));
+                            for b in 0..=a {
+                                let value = met(upper, of, along(a, b));
+                                curvature[[a, b]] += value;
+                                if a != b {
+                                    curvature[[b, a]] += value;
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+        (slope, curvature)
+    }
+
+    /// The row derivatives of [`Self::contracted_fisher_derivatives`] over the coefficients: the
+    /// first as a gradient, the second for every pair of the columns of `directions`.
+    fn over_coefficients(
+        &self,
+        (slope, curvature): (Array2<f64>, Array3<f64>),
+        directions: &Array2<f64>,
+    ) -> (Array1<f64>, Array2<f64>) {
+        let (n, m) = (self.weights.len(), self.active_classes());
+        let moved = projected_by_class(self.design.as_ref(), directions.view(), m);
+        let mut turned = Array2::<f64>::zeros(moved.dim());
+        for (at, mut target) in turned.outer_iter_mut().enumerate() {
+            let (class, row) = (at / n, at % n);
+            for other in 0..m {
+                target.scaled_add(curvature[[row, class, other]], &moved.row(other * n + row));
+            }
+        }
+        (stacked(&fast_atb(self.design.as_ref(), &slope)), fast_atb(&moved, &turned))
+    }
+
+    /// `∇²_β tr(A·H(β))` for a fixed weight `A` over the coefficients.
     ///
-    /// The generic Jeffreys completion asks for every pair
-    /// `tr(A H''[e_u,e_v])`, which is `p_joint(p_joint+1)/2` dense Fisher builds.
-    /// Softmax Fisher information has a row-factored representation that makes
-    /// the same contraction one design Gram:
+    /// Asking for each pair `tr(A·D²H[e_u, e_v])` would build a dense matrix for every one of
+    /// them. The rows give the same in one Gram:
     ///
     /// ```text
-    /// H_cd = Σ_r W_r[c,d] x_r x_rᵀ
-    /// C_r[c,d] = x_rᵀ A_cd x_r
-    /// tr(A H) = Σ_r <C_r, W_r>
-    /// ∇²_β tr(A H) = X_blockᵀ { ∇²_η <C_r,W_r> } X_block.
+    /// H_cd = Σ_r W_r[c,d] x_r x_rᵀ,   C_r[c,d] = x_rᵀ A_cd x_r,   tr(A H) = Σ_r ⟨C_r, W_r⟩,
+    /// ∇²_β tr(A H) = X_blockᵀ {∇²_η ⟨C_r, W_r⟩} X_block.
     /// ```
-    ///
-    /// Contracting each row block's second derivative, from [`FisherDerivative`],
-    /// with `C_r` for the `M(M+1)/2` eta-axis pairs produces one
-    /// `(N,M,M)` row kernel, which [`dense_block_xtwx`] scatters once. This is
-    /// algebraically identical to the defining pairwise contraction while
-    /// changing the penguins Firth completion from thousands of dense Gram
-    /// assemblies to one.
     fn contracted_fisher_trace_hessian(
         &self,
         eta: ArrayView2<'_, f64>,
         trace_weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let n = self.weights.len();
-        let p = self.design.ncols();
         let m = self.active_classes();
-        let dim = m * p;
-        if trace_weight.dim() != (dim, dim) {
+        let dim = self.beta_flat_dim();
+        if trace_weight.dim() != (dim, dim) || trace_weight.iter().any(|value| !value.is_finite()) {
             return Err(format!(
-                "multinomial contracted Fisher trace Hessian weight shape {:?} != ({dim}, {dim})",
+                "a multinomial trace weight must be {dim}x{dim} and finite, got shape {:?}",
                 trace_weight.dim()
             ));
         }
-        if trace_weight.iter().any(|value| !value.is_finite()) {
-            return Err(
-                "multinomial contracted Fisher trace Hessian weight is non-finite".to_string(),
-            );
-        }
-        let probabilities = self.row_probabilities(eta);
         let forms = row_forms(self.design.view(), trace_weight.view(), m);
-        let mut eta_hessian = Array3::<f64>::zeros((n, m, m));
-        let mut kernel = FisherDerivative::new(m, 2);
-        let mut fisher_second = vec![0.0_f64; m * m];
-        for row in 0..n {
-            let row_weight = self.weights[row];
-            if row_weight == 0.0 {
-                continue;
-            }
-            for a in 0..m {
-                for b in a..m {
-                    kernel.write(
-                        row_weight,
-                        |class| probabilities[[row, class]],
-                        |class, d| f64::from(class == [a, b][d]),
-                        &mut fisher_second,
-                    );
-                    let value = forms
-                        .slice(ndarray::s![row, .., ..])
-                        .iter()
-                        .zip(&fisher_second)
-                        .map(|(form, second)| form * second)
-                        .sum::<f64>();
-                    eta_hessian[[row, a, b]] = value;
-                    eta_hessian[[row, b, a]] = value;
-                }
-            }
-        }
-        dense_block_xtwx(self.design.view(), eta_hessian.view(), None)
+        let probabilities = self.row_probabilities(eta);
+        let (_, curvature) = self.contracted_fisher_derivatives(&probabilities, &[forms], false);
+        dense_block_xtwx(self.design.view(), curvature.view(), None)
             .map_err(|error| format!("multinomial contracted Fisher trace Hessian: {error}"))
     }
 
@@ -1293,10 +990,7 @@ impl MultinomialFamily {
         Ok(rows)
     }
 
-    /// Validate inputs and construct the family.
-    ///
-    /// All shape and finiteness invariants are checked here so the
-    /// `CustomFamily` methods can rely on pre-validated geometry.
+    /// `y_one_hot` is `(N, total_classes)`, and every penalty covers all columns of `design`.
     pub fn new(
         y_one_hot: Array2<f64>,
         weights: Array1<f64>,
@@ -1360,8 +1054,6 @@ impl MultinomialFamily {
             }
         }
 
-        // Likelihood owns its own copy of the row weights so the family is
-        // self-contained — `evaluate` does not need to refresh it.
         let likelihood = MultinomialLogitLikelihood::with_classes(total_classes)
             .map_err(|e| format!("MultinomialFamily: {e}"))?
             .with_row_weights(weights.clone())
@@ -1412,6 +1104,57 @@ impl JeffreysThirdInformationDerivative for MultinomialFamily {
         self.check_spec_coefficient_width(specs, "third information derivatives")?;
         let eta = self.collect_eta_matrix(block_states)?;
         self.rotated_axis_derivatives(&self.row_probabilities(eta.view()), &[u, v], basis).map(Some)
+    }
+
+    /// Each axis `(e, column)` moves the predictor of class `e` by `X[row, column]`, so its weight
+    /// `W` enters row by row through `T_e[c, d] = Z_c[row]ᵀ (Σ_column X[row, column]·W) Z_d[row]`
+    /// with `Z_c = X U_c`, and every trace through these `N·M³` numbers.
+    fn traced_axis_derivatives(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: ArrayView2<'_, f64>,
+        weights: &Array2<f64>,
+        directions: &Array2<f64>,
+    ) -> Result<Option<(Array1<f64>, Array2<f64>)>, String> {
+        self.check_spec_coefficient_width(specs, "traced information derivatives")?;
+        let (n, p) = self.design.dim();
+        let (m, dim, r) = (self.active_classes(), self.beta_flat_dim(), basis.ncols());
+        if basis.nrows() != dim || weights.dim() != (dim, r * r) || directions.nrows() != dim {
+            return Err(format!(
+                "traced information derivatives: a basis of shape {:?}, weights of shape {:?} and \
+                 directions of shape {:?} for {dim} coefficients",
+                basis.dim(),
+                weights.dim(),
+                directions.dim()
+            ));
+        }
+        let projected = projected_by_class(self.design.as_ref(), basis, m);
+        let tables: Vec<Array3<f64>> = (0..m)
+            .map(|moving| {
+                let own = weights.slice(ndarray::s![moving * p..(moving + 1) * p, ..]);
+                let summed = fast_ab(self.design.as_ref(), &own);
+                let mut table = Array3::<f64>::zeros((n, m, m));
+                table.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(
+                    |(row, mut block)| {
+                        let weight = summed.row(row);
+                        let weight =
+                            weight.to_shape((r, r)).expect("an axis weight is one r x r block");
+                        for d in 0..m {
+                            let turned = weight.dot(&projected.row(d * n + row));
+                            for c in 0..m {
+                                block[[c, d]] = projected.row(c * n + row).dot(&turned);
+                            }
+                        }
+                    },
+                );
+                table
+            })
+            .collect();
+        let eta = self.collect_eta_matrix(block_states)?;
+        let probabilities = self.row_probabilities(eta.view());
+        let rows = self.contracted_fisher_derivatives(&probabilities, &tables, true);
+        Ok(Some(self.over_coefficients(rows, directions)))
     }
 }
 
@@ -1471,33 +1214,11 @@ impl CustomFamily for MultinomialFamily {
         self.class_penalty_specs()
     }
 
-    /// The directions the multinomial's smoothing reaches, as one λ-free
-    /// aggregate (#2612).
-    ///
-    /// Every joint spec is `(r_c r_cᵀ) ⊗ S_t` for a term `t` and a class
-    /// contrast `r_c`, and `Σ_c r_c r_cᵀ` is exactly the centered class metric
-    /// `M = I − J/K`, which is positive definite. So
-    ///
-    /// ```text
-    ///     Σ_{t,c} (r_c r_cᵀ) ⊗ S_t  =  M ⊗ Σ_t S_t
-    /// ```
-    ///
-    /// and, because `M` is PD, `ker(M ⊗ Σ_t S_t) = ℝ^{K−1} ⊗ ker(Σ_t S_t)` —
-    /// the unpenalized columns of the shared design, replicated across the
-    /// active classes. Every positive combination `Σ λ_{t,c} (r_c r_cᵀ) ⊗ S_t`
-    /// has the SAME kernel, so this aggregate answers "which directions does the
-    /// smoothing reach" without knowing a single λ; it is therefore constant in
-    /// both `β` and `ρ`, which is what keeps the Jeffreys derivative tower valid
-    /// unchanged.
-    ///
-    /// Built directly rather than by summing `class_penalty_specs`,
-    /// which materialises `K · T` dense `(K−1)P`-square matrices and is called
-    /// on paths that run per inner-Newton cycle: this is one `P`-square sum and
-    /// one `(K−1)`-square metric.
+    /// The penalties are `r_c r_cᵀ ⊗ S_t`, and `Σ_c r_c r_cᵀ` is [`centered_class_metric`]. That is
+    /// positive definite, so `M ⊗ Σ_t S_t` has the kernel of every positive combination of them. It
+    /// is built from the terms: the specs hold `K·T` dense matrices over all coefficients (#2612).
     fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
         if self.penalties.is_empty() {
-            // No penalized component: nothing is reached, and the span stays the
-            // full identifiable one exactly as before.
             return Ok(None);
         }
         let p = self.design.ncols();
@@ -1519,7 +1240,6 @@ impl CustomFamily for MultinomialFamily {
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-        // H = X^T W(β) X with W depending on softmax probabilities of β.
         true
     }
 
@@ -1533,12 +1253,9 @@ impl CustomFamily for MultinomialFamily {
     }
 
     fn pseudo_logdet_mode(&self) -> PseudoLogdetMode {
-        // A Laplace approximation exists only at a strict local coefficient
-        // mode. The reference-coded softmax gauge is removed structurally and
-        // the inner KKT certificate is minted on that identifiable span, so its
-        // accepted penalized Hessian must be positive definite. Price the exact
-        // determinant there; never turn a singular mode or saddle into a
-        // different objective through pseudo-spectral flooring.
+        // The reference class has taken the softmax' free direction out, and the inner solve ends only
+        // at a strict mode, so the exact determinant exists there. A floor under the spectrum would
+        // give a saddle a criterion of its own.
         PseudoLogdetMode::PositiveDefinite
     }
 
@@ -1749,37 +1466,21 @@ impl CustomFamily for MultinomialFamily {
     }
 }
 
-/// Workspace holding a frozen `(family, β)` snapshot from which the outer
-/// exact-Newton driver pulls dense and directional-derivative
-/// views of the joint penalized Hessian.
-///
-/// Equivalent in spirit to `LatentHessianWorkspace` in
-/// [`crate::survival::latent`]; the multinomial case keeps a
-/// single workspace type because the family has no per-block
-/// configuration to specialise on.
+/// The family at one point `β`, from which the outer derivatives read the Hessian and its own.
 struct MultinomialHessianWorkspace {
     family: MultinomialFamily,
     block_states: Vec<ParameterBlockState>,
-    /// Frozen active logits. The likelihood is evaluated at them, since a tail
-    /// probability can underflow to zero.
+    /// The likelihood reads the logits: a probability in the tail can round to zero.
     eta: Array2<f64>,
-    /// Per-row softmax probabilities `(N, K)` (including the reference column
-    /// at index `K − 1`), frozen at the construction `β`. The Fisher block and
-    /// its derivatives are functions of these alone.
+    /// `(N, K)`. The Fisher blocks and their derivatives read nothing else.
     probs: Array2<f64>,
-    /// One exact class-projected factor shared by every first- and
-    /// second-directional operator built from this frozen workspace. The outer
-    /// trace kernels query all directional operators with the same factor, so
-    /// `X·F_a` is workspace geometry, not direction-specific work.
+    /// The outer traces ask every directional operator for the same factor, so they share it.
     projection: Arc<gam_runtime::resource::RayonSafeOnce<Arc<MultinomialClassProjection>>>,
-    /// The value, gradient and gradient accumulation at the frozen state, from
-    /// one pass ([`MultinomialFamily::gradient_pass`]), so the accumulation always
-    /// describes the gradient the solve read.
+    /// One pass forms all three, so the accumulation is that of the gradient the solve read.
     gradient_pass: gam_runtime::resource::RayonSafeOnce<Result<MultinomialGradientPass, String>>,
 }
 
-/// The joint log-likelihood, its gradient and that gradient's accumulation
-/// (#2976), formed in one row pass.
+/// The log-likelihood, its gradient and the sizes of what the gradient sums (#2976).
 struct MultinomialGradientPass {
     log_likelihood: f64,
     gradient: Array1<f64>,
@@ -1890,6 +1591,28 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
             .par_iter()
             .map(|(u, v)| self.second_directional_derivative_operator(u, v))
             .collect()
+    }
+
+    fn projected_second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Option<Array1<f64>>, String> {
+        let family = &self.family;
+        let new = || {
+            Arc::new(MultinomialClassProjection::new(&family.design, factor, family.active_classes()))
+        };
+        let kept = self.projection.get_or_compute(new);
+        let own = if kept.is_of(factor) { Arc::clone(kept) } else { new() };
+        let forms = std::slice::from_ref(&own.row_products);
+        let rows = family.contracted_fisher_derivatives(&self.probs, forms, false);
+        let (slope, curvature) = family.over_coefficients(rows, directions);
+        let trace = |(mode, &pair): (ndarray::ArrayView1<'_, f64>, &(usize, usize))| {
+            slope.dot(&mode) + curvature[pair]
+        };
+        Ok(Some(second_modes.columns().into_iter().zip(pairs).map(trace).collect()))
     }
 }
 
@@ -2018,6 +1741,7 @@ mod tests {
     use super::*;
     use crate::custom_family::{BlockwiseFitOptions, fit_custom_family_fixed_log_lambdas};
     use gam_linalg::roundoff::accumulation_growth;
+    use gam_math::jet_scalar::{JetField, JetScalar};
     use gam_problem::DenseMatrixHyperOperator;
     use ndarray::{Axis, array, s};
 
@@ -2091,6 +1815,69 @@ mod tests {
         family.design.t().dot(&residual).t().iter().copied().collect()
     }
 
+    /// The row's negative log likelihood over any scalar. The jets of this one expression are what the
+    /// family's own gradient, Fisher block and derivatives are held against.
+    impl MultinomialLogitRow<'_> {
+        fn negative_log_likelihood<S: JetField>(&self, primaries: &[S], constant: impl Fn(f64) -> S) -> S {
+            assert_eq!(primaries.len(), self.eta.len());
+            if self.weight == 0.0 {
+                return constant(0.0);
+            }
+            let shift = multinomial_stable_shift(self.eta);
+            let mut denominator = constant((-shift).exp());
+            let mut centered_response = constant(0.0);
+            for (axis, primary) in primaries.iter().enumerate() {
+                let centered = primary.add(&constant(-shift));
+                let exponential_value = centered.value().exp();
+                let exponential = centered.compose_unary([
+                    exponential_value,
+                    exponential_value,
+                    exponential_value,
+                    exponential_value,
+                    exponential_value,
+                ]);
+                denominator = denominator.add(&exponential);
+                let response = self.response[axis];
+                if response != 0.0 {
+                    centered_response = centered_response.add(&centered.scale(response));
+                }
+            }
+            let denominator_value = denominator.value();
+            let reciprocal = 1.0 / denominator_value;
+            let log_denominator = denominator.compose_unary([
+                denominator_value.ln(),
+                reciprocal,
+                -reciprocal * reciprocal,
+                2.0 * reciprocal * reciprocal * reciprocal,
+                -6.0 * reciprocal * reciprocal * reciprocal * reciprocal,
+            ]);
+            let reference_response = self.response[self.eta.len()];
+            let nll = log_denominator.sub(&centered_response);
+            let nll = if reference_response == 0.0 {
+                nll
+            } else {
+                nll.add(&constant(reference_response * shift))
+            };
+            nll.scale(self.weight)
+        }
+    }
+
+    impl<const M: usize> gam_math::jet_tower::RowProgram<M> for MultinomialLogitRow<'_> {
+        fn n_rows(&self) -> usize {
+            1
+        }
+
+        fn primaries(&self, row: usize) -> Result<[f64; M], String> {
+            assert_eq!(row, 0);
+            self.eta.try_into().map_err(|_| format!("{} logits are not {M}", self.eta.len()))
+        }
+
+        fn eval<S: JetScalar<M>>(&self, row: usize, p: &[S; M]) -> Result<S, String> {
+            assert_eq!(row, 0);
+            Ok(self.negative_log_likelihood(p, S::constant))
+        }
+    }
+
     /// The value, gradient and Hessian of a row and the Hessian's derivatives along `v` and along
     /// `u` and `v`: by the generic jet of the row's likelihood, and as a fit reads them (#932). The
     /// family has this one row and the design `1`, so its coefficients are the logits.
@@ -2104,7 +1891,7 @@ mod tests {
         use gam_math::jet_tower::{
             program_fourth_contracted, program_row_kernel, program_third_contracted,
         };
-        let program = MultinomialLogitRowProgram::new(&eta, response, weight).expect("a valid row");
+        let program = MultinomialLogitRow { eta: &eta, response, weight };
         let (value, gradient, hessian) =
             program_row_kernel::<M, _>(&program, 0).expect("the jet of a row");
         let third = program_third_contracted(&program, 0, &v).expect("the jet of a row");
@@ -2610,7 +2397,41 @@ mod tests {
             assert_eq!(given, Ok(true));
             let batch =
                 family.third_directional_rotated_all_axes(&states, &specs, &u, &v, basis.view());
-            near("the third derivatives in the basis", &batch.unwrap().unwrap(), &rotated(&of_second));
+            let third = batch.unwrap().unwrap();
+            near("the third derivatives in the basis", &third, &rotated(&of_second));
+
+            // What an outer Hessian reads: the second and third derivatives against one weight per
+            // axis, and the information's first and second against one factor.
+            let weights = Array2::from_shape_fn((dim, rank * rank), |(a, at)| {
+                let (s, t) = (at / rank, at % rank);
+                ((1 + a + 2 * s.max(t) + 5 * s.min(t)) as f64 * 0.37).sin()
+            });
+            let directions = ndarray::stack(Axis(1), &[u.view(), v.view()]).unwrap();
+            let (slope, curvature) = family
+                .traced_axis_derivatives(&states, &specs, basis.view(), &weights, &directions)
+                .unwrap()
+                .unwrap();
+            let of_u = (&weights * &rotated(&of_first)).sum();
+            let close = |what: &str, found: f64, expected: f64| {
+                assert!(
+                    (found - expected).abs() <= 1.0e-5 * (1.0 + expected.abs()),
+                    "{what} at scale {scale}: {found} against {expected}"
+                );
+            };
+            close("the traced second derivatives", slope.dot(&u), of_u);
+            close("the traced third derivatives", curvature[[0, 1]], (&weights * &third).sum());
+            let workspace = family
+                .exact_newton_joint_hessian_workspace(&states, &specs)
+                .unwrap()
+                .expect("the family has a workspace");
+            let modes = ndarray::stack(Axis(1), &[v.view()]).unwrap();
+            let traces = workspace
+                .projected_second_correction_traces(&basis, &modes, &directions, &[(1, 0)])
+                .unwrap()
+                .expect("the family contracts its rows");
+            let of = |drift: Array2<f64>| (&basis * &drift.dot(&basis)).sum();
+            let expected = of(first(&states, &v)) + of(second(&states, &v));
+            close("the likelihood's traces", traces[0], expected);
         }
     }
 

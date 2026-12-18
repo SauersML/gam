@@ -15,13 +15,13 @@ use super::{
 };
 use crate::custom_family::{
     BlockwiseFitOptions, CustomFamilyHyperLayout, CustomFamilyWarmStart,
-    custom_family_outer_derivatives, evaluate_custom_family_joint_hyper,
+    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper,
 };
 use crate::fit_orchestration::FitConfig;
 use crate::multinomial_reml::MultinomialFamily;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_problem::{Derivative, EvalMode, JointPenaltyBundle};
+use gam_problem::{EvalMode, JointPenaltyBundle};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -152,10 +152,9 @@ fn formula_fits_declare_their_exact_outer_hessian_at_27_coordinates() {
         for armed in [false, true] {
             let family = parts.family.clone().with_joint_jeffreys_term(armed);
             assert_eq!(
-                custom_family_outer_derivatives(&family, &parts.blocks, &parts.options),
-                (Derivative::Analytic, Derivative::Analytic),
-                "Jeffreys armed={armed}: the fit must declare an analytic gradient and an exact \
-                 outer Hessian"
+                custom_family_outer_hessian_absence(&family, &parts.options),
+                None,
+                "Jeffreys armed={armed}: the fit has an exact outer Hessian"
             );
         }
     }

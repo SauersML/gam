@@ -690,7 +690,6 @@ mod dense_override_tests {
         let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
             if j == 0 { 1.0 } else { ((i + 3 * j) as f64 * 0.23).cos() }
         });
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         let latent_measure = LatentMeasureKind::GlobalEmpirical { grid: skewed_grid() };
         let intercept_warm_starts = new_intercept_warm_start_cache_on_law(&latent_measure, n)
             .expect("an intercept cache on the empirical law");
@@ -708,7 +707,6 @@ mod dense_override_tests {
             slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
             score_warp: None,
             link_dev: None,
-            policy: policy.clone(),
             intercept_warm_starts: Some(intercept_warm_starts),
             outer_start_levels: None,
         };

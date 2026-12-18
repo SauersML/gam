@@ -772,7 +772,7 @@ pub(crate) fn build_joint_latent_law(
     covariance: &MarginalSlopeCovariance,
     model: Option<&ConditionalScoreCovariance>,
     conditioning: Option<ArrayView2<'_, f64>>,
-    score_units: &[LatentZNormalization],
+    score_units: &[SavedLatentZNormalization],
     score_calibrations: &[crate::bms::LatentMeasureCalibration],
     node_count: usize,
 ) -> Result<SurvivalJointLatentLaw, String> {
@@ -2842,7 +2842,7 @@ mod joint_latent_law_tests {
             &pooled,
             Some(&model),
             Some(design.view()),
-            &[LatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
+            &[SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
             &vec![crate::bms::LatentMeasureCalibration::None; 2],
             DEFAULT_JOINT_LATENT_NODES,
         )
@@ -2952,7 +2952,7 @@ mod joint_latent_law_tests {
         let pooled =
             marginal_slope_covariance_from_scores(z.view(), &weights).expect("pooled covariance");
         let latent_law = anchored.then(|| {
-            let identity = vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k];
+            let identity = vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; k];
             let runtime = build_joint_latent_law(
                 z.view(),
                 weights.view(),
@@ -3036,16 +3036,15 @@ mod joint_latent_law_tests {
 
     #[test]
     fn a_per_score_family_declares_its_outer_hessian() {
-        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_derivatives};
+        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_hessian_absence};
         let (mut family, ..) = per_score_family(2, 40, false);
-        let specs = [gam_problem::test_support::spec_from_dense("rows", Array2::ones((40, 1)))];
-        let declared = |family: &SurvivalMarginalSlopeFamily| {
-            custom_family_outer_derivatives(family, &specs, &BlockwiseFitOptions::default()).1
+        let absence = |family: &SurvivalMarginalSlopeFamily| {
+            custom_family_outer_hessian_absence(family, &BlockwiseFitOptions::default())
         };
-        assert_eq!(declared(&family), gam_problem::Derivative::Analytic);
+        assert_eq!(absence(&family), None);
         // The Jeffreys term needs one derivative more, which a slope per score doesn't have.
         family.jeffreys_armed = true;
-        assert_eq!(declared(&family), gam_problem::Derivative::Unavailable);
+        assert!(absence(&family).is_some());
     }
 
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the

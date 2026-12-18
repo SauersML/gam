@@ -3,96 +3,56 @@ use super::*;
 use gam_terms::construction::PenaltyFrame;
 
 impl<'a> RemlState<'a> {
-    /// Compute the scalar outer objective value used by the planner-selected
-    /// outer optimizer.
+    /// The criterion `V(ρ)` that the outer search minimizes over `ρ = log λ`, at the mode `β̂(ρ)`:
     ///
-    /// Full objective reference.
-    /// This function returns the scalar outer cost minimized over ρ.
+    /// ```text
+    /// Gaussian   V = (ν/2) log D_p     + ½ log|H| − ½ log|S|₊ + const
+    /// any other  V = −ℓ(β̂) + ½ β̂ᵀSβ̂ + ½ log|H| − ½ log|S|₊ + const
+    /// ```
     ///
-    /// Non-Gaussian branch (negative LAML form used by optimizer):
-    ///   V_LAML(ρ) =
-    ///      -ℓ(β̂(ρ))
-    ///      + 0.5 β̂(ρ)ᵀ S(ρ) β̂(ρ)
-    ///      + 0.5 log|H(ρ)|
-    ///      - 0.5 log|S(ρ)|_+
-    ///      + const
+    /// with `S = Σ_k λ_k S_k`, `H = −∇²ℓ(β̂) + S` and the penalized deviance `D_p`. The Gaussian
+    /// one is the restricted likelihood (Wood 2011, eq. 4) with its dispersion `φ̂ = D_p/ν` put in.
     ///
-    /// where:
-    ///   S(ρ) = Σ_k exp(ρ_k) S_k + δI
-    ///   H(ρ) = -∇²ℓ(β̂(ρ)) + S(ρ)
+    /// With `A_k = λ_k S_k`, the working weight `w(η)` and `u_k = X ∂_kβ̂`, the derivatives are
     ///
-    /// Gaussian identity-link REML branch:
-    ///   V_REML(ρ, φ) =
-    ///      D_p(ρ)/(2φ)
-    ///      + (n_r/2) log φ
-    ///      + 0.5 log|H(ρ)|
-    ///      - 0.5 log|S(ρ)|_+
-    ///      + const
+    /// ```text
+    /// ∂_kβ̂   = −H⁻¹ A_k β̂
+    /// H ∂_kℓβ̂ = −(H_ℓ ∂_kβ̂ + A_k ∂_ℓβ̂ + δ_kℓ A_k β̂)
+    /// H_k    = A_k + Xᵀ diag(w′ ⊙ u_k) X
+    /// H_kℓ   = δ_kℓ A_k + Xᵀ diag(w″ ⊙ u_k ⊙ u_ℓ + w′ ⊙ u_kℓ) X
+    /// ∂_kV   = ½ β̂ᵀA_kβ̂ + ½ tr(H⁻¹H_k) − ½ ∂_k log|S|₊
+    /// ∂_kℓV  = ½ δ_kℓ β̂ᵀA_kβ̂ − ∂_ℓβ̂ᵀ H ∂_kβ̂
+    ///          + ½ tr(H⁻¹H_kℓ) − ½ tr(H⁻¹H_k H⁻¹H_ℓ) − ½ ∂_kℓ log|S|₊
+    /// ```
     ///
-    /// with profiled φ:
-    ///   φ̂(ρ) = D_p(ρ)/n_r
-    ///   V_REML,prof(ρ) =
-    ///      (n_r/2) log D_p(ρ)
-    ///      + 0.5 log|H(ρ)|
-    ///      - 0.5 log|S(ρ)|_+
-    ///      + const.
+    /// The motion of the mode drops out of the penalized likelihood, which is stationary there, but
+    /// not out of `H`, whose weights move with `β̂`. In a Gaussian fit they do not, and
+    /// `H_k = A_k`; its first terms are divided by `φ̂`.
     ///
-    /// Consistency rule enforced throughout:
-    ///   The same stabilized matrices/factorizations are used for
-    ///   objective and gradient/Hessian terms. Mixing different H/S variants
-    ///   causes deterministic gradient mismatch and unstable outer optimization.
-    ///
-    /// Determinant conventions:
-    ///   - log|H| may use positive-part/stabilized spectrum conventions when needed.
-    ///   - log|S|_+ follows fixed-rank pseudo-determinant conventions in the
-    ///     transformed penalty basis, optionally including ridge policy.
-    /// These conventions are mirrored in gradient code via corresponding trace terms.
+    /// Value and derivatives read the same `H` and `S`, or the search would follow the slope of
+    /// another function.
     pub(crate) fn compute_cost(&self, p: &Array1<f64>) -> Result<f64, EstimationError> {
         self.compute_cost_with_ext_count(p, 0)
     }
 
-    /// Per-ρ-coordinate canonical keys in NATIVE (formula) order.
+    /// A key for each ρ-coordinate, listed in the formula's order but not depending on it. The
+    /// search sorts its coordinates by these, so that a fit does not depend on the order in which
+    /// the terms or the margins of a tensor were written (#1538, #1539).
     ///
-    /// `keys[i]` is a stable, formula-order-independent fingerprint of the
-    /// penalty coordinate that ρ-coordinate `i` controls. The outer REML driver
-    /// uses these to present an identical *canonical* coordinate layout to the
-    /// smoothing-parameter optimizer no matter which order the user wrote the
-    /// smooth terms / tensor margins — so the flat double-penalty REML valley is
-    /// resolved order-invariantly (#1538/#1539).
+    /// A key joins the structure of the penalty
+    /// ([`super::reml_outer_engine::PenaltyCoordinate::canonical_structural_key`]), which tells the
+    /// range of a smooth from its null space, and the gradient's entry at `ρ = 0`, which tells two
+    /// smooths on the same basis apart.
     ///
-    /// Each key combines two formula-order-independent signatures:
-    ///
-    ///  1. The penalty's STRUCTURAL key (see
-    ///     [`super::reml_outer_engine::PenaltyCoordinate::canonical_structural_key`])
-    ///     — distinguishes a range block from its null-space ridge, and one
-    ///     tensor margin's penalty family from another.
-    ///  2. A DATA-dependent block signature: the outer REML gradient evaluated
-    ///     once at the symmetric reference ρ = 0 (all λ = 1). `g[i]` depends only
-    ///     on block `i`'s data + penalty, so it carries the SAME value for, e.g.,
-    ///     `s(x)`'s range coordinate whether `s(x)` was written first or second.
-    ///     This is what breaks the x↔z symmetry when two smooths share an
-    ///     identical spline basis (so their penalty matrices — and hence their
-    ///     structural keys — are equal): without it the canonical order would be
-    ///     ambiguous and the optimizer's order-dependence would survive.
-    ///
-    /// Returns `None` when the penalty-coordinate count does not match the
-    /// expected ρ dimension, or when the reference gradient cannot be evaluated
-    /// (so the caller falls back to the native layout untouched rather than risk
-    /// a misaligned permutation). For Gaussian additive `s()` smooths the
-    /// coordinates are the (range + null-space) double-penalty blocks; for `te()`
-    /// they are the per-margin Kronecker coordinates plus the appended
-    /// null-space ridge.
+    /// `None` where the counts disagree or that gradient cannot be computed. The coordinates then
+    /// keep their order.
     pub(crate) fn canonical_rho_keys(&self, expected_rho_dim: usize) -> Option<Vec<u64>> {
         use std::hash::{Hash, Hasher};
         let coords = self.build_penalty_coords();
         if coords.len() != expected_rho_dim || expected_rho_dim == 0 {
             return None;
         }
-        // Symmetric reference point ρ = 0 (every λ = 1): identical for every
-        // term order, so the per-coordinate gradient there is a clean
-        // block-attached, order-invariant data signature. A failure to evaluate
-        // (degenerate inner solve) disables canonicalization rather than
-        // permuting on an unreliable signature.
+        // `ρ = 0` is the same point in every order of the terms.
         let reference = ndarray::Array1::<f64>::zeros(expected_rho_dim);
         let grad = self.compute_gradient(&reference).ok()?;
         if grad.len() != expected_rho_dim || !grad.iter().all(|v| v.is_finite()) {
@@ -126,14 +86,6 @@ impl<'a> RemlState<'a> {
         p: &Array1<f64>,
         synthetic_ext_count: usize,
     ) -> Result<f64, EstimationError> {
-        self.compute_cost_charging(p, synthetic_ext_count)
-    }
-
-    fn compute_cost_charging(
-        &self,
-        p: &Array1<f64>,
-        synthetic_ext_count: usize,
-    ) -> Result<f64, EstimationError> {
         let cost_call_idx = {
             let mut calls = self
                 .arena
@@ -163,22 +115,8 @@ impl<'a> RemlState<'a> {
             );
             return Ok(eval.cost);
         }
-        // Cost-order short-circuit (#778). The configured ρ-prior cost is the
-        // *cheapest* additive term in the objective — `O(K)`, a function of ρ
-        // alone, with no dependence on the inner P-IRLS solve. The unified
-        // evaluator forms the final cost as
-        //   V(ρ) = data_term(ρ) + prior_cost(ρ),
-        // where `data_term` (the inner solve + the `O(K³)` penalty/Hessian
-        // log-determinants) is the dominant cost and is always finite for a
-        // feasible inner solve, while `prior_cost` saturates to `+∞` whenever ρ
-        // leaves the prior's support (Saturate policy, see
-        // `evaluate_configured_rho_prior`). When the cheap prior term is already
-        // non-finite the sum is `+∞` regardless of the data term, so the outer
-        // optimizer will reject this step — evaluate it first and return `+∞`
-        // without paying for the inner P-IRLS solve or the log-determinant
-        // assembly. This is exact, not an approximation: it reproduces the value
-        // the full path would return (`build_prior` reads the same
-        // prior evaluation).
+        // The prior costs `O(K)` and needs no solve. Outside its support it is `+∞`, and so is the
+        // sum, whatever the rest is: the solve is saved (#778).
         let prior_cost = self.evaluate_configured_rho_prior(p).cost;
         if !prior_cost.is_finite() {
             log::trace!(
@@ -199,12 +137,8 @@ impl<'a> RemlState<'a> {
             .obtain_outer_eval_bundle(p)
             .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
         let pirls_ms = t_pirls.elapsed().as_secs_f64() * 1000.0;
-        // #2465 instance 4: the backend label never travels alone. #2449
-        // tabulated `backend DenseSpectral` from THIS line on both sides of a
-        // 12x per-trial cost change and could conclude only "it is not a
-        // backend switch" -- the label is two-valued, so it cannot say which of
-        // the routes to it was taken, nor whether a density was measured at
-        // all.
+        // The backend's name does not say which route led to it nor whether a density was measured,
+        // so its basis is logged beside it (#2465).
         log::trace!(
             "[REML] eval#{} pirls done | elapsed {:.1}ms | backend {:?} | {}",
             cost_call_idx,
@@ -235,12 +169,8 @@ impl<'a> RemlState<'a> {
                 }
             }
 
-            // Hot diagnostics walk the Hessian eigenspectrum and emit
-            // ill-conditioning warnings. They are only meaningful for fully
-            // converged inner modes — partial fits that ran out of inner
-            // iterations routinely yield indefinite Hessians, and
-            // surfacing those as `Penalized Hessian not PD` warnings would
-            // confuse log readers and mask real production-fit issues.
+            // At converged modes only: an unfinished one often has an indefinite Hessian, which
+            // says nothing.
             let want_hot_diag = !pirls_result.status.is_failed_max_iterations()
                 && self.should_compute_hot_diagnostics(cost_call_idx);
             if want_hot_diag {
@@ -298,218 +228,6 @@ impl<'a> RemlState<'a> {
         Ok(cost)
     }
 
-    ///
-    /// Exact non-Laplace evidence identities (reference comments; not runtime path)
-    /// We optimize a Laplace-style outer objective for scalability, but the exact
-    /// marginal likelihood for non-Gaussian models can be written analytically as:
-    ///
-    ///   L(ρ) = ∫ exp(l(β) - 0.5 βᵀ S(ρ) β) dβ,   S(ρ)=Σ_k exp(ρ_k) S_k.
-    ///
-    /// Universal exact gradient identity (when differentiation under the integral
-    /// is justified and L(ρ) < ∞):
-    ///
-    ///   ∂_{ρ_k} log L(ρ)
-    ///   = -0.5 * exp(ρ_k) * E_{π(β|y,ρ)}[ βᵀ S_k β ].
-    ///
-    /// Laplace bridge to implemented terms:
-    /// - If π(β|y,ρ) is approximated locally by N(β̂, H^{-1}), then
-    ///     E[βᵀ S_k β] ≈ β̂ᵀ S_k β̂ + tr(H^{-1} S_k),
-    ///   giving the familiar quadratic + trace structure.
-    /// - In this code those appear as:
-    ///     0.5 * β̂ᵀ S_k^ρ β̂,
-    ///     -0.5 * tr(S^+ S_k^ρ),
-    ///     +0.5 * tr(H^{-1} H_k).
-    ///
-    /// Why this does NOT collapse to only tr(H^{-1}S_k):
-    /// - The exact identity differentiates the true integral measure.
-    /// - LAML differentiates a moving approximation:
-    ///     V_LAML(ρ) = -ℓ(β̂(ρ)) + 0.5 β̂(ρ)ᵀ S(ρ) β̂(ρ)
-    ///                 + 0.5 log|H(ρ)| - 0.5 log|S(ρ)|_+.
-    /// - Here both center β̂(ρ) and curvature H(ρ) move with ρ.
-    /// - For non-Gaussian families, H_k includes the third-derivative tensor path
-    ///   through β̂(ρ), i.e. H_k != S_k^ρ. These are the explicit dH/dρ_k terms
-    ///   retained below to differentiate the Laplace objective exactly.
-    ///
-    /// For Bernoulli-logit, an exact Pólya-Gamma augmentation gives:
-    ///
-    ///   L(ρ) = 2^{-n} (2π)^{p/2}
-    ///          E_{ω_i ~ PG(1,0)} [ |Q(ω,ρ)|^{-1/2} exp(0.5 bᵀ Q^{-1} b) ],
-    ///   Q(ω,ρ)=S(ρ)+XᵀΩX, b=Xᵀ(y-1/2).
-    ///
-    /// and
-    ///
-    ///   ∂_{ρ_k} log L
-    ///   = -0.5 * exp(ρ_k) *
-    ///     E_{ω|y,ρ}[ tr(S_k Q^{-1}) + μᵀ S_k μ ],  μ=Q^{-1}b.
-    /// Equivalently, since β|ω,y,ρ ~ N(μ,Q^{-1}):
-    ///   E[βᵀS_kβ | ω,y,ρ] = tr(S_k Q^{-1}) + μᵀS_kμ.
-    ///
-    /// yielding exact (but high-dimensional) contour integrals / series after
-    /// analytically integrating β.
-    ///
-    /// Practical note:
-    /// - These are exact equalities but generally not polynomial-time tractable
-    ///   for arbitrary dense (X, n, p).
-    /// - This code therefore uses deterministic Laplace/implicit-differentiation
-    ///   machinery for the main optimizer path, with exact tensor terms where
-    ///   feasible (H_k, H_{kℓ}, c/d arrays), and scalable trace backends.
-    ///
-    /// Full outer-derivative reference (exact system, sign convention used here).
-    /// This optimizer minimizes an outer cost V(ρ).
-    ///
-    /// Common definitions:
-    ///   λ_k = exp(ρ_k)
-    ///   S(ρ) = Σ_k λ_k S_k + δI
-    ///   A_k = ∂S/∂ρ_k = λ_k S_k
-    ///   A_{kℓ} = ∂²S/(∂ρ_k∂ρ_ℓ) = δ_{kℓ} A_k
-    ///
-    /// Inner mode (β̂):
-    ///   ∇_β ℓ(β̂) - S(ρ) β̂ = 0
-    ///
-    /// Curvature:
-    ///   H(ρ) = -∇²_β ℓ(β̂(ρ)) + S(ρ)
-    ///
-    ///   w_i = -∂²ℓ_i/∂η_i²
-    ///   d_i = -∂³ℓ_i/∂η_i³
-    ///   e_i = -∂⁴ℓ_i/∂η_i⁴
-    ///
-    /// Then:
-    ///   H_k = A_k + Xᵀ diag(d ⊙ u_k) X,     u_k := X B_k
-    ///   H_{kℓ} = δ_{kℓ}A_k + Xᵀ diag(e ⊙ u_k ⊙ u_ℓ + d ⊙ u_{kℓ}) X
-    ///
-    /// with implicit derivatives:
-    ///   B_k := ∂β̂/∂ρ_k = -H^{-1}(A_k β̂)
-    ///   H B_{kℓ} = -(H_ℓ B_k + δ_{kℓ}A_k β̂ + A_k B_ℓ)
-    ///
-    /// Non-Gaussian negative LAML cost:
-    ///   V(ρ) = -ℓ(β̂) + 0.5 β̂ᵀSβ̂ + 0.5 log|H| - 0.5 log|S|_+
-    ///
-    /// Exact gradient:
-    ///   g_k = 0.5 β̂ᵀA_kβ̂ + 0.5 tr(H^{-1}H_k) - 0.5 ∂_k log|S|_+
-    ///
-    /// Exact Hessian decomposition:
-    ///   ∂²V/(∂ρ_k∂ρ_ℓ) = Q_{kℓ} + L_{kℓ} + P_{kℓ}
-    ///
-    ///   Q_{kℓ} = 0.5 δ_{kℓ} β̂ᵀA_kβ̂ - B_ℓᵀ H B_k
-    ///
-    ///   L_{kℓ} = 0.5 [ tr(H^{-1}H_{kℓ}) - tr(H^{-1}H_k H^{-1}H_ℓ) ]
-    ///
-    ///   P_{kℓ} = -0.5 ∂²_{kℓ} log|S|_+
-    ///
-    /// Here, this function computes the exact gradient terms (including dH/dρ_k via d_i).
-    /// The full exact Hessian is not assembled in this loop because it requires B_{kℓ}
-    /// solves and fourth-derivative terms for every (k,ℓ) pair.
-    ///
-    /// Gaussian REML note:
-    ///   In identity-link Gaussian, d=e=0 so H_k=A_k and H_{kℓ}=δ_{kℓ}A_k.
-    ///   With profiled φ, use either:
-    ///   - explicit profiled objective derivatives, or
-    ///   - Schur complement in (ρ, log φ):
-    ///       H_prof = H_{ρρ} - H_{ρα} H_{αα}^{-1} H_{αρ}.
-    ///
-    /// Pseudo-determinant note:
-    ///   The code uses fixed-rank/stabilized conventions for log|S|_+ to keep objective
-    ///   derivatives smooth and consistent with the transformed penalty basis used by PIRLS.
-    ///
-    /// This is the core gradient evaluator for outer optimization. The
-    /// centralized planner may feed it to ARC or BFGS, depending on available
-    /// curvature information.
-    /// The calculation differs significantly between the Gaussian (REML) and non-Gaussian (LAML) cases.
-    ///
-    /// # Mathematical Basis (Gaussian/REML Case)
-    ///
-    /// For Gaussian models (Identity link), we minimize the negative REML log-likelihood, which serves as our cost function.
-    /// From Wood (2011, JRSSB, Eq. 4), the cost function to minimize is:
-    ///
-    ///   Cost(ρ) = -l_r(ρ) = D_p / (2φ) + (1/2)log|XᵀWX + S(ρ)| - (1/2)log|S(ρ)|_+
-    ///
-    /// where D_p is the penalized deviance, H = XᵀWX + S(ρ) is the penalized Hessian, S(ρ) is the total
-    /// penalty matrix, and |S(ρ)|_+ is the pseudo-determinant.
-    ///
-    /// The gradient ∇Cost(ρ) is computed term-by-term. For the penalized
-    /// likelihood part of the objective, the **envelope theorem** removes
-    /// the indirect beta-mode derivative at an exact inner optimum. This is
-    /// an objective-gradient statement only: a generic downstream VJP that
-    /// explicitly seeds β̂ or μ̂ still has to propagate those seeds through
-    /// the inner KKT system.
-    ///
-    /// # Mathematical Basis (Non-Gaussian/LAML Case)
-    ///
-    /// For non-Gaussian models, the envelope theorem still removes the
-    /// beta-mode derivative of the penalized likelihood part at stationarity,
-    /// but it does not remove the beta-dependence of the Laplace determinant.
-    /// Exact LAML therefore differentiates the observed IRLS Hessian
-    /// H_obs(β̂,ρ), including its curvature derivatives. Gaussian/identity
-    /// and frozen-quadratic PIRLS are the cases where those terms vanish.
-    ///
-    /// This method handles two distinct statistical criteria for marginal likelihood optimization:
-    ///
-    /// - For Gaussian models (Identity link), this calculates the exact REML gradient
-    ///   (Restricted Maximum Likelihood).
-    /// - For non-Gaussian GLMs, this calculates the LAML gradient (Laplace Approximate
-    ///   Marginal Likelihood) as derived in Wood (2011, Appendix C & D).
-    ///
-    /// # Mathematical Theory
-    ///
-    /// The gradient calculation requires careful application of the chain rule
-    /// and envelope theorem due to the nested optimization structure of GAMs:
-    ///
-    /// - The inner loop (P-IRLS) finds coefficients β̂ that maximize the penalized log-likelihood
-    ///   for a fixed set of smoothing parameters ρ.
-    /// - The outer loop finds smoothing parameters ρ that maximize the
-    ///   marginal likelihood using the centralized outer-strategy planner.
-    ///
-    /// Since β̂ is an implicit function of ρ, the total derivative is:
-    ///
-    ///    dV_R/dρ_k = (∂V_R/∂β̂)ᵀ(∂β̂/∂ρ_k) + ∂V_R/∂ρ_k
-    ///
-    /// For the profiled penalized-likelihood terms, (∂V_R/∂β̂) = 0 at the
-    /// optimum β̂, so that part's indirect term vanishes. Determinant terms
-    /// and explicit downstream β̂/μ̂ losses are handled separately.
-    ///
-    /// # Key Distinction Between REML and LAML Gradients
-    ///
-    /// - Gaussian (REML): the Hessian-side curvature is beta-independent, so
-    ///   the determinant drift is just λ_k S_k and the indirect β̂ terms
-    ///   vanish from the outer objective gradient.
-    /// - Non-Gaussian (LAML): the determinant differentiates
-    ///   H_obs(β̂,ρ). The implementation keeps the β̂-sensitivity term
-    ///   through c/d/e curvature arrays rather than pretending the logdet
-    ///   only sees λ_k S_k.
-    // Stage: Start with the chain rule for any λₖ,
-    //     dV/dλₖ = ∂V/∂λₖ  (holding β̂ fixed)  +  (∂V/∂β̂)ᵀ · (∂β̂/∂λₖ).
-    //     The first summand is called the direct part, the second the indirect part.
-    //
-    // Stage: Note the two outer criteria—Gaussian likelihood maximizes REML, while non-Gaussian likelihood
-    //     maximizes a Laplace approximation to the marginal likelihood (LAML). These objectives respond differently to β̂.
-    //
-    //     2.1  Gaussian case, REML.
-    //          The REML construction integrates the fixed effects out of the likelihood.  At the optimum
-    //          the partial derivative ∂V/∂β̂ is exactly zero.  The indirect part therefore vanishes.
-    //          What remains is the direct derivative of the penalty and determinant terms.  The penalty
-    //          contribution is found by differentiating −½ β̂ᵀ S_λ β̂ / σ² with respect to λₖ; this yields
-    //          −½ β̂ᵀ Sₖ β̂ / σ².  No opposing term exists, so the quantity stays in the REML gradient.
-    //          The code path selected by LinkFunction::Identity therefore computes
-    //          beta_term = β̂ᵀ Sₖ β̂ and places it inside
-    //          gradient[k] = 0.5 * λₖ * (beta_term / σ² − trace_term).
-    //
-    //     2.2  Non-Gaussian case, LAML.
-    //          The minimized Laplace cost contains +½ log |H_p| with
-    //          H_p = Xᵀ W_obs(β̂) X + S_λ. Because W_obs depends on β̂,
-    //          the total derivative includes dW_obs/dλₖ via β̂.
-    //          Differentiating the optimality condition for β̂ gives
-    //          ∂β̂/∂λₖ = −H_p⁻¹ Sₖ β̂. The penalized log-likelihood part
-    //          still obeys the envelope theorem, so its direct λ derivative
-    //          is −½ β̂ᵀ Sₖ β̂ with no implicit beta term.
-    //          The resulting cost gradient combines four pieces:
-    //            +½ λₖ β̂ᵀ Sₖ β̂
-    //            +½ λₖ tr(H_p⁻¹ Sₖ)
-    //            +½ tr(H_p⁻¹ Xᵀ ∂W/∂λₖ X)
-    //            −½ λₖ tr(S_λ⁺ Sₖ)
-    //
-    // Stage: Remember that the sign of ∂β̂/∂λₖ matters; from the implicit-function theorem the linear solve reads
-    //     −H_p (∂β̂/∂λₖ) = λₖ Sₖ β̂, giving the minus sign used above.  With that sign the indirect and
-    //     direct quadratic pieces are exact negatives, which is what the algebra requires.
     /// Build the dispersion handling, derivative provider and log-likelihood every
     /// assembly shares.
     pub(crate) fn build_derivative_context(
@@ -554,10 +272,8 @@ impl<'a> RemlState<'a> {
             )
         };
 
-        // Gaussian: omitting-constants log-likelihood ≡ -0.5·deviance for any
-        // phi. Reuse the `deviance` PIRLS carries: on the criterion-only path
-        // `finalmu` is a placeholder (= offset), so recomputing from it would be
-        // an O(n) reduction and a wrong value.
+        // Without its constants the log-likelihood is `−½·deviance`. `finalmu` can't be used here:
+        // it is a placeholder in a fit solved from its products.
         let log_likelihood = if is_gaussian_identity {
             -0.5 * pirls_result.deviance
         } else {
@@ -626,32 +342,24 @@ impl<'a> RemlState<'a> {
             .collect()
     }
 
-    /// The constraint system and KKT gradient the constrained Laplace term reads on the standard
-    /// route (gam#2765).
+    /// The constraints and the gradient that the constrained Laplace term reads (gam#2765), in the
+    /// original basis.
     ///
-    /// A shape- or box-constrained inner solve converges to a KKT point of
-    /// `F(β) = −ℓ(β) + ½βᵀS_λβ` on `Aβ ≥ b`, so `∇F(β̂) = A_actᵀμ` up to the residual the
-    /// inner certificate measures, and [`PirlsResult::penalized_gradient_transformed`] is exactly
-    /// that vector, `Sβ̂ − ∇ℓ(β̂)`. It and the rows are rotated to the original basis here.
+    /// At a constrained mode `∇F(β̂) = A_actᵀμ` up to the certified residual, and
+    /// [`PirlsResult::penalized_gradient_transformed`] is that vector, `Sβ̂ − ∇ℓ(β̂)`. Under Firth
+    /// bias reduction it contains the Jeffreys score, and is still the gradient of the inner
+    /// objective.
     ///
-    /// The term reads the WHOLE system, not the active face. That is the point: the face
-    /// determinant `½log|ZᵀMZ|` is taken over a space whose DIMENSION moves with the active set,
-    /// so the criterion drops by that dimension's own log-eigenvalue at every face change, while
-    /// `L = ½ln|M| + C` names no active set at all (gam#3234).
+    /// All rows are read and not the active ones. The face's determinant `½log|ZᵀMZ|` is taken over
+    /// a space whose dimension changes with the active set, so the criterion would jump at every
+    /// change of face, while `L = ½ln|M| + C` names no active set (gam#3234).
     ///
-    /// `None` exactly where [`Self::prices_constrained_laplace`] says the term does not describe
-    /// this criterion, and a non-finite or mis-shaped gradient is refused rather than dropped: a
-    /// silently absent term is the discontinuity this removes.
+    /// With a profiled dispersion the term describes the posterior at `φ̂`, which it reads through
+    /// the same [`profiled_gaussian_scale`] as the criterion's own `½ν·log(2πφ̂)` (gam#3234).
     ///
-    /// Under Firth bias reduction this gradient is still the right vector: P-IRLS folds the
-    /// Jeffreys score into its working response, so the stored residual is `∇E` for
-    /// `E = −ℓ + ½βᵀS_λβ − Φ` (`the_firth_inner_gradient_carries_the_jeffreys_score_2765`). The
-    /// term is priced on `XᵀWX + S_λ`, as the unconstrained Firth criterion is.
-    ///
-    /// At profiled Gaussian dispersion the integral is `∫_{Aβ ≥ b} exp(−E(β)/φ̂)`, so the term
-    /// is priced on the posterior `φ̂` describes and the scale travels on the input (gam#3234).
-    /// It is read through the same [`profiled_gaussian_scale`] the criterion's own
-    /// `½ν·log(2πφ̂)` reads, from the same four quantities, so the two cannot disagree.
+    /// `None` exactly where [`Self::prices_constrained_laplace`] says that the term does not belong
+    /// here. A gradient that is not finite or has the wrong length is an error: a term that is
+    /// silently missing is such a jump.
     fn standard_cone_normalizer_input(
         &self,
         pirls_result: &PirlsResult,
@@ -713,22 +421,18 @@ impl<'a> RemlState<'a> {
         )))
     }
 
-    /// The penalized inner KKT residual `r = ∇_β L_pen(β̂)` at the accepted
-    /// P-IRLS iterate, for the envelope correction `Ṽ = V − ½·rᵀH⁻¹r` on
-    /// design-moving outer paths (ψ/anisotropy and flexible-link coordinates).
+    /// The residual `r = ∇_β L_pen(β̂)` of the accepted mode, for the correction `Ṽ = V − ½·rᵀH⁻¹r`
+    /// on paths where the design moves (ψ, anisotropy, flexible links).
     ///
-    /// The correction is the exact second-order value and gradient at the
-    /// Newton-refined mode `β* = β̂ − H⁻¹r` and vanishes as `r → 0`. It has no
-    /// relative-residual gate: suppressing it above some tolerance would present
-    /// a non-stationary iterate as exact KKT (gam#2062).
+    /// The correction is the exact second-order value and gradient at the refined mode `β̂ − H⁻¹r`,
+    /// and vanishes with `r`. No tolerance switches it off: that would present a point that is not
+    /// stationary as one that is (gam#2062).
     ///
-    /// Returns `None`, presenting exact KKT, where the correction does not apply:
-    ///   * under Firth, whose penalized Hessian is a reduced-rank pseudo-object
-    ///     (gam#1821);
-    ///   * at a constrained mode, whose stationarity vector is `A_actᵀμ + r`, so
-    ///     the correction would charge the multiplier as a convergence residual
-    ///     (gam#2765);
-    ///   * when the stored residual is empty or non-finite.
+    /// `None`, which claims an exact mode:
+    /// - under Firth, whose penalized Hessian has reduced rank (gam#1821);
+    /// - at a constrained mode, whose vector is `A_actᵀμ + r`, so that the multiplier would be
+    ///   charged as a residual (gam#2765);
+    /// - where the stored residual is empty or not finite.
     fn inner_kkt_residual_original_basis(
         &self,
         pirls_result: &PirlsResult,
@@ -751,15 +455,10 @@ impl<'a> RemlState<'a> {
         )
     }
 
-    /// The inner residual an assembly presents to the unified evaluator (#2954).
-    ///
-    /// `populate` says whether the evaluator applies the inner-KKT envelope
-    /// correction; without it the assembly presents exact KKT and the value is
-    /// the raw criterion at `β̂`. An armed certificate capture is handed the
-    /// residual either way, so the certificate's band can charge the error the
-    /// inner mode leaves in `V` where this assembly declines to correct it: the
-    /// normal-equation residual of a direct Gaussian-identity solve, or the
-    /// iterative inner Newton's own final penalized gradient.
+    /// The inner residual an assembly hands to the evaluator (#2954). With `populate` the evaluator
+    /// corrects for it. Without, the assembly claims an exact mode, and the value is the criterion
+    /// at `β̂`. An armed certificate gets the residual in both cases, so that its band can charge
+    /// the error the mode leaves in `V`.
     fn presented_inner_kkt_residual(
         &self,
         residual: Option<crate::model_types::ProjectedKktResidual>,
@@ -822,12 +521,9 @@ impl<'a> RemlState<'a> {
                     } else {
                         f64::NAN
                     },
-                    // The rank the criterion's `log|S(λ)|₊` actually ranges over —
-                    // the pseudo-logdet's own count — not `beta.len() − nullspace_dim`,
-                    // which subtracted a null dimension measured on `H`'s frame from a
-                    // coefficient length in another frame and reported a rank the
-                    // criterion never charged (gam#2454: `logdet_rank = 10` beside a
-                    // `log|S|₊` growing at exactly 9 per unit ρ).
+                    // The rank of `log|S(λ)|₊` itself. `beta.len() − nullspace_dim` would mix a
+                    // null space measured on `H` with a length from another frame: it once said 10
+                    // where the criterion charged 9 (gam#2454).
                     penalty_logdet_rank: penalty_rank,
                     penalty_logdet_value: penalty_logdet.value,
                 },
@@ -840,20 +536,10 @@ impl<'a> RemlState<'a> {
             log_likelihood: ctx.log_likelihood,
             penalty_quadratic: pirls_result.stable_penalty_term,
             beta,
-            // Effective sample size for the REML/LAML criterion. A prior weight
-            // of exactly 0 makes a row contribute nothing to any weighted
-            // cross-product (XᵀWX, XᵀWy) or to the weighted deviance, so it is
-            // statistically equivalent to an absent row. The ONLY channel left
-            // by which it could still perturb λ selection / EDF / dispersion is
-            // the explicit observation count `n` that enters the profiled-scale
-            // denominator `(n − M_p)` and the `(n−M_p)/2·log(2πφ̂)` REML term.
-            // Counting zero-weight rows there puts a deviance numerator that
-            // already excludes them over a denominator that does not, biasing φ̂
-            // low, shifting the selected λ, and shrinking every SE. Use the
-            // count of positive-weight rows (R's `n.ok = nobs − Σ[w==0]`, mgcv's
-            // dropped zero-weight observations) — identical to the effective `n`
-            // estimate.rs uses for the dispersion denominator (#584). With no
-            // weights / all weights 1 this equals `self.y.len()`.
+            // The rows with positive weight. A row of weight 0 adds nothing to any product or to
+            // the deviance. If it counted in the denominator `n − M_p`, φ̂ would come out too
+            // small, λ would move and every interval would be too narrow (#584). mgcv leaves such
+            // rows out as well.
             n_observations: self.positive_weight_observation_count(),
             hessian_op,
             penalty_coords,
@@ -950,23 +636,11 @@ impl<'a> RemlState<'a> {
 
         // Firth fits take the dense builder.
         let ctx = self.build_derivative_context(pirls_result, None)?;
-        // Sparse-exact `log|H|` is the ordinary Cholesky log determinant of
+        // `log|H|` of the sparse `H = XᵀWX + S_λ` comes from its Cholesky factor, without a ridge
+        // (#2901) and without a floor for small eigenvalues. An `H` without a factor is refused
+        // with `HessianNotPositiveDefinite`, and the Gershgorin bound only describes it (#2657).
         //
-        //     H(ρ) = X'W(ρ)X + S_λ(ρ),
-        //
-        // with no stabilization ridge (#2901 V22). Every sparse evaluation
-        // assembles that same declared matrix. It attempts one factorization and
-        // either returns its exact log determinant or refuses with
-        // `HessianNotPositiveDefinite`; the Gershgorin lower bound is diagnostic
-        // only and never selects a shift (#2657). So no pseudo-logdet floor or
-        // range(S_+) projection correction belongs in this path.
-        //
-        // This argument makes no claim about n versus p. Sparse-native selection
-        // observes sparsity, not n, so a wide system remains eligible. A
-        // rank-deficient sparse H has no Cholesky factor and is refused.
-        // Sparse-exact assembles β and H in the original basis (see `beta =
-        // sparse_exact_beta_original`), so the envelope residual is mapped to
-        // that basis. Sparse-native fits are unconstrained on this path.
+        // β, `H` and the residual are in the original basis here. Sparse fits have no constraints.
         let presented = populate_inner_kkt
             || crate::estimate::outer_eval_capture::certificate_parts_capture_enabled();
         let inner_kkt_residual = if presented {
@@ -1020,12 +694,6 @@ impl<'a> RemlState<'a> {
         )?;
 
         let root = self.penalized_root(rho, bundle)?;
-        if let Some(penalty) = root.lost_penalty() {
-            crate::bail_invalid_estim!(
-                "penalty {penalty} acts on a direction that nothing else sees, and at its strength \
-                 that direction is below the rounding of the other rows: log|H| cannot count it"
-            );
-        }
         // The Jeffreys remainder reads single directions, so with it the criterion takes the
         // eigenpairs of that factorization.
         let spectral = match bundle.firth_dense_operator {
@@ -1405,14 +1073,8 @@ impl<'a> RemlState<'a> {
         crate::estimate::outer_eval_capture::begin_rho_outer_audit_eval();
         let (solution, result) = self.evaluate_corrected(rho, bundle, mode, assembly)?;
         let components = &result.criterion_components;
-        // The seed probe's other half: the selected coefficient mode and its
-        // analytic mode response, published beside the criterion components.
-        // It was once emitted only from the custom-family evaluator, so no
-        // standard fit could hand a test a coefficient mode to difference. The
-        // standard path has both halves of the evidence right here, so it
-        // publishes them exactly as the custom-family path does. Guarded on
-        // `outer_seed_capture_armed()` so an ordinary fit pays a thread-local
-        // read rather than a coefficient clone per outer evaluation (#2460).
+        // The mode and its response, for whoever armed the capture (#2460). An ordinary fit pays
+        // one thread-local read and copies nothing.
         if crate::estimate::outer_eval_capture::outer_seed_capture_armed() {
             let ext_cols = result
                 .ext_mode_response_cols
@@ -1442,24 +1104,17 @@ impl<'a> RemlState<'a> {
                 inner_residual_energy: result.ift_residual_energy,
             },
         );
-        // This value/derivative tuple is the genuine REML/LAML criterion. An
-        // optimizer-only diagnostic must never mutate it: a former hard-gated
-        // ALO augmentation introduced a finite objective jump when leverage
-        // crossed its activation threshold, so identical rho points alternated
-        // between two costs and no stationary optimum existed (#1867).
+        // This is the criterion, and nothing may be added to it for an optimizer's sake. A term
+        // that came in above a leverage threshold made it jump there, and no optimum existed
+        // (#1867).
         if let Some(polish_step) = result.inner_polish_step.as_ref() {
             self.apply_inner_polish_step_to_warm_start(bundle, &solution.beta, polish_step);
         }
         Ok(result)
     }
 
-    /// Evaluate the REML/LAML objective (and optionally gradient) through the
-    /// unified evaluator, using a pre-obtained eval bundle.
-    ///
-    /// This is the single bridge from the existing PIRLS infrastructure to the
-    /// unified `reml_laml_evaluate` function. Both `compute_cost` and
-    /// `compute_gradient` ultimately delegate here, ensuring that cost and
-    /// gradient share the exact same formula.
+    /// The criterion at `rho` from a prepared bundle, with the derivatives that `mode` asks for.
+    /// `compute_cost` and `compute_gradient` both come through here, so they share one formula.
     pub(crate) fn evaluate_unified(
         &self,
         rho: &Array1<f64>,
@@ -1492,22 +1147,9 @@ impl<'a> RemlState<'a> {
         self.assemble_and_evaluate(rho, bundle, mode, assembly)
     }
 
-    /// Evaluate the unified REML/LAML objective with anisotropic ψ ext_coords
-    /// injected into the `InnerSolution`.
-    ///
-    /// This is the primary bridge for joint [ρ, ψ] optimization of anisotropic
-    /// spatial smooths. It:
-    /// 1. Obtains the PIRLS bundle at the current ρ (with the design already
-    ///    rebuilt for the current ψ).
-    /// 2. Builds `HyperCoord` ext_coords from the supplied `DirectionalHyperParam`
-    ///    list.
-    /// 3. Builds the full `InnerSolution` (mirroring `evaluate_unified`), injects
-    ///    the ext_coords, and calls `reml_laml_evaluate`.
-    ///
-    /// The caller is responsible for rebuilding the `RemlState` with the design
-    /// X(ψ) and penalties S(ψ) corresponding to the current ψ values before
-    /// calling this method. The unified evaluator then preserves the backend:
-    /// dense spectral paths stay dense, and sparse exact paths stay sparse.
+    /// The criterion over `[ρ, ψ]`, where `ψ` moves the design and the penalties of a spatial
+    /// smooth along `hyper_dirs`. The caller has rebuilt this state with `X(ψ)` and `S(ψ)` at the
+    /// present `ψ`. A sparse bundle stays sparse and a dense one dense.
     pub(crate) fn evaluate_unified_with_psi_ext(
         &self,
         rho: &Array1<f64>,
@@ -1666,26 +1308,15 @@ impl<'a> RemlState<'a> {
             .obtain_outer_eval_bundle(p)
             .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
-        // Genuinely value-only fulfilment (#979). A `Value` request never needs
-        // the outer gradient. The inner solve above (`obtain_outer_eval_bundle`) has
-        // already established its owned mode, so assemble only the scalar cost,
-        // return a zero-length gradient, and surface the coefficient hint.
-        // Line-search, screening, and domain probes therefore avoid the k²·n·p²
-        // LAML gradient assembly.
-        // ValueAndGradient and ValueGradientHessian are unchanged.
+        // A value needs no gradient: only the cost is assembled, and the mode goes along as a hint
+        // (#979).
         if matches!(order, crate::rho_optimizer::OuterEvalOrder::Value) {
             let t_assemble = std::time::Instant::now();
             let result =
                 self.evaluate_unified(p, &bundle, super::reml_outer_engine::EvalMode::ValueOnly)?;
             let cost = result.cost;
             log::trace!(
-                // The four atoms, not just their sum. `cost` alone cannot say
-                // WHICH term moved, and #2748 spent a measurement cycle
-                // discovering that a 0.865 jump between two adjacent
-                // line-search trial points was invisible in every atom the
-                // `[#1271-diag]` line publishes — because that line publishes
-                // the inner solve's quantities, and the criterion's own
-                // decomposition was never printed anywhere.
+                // The four parts and not their sum alone, which cannot say what moved (#2748).
                 "[REML] outer-eval value-only done | cost {:.12e} | \
                  fixed_beta {:.12e} logdet_h {:.12e} logdet_s {:.12e} kkt {:.12e} | \
                  assemble {:.1}ms | total {:.1}ms",
@@ -1697,10 +1328,8 @@ impl<'a> RemlState<'a> {
                 t_assemble.elapsed().as_secs_f64() * 1000.0,
                 t_eval_start.elapsed().as_secs_f64() * 1000.0
             );
-            // Deliberately NOT cached into `store_outer_eval_with_provenance`: that cache serves
-            // gradient/Hessian-bearing requests, and a gradient-free entry would
-            // force a re-evaluation the moment the optimiser asks for a real
-            // gradient at the same ρ. A value-only probe is cheap to repeat.
+            // Not stored: that cache answers requests for derivatives, which an entry without them
+            // can't.
             return Ok(OuterEval::value_only(
                 cost,
                 p.len(),
@@ -1802,17 +1431,10 @@ impl<'a> RemlState<'a> {
         };
         let ext_coords = self.build_link_ext_coords(&columns)?;
 
-        // #1876: the SAS/mixture flexible-link inner β̂ is certified at a finite
-        // KKT tolerance; the link-parameter gradient is hypersensitive to the
-        // remaining residual (`coord.g ~ 1e4`+), so a ~1e-4 β̂ error
-        // silently collapses the ε gradient to near-zero and the optimizer
-        // stalls at the wrong skewness. Engage the inner-KKT envelope correction
-        // `Ṽ = V − ½·rᵀH⁻¹r` (populate_inner_kkt = true) so the outer value AND
-        // gradient are the true stationary-mode quantities rather than the raw
-        // β̂ values. The optimizer's cost closure routes through this same
-        // evaluator (value-only), so cost and gradient stay in sync. The
-        // correction vanishes as `r → 0`, so a converged inner solve is
-        // unchanged.
+        // With the envelope correction `Ṽ = V − ½·rᵀH⁻¹r`, for values and derivatives alike. The
+        // gradient along a link's shape is so steep (1e4 and more) that the residual a converged
+        // mode may keep, about 1e-4 in `β̂`, hid it, and the search stopped at the wrong skewness
+        // (#1876).
         let mut assembly = self.build_auto_assembly(rho, &bundle, mode, true)?;
         let p_dim = ext_coords.first().map(|coord| coord.g.len()).unwrap_or(0);
         assembly.ext_coords = ext_coords;
@@ -1823,17 +1445,11 @@ impl<'a> RemlState<'a> {
         if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
             // ── rho–link block ──
             //
-            // Every ingredient of this pair is a PENALTY quantity: `a` is
-            // `∂²(½βᵀS(λ)β)/∂ρ_k∂θ_i`, `g` is `∂(λ_k S_k β)/∂θ_i` and `b_mat` is
-            // `∂(λ_k S_k)/∂θ_i`. Link-shape parameters do not enter the penalty
-            // matrices at all, so all three really are zero here. Installing the
-            // callback is still required: the unified Hessian builder then
-            // evaluates the nonzero profiled cross terms from the first-order
-            // link drifts and IFT mode responses.
-            //
-            // This justification is specific to the rho–link block. It does NOT
-            // transfer to the link–link block below, whose second partials are
-            // LIKELIHOOD quantities (#2665).
+            // The link's parameters are not in the penalties, so `∂²(½βᵀS(λ)β)/∂ρ_k∂θ_i`,
+            // `∂(λ_k S_k β)/∂θ_i` and `∂(λ_k S_k)/∂θ_i` really are zero. The callback has to be
+            // there all the same: with it the evaluator forms the cross terms, which are not zero,
+            // from the first-order drifts. This does not carry over to the next block, whose second
+            // partials are those of the likelihood (#2665).
             assembly.rho_ext_pair_fn = Some(Box::new(move |_, _| {
                 Ok(super::reml_outer_engine::HyperCoordPair {
                     a: 0.0,

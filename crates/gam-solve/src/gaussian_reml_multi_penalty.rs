@@ -239,22 +239,8 @@ impl GaussianRemlMultiPenaltyProblem {
         Self::reduce(x, y, Some(observations), penalties, None)
     }
 
-    /// `dim ∩_k ker S_k` as construction's own rank predicate reads it, for a caller that holds no structural
-    /// declaration of the penalties' null space. Passing it to [`Self::new`] makes the declaration check vacuous; a
-    /// caller that knows its null space declares it instead.
-    pub fn structural_nullity(penalties: &[Array2<f64>]) -> Result<usize, EstimationError> {
-        let Some(first) = penalties.first() else {
-            crate::bail_invalid_estim!(
-                "multi-penalty Gaussian REML structural nullity needs at least one penalty"
-            );
-        };
-        let p = first.nrows();
-        Ok(p - Self::penalty_structure(penalties, p)?.partition.rank)
-    }
-
     /// Read each penalty's root off its own spectrum above [`symmetric_spectrum_rounding_band`], and partition the
-    /// stacked unit-norm roots by [`factor_rank_partition`]: the one rank predicate construction and
-    /// [`Self::structural_nullity`] share.
+    /// stacked unit-norm roots by [`factor_rank_partition`].
     fn penalty_structure(
         penalties: &[Array2<f64>],
         p: usize,
@@ -1305,7 +1291,6 @@ mod tests {
             (vec![curvature_penalty(p, 2), curvature_penalty(p, 1)], 1),
             (two_penalties(p).to_vec(), 0),
         ] {
-            assert_eq!(Problem::structural_nullity(&penalties).expect("a null space"), shared);
             for declared in 0..=shared + 1 {
                 let problem = Problem::new(x.view(), y.view(), &penalties, declared);
                 let refusal = problem.err().map(|error| error.to_string());
@@ -1314,6 +1299,5 @@ mod tests {
                 assert!(refusal.is_none_or(|refusal| refusal.contains(&named)));
             }
         }
-        assert!(Problem::structural_nullity(&[]).is_err());
     }
 }

@@ -45,7 +45,7 @@
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use gam_linalg::utils::splitmix64_hash;
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_math::probability::{
     normal_cdf_and_pdf, normal_logcdf, normal_logcdf_derivatives,
     normal_logcdf_derivatives_through_sixth, signed_probit_logcdf_and_mills_ratio,
@@ -2234,14 +2234,15 @@ mod anchor_tests {
 
     /// Whatever seed a solve starts from, it returns the same root to
     /// rounding: a warm start from a neighbouring node's root is a work
-    /// choice, not a value choice.
+    /// choice, not a value choice. That holds for a stale seed so far out that
+    /// every node's `φ` and `Φ` underflow there.
     #[test]
     fn warm_started_solve_returns_the_seed_free_root() {
         let grid = skewed_grid();
         for q in [-6.0_f64, -1.5, 0.4, 3.0] {
             for observed_slope in [0.1_f64, 0.9, 2.2] {
                 let cold = solve_anchor(q, observed_slope, grid.view()).unwrap();
-                for seed in [cold + 0.3, cold - 0.25, cold + 1.5, 0.0] {
+                for seed in [cold + 0.3, cold - 0.25, cold + 1.5, 0.0, -100.0, 100.0] {
                     let warm = solve_anchor_from(q, observed_slope, grid.view(), seed).unwrap();
                     assert!(
                         (warm - cold).abs() <= 1e-12 * (1.0 + cold.abs()),
@@ -2277,13 +2278,15 @@ mod anchor_tests {
     /// correctly rounded can: here `T(α) = Φ(−α)·exp(±r)`, whose residual is at
     /// least `r` on every float. Charged its bound, the solve accepts a float
     /// at the jump; with the bound dropped it bisects down to adjacent floats
-    /// and refuses the root.
+    /// and refuses the root. `r² > ε`, because Halley's step ends a solve whose
+    /// squared residual is rounding.
     #[test]
     fn a_tail_bound_above_the_logarithms_rounding_is_resolvable_3216() {
         let q = 5.0;
         let log_target = smaller_tail_log_target(q);
-        let r = 1e-10;
+        let r = 1e-7;
         assert!(r > ANCHOR_LOG_RESIDUAL_TOL.max(anchor_residual_rounding(log_target, 1)));
+        assert!(r * r > f64::EPSILON);
         let solve = |bound: f64| {
             solve_log_tail_root(
                 q + 3.0,
@@ -2790,7 +2793,7 @@ mod anchor_tests {
                 let bj = Order2::<2>::variable(b, 1);
                 let aj = anchor_jet(d.alpha, &qj, &bj, grid.view());
                 assert_eq!(aj.value().to_bits(), d.alpha.to_bits(), "value channel is the root");
-                let tower = aj.0;
+                let tower = aj;
                 assert!((tower.g[0] - d.a_q).abs() < 1e-10 * (1.0 + d.a_q.abs()), "jet α_q {} vs {}", tower.g[0], d.a_q);
                 assert!((tower.g[1] - d.a_b).abs() < 1e-10 * (1.0 + d.a_b.abs()), "jet α_b {} vs {}", tower.g[1], d.a_b);
                 assert!((tower.h[0][0] - d.a_qq).abs() < 1e-9 * (1.0 + d.a_qq.abs()), "jet α_qq {} vs {}", tower.h[0][0], d.a_qq);
@@ -2819,14 +2822,14 @@ mod anchor_tests {
                 assert!((at.t4[1][1][1][1] - fd_bbbb).abs() < 1e-5 * (1.0 + fd_bbbb.abs()), "tower α_bbbb {} vs fd {fd_bbbb}", at.t4[1][1][1][1]);
 
                 // The q- and b-derivative jets agree with the closed form through order two.
-                let aq = anchor_q_derivative_jet(&aj, &qj, &bj, grid.view()).0;
+                let aq = anchor_q_derivative_jet(&aj, &qj, &bj, grid.view());
                 assert!((aq.v - d.a_q).abs() < 1e-10 * (1.0 + d.a_q.abs()));
                 assert!((aq.g[0] - d.a_qq).abs() < 1e-9 * (1.0 + d.a_qq.abs()), "α_q jet g[q] {} vs {}", aq.g[0], d.a_qq);
                 assert!((aq.g[1] - d.a_qb).abs() < 1e-9 * (1.0 + d.a_qb.abs()), "α_q jet g[b] {} vs {}", aq.g[1], d.a_qb);
                 assert!((aq.h[0][0] - d.a_qqq).abs() < 1e-8 * (1.0 + d.a_qqq.abs()), "α_q jet h[qq] {} vs {}", aq.h[0][0], d.a_qqq);
                 assert!((aq.h[0][1] - d.a_qqb).abs() < 1e-8 * (1.0 + d.a_qqb.abs()), "α_q jet h[qb] {} vs {}", aq.h[0][1], d.a_qqb);
                 assert!((aq.h[1][1] - d.a_qbb).abs() < 1e-8 * (1.0 + d.a_qbb.abs()), "α_q jet h[bb] {} vs {}", aq.h[1][1], d.a_qbb);
-                let ab = anchor_b_derivative_jet(&aj, &qj, &bj, grid.view()).0;
+                let ab = anchor_b_derivative_jet(&aj, &qj, &bj, grid.view());
                 assert!((ab.v - d.a_b).abs() < 1e-10 * (1.0 + d.a_b.abs()));
                 assert!((ab.g[0] - d.a_qb).abs() < 1e-9 * (1.0 + d.a_qb.abs()), "α_b jet g[q] {} vs {}", ab.g[0], d.a_qb);
                 assert!((ab.g[1] - d.a_bb).abs() < 1e-9 * (1.0 + d.a_bb.abs()), "α_b jet g[b] {} vs {}", ab.g[1], d.a_bb);

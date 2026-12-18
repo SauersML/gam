@@ -27,7 +27,6 @@ pub mod dispersion_cov;
 mod error_category;
 pub mod estimation_error;
 pub mod failure_category;
-pub mod family_options;
 pub mod finite_validation;
 pub mod fisher_rao;
 pub mod gauge;
@@ -49,6 +48,8 @@ pub mod serde_finite;
 pub mod laplace_sampler_contract;
 pub mod row_reduction;
 #[cfg(test)]
+mod hyper_operator_tests;
+#[cfg(test)]
 mod projected_factor_cache_tests;
 mod seeding;
 pub mod solver_contract;
@@ -61,7 +62,6 @@ pub use block_role::BlockRole;
 pub use block_spec::{
     AdditiveBlockJacobian,
     BlockEffectiveJacobian,
-    BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CoefficientCoordinate,
     FamilyLinearizationState,
@@ -106,7 +106,6 @@ pub use estimation_error::{
 pub use estimation_error::FitStationarityEvidence;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
-pub use family_options::ExactOuterDerivativeOrder;
 pub use finite_validation::{
     bail_if_cached_beta_non_finite,
     ensure_finite_scalar,
@@ -148,7 +147,7 @@ pub use log_strength::{
 pub use penalty_coordinate::{
     PenaltyCoordinate, ProjectedBlockRoot, project_block_root_out_of_null_directions,
 };
-pub use penalty_matrix::{PenaltyMatrix, PenaltyPsiDerivative};
+pub use penalty_matrix::{PenaltyMatrix, PenaltyPsiDerivative, PenaltyRate};
 pub use penalty_null_basis::{
     PenaltyNullBasis, PenaltyNullBasisError, pulled_back_declared_nullity,
 };
@@ -158,7 +157,7 @@ pub use psi_design_contract::{
     CustomFamilyHyperAxis,
     CustomFamilyHyperLayout,
     CustomFamilyPsiDerivativeOperator,
-    MaterializablePsiDerivativeOperator,
+    PsiDerivative,
     SharedCustomFamilyHyperLayout,
 };
 pub use psi_terms::{
@@ -555,6 +554,10 @@ impl HyperOperator for DenseMatrixHyperOperator {
         }
     }
 
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        gam_linalg::faer_ndarray::fast_ab(&self.matrix, factor)
+    }
+
     fn mul_basis_columns_into(&self, start: usize, mut out: ArrayViewMut2<'_, f64>) {
         let end = start + out.ncols();
         assert!(end <= self.matrix.ncols());
@@ -626,6 +629,15 @@ impl HyperOperator for BlockLocalDrift {
         let v_block = v.slice(ndarray::s![self.start..self.end]);
         let mut out_block = out.slice_mut(ndarray::s![self.start..self.end]);
         dense::matvec_into(&self.local, v_block, out_block.view_mut());
+    }
+
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        assert_eq!(factor.nrows(), self.total_dim);
+        let rows = factor.slice(ndarray::s![self.start..self.end, ..]);
+        let mut out = Array2::zeros(factor.raw_dim());
+        out.slice_mut(ndarray::s![self.start..self.end, ..])
+            .assign(&gam_linalg::faer_ndarray::fast_ab(&self.local, &rows));
+        out
     }
 
     fn scaled_add_mul_vec(
@@ -833,6 +845,13 @@ impl std::fmt::Debug for DriftDerivResult {
 }
 
 impl DriftDerivResult {
+    pub fn into_dense(self) -> Array2<f64> {
+        match self {
+            Self::Dense(matrix) => matrix,
+            Self::Operator(operator) => operator.to_dense(),
+        }
+    }
+
     pub fn into_operator(self) -> Arc<dyn HyperOperator> {
         match self {
             Self::Dense(matrix) => Arc::new(DenseMatrixHyperOperator { matrix }),

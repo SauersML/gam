@@ -4,7 +4,7 @@
 
 use super::*;
 
-use gam_math::jet_scalar::{JetScalar, RuntimeJetScalar, RuntimeValue};
+use gam_math::jet_scalar::{JetScalar, Order2};
 use gam_row_macros::row_program;
 
 // ── Closed-form row kernel ─────────────────────────────────────────────
@@ -462,11 +462,8 @@ pub fn survival_marginal_slope_vector_neglog(
     }
     let linear = probit_scale * linear_dot;
     let variance = validated_vector_variance(workspace.quadratic_value(row, slopes), probit_scale)?;
-    let features = static_slope_feature_frame(q0, q1, qd1, linear, variance, 0.0)
-        .map(|value| RuntimeValue::constant(value, RIGID_FEATURE_DIMENSION, &()));
-    Ok(rigid_feature_runtime_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(
-        &features, &inputs, RIGID_FEATURE_DIMENSION, &(),
-    )?.value())
+    let features = static_slope_feature_frame(q0, q1, qd1, linear, variance, 0.0);
+    rigid_feature_value::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(&features, &inputs)
 }
 
 #[cfg(test)]
@@ -891,7 +888,7 @@ row_program! {
         q0, q1, qd1, linear0, linear1, dlinear1, variance0, variance1, dvariance1;
         wi, wi_entry, di, probit_scale, follow_up_varying
     )
-    emit [generic, runtime, order2, third, fourth, witnesses];
+    emit [generic, order2, third, fourth, witnesses];
     leaves {
         sqrt => unary_derivatives_sqrt,
         inverse_sqrt => unary_derivatives_inverse_sqrt,
@@ -1148,43 +1145,30 @@ fn validated_vector_variance(raw_variance: f64, probit_scale: f64) -> Result<f64
     Ok(raw_variance)
 }
 
+/// The row's negative log-likelihood at its features: the program in a jet over no primary, which
+/// carries the value alone.
 #[inline(always)]
-fn rigid_feature_runtime_nll<'arena, const P: usize, G: SlopeRowGeometry<P>, S>(
-    features: &[S; RIGID_FEATURE_DIMENSION],
+fn rigid_feature_value<const P: usize, G: SlopeRowGeometry<P>>(
+    features: &[f64; RIGID_FEATURE_DIMENSION],
     inputs: &RigidRowInputs,
-    dimension: usize,
-    workspace: &'arena S::Workspace,
-) -> Result<S, String>
-where
-    S: RuntimeJetScalar<'arena>,
-{
+) -> Result<f64, String> {
     validate_vector_probit_scale(inputs)?;
-    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) = rigid_feature_program_runtime(
-        &features[0],
-        &features[1],
-        &features[2],
-        &features[3],
-        &features[4],
-        &features[5],
-        &features[6],
-        &features[7],
-        &features[8],
+    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) = rigid_feature_frame_program::<0, Order2<0>>(
+        &features.map(Order2::<0>::constant),
         inputs.wi,
         inputs.wi_entry,
         inputs.di,
         inputs.probit_scale,
         follow_up_varying_flag::<P, G>(),
-        dimension,
-        workspace,
     );
     validate_rigid_row_admission::<P, G>(
-        features[FEATURE_QD1].value(),
+        features[FEATURE_QD1],
         inputs,
         neg_eta0,
         neg_eta1,
         adjusted_derivative,
     )?;
-    Ok(nll)
+    Ok(nll.v)
 }
 
 /// Evaluate the canonical row expression without constructing the feature
@@ -1196,11 +1180,7 @@ pub(crate) fn rigid_row_value<const P: usize, G: SlopeRowGeometry<P>>(
     primaries: &[f64; P],
     inputs: &RigidRowInputs,
 ) -> Result<f64, String> {
-    let features = G::feature_frame(primaries, inputs)
-        .map(|value| RuntimeValue::constant(value, RIGID_FEATURE_DIMENSION, &()));
-    Ok(rigid_feature_runtime_nll::<P, G, _>(
-        &features, inputs, RIGID_FEATURE_DIMENSION, &(),
-    )?.value())
+    rigid_feature_value::<P, G>(&G::feature_frame(primaries, inputs), inputs)
 }
 
 #[inline]
@@ -2207,6 +2187,9 @@ mod tests {
     /// #932 release sweep for the feature pullback against every canonical
     /// correctness oracle. Production and strongest-hand both reuse derivative
     /// output and covariance scratch so timing includes row arithmetic only.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C: 1.4 to 1.5 times as fast as by hand with one
+    /// score, 2.0 to 3.0 times with eight, and no width loses.
     #[test]
     fn release_measure_packed_widths_k1_to_k14_vs_strongest_hand_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
@@ -2359,6 +2342,9 @@ mod tests {
     /// The packed-widths gate above times the VECTOR workspace path only, so
     /// this is the dedicated scalar cell: one per event branch, release
     /// profile only (`SpeedGate::open` documents why).
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, µs per 64 rows, shipped / by hand:
+    /// censored 3.8 / 6.5, event 2.7 / 5.1.
     #[test]
     fn release_measure_rigid_scalar_order2_vs_strongest_hand_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};

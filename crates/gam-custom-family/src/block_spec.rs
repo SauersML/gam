@@ -2,7 +2,7 @@
 //! validator for the blockwise carrier.
 //!
 //! The block data-model types (`ParameterBlockSpec`, `ParameterBlockState`,
-//! `BlockWorkingSet`, `BlockGeometryDirectionalDerivative`) and the
+//! `BlockWorkingSet`) and the
 //! effective-Jacobian / channel-Hessian abstractions live in `gam-problem`
 //! (#1521) and reach this module through the parent `use super::*` prelude
 //! (`pub use gam_problem::*`), so existing `crate::*` paths stay

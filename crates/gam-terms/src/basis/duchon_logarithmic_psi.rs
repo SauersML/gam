@@ -32,23 +32,19 @@ impl DuchonLogarithmicPsiCorrection {
     }
 
     fn coefficients(kind: &RadialScalarKind) -> Option<Vec<(usize, f64)>> {
-        let RadialScalarKind::Duchon { dim, coeffs, .. } = kind else {
+        let RadialScalarKind::Duchon(kernel) = kind else {
             return None;
         };
+        let dim = kernel.dim();
         if !dim.is_multiple_of(2) {
             return None;
         }
-        let coefficients: Vec<_> = coeffs
-            .a
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(m, a)| **a != 0.0 && 2 * *m >= *dim)
-            .filter_map(|(m, a)| {
-                let degree = m - dim / 2;
-                let (_, log_coefficient) = duchon_polyharmonic_block_taylor_r2j(m, *dim, degree);
-                (log_coefficient != 0.0).then_some((degree, -a * log_coefficient))
-            })
+        let coefficients: Vec<_> = kernel
+            .coefficients
+            .powers()
+            .filter(|(m, _)| 2 * m >= dim)
+            // These blocks are `c · r^{2m−d} ln r`.
+            .map(|(m, a)| (m - dim / 2, -a * polyharmonic_constant(m as f64, dim).0))
             .collect();
         if coefficients.is_empty() {
             return None;

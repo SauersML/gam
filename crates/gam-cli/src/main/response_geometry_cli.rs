@@ -92,12 +92,11 @@ pub(crate) fn run_predict_response_geometry(args: &PredictArgs) -> CliResult<()>
         (args.noise_offset_column.is_some(), "--noise-offset-column"),
     ] {
         if given {
-            return Err(CliError::IncompatibleConfig {
-                reason: format!(
-                    "{option} does not apply to a response on a manifold: `gam predict` writes the \
-                     predicted response alone"
-                ),
-            });
+            return Err(format!(
+                "{option} does not apply to a response on a manifold: `gam predict` writes the \
+                 predicted response alone"
+            )
+            .into());
         }
     }
     let model = load(&args.model)?;

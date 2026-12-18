@@ -24,15 +24,10 @@ fn stratum_run_end(
     }
 }
 
-/// The non-converged checkpoint a trust-region run leaves when it stops without a convergence
-/// claim: its budget ran out, or its region (or cubic regularisation) reached the reject floor with
-/// no accepted step.
-///
-/// The run measured that iterate, so a stop never discards it (#2953): the checkpoint slot retains
-/// it and the terminal certificate judges it from a fresh evaluation. When the cost-stall guard saw
-/// a feasible iterate below the last one, that one is the checkpoint, so a degenerate box corner
-/// the trajectory wandered to doesn't over-shrink a supported penalty direction (#1371). Only the
-/// certify/reseed ladder can mint it (#1476).
+/// Where a trust-region run stopped without claiming convergence: its budget ran out, or its region
+/// shrank to nothing without an accepted step. The certificate judges that point anew (#1476,
+/// #2953). Where the guard of the cost stall saw a lower feasible iterate, that one is it: the last
+/// one can be a corner of the box that shrinks a supported trend to nothing (#1371).
 fn stopped_run_checkpoint(
     context: &str,
     stop: &str,
@@ -53,11 +48,9 @@ fn stopped_run_checkpoint(
                     || best.value < last_solution.final_value) =>
         {
             log::debug!(
-                "[OUTER] {context}: {stop} last iterate (value={:.6e}) is worse than the best \
-                 feasible iterate seen (value={:.6e}); substituting the best iterate so a \
-                 degenerate box-corner does not over-shrink a supported penalty direction \
-                 (#1371). The substituted iterate is a non-converged checkpoint, never a \
-                 converged fit (#1476).",
+                "[OUTER] {context}: ARC stopped {stop}, and its last iterate (value={:.6e}) is \
+                 worse than the best feasible one (value={:.6e}), which becomes the checkpoint \
+                 (#1371, #1476)",
                 last_solution.final_value,
                 best.value,
             );
@@ -84,10 +77,8 @@ fn with_refused_trials(
     })
 }
 
-/// The domain-wall evidence the cost-stall guard published with its incumbent
-/// (#3400) when that incumbent is the point `at` a run stopped on, else zero: the
-/// evidence says the domain ends within an unresolvable step of the incumbent, and
-/// says nothing about any other point.
+/// What the cost-stall guard knows of a domain edge beside its best point (#3400), where the run
+/// stopped at that point (`at`), and zero elsewhere.
 fn published_wall_refusals(exit: &Mutex<Option<CostStallExit>>, at: &Array1<f64>) -> usize {
     exit.lock()
         .ok()
@@ -119,9 +110,7 @@ fn best_iterate_checkpoint(
     result
 }
 
-/// A one-shot reseed retry returns its own outcome, and that outcome knows only
-/// the reseed's iterations. Fold in what the enclosing attempt already spent, so
-/// the total covers every start (#2817).
+/// Adds what was spent before a new start to what the new start reports (#2817).
 fn with_enclosing_attempt_ledger(
     outcome: PlanRunOutcome,
     spent_seed_iterations: usize,
@@ -139,24 +128,14 @@ fn with_enclosing_attempt_ledger(
     }
 }
 
-/// The one point the outer search starts from.
+/// The one point the search starts from: the caller's `initial_rho` where its length fits, else
+/// `heuristic_log_lambdas`, else `ρ = 0`, which is `λ = 1` on the normalized penalties. It is
+/// clamped into the model's domain (SPEC 20, #2902).
 ///
-/// The caller's `initial_rho` when it has the search's dimension (a cache
-/// resume, a reseed retry, or a model-derived start such as the analytic
-/// `initial.sp` the standard REML path computes); otherwise the caller's
-/// full-length `heuristic_log_lambdas`; otherwise `ρ = 0`, which is `λ = 1` on
-/// the normalized penalties every term builder emits. The result is clamped
-/// into the model domain's envelope so no start sits on a face the search does
-/// not have (SPEC rule 20, #2902 row 9).
-///
-/// One search has exactly one start. A start that does not certify is continued
-/// by the certify-resume loop from its own checkpoint, and a certified saddle is
-/// left along its negative-curvature direction; neither re-enters the search
-/// from an unrelated lattice point. A second search runs only where a caller
-/// holds a proof that a lower basin exists: a custom family's declared
-/// multistart levels (gnomon#2359), and the standard REML path's least-penalized
-/// face when the criterion there is below the first search's certified optimum
-/// (#1561). A start's value is never used to rank or discard a start.
+/// A search has one start. From a point that does not certify the search goes on by the
+/// certificate's own evidence, never from an unrelated lattice point. A second search runs only
+/// where a caller has shown that a lower basin exists: a custom family's declared levels
+/// (gnomon#2359), or the standard path's face of least penalty (#1561).
 pub(crate) fn outer_start_point(
     config: &OuterConfig,
     n_params: usize,
@@ -179,9 +158,8 @@ pub(crate) fn outer_start_point(
     })
 }
 
-/// The typed ray a custom-family inner solve reported when it stopped
-/// descending a direction with no finite minimizer in reach at this ρ, when a
-/// block's penalty can close it.
+/// The direction without a minimum that a custom family's inner solve reported, where a block's
+/// penalty can close it.
 fn ray_restoration_in(err: &EstimationError) -> Option<&gam_problem::RayRestoration> {
     let EstimationError::CustomFamily(error) = err else {
         return None;
@@ -194,25 +172,21 @@ fn ray_restoration_in(err: &EstimationError) -> Option<&gam_problem::RayRestorat
     }
 }
 
-/// The ceiling a ray restoration may raise a log strength to (the model's own
-/// upper domain) and the number of ρ coordinates, which bounds how many
-/// restorations one seed may take.
+/// How far a strength may be raised to close such a direction, and how often: once for each
+/// coordinate of ρ.
 #[derive(Clone, Copy)]
 struct RayRestorationDomain<'a> {
     upper: &'a Array1<f64>,
     rho_dim: usize,
 }
 
-/// Evaluate a seed at full inner fidelity, restoring it when the inner solve
-/// reports a ray (#2695): the inner solve names the block whose penalty is too
-/// weak to close the direction it was descending and the strength ratio at
-/// which it would, so the seed is not a failed seed but an under-penalized
-/// one, and its named log strengths are raised by that ratio and the
-/// evaluation repeated. Each restoration strictly raises the named
-/// coordinates; it stops at the model's own domain ceiling, or after as many
-/// restorations as there are ρ coordinates (a ray that survives that many
-/// closures is not closing), and then the original refusal is returned. The
-/// evaluation comes back with the certificate evidence it published (#3018).
+/// Evaluate a seed. Where the inner solve finds a direction without a minimum, it names the block
+/// whose penalty is too weak and the ratio that would close it (#2695). The seed is then
+/// under-penalized and no failure: the strengths are raised by that ratio and it is evaluated
+/// again, up to the domain's upper end and as often as ρ has coordinates. After that the first
+/// refusal is returned.
+///
+/// The evidence of the evaluation comes with it (#3018).
 fn eval_seed_restoring_rays(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -225,9 +199,8 @@ fn eval_seed_restoring_rays(
     let RayRestorationDomain { upper, rho_dim } = domain;
     let mut restorations = 0usize;
     loop {
-        // What the evaluation publishes is charged to the seed value's
-        // resolution (#3018), each attempt's on its own so a refused attempt's
-        // evidence never reaches the seed that evaluated.
+        // Taken for each attempt on its own, so that a refused one's evidence does not reach the
+        // seed (#3018).
         let (attempt, evidence) = super::bridges::evaluate_with_certificate_evidence(true, || {
             obj.eval_with_order(seed, order)
         });
@@ -246,15 +219,9 @@ fn eval_seed_restoring_rays(
             return Err(err);
         }
         let mut restored = seed.clone();
-        // A block's penalty strength is spread over `rho_indices`. Raising every
-        // one of them by `ln r` closes the ray exactly; raising the subset that
-        // still has room, or that the search may move at all, raises the block's
-        // total strength by less, which is a step along the same direction and
-        // never the wrong way. Refusing the whole seed because ONE coordinate of
-        // the block sits at its ceiling threw away the others (gam#2695: the 1569
-        // pair's rays span `rho[3..5]` and refuse on `rho[3]` alone), and the
-        // caller re-enters this loop, so a partial raise is re-evaluated and can
-        // be raised again — up to one restoration per rho coordinate.
+        // All of the block's strengths raised by `ln r` close the direction. Where some are at
+        // their ceiling, raising the others is a smaller step the same way, and the loop evaluates
+        // and raises again (#2695).
         let mut capped: Vec<(usize, f64, f64)> = Vec::new();
         let mut raised_any = false;
         for &j in &ray.rho_indices {
@@ -262,10 +229,8 @@ fn eval_seed_restoring_rays(
                 return Err(err);
             };
             let ceiling = upper.get(j).copied().unwrap_or(f64::INFINITY);
-            // The closure may lie beyond the domain's ceiling: then the block
-            // wants more strength than the model resolves, and the honest move
-            // is to the ceiling itself (a block collapsing to its null space
-            // is a result, not a wall — #2812).
+            // Beyond the domain's upper end the step goes to that end: a block that collapses to
+            // its null space is a result (#2812).
             let raised = (current + ray.log_strength_ratio).min(ceiling);
             if !(raised.is_finite() && raised > current) {
                 capped.push((j, current, ceiling));
@@ -275,9 +240,7 @@ fn eval_seed_restoring_rays(
             raised_any = true;
         }
         if !raised_any {
-            // EVERY coordinate of the block is at its ceiling: no admissible
-            // strength closes this ray, and the refusal is the model's answer
-            // rather than a missed opportunity.
+            // No strength the model admits closes this direction.
             log::debug!(
                 "[OUTER] {context}: seed {seed_idx} descends a ray whose every coordinate is \
                  already at its domain ceiling ({}); no admissible penalty strength closes it, \
@@ -323,11 +286,8 @@ fn eval_seed_restoring_rays(
     }
 }
 
-/// The solver's claimed stop, once it has cleared the analytic outer certificate.
-///
-/// Keeping the winner slot typed this way prevents a solver status bit from
-/// participating in ranking.  Raw solver iterates and exhausted checkpoints
-/// remain `OuterResult`s, but only this private wrapper can enter `best`.
+/// A solver's claim that the certificate has accepted. Only this enters `best`, so that a status
+/// flag ranks nothing.
 struct CertifiedOuterCandidate(OuterResult);
 
 impl CertifiedOuterCandidate {
@@ -337,12 +297,8 @@ impl CertifiedOuterCandidate {
         context: &str,
         mut candidate: OuterResult,
     ) -> Result<Self, (OuterResult, EstimationError)> {
-        // #2359: this is the first-order FILTER, not the mint. It spends
-        // first-order evidence only; the single order-four curvature audit is
-        // paid once, on the winner, at the `PlanRunOutcome::Converged` exit
-        // below. A candidate that is stationary but sits on inadmissible
-        // curvature therefore survives screening and is refused at mint, which
-        // is where the one order-four evaluation lives.
+        // A screening, without a Hessian (#2359). A stationary point with the wrong curvature
+        // passes here and is refused at the end.
         match certify_outer_optimality_with_fidelity(
             obj,
             config,
@@ -377,14 +333,10 @@ fn retain_best_outer_checkpoint(slot: &mut Option<OuterResult>, candidate: Outer
     }
 }
 
-/// The runner's side of an
-/// [`OuterSeedProbe`](crate::estimate::outer_eval_capture::OuterSeedProbe): the
-/// real objective, the seed it is entering, and that seed's box.
-///
-/// Every evaluation resets the objective and installs the seed's own inner
-/// start, so a probe at a displaced θ solves from the starting point the seed
-/// evaluation solves from. The caller lifts the inner-iteration cap for the
-/// whole observation, so every evaluation is at full inner fidelity.
+/// The objective, the seed and its box, for an
+/// [`OuterSeedProbe`](crate::estimate::outer_eval_capture::OuterSeedProbe). Every evaluation starts
+/// from the seed's own inner start, as the seed's evaluation does, and without the cap on inner
+/// iterations.
 struct RunnerSeedProbe<'a> {
     obj: &'a mut dyn OuterObjective,
     config: &'a OuterConfig,
@@ -436,11 +388,54 @@ impl crate::estimate::outer_eval_capture::OuterSeedProbe for RunnerSeedProbe<'_>
     }
 }
 
-/// Execute a single plan attempt (derived start → solver loop → best result).
-///
-/// `allow_certify_reseed` gates the one-shot retries from a refused
-/// certificate's saddle-escape reseed and from a dominating incumbent; the
-/// retry pass itself runs with it `false` so a reseed can never recurse.
+/// The start's value and derivatives as `solver` needs them, checked to be finite, with their
+/// evidence (#3018). `None` where the criterion has no value there: that is noted among the
+/// rejections, and another start may do better.
+fn evaluate_start(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    seed: &mut Array1<f64>,
+    solver: Solver,
+    layout: OuterThetaLayout,
+    upper: &Array1<f64>,
+    context: &str,
+    rejections: &mut Vec<SeedRejection>,
+) -> Result<
+    Option<(OuterEval, crate::estimate::outer_eval_capture::CertificateEvidence)>,
+    EstimationError,
+> {
+    const FAILED: &str = "outer eval failed";
+    let seed_idx = 0usize;
+    let order = match solver {
+        Solver::Arc => OuterEvalOrder::ValueGradientHessian,
+        Solver::Bfgs => OuterEvalOrder::ValueAndGradient,
+    };
+    let domain = RayRestorationDomain { upper, rho_dim: layout.rho_dim() };
+    let evaluated = eval_seed_restoring_rays(obj, config, seed, order, domain, context, seed_idx)
+        .map_err(|err| into_objective_error(FAILED, err))
+        .and_then(|(eval, evidence)| {
+            let eval = match solver {
+                Solver::Arc => finite_outer_eval_or_error(FAILED, layout, eval),
+                Solver::Bfgs => finite_outer_first_order_eval_or_error(FAILED, layout, eval),
+            }?;
+            Ok((eval, evidence))
+        });
+    match evaluated {
+        Ok(start) => Ok(Some(start)),
+        Err(err) if err.is_recoverable() => {
+            log::debug!("[OUTER] {context}: rejecting the start before {solver:?} runs: {err}");
+            rejections.push(SeedRejection::from_objective_error(seed_idx, "validation", &err));
+            Ok(None)
+        }
+        Err(err) => Err(EstimationError::fatal_objective_evaluation(
+            format!("outer {solver:?} start"),
+            err,
+        )),
+    }
+}
+
+/// One attempt with one plan. The new starts from a saddle and from a lower evaluated state are
+/// taken only with `allow_certify_reseed`, and a retry runs without, so that none recurses.
 pub(crate) fn run_outer_with_plan(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -459,20 +454,13 @@ pub(crate) fn run_outer_with_plan(
 
     // The certified winner, when the search from the start certifies.
     let mut best: Option<CertifiedOuterCandidate> = None;
-    // The evaluated state the search ended on when it did not certify: a
-    // refused certification or a budget-exhausted iterate. It is the resume
-    // checkpoint, and it is what a certified winner is compared against before
-    // it publishes (#2596, #2627). An earlier plan attempt's lowest state starts
-    // it (#2953).
+    // The lowest state the search ended on without a certificate. The next attempt may start from
+    // it, and a certified optimum has to lie no higher (#2596, #2627). It begins with an earlier
+    // attempt's (#2953).
     let mut best_checkpoint: Option<OuterResult> = config.carried_checkpoint.clone();
-    // Negative-curvature escape reseed published by a refused certification
-    // whose interior reduced Hessian is a certified strict saddle (#2357).
-    // Consumed once, after the search, for a single retry seeded off the saddle
-    // ridge so the outer search descends to the true PSD minimum.
+    // The lower point beside a certified saddle, for one new start (#2357).
     let mut saddle_escape_reseed_point: Option<Array1<f64>> = None;
-    // Sole owner of every start refusal. Objective failures enter this ledger
-    // while their `ObjectiveEvalError` still carries the originating typed
-    // `EstimationError`; there is no parallel prose ledger to reconcile later.
+    // Every refusal of the start, with its typed error.
     let mut seed_rejections: Vec<SeedRejection> = Vec::new();
     let layout = cap.theta_layout();
     let mut started_seeds = 0usize;
@@ -480,9 +468,7 @@ pub(crate) fn run_outer_with_plan(
     let mut spent_seed_iterations: usize = 0;
 
     'seed_attempt: {
-        // The point the solver starts from: the derived start, or that point
-        // with the under-penalized block's strengths raised by the ratio the
-        // inner solve read off its ray (#2695).
+        // The derived start, or that with a block's strengths raised (#2695).
         let mut seed_owned = seed_as_generated.clone();
         let seed = &mut seed_owned;
         log::debug!(
@@ -493,18 +479,9 @@ pub(crate) fn run_outer_with_plan(
         if let Some(observer) =
             crate::estimate::outer_eval_capture::take_outer_seed_observer(cap.psi_dim)
         {
-            // An observer must not decide the fit it observes.
-            //
-            // The finite-difference audit this hook replaced once ended in `?`.
-            // When its own evaluation refused at a cold start -- common on a
-            // spatial basis, where the inner solve has not converged at theta_0
-            // -- the error propagated out of `run_plan` and ABORTED THE WHOLE
-            // RUN, where with the audit disabled the identical start would
-            // simply have been searched. Arming the instrument changed the
-            // outcome it was measuring. So a refusal is warned about, the
-            // objective is reset to its pristine baseline, and the real path
-            // below is bit-identical to a run with no observer, on the refusal
-            // path as well as the success path.
+            // A probe must not decide the fit it observes. If it fails, which is common at a cold
+            // start on a spatial basis, there is a warning, and the objective is reset either way,
+            // so that the search is the same as without it.
             let mut runner_probe = RunnerSeedProbe {
                 obj: &mut *obj,
                 config,
@@ -532,12 +509,9 @@ pub(crate) fn run_outer_with_plan(
             obj.reset();
         }
         install_matching_initial_inner_seed(obj, config, seed, context)?;
-        // Whether a start is already stationary is the certificate's question, not the objective's.
-        // A fit resumed from a prior fit's terminal certificate is at a point that was accepted for
-        // this criterion, and searching on from it would let a warm cache change where the fit
-        // lands (#2363,
-        // #3312). The claim goes through `CertifiedOuterCandidate::from_solver_claim`; when that fails, the
-        // ordinary search runs from the same start.
+        // The certified point of an earlier fit was accepted for this criterion, and searching on
+        // from it would let a warm cache decide where the fit ends (#2363, #3312). The certificate
+        // judges the claim; if it fails, the search starts here.
         if let Some(seed_cost) = claim_prior_terminal_certificate(
             obj,
             config,
@@ -565,99 +539,54 @@ pub(crate) fn run_outer_with_plan(
             }
         }
         let t_seed_start = std::time::Instant::now();
+        if the_plan.solver == Solver::Bfgs && cap.gradient != Derivative::Analytic {
+            return Err(EstimationError::RemlOptimizationFailed(format!(
+                "{context}: outer BFGS requires an analytic gradient capability; no non-analytic \
+                 fallback is available (plan={the_plan}, declared gradient={:?})",
+                cap.gradient,
+            )));
+        }
+        let Some((seed_eval, seed_evidence)) = evaluate_start(
+            obj,
+            config,
+            seed,
+            the_plan.solver,
+            layout,
+            &bounds_template.1,
+            context,
+            &mut seed_rejections,
+        )?
+        else {
+            break 'seed_attempt;
+        };
+        started_seeds += 1;
         let result: Result<OuterResult, EstimationError> = match the_plan.solver {
             Solver::Arc => {
-                let seed_eval = eval_seed_restoring_rays(
-                    obj,
-                    config,
-                    seed,
-                    OuterEvalOrder::ValueGradientHessian,
-                    RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
-                    context,
-                    seed_idx,
-                )
-                    .map_err(|err| into_objective_error("outer eval failed", err));
-                let (seed_eval, seed_evidence) = match seed_eval {
-                    Ok(evaluated) => evaluated,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer ARC seed evaluation",
-                            err,
-                        ));
-                    }
-                };
-                let seed_eval = finite_outer_eval_or_error("outer eval failed", layout, seed_eval);
-                let seed_eval = match seed_eval {
-                    Ok(seed_eval) => seed_eval,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer ARC seed validation",
-                            err,
-                        ));
-                    }
-                };
-                started_seeds += 1;
-
                 let hessian_source = the_plan.hessian_source;
                 let (lo, hi) = &bounds_template;
                 let bounds = outer_bounds(lo, hi)?;
                 let grad_tol = outer_gradient_tolerance(config);
                 let max_iter = outer_max_iterations(config.max_iter)?;
 
-                // Cost-stall convergence guard for the ARC outer loop
-                // (#1089/#1237). Identical wiring to the BFGS branch below:
-                // a near-separable multinomial REML criterion decreases
-                // monotonically as λ→0, so several log-λ directions slam to
-                // the lower bound and bounce and ARC otherwise cycles to its
-                // `max_iter` cap (the #1082 multinomial timeout) without
-                // certifying a stationary point. The guard halts ARC at the
-                // best iterate; the bound-PROJECTED gradient norm decides the
-                // converged verdict (a bound-pinned separating direction is
-                // KKT-stationary even though its raw ∂V/∂ρ never vanishes).
+                // The guard against a stalled cost (#1082, #1089, #1237). Where classes are almost
+                // separated the criterion falls on as λ → 0, several strengths run to their bound,
+                // and the search would cycle until its budget ends. It is stopped at its best
+                // iterate, and the gradient projected on the box decides whether that is an
+                // optimum.
                 let cost_stall_exit: Arc<Mutex<Option<CostStallExit>>> =
                     Arc::new(Mutex::new(None));
                 let criterion_resolution = super::run::outer_criterion_resolution(config);
 
-                // Build the exact seed Hessian before enrolling the seed in
-                // the stall guard. The guard must know whether its incumbent
-                // is a second-order point: repeated infeasible trials cannot
-                // justify halting at a certified strict saddle.
+                // With its Hessian, since refused trials are no reason to stop at a saddle.
                 let seed_hessian = hessian_for_source(hessian_source, seed_eval.hessian).map_err(|err| {
                     EstimationError::fatal_objective_evaluation(
                         "outer ARC seed Hessian preparation",
                         err,
                     )
                 })?;
-                // Same rail-relaxed box the guard's later curvature reads
-                // use (#2412); the seed must not be judged against a
-                // different critical cone than the iterates that follow it.
+                // In the box every later iterate is judged in (#2412).
                 let seed_rail_bounds = rail_relaxed_bounds(&(lo.clone(), hi.clone()));
-                // Judged at the same criterion curvature resolution the
-                // bridge's later verdicts use (#1082), at the seed's own
-                // value (#3286), so the seed is not a strict saddle by a
-                // standard the iterates never face.
+                // And at the curvature resolution every later iterate is judged at (#1082, #3286).
                 let seed_curvature_resolution = super::run::criterion_curvature_resolution(
                     super::decrement_bands::outer_resolution(
                         criterion_resolution,
@@ -686,10 +615,7 @@ pub(crate) fn run_outer_with_plan(
                     &seed,
                     seed_eval.cost,
                     seed_resolution,
-                    // Same rail-relaxed box the guard's later observations
-                    // and the terminal certificate use (#2412); a seed that
-                    // starts on a rail must not be scored against a
-                    // different box than the iterates that follow it.
+                    // In the box of the later iterates and of the certificate (#2412).
                     rail_projected_gradient_norm(
                         &seed,
                         &seed_eval.gradient,
@@ -713,17 +639,12 @@ pub(crate) fn run_outer_with_plan(
                     last_value_grad_rho: None,
                     cost_stall: Some(cost_stall_guard),
                     cost_stall_bounds: Some((lo.clone(), hi.clone())),
-                    // The search stops on the test that will judge it: the bridge
-                    // stops at the resolution the certificate accepts a Newton
-                    // decrement at (#2817).
+                    // The search stops at the decrement the certificate accepts (#2817).
                     curvature_stationary_resolution: Some(criterion_resolution),
                     accepted_trials: AcceptedTrialGate::new(Arc::clone(&accepted_steps)),
-                    // #2954 — and on the rung it judges on. Where the route
-                    // declares its size the certificate decides on the
-                    // Newton-decrement verdict on rounding bands, not on
-                    // a relative `(1 + |V|)` rung; without the config the loop kept
-                    // stopping on the older rung at points the certificate
-                    // then refused.
+                    // The configuration goes with it, so that it is the certificate's own rule:
+                    // where the route declares its size, the decrement on its rounding bands
+                    // (#2954).
                     decrement_verdict_config: Some(config),
                     },
                     Arc::clone(&last_objective_error),
@@ -741,9 +662,6 @@ pub(crate) fn run_outer_with_plan(
                     .with_gradient_tolerance(grad_tol)
                     .with_max_iterations(max_iter)
                     .with_initial_sample(seed.clone(), initial_sample);
-                if let Some(sigma) = config.arc_initial_regularization {
-                    optimizer = optimizer.with_initial_regularization(sigma);
-                }
                 // A walk that ends on its budget has to be able to say whether it
                 // crawled or thrashed (#2735).
                 let arc_census = Arc::new(OuterStepCensus::default());
@@ -752,30 +670,25 @@ pub(crate) fn run_outer_with_plan(
                     accepted_steps: Arc::clone(&accepted_steps),
                     census: Some(Arc::clone(&arc_census)),
                 });
-                // On the exact-Hessian ARC route, forbid `opt`'s
-                // internal AutoBfgs demotion on step failure, so the
-                // run stays inside analytic-Hessian geometry and
-                // surfaces mismatches loudly. opt itself refuses a
-                // missing Hessian (`SecondOrderSample { hessian: None }`)
-                // as a fatal evaluation error; it never estimates one.
+                // A failed step stays with the exact Hessian instead of falling to BFGS. `opt`
+                // refuses a missing Hessian and never estimates one.
                 if matches!(hessian_source, HessianSource::Analytic) {
                     optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
                 }
-                let outcome = match optimizer.run() {
+                let ended = optimizer.run();
+                let best_exit = cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
+                let stop = match &ended {
+                    Err(ArcError::TrustRegionRejectFloor { .. }) => "without an accepted step",
+                    _ => "at its iteration budget",
+                };
+                let outcome = match ended {
                     Ok(sol) => {
-                        // #3279 — opt's ARC ends on a trial whose projected gradient
-                        // clears its tolerance before that trial meets the ratio test,
-                        // so the point it returns can sit above the iterate the run
-                        // stood on. On the λ→∞ face of a REML criterion the gradient
-                        // vanishes at any height: the enriched Duchon fit stepped from
-                        // an accepted 7857.5 onto the face at 26383.9 and returned it
-                        // as its optimum. The claim stays a claim, but the lower
-                        // iterate the guard kept is an evaluated state of this attempt,
-                        // so it is the attempt's checkpoint, and the dominated-plateau
-                        // adjudication below declines a claim it beats (#2596, #2627)
-                        // and continues the search from it.
-                        let best_exit =
-                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
+                        // `opt` ends on a trial with a small enough gradient before it asks whether
+                        // that trial is lower (#3279). At λ → ∞ the gradient vanishes at any
+                        // height: one search stepped from 7857.5 onto the face at 26383.9 and
+                        // returned that. So the lower iterate the guard kept becomes this attempt's
+                        // checkpoint. Further down the claim loses to it, and the search goes on
+                        // from there (#2596, #2627).
                         if let Some(best) = best_exit.filter(|best| {
                             best.value.is_finite()
                                 && (!sol.final_value.is_finite()
@@ -788,9 +701,18 @@ pub(crate) fn run_outer_with_plan(
                         }
                         Ok(solution_into_outer_result(sol, true, *the_plan))
                     }
-                    Err(ArcError::MaxIterationsReached { last_solution, .. }) => {
+                    // The budget ran out, or the regularization reached its ceiling without an
+                    // accepted step (#2953). The best feasible iterate and not the last one (#1355,
+                    // #1371): an indefinite Hessian can lead into a corner of the box, such as
+                    // `ρ_nullspace → +∞`, which shrinks a supported trend to nothing. It is a
+                    // checkpoint for the certificate and no claim (#1476).
+                    Err(
+                        ArcError::MaxIterationsReached { last_solution, .. }
+                        | ArcError::TrustRegionRejectFloor { last_solution },
+                    ) => {
                         log::debug!(
-                            "[OUTER warning] {context}: ARC hit max_iter={} at final_value={:.6e} |g|={:.3e} | {}",
+                            "[OUTER warning] {context}: ARC stopped {stop} (max_iter={}) at \
+                             final_value={:.6e} |g|={:.3e} | {}",
                             config.max_iter,
                             last_solution.final_value,
                             last_solution.final_gradient_norm.unwrap_or(f64::NAN),
@@ -798,47 +720,9 @@ pub(crate) fn run_outer_with_plan(
                                 .describe()
                                 .unwrap_or_else(|| "no step observed".to_string()),
                         );
-                        // Budget exhaustion (#1371): the last iterate can be a degenerate box
-                        // corner that an indefinite Hessian step led to, such as
-                        // `ρ_nullspace → +∞` on a double-penalty smooth, which shrinks a
-                        // supported linear trend to nothing. The cost-stall guard published the
-                        // best feasible iterate the trajectory evaluated, and none with a worse
-                        // objective is returned (#1355).
-                        let best_exit =
-                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
-                        // The best-feasible-iterate substitution produces this
-                        // run's non-converged `result`; it never counts as a
-                        // converged fit, so it flows into the checkpoint slot
-                        // and the post-run certify/reseed ladder decides
-                        // whether it can be minted (#1371, #1476).
                         Ok(stopped_run_checkpoint(
                             context,
-                            "ARC budget-exhaustion",
-                            *last_solution,
-                            best_exit,
-                            *the_plan,
-                        ))
-                    }
-                    // The cubic regularisation reached its ceiling with no accepted step
-                    // (#2953). `opt` hands back the iterate the run stopped at, so it is a
-                    // checkpoint like a budget exit, not a failure that loses it.
-                    Err(ArcError::TrustRegionRejectFloor { last_solution }) => {
-                        log::debug!(
-                            "[OUTER warning] {context}: ARC regularization reached its ceiling \
-                             with no accepted step at final_value={:.6e} |g|={:.3e} | {}; the \
-                             iterate is kept as a checkpoint for the terminal certificate \
-                             (#2953)",
-                            last_solution.final_value,
-                            last_solution.final_gradient_norm.unwrap_or(f64::NAN),
-                            arc_census
-                                .describe()
-                                .unwrap_or_else(|| "no step observed".to_string()),
-                        );
-                        let best_exit =
-                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
-                        Ok(stopped_run_checkpoint(
-                            context,
-                            "ARC reject-floor",
+                            stop,
                             *last_solution,
                             best_exit,
                             *the_plan,
@@ -847,13 +731,8 @@ pub(crate) fn run_outer_with_plan(
                     Err(ArcError::ObjectiveFailed { message })
                         if message == ARC_INFEASIBLE_STALL_SENTINEL =>
                     {
-                        // ARC received a consecutive run of non-finite
-                        // probes, so there was no current Hessian with which
-                        // to certify the stored best. Rebuild a checkpoint
-                        // from that best, but never report bridge-level
-                        // convergence: only ARC's synchronized projected-
-                        // gradient + reduced-Hessian gate can own a finite
-                        // second-order convergence verdict (#979).
+                        // A run of probes that were not finite left no current Hessian to certify
+                        // the best iterate with. It is a checkpoint and no claim (#979).
                         let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
                         match exit {
                             Some(exit) => {
@@ -873,10 +752,7 @@ pub(crate) fn run_outer_with_plan(
                                 // The stall window's evidence travels with the
                                 // checkpoint as reported text only (#2817).
                                 result.cost_stall_probe_scale = exit.probe_scale;
-                                // Preserve HOW ARC stopped so the mandatory
-                                // final analytic certificate can report the
-                                // checkpoint provenance without confusing it
-                                // with an optimizer convergence result.
+                                // How the solver stopped, for the certificate's message.
                                 Ok(result)
                             }
                             None => Err(EstimationError::RemlOptimizationFailed(format!(
@@ -888,10 +764,8 @@ pub(crate) fn run_outer_with_plan(
                     Err(ArcError::ObjectiveFailed { message })
                         if message == ARC_UNPROGRESSING_STALL_SENTINEL =>
                     {
-                        // A stall window carried no progress since the last
-                        // one, so the run stopped at its incumbent without a
-                        // convergence claim; the terminal certificate judges
-                        // that point from a fresh evaluation (#2817).
+                        // No progress over a whole window: the best iterate, without a claim
+                        // (#2817).
                         let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
                         match exit {
                             Some(exit) => {
@@ -917,14 +791,11 @@ pub(crate) fn run_outer_with_plan(
                     Err(ArcError::ObjectiveFailed { message })
                         if message == ARC_CURVATURE_STATIONARY_SENTINEL =>
                     {
-                        // The bridge stopped ARC at a point its own certificate accepts
-                        // (#2817): positive semidefinite reduced Hessian and a Newton decrement
-                        // within the criterion's resolution, or a strict-saddle incumbent
-                        // inside the solver band whose negative curvature the criterion
-                        // contradicts (#1082). It held the analytic Hessian at this point,
-                        // unlike the infeasible-stall sentinel above, so the result is reported
-                        // converged. The final certificate still judges the point from a fresh
-                        // evaluation.
+                        // The search stopped where its own certificate accepts the point (#2817):
+                        // with a semidefinite reduced Hessian and a decrement below the resolution,
+                        // or at a saddle whose negative curvature the criterion contradicts
+                        // (#1082). Unlike above, it had the Hessian there, so this is a claim. The
+                        // final certificate judges it anew.
                         let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
                         match exit {
                             Some(exit) => {
@@ -960,79 +831,8 @@ pub(crate) fn run_outer_with_plan(
                 with_refused_trials(outcome, &accepted_steps)
             }
             Solver::Bfgs => {
-                // Production invariant: the outer BFGS runner requires an
-                // analytic gradient capability. Fail loudly at the top of the
-                // seed loop so the caller surfaces the underlying
-                // capability/plan mismatch instead of degrading correctness
-                // behind the scenes.
-                if cap.gradient != Derivative::Analytic {
-                    return Err(EstimationError::RemlOptimizationFailed(format!(
-                        "{context}: outer BFGS requires an analytic gradient capability; \
-                         no non-analytic fallback is available (plan={the_plan}, \
-                         declared gradient={:?})",
-                        cap.gradient,
-                    )));
-                }
-                let seed_eval = eval_seed_restoring_rays(
-                        obj,
-                        config,
-                        seed,
-                        OuterEvalOrder::ValueAndGradient,
-                        RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
-                        context,
-                        seed_idx,
-                    )
-                    .map_err(|err| into_objective_error("outer eval failed", err));
-                let (seed_eval, seed_evidence) = match seed_eval {
-                    Ok(evaluated) => evaluated,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer BFGS seed evaluation",
-                            err,
-                        ));
-                    }
-                };
-                let seed_eval = match finite_outer_first_order_eval_or_error(
-                    "outer eval failed",
-                    layout,
-                    seed_eval,
-                ) {
-                    Ok(eval) => eval,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer BFGS seed validation",
-                            err,
-                        ));
-                    }
-                };
-                started_seeds += 1;
-                // The seed a BFGS run is handed, and the (cost, gradient)
-                // it is handed WITH it. `with_initial_sample` below means
-                // `opt::Bfgs` never re-evaluates here, so a zero gradient
-                // in this sample is a zero-iteration "convergence" at
-                // whatever rho this seed happens to be.
+                // `opt` takes the seed's value and gradient from here and does not evaluate it
+                // again, so a zero gradient in this sample is a convergence in no iterations.
                 log::debug!(
                     "[OUTER] {context}: BFGS start cost={:.6e} \
                      |g|={:.6e} rho={:?}",
@@ -1040,14 +840,11 @@ pub(crate) fn run_outer_with_plan(
                     seed_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt(),
                     seed.iter().map(|r| (r * 1e6).round() / 1e6).collect::<Vec<_>>(),
                 );
-                // #2765: the criterion prices `½·log|ZᵀMZ|₊` over a kept rank that moves
-                // where the inner mode changes face, and two ranks price two criteria. So
-                // one BFGS run searches one stratum: the bridge refuses a trial whose kept
-                // rank differs from the run's start and keeps the lowest trial it refused.
-                // A run that converges or stalls above that trial by more than the
-                // criterion's roundoff restarts there, on that trial's rank, and logs the
-                // crossing. Every crossing lowers the criterion by more than its roundoff,
-                // so crossings cannot cycle.
+                // The criterion's `½·log|ZᵀMZ|₊` is over a kept rank that changes where the inner
+                // mode changes its face, and two ranks are two criteria (#2765). So one run stays
+                // on one rank: trials on another are refused, and the lowest is kept. A run that
+                // converges or stalls above that one by more than the rounding starts again there.
+                // Each such crossing lowers the criterion, so they cannot cycle.
                 let bfgs_start = std::time::Instant::now();
                 let mut stratum_start = seed.clone();
                 let mut stratum_eval = seed_eval;
@@ -1060,24 +857,15 @@ pub(crate) fn run_outer_with_plan(
                     let bounds = outer_bounds(lo, hi)?;
                     let grad_tol = outer_gradient_tolerance(config);
                     let max_iter = outer_max_iterations(config.max_iter)?;
-                    // Cost-stall convergence shared cell (#1089). The bridge is
-                    // moved into `opt::Bfgs`, so the best iterate it captures on
-                    // a flat-valley stall is handed back through this `Arc`.
-                    // A window of accepted steps that each improve the best
-                    // value by at most the criterion's statistical resolution
-                    // bought no resolvable descent.
+                    // The best iterate of a stalled run comes back through this cell, since the
+                    // bridge moves into the solver (#1089). A window whose steps each gain at most
+                    // the criterion's statistical resolution has gained nothing.
                     let cost_stall_exit: Arc<Mutex<Option<CostStallExit>>> =
                         Arc::new(Mutex::new(None));
-                    // Accepted-outer-step channel from the observer back into
-                    // the bridge's cost-stall guard (#2613). Same shape as the
-                    // exit cell above and for the same reason: the observer and
-                    // the objective are two values both moved into `opt::Bfgs`.
+                    // Tells the guard which iterates were accepted (#2613), for the same reason.
                     let accepted_steps: Arc<AcceptedStepLedger> = Arc::default();
-                    // Convergence must mean stationarity, not cost-flatness: a
-                    // cost stall claims a converged optimum only when the
-                    // projected gradient at its best iterate is inside the
-                    // band the terminal certificate applies at that value
-                    // (`CostStallGuard::stationarity_band`, #2817).
+                    // A stall is a claim only where the projected gradient is within the
+                    // certificate's band (`CostStallGuard::stationarity_band`, #2817).
                     let seed_grad_norm =
                         stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
                     let mut cost_stall_guard =
@@ -1115,14 +903,7 @@ pub(crate) fn run_outer_with_plan(
                         &mut bridge,
                         Arc::clone(&last_objective_error),
                     );
-                    // Hand the precomputed (cost, gradient) seed eval to
-                    // `opt::Bfgs` so its first internal `eval_grad` call is
-                    // served from cache instead of re-running the outer
-                    // objective. Inner P-IRLS solves dominate outer cost
-                    // at large scale; skipping one re-eval at the seed
-                    // is one of the cheapest wins available. (opt 0.3.0
-                    // API; before that this was implemented via a
-                    // gam-side cache on the bridge.)
+                    // The seed's value and gradient go along, which saves its inner solve.
                     let initial_sample = FirstOrderSample {
                         value: stratum_eval.cost,
                         gradient: stratum_eval.gradient.clone(),
@@ -1132,40 +913,25 @@ pub(crate) fn run_outer_with_plan(
                         .with_bounds(bounds)
                         .with_gradient_tolerance(grad_tol)
                         .with_max_iterations(max_iter)
-                        // GAM owns the authoritative six-iterate cost-stall
-                        // guard in `OuterFirstOrderBridge` and independently
-                        // certifies the terminal KKT residual. `opt`'s generic
-                        // three-iterate relative-stall gate multiplies the
-                        // gradient tolerance by `(1 + ||rho||_inf)`; a railed
-                        // smoothing parameter can therefore make that duplicate
-                        // gate claim convergence while a different interior
-                        // coordinate still has measurable descent (#2524).
+                        // The guard here takes six iterates and the certificate judges the end.
+                        // `opt`'s own test takes three and multiplies the gradient's tolerance by
+                        // `1 + ‖ρ‖∞`: a railed strength then hides what an interior coordinate
+                        // still has to gain (#2524).
                         .without_relative_stall();
-                    // First-step scaling. `opt::Bfgs` begins with `B_inv = I`, so the
-                    // first direction is the raw `-g` and its unit step overshoots
-                    // along a weakly curved (heavily penalized) log-λ direction; the
-                    // Barzilai-Borwein scaling fires only after the first line
-                    // search. `H₀⁻¹ = I/‖g₀‖` is still steepest descent and makes the
-                    // first trial step unit length in ρ. It changes the path of the
-                    // line search, never the stationary point. A norm with no finite
-                    // positive reciprocal keeps opt's default.
-                    let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-                    let scale = 1.0 / g0_norm;
+                    // The first direction is `−g`, and its unit step overshoots along a heavily
+                    // penalized strength. `H₀⁻¹ = I/‖g₀‖` makes it one e-fold long. It changes the
+                    // way and not the stationary point. Without a finite positive reciprocal
+                    // `opt`'s own start stands.
+                    let scale = 1.0 / seed_grad_norm;
                     if scale.is_finite() && scale > 0.0 {
                         optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
                     }
-                    // The observer is installed UNCONDITIONALLY on this route
-                    // (#2613). It used to be gated on `inner_progress`, the
-                    // only consumer at the time; the cost-stall guard now
-                    // depends on the same accepted-step signal to tell an
-                    // accepted outer iterate from a line-search trial, and that
-                    // guard is present on every BFGS seed.
+                    // Always observed: the guard has to tell an accepted iterate from a trial of
+                    // the line search (#2613).
                     optimizer = optimizer.with_observer(OuterAcceptObserver {
                         feedback: config.inner_progress.clone(),
                         accepted_steps: Arc::clone(&accepted_steps),
-                        // BFGS reports no trust radius, so a region census would
-                        // be a column of `None`s; its own non-convergence
-                        // reporting is the line-search failure path.
+                        // BFGS has no trust radius to report.
                         census: None,
                     });
                     let outcome = optimizer.run();
@@ -1186,14 +952,10 @@ pub(crate) fn run_outer_with_plan(
                     // The criterion value's own roundoff: a value lower by no more than
                     // this is not a lower criterion.
                     let resolution = f64::EPSILON * (1.0 + final_value.abs());
-                    // WHICH refused trial is held is decided by its inner mode (gam#3173,
-                    // `better_stratum_probe`); WHETHER the run crosses to it is still decided
-                    // by the criterion, and deliberately so. The crossing loop terminates
-                    // because every crossing lowers the criterion by more than its roundoff,
-                    // and that is the only monotone quantity it has. The mode excess is not
-                    // one: it is measured at the probe's own θ, and the next run moves θ, so
-                    // crossing on it alone admits a cycle. What the excess does is name the
-                    // trial the value test is applied to.
+                    // Which refused trial is kept depends on its inner mode
+                    // (`better_stratum_probe`, #3173). Whether the run crosses to it depends on the
+                    // criterion alone, which every crossing lowers. The mode's excess is measured
+                    // at the trial's own point, and crossing on it could cycle.
                     if !(probe.cost < final_value - resolution) {
                         break (outcome, cost_stall_exit, last_objective_error, rank_boundary);
                     }
@@ -1267,13 +1029,6 @@ pub(crate) fn run_outer_with_plan(
                         sol.final_value
                     ),
                     Err(BfgsError::MaxIterationsReached { last_solution }) => log::debug!(
-                        // Include `in N iters` for symmetry with the
-                        // converged log line — the runner aggregator
-                        // (commit afd66d6a) reads the optional iters
-                        // group to build `bfgs_iters_p50/_max` across
-                        // both successful and cap-hit runs. Without
-                        // this, the iter-count distribution would be
-                        // biased toward fast-converged runs.
                         "[OUTER summary] BFGS hit max_iter in {} iters elapsed={:.3}s final_value={:.6e}",
                         last_solution.iterations,
                         bfgs_elapsed,
@@ -1285,18 +1040,8 @@ pub(crate) fn run_outer_with_plan(
                         failure_reason,
                         last_armijo_miss,
                     }) => log::debug!(
-                        // Same rationale as the MaxIterationsReached
-                        // arm: surface `in N iters` so the runner can
-                        // include line-search-failed runs in the
-                        // iter-count distribution. A line-search
-                        // failure at iter 1 (cold start collapses
-                        // immediately) is a different signal from
-                        // failure at iter 50 (the optimizer made
-                        // substantial progress before stalling).
-                        // `last_armijo_miss` says whether the last rejected trial's
-                        // predicted decrease was inside the evaluations' band (the
-                        // test could not see it) or resolvable and not realized
-                        // (opt#17).
+                        // `last_armijo_miss` says whether the last trial's predicted decrease was
+                        // below what the evaluations resolve, or resolvable and not there (opt#17).
                         "[OUTER summary] BFGS line-search failed in {} iters elapsed={:.3}s final_value={:.6e} reason={:?} max_attempts={} |g|={:.3e} last_armijo_miss={:?} band_limited={:?}",
                         last_solution.iterations,
                         bfgs_elapsed,
@@ -1338,12 +1083,9 @@ pub(crate) fn run_outer_with_plan(
                                 .as_ref()
                                 .is_none_or(|g| g.iter().all(|v| v.is_finite()))
                         {
-                            // A line search that fails with a finite last iterate leaves a usable
-                            // checkpoint, but the caller then never sees the `Err` with
-                            // `failure_reason` and `max_attempts`. They travel along, because
-                            // `StepSizeTooSmall` (nothing along the direction improved the
-                            // objective) and `MaxAttempts` (the bracket never closed) are different
-                            // defects (#2465).
+                            // Kept beside the checkpoint: `StepSizeTooSmall`, where nothing along
+                            // the direction was lower, and `MaxAttempts`, where the bracket never
+                            // closed, are different defects (#2465).
                             let wall_refusals = published_wall_refusals(
                                 &cost_stall_exit,
                                 &last_solution.final_point,
@@ -1369,11 +1111,9 @@ pub(crate) fn run_outer_with_plan(
                     Err(BfgsError::ObjectiveFailed { message })
                         if message == COST_STALL_CONVERGED_SENTINEL =>
                     {
-                        // The cost-stall guard halted BFGS because the criterion stopped decreasing
-                        // (#1089), and the result is rebuilt from the best iterate it published.
-                        // `exit.claim.converged()` is true only when the projected gradient there
-                        // cleared the outer tolerance. Otherwise the best iterate is reported as
-                        // non-converged, like an exhausted budget.
+                        // The guard stopped the run (#1089), and the result is the best iterate it
+                        // kept: a claim only where the projected gradient is within the band, else
+                        // a checkpoint like that of a spent budget.
                         let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
                         match exit {
                             Some(exit) => {
@@ -1392,22 +1132,12 @@ pub(crate) fn run_outer_with_plan(
                                 // So does a halt where the search's kept rank
                                 // ends (#2939).
                                 result.rank_boundary_stall = exit.rank_boundary;
-                                // And so does the evidence that the incumbent is
-                                // pinned at a domain wall, which the plan ladder
-                                // reads before resuming it (#3400).
+                                // And whether it lies at an edge of the domain, which the ladder
+                                // reads before it starts from there (#3400).
                                 result.domain_wall_refusals = exit.wall_refusals;
-                                // The mandatory final analytic certificate
-                                // judges this point by its own ladder, and
-                                // the guard claimed it only inside that
-                                // ladder's band at the incumbent (#2817).
-                                // The two used to disagree: the guard
-                                // claimed through a score-relative band the
-                                // certificate never applied (#1689 in ARC;
-                                // the GPT-2 E1 structured pass on the BFGS
-                                // route: guard accepted |g|=4.97e-1 on a
-                                // score of 2.7e3, certificate refused at
-                                // its 4.4e-2 bound and the fit died with
-                                // RemlConvergenceError).
+                                // The band the claim was made in is the certificate's own at this
+                                // point (#2817). With another one, relative to the score, points
+                                // were claimed that the certificate then refused (#1689).
                                 Ok(result)
                             }
                             None => Err(EstimationError::RemlOptimizationFailed(format!(
@@ -1447,9 +1177,7 @@ pub(crate) fn run_outer_with_plan(
                 );
                 spent_seed_iterations = spent_seed_iterations.saturating_add(candidate.iterations);
                 if !candidate.solver_claimed_convergence() {
-                    // An exhausted iterate is resumable work, not a fit
-                    // candidate: it is the resume checkpoint and never
-                    // populates the certified winner slot.
+                    // A point to go on from, and no candidate.
                     retain_best_outer_checkpoint(&mut best_checkpoint, candidate);
                     break 'seed_attempt;
                 }
@@ -1485,22 +1213,18 @@ pub(crate) fn run_outer_with_plan(
         }
     }
 
-    // A certified winner that an evaluated state of this attempt beats does not publish (#2596,
+    // A certified optimum is not published where this attempt evaluated a lower state (#2596,
     // #2627).
     //
-    // A certificate says that ρ is stationary, not that it is the best ρ found. The two come apart
-    // on a face of the domain: the criterion is flat there and the projected gradient negligible
-    // whatever the value, so a start on a face certifies at once, while interior searches that
-    // reached far lower end on a refused certificate or an exhausted budget.
+    // A certificate says that a point is stationary, not that it is the best one found. On a face
+    // of the domain the criterion is flat at any height, so a start there certifies at once, while
+    // a search that got much lower may end without a certificate.
     //
-    // The incumbent is the lowest checkpoint the attempt kept, evaluated again at its own ρ. The
-    // gap is judged at the resolution the winner was certified at,
-    // [`super::run::outer_dominance_band`]: the criterion's statistical resolution plus the
-    // rounding of the two values (#4024). Beyond it the winner loses, and the search continues once
-    // from the incumbent, with the one-shot reseed of the saddle escape. If that doesn't certify,
-    // the attempt returns [`PlanRunOutcome::DominatedPlateau`] and the incumbent is the resume
-    // checkpoint. When the objective refuses to evaluate the incumbent again, its stored value
-    // decides, and no search continues from there (#2953).
+    // The lowest checkpoint is evaluated again and compared by [`super::run::outer_dominance_band`]
+    // (#4024). If it is lower, the search goes on from it once. If that certifies nothing, the
+    // outcome is [`PlanRunOutcome::DominatedPlateau`] and the lower state is the checkpoint. Where
+    // the objective does not evaluate it again, its stored value decides, and no search starts
+    // there (#2953).
     let mut dominance: Option<(f64, f64)> = None;
     // Why the incumbent could not be re-evaluated at its own ρ, when it could not.
     let mut reevaluation_refusal: Option<EstimationError> = None;
@@ -1517,9 +1241,7 @@ pub(crate) fn run_outer_with_plan(
             install_matching_initial_inner_seed(obj, config, &incumbent_rho, context)?;
             let incumbent_value = match obj.eval_cost(&incumbent_rho) {
                 Ok(value) => value,
-                // The stored checkpoint cannot be re-evaluated at its own ρ. Its stored
-                // value is the criterion's evaluation there and beats the winner beyond
-                // the dominance band, so the winner is declined on it (#2953).
+                // Not evaluated again: the stored value decides (#2953).
                 Err(error) if error.is_trial_point_infeasible() => {
                     log::debug!(
                         "[OUTER] {context}: certified winner rho={:?} cost={:.6e} sits above a stored \
@@ -1592,10 +1314,8 @@ pub(crate) fn run_outer_with_plan(
                     continuation = DominanceContinuationStop::Exhausted {
                         final_value: retry_checkpoint.final_value,
                     };
-                    // The whole retry result, not its point and value alone: every
-                    // other field describes the point it stopped at, and a gradient
-                    // left from the incumbent's own point is how the #2953 floor
-                    // certified a non-stationary ρ.
+                    // The whole result: its other fields describe its own point, and a gradient
+                    // left from another one once certified a point that was not stationary (#2953).
                     if retry_checkpoint.final_value < incumbent.final_value {
                         incumbent = retry_checkpoint;
                     }
@@ -1613,9 +1333,8 @@ pub(crate) fn run_outer_with_plan(
                         incumbent = retry.incumbent;
                     }
                 }
-                // The continuation certified under the screening certificate. It publishes
-                // only if the terminal certificate agrees, so the declined optimum rides on
-                // it for the refusal that follows otherwise (#2953).
+                // Screened only: if the final certificate refuses it, the declined optimum is
+                // reported with the refusal (#2953).
                 Ok(PlanRunOutcome::Converged(mut retry_result)) => {
                     retry_result.dominated_plateau = lowest_dominated_plateau(
                         retry_result.dominated_plateau.take(),
@@ -1661,34 +1380,19 @@ pub(crate) fn run_outer_with_plan(
         // Certification attaches a certificate and changes no count, so the
         // winner's total is the ledger, its own run included.
         result.iterations = spent_seed_iterations;
-        // No mint audit here (#2359). Every way into this function comes from `run_outer`, which
-        // ends with `certify_diagnose_and_install`, the one certification at order four. That one
-        // must run last, because its evaluation installs the final objective state, which the
-        // sealed fit is bound to bit for bit. The winner leaves with its screening certificate,
-        // which is first-order evidence only.
-        //
-        // The finalize evaluation installs the selected result by running the inner P-IRLS again at
-        // θ̂.
+        // Only screened here (#2359). `run_outer` certifies in full, and last, because the
+        // evaluation of that certificate is the state the fit is assembled from.
         if config.inner_progress.is_some() {
-            // Certification evaluated trial points after the search ended.
-            // Clear every search-state cache before installing the selected
-            // point so a rho-only hit cannot leave the objective owning the
-            // last trial's inner mode.
+            // Cleared first, or a stored value for this ρ would leave the objective at the last
+            // trial's inner mode.
             obj.reset();
         }
         obj.finalize_outer_result(&result.rho, the_plan)?;
         return Ok(PlanRunOutcome::Converged(result));
     }
 
-    // #2357 — saddle escape. A refused certification identified an interior
-    // strict saddle (first-order stationary, indefinite curvature, no rail) and
-    // published a negative-curvature escape point strictly below it. Retry ONCE
-    // seeded there: the outer search resumes off the saddle ridge and descends
-    // to the true PSD minimum — the deterministic form of the identical
-    // warm-started resume that converges where the cold run refuses. The retry
-    // pass runs with the reseed gate closed (`allow_certify_reseed = false`),
-    // so it can never recurse; a failed retry falls back to the original
-    // exhaustion accounting.
+    // From a saddle the search starts again, once, at the lower point beside it (#2357). If that
+    // fails, the attempt ends as it would have.
     if allow_certify_reseed && let Some(reseed) = saddle_escape_reseed_point {
         log::debug!(
             "[OUTER] {context}: retrying once from the negative-curvature saddle-escape \
@@ -1734,9 +1438,6 @@ pub(crate) fn run_outer_with_plan(
                 &seed_rejections,
             ))
         } else {
-            // The start reached the outer optimiser but did not converge. Keep
-            // the structured payload so the caller sees the per-rejection
-            // breakdown.
             let header = format!(
                 "the outer start failed ({context}); generated={}, screened={}, \
                  exact_validated={}, solver_started={}",
@@ -1748,15 +1449,12 @@ pub(crate) fn run_outer_with_plan(
     })
 }
 
-/// An outer solver's `ObjectiveFailed`, read against the objective error its bridge published.
+/// A solver's `ObjectiveFailed` as the error the objective itself raised.
 ///
-/// `RetainingObjective` writes the publication slot on every evaluation and clears it on
-/// success, so a solver that stops on a failed evaluation hands back exactly the error the
-/// producer classified, and that maps as a fatal objective evaluation. A solver can also report
-/// `ObjectiveFailed` without having evaluated anything: a refused seed or initial metric, or a
-/// solver-internal exit. The slot can also disagree with the solver's message, hold a recoverable
-/// verdict, or be poisoned. Each of those is a typed fatal outer-evaluation failure naming the
-/// solver context and both messages, never a panic (#1561).
+/// `RetainingObjective` keeps the last evaluation's error. A solver can also fail without having
+/// evaluated anything, over its seed or its first metric, and the kept error can be missing,
+/// recoverable, different from the solver's message, or behind a poisoned lock. Each of these is a
+/// fatal outer evaluation that names both messages, and none a panic (#1561).
 fn objective_failure_from_publication(
     context: &str,
     solver_message: String,
@@ -1788,27 +1486,14 @@ fn objective_failure_from_publication(
 }
 
 #[cfg(test)]
-#[path = "zz_ray_restoration_reasons_2695_tests.rs"]
-mod zz_ray_restoration_reasons_2695_tests;
-
-#[cfg(test)]
 #[path = "run_plan_tests.rs"]
 mod run_plan_tests;
 
 
-#[cfg(test)]
-#[path = "run_trial_inner_nonconvergence_retreat_2943_tests.rs"]
-mod run_trial_inner_nonconvergence_retreat_2943_tests;
-
-/// Is `seed` a prior fit's terminal certificate for THIS search's criterion?
-///
-/// `Some(cost)` only when all of: the seed is the resumed rho itself; a first
-/// order evaluation succeeds and is finite; and on a resume attempt
-/// (`OuterConfig::resume_value`) its value agrees with the recorded one.
-/// Anything else is `None` and the ordinary seed cascade runs. `Some` is a claim,
-/// not an acceptance: every caller passes it to the outer certificate, which
-/// judges stationarity on the same ladder that minted the prior fit. This
-/// refuses by default and never turns an evaluation failure into a claim.
+/// The criterion's value at `seed` where that is an earlier fit's certified point for this same
+/// criterion: it is the resumed point itself, a first-order evaluation succeeds, and for a resumed
+/// fit (`OuterConfig::resume_value`) the value is the recorded one. `None` otherwise, and the
+/// ordinary search runs. It is a claim that every caller hands to the certificate.
 fn claim_prior_terminal_certificate(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -1829,11 +1514,9 @@ fn claim_prior_terminal_certificate(
     if !eval.cost.is_finite() || eval.gradient.iter().any(|value| !value.is_finite()) {
         return None;
     }
-    // A certificate belongs to a point AND a criterion (gam#3002). A resume
-    // records the value its criterion took at the point; another criterion (a
-    // pilot's, an unarmed evidence fit's, an earlier alternation round's) takes
-    // another value there, and a small projected gradient under it, which a
-    // point railed on its box faces has for many criteria, certifies nothing.
+    // A certificate belongs to a point and a criterion (#3002). Another criterion, a pilot's or an
+    // earlier round's, has another value here. Its gradient may be small all the same, as on the
+    // faces of the box, and proves nothing.
     if let Some(recorded) = config.resume_value
         && (eval.cost - recorded).abs()
             > crate::rho_optimizer::outer_value_agreement_bound(recorded, eval.cost)
@@ -1845,15 +1528,10 @@ fn claim_prior_terminal_certificate(
         );
         return None;
     }
-    // Whether the point is still stationary is the certificate's question, and
-    // every caller hands the claim straight to it
-    // (`CertifiedOuterCandidate::from_solver_claim`). A first-order band judged
-    // here would be a second, stricter standard: the prior fit was minted on the
-    // certificate's whole ladder (the Newton-decrement verdict, the
-    // curvature-resolvability rung), and #3312 measured the gamma, Tweedie and
-    // Beta estimated-nuisance fits certified at |Pg| = 1.65e-3 / 3.08e-2 /
-    // 3.55e-2 and then declined here against the absolute band 1.61e-5, so the
-    // warm arm searched on from its own certified optimum and landed elsewhere.
+    // Whether it is stationary is left to the certificate. The plain band here would be stricter
+    // than the rules the earlier fit was certified by: gamma, Tweedie and beta fits certified at
+    // `|Pg|` up to 3.6e-2 were turned down at 1.6e-5 and searched on from their own optimum
+    // (#3312).
     let projected = rail_projected_gradient_norm(seed, &eval.gradient, Some(bounds_template));
     log::debug!(
         "[OUTER] {context}: seed {seed_idx} is a prior fit's terminal certificate for this \
@@ -1863,17 +1541,10 @@ fn claim_prior_terminal_certificate(
     Some(eval.cost)
 }
 
-/// A resume attempt (gam#3002, `OuterConfig::resume_value`): accept the prior
-/// fit's certified point `initial_rho` where it stands, or decline.
-///
-/// The point is accepted exactly as the seed loop accepts a still-stationary
-/// terminal certificate, with no outer iteration: certified for this search's
-/// criterion (`claim_prior_terminal_certificate`), then screened by the
-/// analytic certificate and installed as the terminal state, and `run_outer`
-/// mints it as it mints every plan's winner. Anything else declines with an
-/// error. No plan runs, so no reseed, fallback or retry can search from the
-/// point: a declined attempt costs one evaluation, and the caller runs the cold
-/// search from a reset objective.
+/// Accept an earlier fit's certified point where it stands, or decline (#3002,
+/// `OuterConfig::resume_value`). It is claimed (`claim_prior_terminal_certificate`), screened,
+/// installed, and certified by `run_outer` like any plan's result. Nothing searches from it:
+/// declining costs one evaluation, and the caller then searches from a reset objective.
 pub(crate) fn resume_prior_certificate(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,

@@ -4,7 +4,6 @@ use crate::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_ab};
 use super::gram::certify_signed_weights;
 use super::materialize::{dense_materialization_chunk_rows, dense_operator_to_dense_by_chunks};
 use super::sparse_factor::SparseFactor;
-use super::weights::FiniteSignedWeightsView;
 use faer::Accum;
 use faer::linalg::matmul::matmul;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
@@ -74,17 +73,12 @@ pub(super) fn compensated_matmul_into(
     Ok(())
 }
 
-/// The finished `diag(X M Xᵀ)` of a [`DenseDesignOperator::quadratic_form_diag`]:
-/// every entry is refused unless finite, then negative rounding drift is set to
-/// zero.
+/// The finished `diag(X M Xᵀ)` of a [`DenseDesignOperator::quadratic_form_diag`].
 ///
-/// The diagonal is a variance when `M` is a PSD covariance or precision, so a
-/// negative entry can only be the rounding of the two products. A non-finite
-/// entry can be neither: it means the design, `M` or a product overflowed. It
-/// used to be clamped with `f64::max`, which returns its non-`NaN` operand, so a
-/// `NaN` or `−∞` came back as an exact zero variance with no error (#4113). The
-/// finiteness test runs first because the drift clamp would otherwise also map
-/// `−∞` to zero. For finite entries the result is bit-for-bit the old clamp.
+/// It is a variance when `M` is a covariance or precision, so a negative entry is the rounding of
+/// the two products and becomes zero. An entry that isn't finite says that the design, `M` or a
+/// product overflowed, and is refused. That test comes first: `f64::max` with zero would turn a
+/// `NaN` or `−∞` into a variance of exactly zero (#4113).
 pub(super) fn certified_quadratic_form_diag(
     operator: &str,
     mut diagonal: Array1<f64>,
@@ -277,19 +271,11 @@ pub trait LinearOperator {
     fn ncols(&self) -> usize;
     fn apply(&self, vector: &Array1<f64>) -> Array1<f64>;
     fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64>;
-    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String>;
 
-    /// Observed-Hessian / non-canonical-link Gram: `XᵀWX` with sign-honest
-    /// weights. Returns a dense `Array2<f64>` because the result is symmetric
-    /// but not guaranteed PSD (so consumers cannot assume the `SymmetricMatrix`
-    /// PSD contract). Default impl delegates to `diag_xtw_x` for legacy
-    /// operators; overriding impls may take a sign-aware fast path.
-    fn xt_diag_x_signed_op(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-    ) -> Result<Array2<f64>, String> {
-        self.diag_xtw_x(&weights.view().to_owned())
-    }
+    /// `XᵀWX`. The weights may be negative, as the observed curvature of a non-canonical link is, so
+    /// the result is symmetric and not always positive semidefinite. A design refuses a weight that
+    /// is not finite.
+    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String>;
 
     fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
         let xtwx = self.diag_xtw_x(weights)?;

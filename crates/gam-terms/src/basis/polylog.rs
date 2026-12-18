@@ -1,50 +1,22 @@
-//! Polylogarithm primitives on the unit interval.
+//! The dilogarithm `Li₂` and the trilogarithm `Li₃` on `[0, 1]`, for the kernels of the sphere.
 //!
-//! `dilog_unit` (Li₂) and `trilog_unit` (Li₃) evaluate the dilogarithm and
-//! trilogarithm for real `z ∈ [0, 1]` by direct power series with early exit.
-//! They are pure scalar math with no dependency on the rest of the basis
-//! machinery, used by the closed-form Sobolev Wahba sphere kernels.
+//! Up to `z = 0.5` both are their power series, summed until a term changes nothing. Above it:
 //!
-//! Both use the direct power series on `z ∈ [0, 0.5]`, summed until a term no
-//! longer changes the rounded partial sum, and a reflection on `(0.5, 1)`. The reflections
-//! differ, because the two functions have different ones available:
+//! * `Li₂(z) = π²/6 − ln z·ln(1−z) − Li₂(1−z)`.
+//! * `Li₃` has no such formula with two terms. Landen's
+//!   `Li₃(z) + Li₃(1−z) + Li₃(z/(z−1)) = ζ(3) + …` needs `z/(z−1)`, where the power series doesn't
+//!   converge. It is a series in `μ = ln z` (Wood 1992 §4): the limit `s → 3` of
+//!   `Li_s(e^μ) = Γ(1−s)(−μ)^{s−1} + Σ_{k≥0} ζ(s−k) μ^k/k!`, in which the first term and that of
+//!   `k = 2` diverge and their sum doesn't.
 //!
-//! * `Li₂` uses `Li₂(z) = π²/6 − ln z·ln(1−z) − Li₂(1−z)`, which maps the slow
-//!   regime back onto the fast one.
-//! * `Li₃` has no such two-term reflection on `(0, 1)`. The Landen identity
-//!   `Li₃(z) + Li₃(1−z) + Li₃(z/(z−1)) = ζ(3) + …` does not help, because
-//!   `z/(z−1) ∈ (−∞, 0)` leaves the direct series' radius of convergence; and
-//!   a previous Landen-shifted attempt (using `−(1−z)/z`) was outright wrong,
-//!   with errors of order 1 at `z = 0.7..0.9`. `Li₃` therefore uses the
-//!   expansion in `μ = ln z` (Wood 1992 §4; the `s → 3` limit of
-//!   `Li_s(e^μ) = Γ(1−s)(−μ)^{s−1} + Σ_{k≥0} ζ(s−k) μ^k/k!`, where the head
-//!   and the `k = 2` term both diverge and their sum does not).
-//!
-//! ## Why `Li₃` is not a raw series on `(0.5, 1)` (#2475 lane)
-//!
-//! It used to be: a direct series under a 5000-term cap. That cap is a hard
-//! error floor near `z = 1`, because the tail of `Σ z^k/k³` there is `≈ K/2`
-//! times its own last term, so the per-term early-exit test underestimates it
-//! by a factor of thousands. Measured against a 50-digit reference, the old
-//! path gave 2.9e-11 relative at `z = 0.999` — the module previously claimed
-//! ≳13 digits there — degrading to a **1.7e-8 plateau** for `z ≳ 0.9999` once
-//! the cap bound. That is not a corner: `Li₃(u)` with `u = (1−cos γ)/2` is the
-//! Sobolev `m = 3` sphere kernel, and `u → 1` is the ANTIPODAL pair, which
-//! farthest-point center selection actively seeks out. So the antipodal block
-//! of the Gram matrix carried ~1.7e-8 while the rest of it carried ~1e-15.
-//!
-//! The `μ` expansion is uniformly ≤5.0e-16 relative over the whole branch,
-//! needs 10 terms rather than 5000, and has no tail near `z = 1` at all — the
-//! leading term is just `ζ(3)`. Verified against 50-digit `mpmath.polylog`
-//! values in this module's tests.
+//! The power series is no way to `Li₃` near 1 (#2475). What is left out after `K` terms is about
+//! `K/2` times the last term, and 5000 terms left an error of 1.7e-8 for `z ≳ 0.9999`. That is
+//! where two opposite points of the sphere are, `z = (1−cos γ)/2 → 1` in the kernel for `m = 3`,
+//! and centers that are chosen far apart have such pairs. The series in `μ` has 10 terms and a
+//! relative error of at most 5.0e-16 in the tests.
 
-/// `Σ_{k≥1} z^k / k^power` for `z ∈ (0, 0.5]`, summed until a term no longer
-/// changes the rounded partial sum.
-///
-/// The terms decrease at least geometrically (ratio `≤ z ≤ 1/2`), so once a
-/// term is below half an ulp of the partial sum every later term is too, and
-/// the whole tail cannot change the result. The loop terminates because the
-/// terms tend to zero and the partial sum is at least `z > 0`.
+/// `Σ_{k≥1} z^k / k^power` for `z ∈ (0, 0.5]`, summed until a term changes nothing. Each term is at
+/// most half of the one before, so all later ones together change nothing either.
 fn unit_polylog_series(z: f64, power: i32) -> f64 {
     let mut sum = 0.0_f64;
     let mut zk = z;
@@ -60,14 +32,10 @@ fn unit_polylog_series(z: f64, power: i32) -> f64 {
     }
 }
 
-/// Coefficients `ζ(3−k) / k!` of the `μ = ln z` expansion of `Li₃`, for the
-/// `k ≥ 3` at which they do not vanish.
+/// The coefficients `ζ(3−k) / k!` of the series of `Li₃` in `μ = ln z`, for `k ≥ 3`.
 ///
-/// `ζ(3−k)` is `ζ(0) = −1/2` at `k = 3` and `ζ(−n) = −B_{n+1}/(n+1)` for
-/// `n = k−3 ≥ 1`; since `B_odd>1 = 0`, every `ζ(−2n)` with `n ≥ 1` is zero and
-/// the odd `k ≥ 5` drop out entirely. Truncating after `k = 14` holds the whole
-/// `z ∈ [0.5, 1)` branch to 5.0e-16 relative (measured), so no further term is
-/// representable.
+/// `ζ(0) = −1/2`, and `ζ(−n) = −B_{n+1}/(n+1)` is 0 for every even `n ≥ 2`, so the odd `k ≥ 5` are
+/// missing. Up to `k = 14` the relative error on `[0.5, 1)` is 5.0e-16.
 const TRILOG_MU_SERIES: [(i32, f64); 7] = [
     (3, -1.0 / 12.0),                      // ζ(0)/3!    = (−1/2)/6
     (4, -1.0 / 288.0),                     // ζ(−1)/4!   = (−1/12)/24
@@ -78,11 +46,7 @@ const TRILOG_MU_SERIES: [(i32, f64); 7] = [
     (14, 691.0 / 2_855_960_819_712_000.0), // ζ(−11)/14! = (691/32760)/14!
 ];
 
-/// Dilogarithm `Li₂(z) = Σ_{k≥1} z^k / k²` for real `z ∈ [0, 1]`.
-///
-/// Direct series for `z ≤ 0.5`; for `z ∈ (0.5, 1]` the reflection
-/// `Li₂(z) = π²/6 − ln(z)·ln(1−z) − Li₂(1−z)` keeps the series in its
-/// fast-converging regime. Returns `NaN` for non-finite input.
+/// `Li₂(z) = Σ_{k≥1} z^k / k²` for `z ∈ [0, 1]`, and `NaN` for a `z` that is not finite.
 #[inline]
 pub(crate) fn dilog_unit(z: f64) -> f64 {
     if !z.is_finite() {
@@ -104,16 +68,12 @@ pub(crate) fn dilog_unit(z: f64) -> f64 {
     }
 }
 
-/// `Li₂(v)` for a complementary pair `u + v = 1` in which each half was
-/// computed on its own (the sphere's `sin²(γ/2)`, `cos²(γ/2)`).
+/// `Li₂(v)` for `u + v = 1` where each was computed on its own, as `sin²(γ/2)` and `cos²(γ/2)` on
+/// the sphere.
 ///
-/// Only the smaller half is exact to relative precision: at coincidence `u` is
-/// exactly `0` while `v` is `1` only up to rounding, so `dilog_unit(v)` would
-/// hand back a different last bit for every center. The reflection is taken
-/// from the smaller half instead, `Li₂(v) = π²/6 − ln u · ln v − Li₂(u)`,
-/// with `ln u · ln v` at its removable limit `0` when `u = 0` (`ln v ~ −u`).
-/// When `v` is the smaller half it is evaluated directly. The switch at
-/// `u = v` is the reflection's own fixed point.
+/// Only the smaller one has all its digits. Where two points meet `u` is exactly 0 and `v` is 1 up
+/// to rounding, and `dilog_unit(v)` would differ in the last bit from center to center. So for
+/// `u < v` it is `π²/6 − ln u · ln v − Li₂(u)`, whose product of logarithms is 0 at `u = 0`.
 #[inline]
 pub(crate) fn dilog_of_complement(u: f64, v: f64) -> f64 {
     if u <= v {
@@ -124,23 +84,12 @@ pub(crate) fn dilog_of_complement(u: f64, v: f64) -> f64 {
     }
 }
 
-/// Trilogarithm `Li₃(z) = Σ_{k≥1} z^k / k³` for real `z ∈ [0, 1]`.
-///
-/// Direct series for `z ≤ 0.5`; for `z ∈ (0.5, 1)` the expansion in
-/// `μ = ln z`, which is the reflection the direct series needs and Landen
-/// cannot supply (see the module docs):
+/// `Li₃(z) = Σ_{k≥1} z^k / k³` for `z ∈ [0, 1]`, `ζ(3)` at 1 and `NaN` for a `z` that is not
+/// finite. Above 0.5 (see the module) it is
 ///
 /// ```text
 /// Li₃(e^μ) = ζ(3) + ζ(2)·μ + (μ²/2)·(3/2 − ln(−μ)) + Σ_{k≥3} ζ(3−k)·μ^k/k!
 /// ```
-///
-/// The `μ²·ln(−μ)` term is the `s = 3` degeneration of the general
-/// `Γ(1−s)(−μ)^{s−1}` head of `Li_s(e^μ)`. Every term is bounded as `μ → 0⁻`,
-/// so the accuracy near `z = 1` is set by `ζ(3)` rather than by a truncation
-/// tail — which is the whole point, since `z → 1` is the ANTIPODAL entry
-/// (`u = (1−cos γ)/2 → 1`) of every Sobolev `m = 3` sphere Gram matrix.
-///
-/// Returns `NaN` for non-finite input, `ζ(3)` at `z = 1`.
 #[inline]
 pub(crate) fn trilog_unit(z: f64) -> f64 {
     const ZETA3: f64 = 1.2020569031595942853997381615114499907649862923404988817922;

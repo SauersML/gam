@@ -31,22 +31,22 @@ fn fit(n: usize, seed: u64, truth: fn(f64) -> f64) -> (f64, usize, f64) {
 #[test]
 fn the_error_of_the_default_smooth_falls_with_the_number_of_rows() {
     let fits = [1_000, 4_000, 16_000].map(|n| fit(n, 919, |x| (4.0 * TAU * x).sin()));
-    assert!(fits.iter().all(|fit| fit.1 > 10), "a basis did not grow: {fits:?}");
+    assert!(fits.iter().all(|fit| fit.1 > 11), "a basis did not grow: {fits:?}");
     assert!(fits[0].0 > fits[1].0 && fits[1].0 > fits[2].0, "the errors are {fits:?}");
     assert!(fits[2].0 < 0.03, "the error at 16,000 rows is {}", fits[2].0);
 }
 
 /// One sample can keep a little curvature, and about one line in four keeps more than half a
 /// degree of freedom, so this looks at the median of 25: of five samples it is too high in one
-/// draw of eleven. The basis keeps its first size, the 11 functions of seven knots less one for
-/// the intercept.
+/// draw of eleven. The basis keeps its first size: two free functions and the cube root of the
+/// rows, less one for the intercept (#3331).
 #[test]
 fn the_default_smooth_of_a_line_or_of_noise_stays_small() {
     let truths: [(f64, f64, fn(f64) -> f64); 2] =
         [(0.0, 1.0, |_| 0.0), (1.0, 0.5, |x| 2.0 * x - 1.0)];
     for (expected, limit, truth) in truths {
         let fits: Vec<_> = (1..=25).map(|seed| fit(4_000, seed, truth)).collect();
-        assert!(fits.iter().all(|fit| fit.1 == 10), "a basis grew: {fits:?}");
+        assert!(fits.iter().all(|fit| fit.1 == 17), "a basis grew: {fits:?}");
         let mut edf: Vec<f64> = fits.iter().map(|fit| fit.2).collect();
         edf.sort_by(f64::total_cmp);
         let gap = (edf[12] - expected).abs();

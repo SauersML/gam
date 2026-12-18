@@ -264,49 +264,29 @@ impl PenaltySubspaceTrace {
     /// `p`-axis once.  Streams `X` through `try_row_chunk` so operator-backed
     /// (Lazy) designs at large scale never densify the full `(n × p)` block.
     pub(crate) fn xt_projected_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
-        let n = x.nrows();
         let p = x.ncols();
         let r = self.u_s.ncols();
         assert_eq!(self.u_s.nrows(), p);
         assert_eq!(self.h_proj_inverse.nrows(), r);
         assert_eq!(self.h_proj_inverse.ncols(), r);
 
-        let block = gam_runtime::resource::byte_balanced_row_chunk(p, n);
-
-        let mut h = Array1::<f64>::zeros(n);
-        let mut start = 0usize;
-        while start < n {
-            let end = (start + block).min(n);
-            let rows = x.try_row_chunk(start..end).unwrap_or_else(|err| {
-                // SAFETY: `start..end` is constructed from
-                // `0..n = 0..x.nrows()` with `end = (start+block).min(n)`,
-                // so it is always a valid sub-range of `x`. Failure means
-                // the operator broke its row-chunk contract.
-                // SAFETY: row range built from 0..x.nrows(); failure means operator broke its contract.
-                reml_contract_panic(format!(
-                    "xt_projected_kernel_x_diagonal: row chunk failed: {err}"
-                ))
-            });
+        let mut h = Array1::<f64>::zeros(x.nrows());
+        for_each_row_chunk(x, p, |rows, start| {
             // Z_chunk = rows · U_S  ((end-start) × r).
             let z_chunk = gam_linalg::faer_ndarray::fast_ab(&rows, &self.u_s);
             // h_i = Σ_{a,b} Z_{ia} (H_proj⁻¹)_{ab} Z_{ib}.
             for (i, row_z) in z_chunk.outer_iter().enumerate() {
                 let mut acc = 0.0;
-                for (z_a, h_row) in row_z
-                    .iter()
-                    .copied()
-                    .zip(self.h_proj_inverse.rows().into_iter())
-                {
+                for (z_a, h_row) in row_z.iter().zip(self.h_proj_inverse.rows()) {
                     let mut inner = 0.0;
-                    for (h_value, z_b) in h_row.iter().copied().zip(row_z.iter().copied()) {
+                    for (h_value, z_b) in h_row.iter().zip(row_z) {
                         inner += h_value * z_b;
                     }
                     acc += z_a * inner;
                 }
                 h[start + i] = acc;
             }
-            start = end;
-        }
+        });
         h
     }
 
@@ -317,45 +297,21 @@ impl PenaltySubspaceTrace {
         gam_linalg::faer_ndarray::fast_av(&self.u_s, &proj_a)
     }
 
-    /// Apply the projected pseudo-inverse `K = U_S · H_proj⁻¹ · U_Sᵀ` to a
-    /// vector `a`, returning the minimum-norm solution `v = K · a` of the
-    /// system `H v = a` restricted to `range(S₊)`.
-    ///
-    /// This is the correct stand-in for `H⁻¹ · a` in all per-coordinate
-    /// outer-gradient/Hessian formulas when the rank-deficient LAML fix is
-    /// active (`penalty_subspace_trace = Some`). The full `H⁻¹ · a` solve
-    /// amplifies any component of `a` outside `range(H_free)` by
-    /// `1/σ_min(H_active_normal)` — which on large-scale survival
-    /// marginal-slope is ~10¹² and propagates into outer gradients of
-    /// magnitude 10¹⁴, suppressed by the envelope tripwire downstream and
-    /// killing every seed before the fit can take a step. Dropping the
-    /// `ker(M)` component of `a` is exactly what the cost `½ log|M|₊` demands —
-    /// that subspace is the cost's gauge, so the drop is bit-invariant for the
-    /// correction regardless of the residual's gauge-direction magnitude;
-    /// `ProjectedKktResidual::projected_into_reduced_range` certifies only that
-    /// the dropped component is genuinely invisible to this kernel (no retained-
-    /// range leakage / orthonormal `U_S`) before the IFT correction uses it. The
-    /// returned gradient lives on the identifiable manifold, matching the
-    /// projected `½ log|M|₊` term.
-    ///
-    /// Costs `O(p·r + r²)` for the two `U_S`-contractions plus the `r × r`
-    /// solve — strictly cheaper than the `O(p²)` full `hop.solve_multi`
-    /// when `r ≪ p`, and bounded regardless of `σ_min(H)`.
-    pub fn apply_pseudo_inverse(&self, a: &Array1<f64>) -> Array1<f64> {
-        // The one sensitivity operator (#935): the projected inverse action
-        // `U_S · H_proj⁻¹ · U_Sᵀ · a` has a single spelling, shared with every
-        // other consumer of `FittedInverse::Projected`.
-        self.sensitivity().apply(a)
-    }
-
     /// View this projected trace kernel as the unified `FitSensitivity`
     /// (#935) over the rank-deficient LAML convention `K = U_S · H_proj⁻¹ ·
     /// U_Sᵀ`. The trace machinery stays here; the *inverse action* is the
     /// shared operator, so no site can disagree about what `H⁻¹` means.
+    ///
+    /// `K a` is the minimum-norm solution of `H v = a` within `range(S₊)`, and stands for `H⁻¹ a`
+    /// in every per-coordinate formula of the outer gradient and Hessian. The full solve amplifies
+    /// a component of `a` outside that range by `1/σ_min` of `H` on the active normals, about 10¹²
+    /// on a large survival marginal-slope fit, where outer gradients of 10¹⁴ refused every seed.
+    /// The criterion `½ log|M|₊` does not see that subspace, so dropping the component changes no
+    /// correction; `ProjectedKktResidual::projected_into_reduced_range` certifies that this kernel
+    /// does not see it either. It costs `O(p·r + r²)` and the `r × r` solve.
     pub fn sensitivity(&self) -> crate::sensitivity::FitSensitivity<'_> {
         crate::sensitivity::FitSensitivity::from_projected(&self.u_s, &self.h_proj_inverse)
     }
-
 }
 
 /// An orthonormal `p × r` basis `B` and the eigenvalues `σ` a mode-response kernel divides by on

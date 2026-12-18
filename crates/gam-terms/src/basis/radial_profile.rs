@@ -1,75 +1,37 @@
-//! Certified 1-D Chebyshev profile of the radial design scalars `(φ, q, t)`.
+//! The radial values `(φ, q, t)` of a kernel as Chebyshev series, checked against the kernel.
 //!
-//! ## Why
+//! At a fixed length scale all pairs of a row and a center need the same smooth function of one
+//! variable, `J(r) = (φ(r), q(r), t(r))`, a sum of powers `r^{2m−d}` and of `r^ν K_ν(κr)`. There
+//! are `n × k` pairs, and an exact value costs tens of microseconds. That was most of the time of
+//! each step of a Duchon length scale (#979).
 //!
-//! Within one spatial-hyperparameter trial (fixed `κ` / partial-fraction
-//! coefficients), the radial scalars consumed by every `(row, center)` pair
-//! of an anisotropic radial design sweep are a single smooth function of one
-//! variable: `J(r) = (φ(r), q(r), t(r))`, a finite sum of `r^{2m−d}` power
-//! blocks and `r^ν K_ν(κr)` Matérn blocks — analytic on `(0, ∞)`. The sweep
-//! evaluates `J` at `n × k` radii (≈ 480k at the large-scale conditional-PGS
-//! shape), and each exact evaluation costs tens of microseconds across the
-//! partial-fraction blocks. That product was measured (#979 stack profile)
-//! as the dominant cost of every Duchon κ-trial: ~15–20 s per outer
-//! evaluation at the 20k-row CTN stage.
+//! In `u = ln r` the range is bounded and `J(e^u)` is analytic, so the series converges
+//! geometrically. A few hundred exact values give the series, and a pair then costs a short sum.
 //!
-//! In log-coordinates `u = ln r` the observed radius range is compact and
-//! `J(e^u)` is analytic there, so Chebyshev interpolation converges
-//! geometrically: a once-per-trial build from a few hundred exact jet
-//! evaluations replaces per-point transcendental work with a short Clenshaw
-//! contraction.
+//! `RadialProfile::build` returns `None`, and every pair is evaluated exactly, unless
+//! 1. the last coefficients of each channel are below `PROFILE_CERT_RTOL` of its largest value,
+//!    with more nodes where that is needed, and
+//! 2. the series agrees with the kernel to `PROFILE_SPOT_RTOL` at points between the nodes.
 //!
-//! ## Certification, not approximation-by-fiat
-//!
-//! `RadialProfile::build` returns `None` (callers fall back to exact
-//! per-point evaluation) unless BOTH
-//! 1. the Chebyshev coefficient tail decays below `PROFILE_CERT_RTOL` of
-//!    each channel's scale — the geometric-decay certificate for analytic
-//!    interpolands, with node-count escalation; and
-//! 2. deterministic off-grid spot checks against the exact evaluator agree
-//!    to `PROFILE_SPOT_RTOL`.
-//!
-//! Radii outside the built range (or any non-finite evaluation) are answered
-//! by the exact evaluator via `RadialProfile::eval_or_exact` — the same
-//! certified-or-fallback discipline as the non-affine quadrature ladder and
-//! the cell-moment families.
+//! A radius outside of the range, or a value that is not finite, goes to the kernel itself
+//! (`RadialProfile::eval_or_exact`).
 
 use super::{BasisError, RADIAL_PROFILE_MIN_PAIRS, RadialScalarKind};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::ops::Range;
 
-/// Relative ceiling on the Chebyshev coefficient tail for certification.
+/// The largest last coefficient that passes, relative to the largest value of its channel.
 ///
-/// This is the f64-attainable geometric-decay floor for the radial operator
-/// channels, NOT an aspirational bound. The certificate measures each
-/// channel's tail coefficients against that channel's *maximum* magnitude.
-/// For the high-dimensional Duchon operator (e.g. the production dim=16/s=9
-/// kind) the value channels `(q, t)` are correct to machine precision — they
-/// agree with independent finite differences of the kernel value to ~1e-15
-/// at the large-magnitude radii (gam#1424 / gam#1453, verified by
-/// `production_duchon_operator_samples_are_stable_not_cancellation_noisy`) —
-/// yet their *magnitude itself* sweeps roughly four decades across `[r_min,
-/// r_max]` (q ≈ 1e-15 at r≈1 falling to ≈1e-18 at r≈10). A function whose own
-/// values span four decades cannot have a Chebyshev tail below ~1e-12 *of its
-/// channel maximum* in f64: the small-radius samples carry the usual few-ulp
-/// absolute rounding, which is ~1e-12 relative to the channel max. The earlier
-/// 1e-13 bar rested on the false premise that a "cancellation-free" operator
-/// core would push that tail to ~1e-15; the operator is indeed
-/// cancellation-free and machine-accurate, but the multi-decade dynamic range
-/// — not cancellation — sets the floor. Certification still requires genuine
-/// geometric decay to this verified floor; failing it merely falls the caller
-/// back to exact per-point evaluation (the value path is unaffected).
+/// This is what f64 can give. For the Duchon kernel in 16 dimensions with `s = 9` the values `q`
+/// and `t` are right to about 1e-15 (gam#1424, gam#1453;
+/// `production_duchon_operator_samples_are_stable_not_cancellation_noisy`), but `q` falls from
+/// 1e-15 at `r = 1` to 1e-18 at `r = 10`. The rounding of the values at small radii alone then
+/// leaves coefficients of about 1e-12 of the largest value.
 pub(crate) const PROFILE_CERT_RTOL: f64 = 3.0e-12;
 
-/// Relative agreement required at the off-grid spot checks.
-///
-/// Same multi-decade-dynamic-range floor as `PROFILE_CERT_RTOL`: the
-/// off-grid spot check compares the Clenshaw interpolant against the exact
-/// evaluator at interior points, and at the small-magnitude (large-radius)
-/// samples the exact operator scalars carry ~1e-10 relative rounding, so the
-/// interpolant — which fits a slightly smoothed series — disagrees with the
-/// raw exact value at that level. The interpolant is nonetheless correct to
-/// the channel scale; this gate certifies that, not an unattainable 1e-12.
+/// How well the series has to agree with the kernel between the nodes. The small values at large
+/// radii have a relative rounding of about 1e-10 themselves, for the reason given at
+/// `PROFILE_CERT_RTOL`.
 pub(crate) const PROFILE_SPOT_RTOL: f64 = 3.0e-9;
 
 /// Node-count escalation ladder for the profile build.
@@ -124,10 +86,9 @@ pub(crate) struct RadialProfile {
 }
 
 impl RadialProfile {
-    /// The profile for a sweep over `pairs` (row, center) pairs, or `None` when
-    /// evaluating every pair exactly is the cheaper way: a sweep too small to
-    /// repay the build, or a kernel whose exact triplet costs less than the
-    /// interpolation. `range` is asked for the radii only when a profile is wanted.
+    /// The profile for `pairs` pairs of a row and a center, or `None` where the exact values cost
+    /// less: few pairs, or a kernel that is cheaper than the series. `range` is called only when a
+    /// profile is wanted.
     pub(crate) fn for_sweep(
         kind: &RadialScalarKind,
         pairs: usize,
@@ -140,11 +101,8 @@ impl RadialProfile {
         Self::build(kind, r_min, r_max)
     }
 
-    /// Build and certify a profile for `kind` covering `[r_min, r_max]`.
-    ///
-    /// `None` when the radius range is degenerate/non-positive, any exact
-    /// evaluation fails or is non-finite (e.g. kernels that are degenerate
-    /// at collision inside the range), or no ladder rung certifies.
+    /// The profile of `kind` on `[r_min, r_max]`, or `None` if the range is empty or not positive,
+    /// a value fails or is not finite, or no number of nodes passes both checks.
     pub fn build(kind: &RadialScalarKind, r_min: f64, r_max: f64) -> Option<Self> {
         if !(r_min.is_finite() && r_max.is_finite()) || r_min <= 0.0 || r_max <= r_min {
             return None;
@@ -219,20 +177,7 @@ impl RadialProfile {
     }
 
     pub(crate) fn certify(&self, kind: &RadialScalarKind) -> bool {
-        // 1. Tail decay per channel, relative to that channel's own scale.
-        //
-        // The samples are evaluated through the cancellation-free stable
-        // single-integral operator core
-        // (`DuchonHybridEvaluator::operator_core`,
-        // gam#1424 / gam#1453), so even the high-dimensional Duchon `(q, t)`
-        // channels are machine-accurate. The Chebyshev tail then decays
-        // geometrically to `PROFILE_CERT_RTOL`, which is the genuine
-        // f64-attainable floor for these channels: their magnitude sweeps
-        // several decades across the range, so the tail bottoms out at ~1e-12
-        // of the channel max (the absolute few-ulp rounding of the small-radius
-        // samples), not at ~1e-15. See `PROFILE_CERT_RTOL` for the full
-        // rationale — the operator is cancellation-free, but the dynamic range,
-        // not cancellation, sets the floor.
+        // 1. The last coefficients of each channel, relative to its largest value.
         let tail_rtol = PROFILE_CERT_RTOL;
         let tail_band = (self.m / 16).max(2);
         for c in &self.coeff {
@@ -319,20 +264,16 @@ impl RadialProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MaternNu, ThinPlateKernel, duchon_partial_fraction_coeffs};
+    use super::super::{BlendedKernel, MaternNu};
     use super::*;
 
     pub(crate) fn production_duchon_kind() -> RadialScalarKind {
         // The large-scale conditional-PGS configuration:
         // duchon(16 PCs, order=0 → p=1, power=9 → s=9, length_scale=1).
         let (p_order, s_order, dim, length_scale) = (1usize, 9usize, 16usize, 1.0_f64);
-        RadialScalarKind::Duchon {
-            length_scale,
-            p_order,
-            s_order,
-            dim,
-            coeffs: duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale),
-        }
+        RadialScalarKind::Duchon(
+            BlendedKernel::new(length_scale, p_order, s_order, dim).expect("the kernel"),
+        )
     }
 
     #[test]
@@ -387,8 +328,7 @@ mod tests {
         }
     }
 
-    /// A Matérn or thin-plate triplet is one exponential or logarithm and a short
-    /// polynomial, so a sweep of any size evaluates it exactly and never walks the
+    /// A Matérn triplet is one exponential and a short polynomial, so a sweep of any size evaluates it exactly and never walks the
     /// pairs for their radii.
     #[test]
     fn a_kernel_with_an_elementary_triplet_takes_no_profile() {
@@ -400,12 +340,8 @@ mod tests {
             });
             asked
         };
-        for kind in [
-            RadialScalarKind::Matern { length_scale: 0.3, nu: MaternNu::FiveHalves },
-            RadialScalarKind::ThinPlate { length_scale: 1.0, kernel: ThinPlateKernel::LogQuadratic },
-        ] {
-            assert!(!asks_for_radii(&kind, 1 << 40), "{kind:?}");
-        }
+        let matern = RadialScalarKind::Matern { length_scale: 0.3, nu: MaternNu::FiveHalves };
+        assert!(!asks_for_radii(&matern, 1 << 40));
         let hybrid = production_duchon_kind();
         assert!(asks_for_radii(&hybrid, RADIAL_PROFILE_MIN_PAIRS));
         assert!(!asks_for_radii(&hybrid, RADIAL_PROFILE_MIN_PAIRS - 1));
@@ -432,7 +368,7 @@ mod tests {
         // certify under the geometric-decay tail gate (`PROFILE_CERT_RTOL`),
         // because the operator channels `(q, t)` are now evaluated through the
         // cancellation-free stable single integral
-        // (`DuchonHybridEvaluator::operator_core`) rather than the
+        // (`DuchonHybridEvaluator::quotients`) rather than the
         // sign-alternating partial-fraction operator core. The old core left
         // `(q, t)` with ~1e-2 relative noise at dim=16, which no Chebyshev rung
         // could certify at any tolerance the profile actually guarantees; the

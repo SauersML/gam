@@ -12,13 +12,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use faer::Side;
-use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate, s};
+use ndarray::parallel::prelude::{IntoParallelIterator, ParallelIterator};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, concatenate, s};
 use rand::SeedableRng;
 
 use crate::draws::chain_stream_seed;
 use crate::glm_posterior::{
     GlmFlatInputs, GlmPosterior, explicit_fit_hessian_for_whitening,
 };
+use crate::linear_exposure::LinearExposure;
 use crate::truncated_gaussian::{
     GaussianReference, LogDensity, sample_reflective_hmc, standard_normal,
 };
@@ -29,7 +31,9 @@ use crate::model::{
     FittedModel as SavedModel, PredictModelClass, load_survival_time_basis_config_from_model,
 };
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_atv};
-use gam_linalg::triangular::back_substitution_lower_transpose_matrix;
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
+};
 use gam_models::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
     build_survival_time_basis, build_survival_time_offsets_for_likelihood,
@@ -699,17 +703,18 @@ fn sample_standard(
 /// conditional `Vb`. The published corrected `V_c` integrates over `ρ`, to first
 /// order `Vb + J V_ρ Jᵀ` or as an average over each smoothing parameter, which can
 /// sit below `Vb` in directions where the curvature grows with `λ`. Every draw is
-/// mapped through the linear
-/// optimal-transport map between the two Gaussians,
+/// mapped through
 ///
 /// ```text
-///     β ↦ β̄ + T (β − β̄),   T = Vb^{-1/2} (Vb^{1/2} V_c Vb^{1/2})^{1/2} Vb^{-1/2},
+///     β ↦ β̄ + T (β − β̄),   T = (V_c Vb⁻¹)^{1/2} = L (L⁻¹ V_c L⁻ᵀ)^{1/2} L⁻¹,   Vb = L Lᵀ,
 /// ```
 ///
-/// the unique symmetric positive semi-definite `T` with `T Vb T = V_c`, about
-/// the draws' own mean `β̄`. Draws with covariance `Vb` therefore leave with
-/// covariance `V_c` in either direction of change, while the exact conditional
-/// shape (skew, saturation) is carried through the linear map.
+/// about the draws' own mean `β̄`. `T Vb Tᵀ = V_c`, so draws with covariance
+/// `Vb` leave with covariance `V_c` in either direction of change, while the
+/// exact conditional shape (skew, saturation) is carried through the linear map.
+/// In coefficients `A β` the same formula gives `A T A⁻¹`: the draws are the same
+/// in every unit of the response and of the columns, which no symmetric `T`
+/// gives.
 ///
 /// A fit that publishes no corrected covariance (a typed absence recorded at
 /// fit time) keeps its conditional draws and provenance; a fit with no
@@ -738,19 +743,18 @@ fn recolor_to_smoothing_corrected_covariance(
         }
     }
     if !std::ptr::eq(conditional, corrected) {
-        let (conditional_values, conditional_vectors) =
-            symmetric_eigh(conditional, CONTEXT, "conditional")?;
-        if let Some(value) = conditional_values.iter().find(|value| **value <= 0.0) {
-            return Err(format!(
-                "{CONTEXT}: conditional covariance has eigenvalue {value:e}; it is not positive \
-                 definite"
-            ));
-        }
-        let root = symmetric_function(&conditional_values, &conditional_vectors, f64::sqrt);
-        let inverse_root =
-            symmetric_function(&conditional_values, &conditional_vectors, |v| v.sqrt().recip());
+        let factor = conditional
+            .cholesky(Side::Lower)
+            .map_err(|error| {
+                format!(
+                    "{CONTEXT}: the conditional covariance is not positive definite: {error:?}"
+                )
+            })?
+            .lower_triangular();
+        let half = forward_substitution_lower_matrix(&factor, corrected);
+        let whitened = forward_substitution_lower_matrix(&factor, &half.t());
         let (inner_values, inner_vectors) =
-            symmetric_eigh(&root.dot(corrected).dot(&root), CONTEXT, "whitened corrected")?;
+            symmetric_eigh(&whitened, CONTEXT, "whitened corrected")?;
         // `V_c` may be rank-deficient in principle; eigenvalues inside the
         // eigensolver's round-off band `p·ε·μ_max` are that null space, while a
         // negative eigenvalue beyond it means `V_c` is not a covariance.
@@ -763,18 +767,24 @@ fn recolor_to_smoothing_corrected_covariance(
             ));
         }
         let inner_root = symmetric_function(&inner_values, &inner_vectors, |v| v.max(0.0).sqrt());
-        let transport = inverse_root.dot(&inner_root).dot(&inverse_root);
-
         let centre = result
             .samples
             .mean_axis(ndarray::Axis(0))
             .ok_or_else(|| format!("{CONTEXT}: sampler returned no draws"))?;
         let centred = &result.samples - &centre;
-        // `T` is symmetric, so `(T (β − β̄))ᵀ` for every row is `(β − β̄)ᵀ T`.
-        result.set_samples(centred.dot(&transport) + &centre);
+        let white = forward_substitution_lower_matrix(&factor, &centred.t());
+        result.set_samples(factor.dot(&inner_root).dot(&white).t().to_owned() + &centre);
     }
     result.covariance = InferenceCovarianceMode::SmoothingCorrected;
     Ok(())
+}
+
+/// `(TᵀT)⁻¹Tᵀ`, which takes saved coefficients `Tθ` back to `θ`.
+fn left_inverse(map: &Array2<f64>) -> Result<Array2<f64>, String> {
+    let factor = map.t().dot(map).cholesky(Side::Lower).map_err(|error| {
+        format!("posterior draws: the map to the saved coefficients loses some: {error:?}")
+    })?;
+    Ok(factor.solve_mat(&map.t().to_owned()))
 }
 
 fn symmetric_eigh(
@@ -866,6 +876,20 @@ fn sample_saved_posterior<'a>(
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
 ) -> Result<PosteriorSamples, String> {
+    sample_bent_posterior(fit, cfg, log_density, |_| ())
+}
+
+/// [`sample_saved_posterior`] for a density of `v`, where `to_coefficients` turns draws of `v`,
+/// one to a row, into draws of `β`.
+///
+/// The map keeps volumes and constraints, and to first order it is the identity at the published
+/// coefficients, so the curvature the fit saved is that of the density of `v` too.
+fn sample_bent_posterior<'a>(
+    fit: &UnifiedFitResult,
+    cfg: &SamplingConfig,
+    log_density: Option<&dyn Fn() -> LogDensity<'a>>,
+    to_coefficients: impl Fn(ArrayViewMut2<'_, f64>),
+) -> Result<PosteriorSamples, String> {
     const CONTEXT: &str = "posterior draws";
     refuse_withheld_covariance(fit, CONTEXT)?;
     let geometry = fit
@@ -942,20 +966,34 @@ fn sample_saved_posterior<'a>(
     // Diagnosed where the chains move. A coefficient without a coordinate is constant among the
     // saved ones, and has no R-hat.
     let mut result = draws.into_result(sampler);
-    let samples = match &lift {
-        Some(lift) => result.samples.dot(&lift.t()) + origin,
-        None => &result.samples + origin,
+    let to_saved = |active: &Array2<f64>| match &lift {
+        Some(lift) => active.dot(&lift.t()) + origin,
+        None => active + origin,
     };
+    let mut samples = to_saved(&result.samples);
+    to_coefficients(samples.view_mut());
     validate_all_finite("posterior draws", samples.iter().copied())?;
-    result.set_samples(samples);
-    // The correction is a linear map, which would carry draws across a constraint (#3184).
+    // The correction is a linear map, which would carry draws across a constraint (#3184). It acts
+    // on `θ`, because a saved coefficient without a coordinate has no variance.
     if law.is_none() {
+        let back = lift.as_ref().map(left_inverse).transpose()?;
+        let active = |covariance: &Array2<f64>| match &back {
+            Some(back) => back.dot(covariance).dot(&back.t()),
+            None => covariance.clone(),
+        };
+        samples -= origin;
+        result.set_samples(match &back {
+            Some(back) => samples.dot(&back.t()),
+            None => samples,
+        });
         recolor_to_smoothing_corrected_covariance(
             &mut result,
-            fit.beta_covariance(),
-            fit.beta_covariance_corrected(),
+            fit.beta_covariance().map(active).as_ref(),
+            fit.beta_covariance_corrected().map(active).as_ref(),
         )?;
+        samples = to_saved(&result.samples);
     }
+    result.set_samples(samples);
     Ok(result)
 }
 
@@ -971,6 +1009,9 @@ fn sample_saved_posterior<'a>(
 /// A Royston-Parmar fit holds every time coefficient at `≥ 0`, which keeps the
 /// cumulative hazard increasing between and beyond the observed times, and saves
 /// that cone for the chains to reflect off.
+///
+/// The chains move where the log exposure of each hazard is linear. A model without an
+/// intercept has no level to do that with, and moves in its coefficients.
 fn sample_survival(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -1118,6 +1159,12 @@ fn sample_survival(
         .map(|block| (block.matrix.clone(), block.range, block.nullspace_dim)),
     );
     let strengths = penalties.len();
+    let level = covariates
+        .intercept_range
+        .clone()
+        .next()
+        .map(|column| p_time + column)
+        .filter(|level| penalties.iter().all(|(_, range, _)| !range.contains(level)));
     if fit.lambdas.len() != causes * strengths || fit.beta.len() != causes * p {
         return Err(format!(
             "the saved survival model has {} smoothing parameters and {} coefficients, but its \
@@ -1191,24 +1238,37 @@ fn sample_survival(
             Ok(hazard)
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let hazards = hazards
+        .iter()
+        .zip(fit.beta.exact_chunks(p))
+        .map(|(hazard, center)| LinearExposure::at(hazard, level, &center.to_owned()))
+        .collect::<Result<Vec<_>, String>>()?;
     let log_density = || -> LogDensity<'_> {
         let mut own_gradient = Array1::<f64>::zeros(p);
         let mut parts: Vec<_> =
-            hazards.iter().map(|hazard| (hazard, hazard.posterior_workspace())).collect();
-        Box::new(move |beta, gradient| {
+            hazards.iter().map(|hazard| (hazard, hazard.workspace())).collect();
+        Box::new(move |v, gradient| {
             let mut value = 0.0;
             for (cause, (hazard, workspace)) in parts.iter_mut().enumerate() {
                 let first = cause * p;
-                let own = beta.slice(s![first..first + p]).to_owned();
-                value += hazard
-                    .log_posterior_and_gradient(&own, workspace, &mut own_gradient)
-                    .ok()?;
+                let own = v.slice(s![first..first + p]).to_owned();
+                value += hazard.log_density(&own, workspace, &mut own_gradient)?;
                 gradient.slice_mut(s![first..first + p]).assign(&own_gradient);
             }
             Some(value)
         })
     };
-    sample_saved_posterior(&fit, cfg, Some(&log_density))
+    sample_bent_posterior(&fit, cfg, Some(&log_density), |mut draws| {
+        draws.axis_chunks_iter_mut(Axis(0), cfg.n_samples).into_par_iter().for_each(|mut chain| {
+            for (cause, hazard) in hazards.iter().enumerate() {
+                let mut workspace = hazard.workspace();
+                let first = cause * p;
+                for own in chain.slice_mut(s![.., first..first + p]).rows_mut() {
+                    hazard.to_coefficients(own, &mut workspace);
+                }
+            }
+        });
+    })
 }
 
 /// The time wiggle's penalties on the saved knots, each with its nullspace
@@ -1323,6 +1383,34 @@ mod tests {
         // (and so the likelihood's shape) is carried through, not resampled.
         let displacement = &result.samples - &before;
         assert!(displacement.iter().any(|value| value.abs() > 1e-3));
+    }
+
+    /// Coefficients in other units, or mixed with one another, give the same draws.
+    #[test]
+    fn smoothing_correction_follows_a_linear_change_of_the_coefficients() {
+        let conditional = ndarray::array![[0.49, 0.2, -0.1], [0.2, 1.0, 0.3], [-0.1, 0.3, 1.96]];
+        let corrected = ndarray::array![[0.9, 0.1, 0.2], [0.1, 0.8, 0.1], [0.2, 0.1, 2.5]];
+        let change = ndarray::array![[1e6, 0.0, 0.0], [0.5, 2.0, 0.0], [0.0, -3.0, 0.1]];
+        let changed = |covariance: &Array2<f64>| change.dot(covariance).dot(&change.t());
+
+        let mean = Array1::<f64>::zeros(3);
+        let mut draws = draws_with_exact_moments(&mean, &conditional, 50, 11);
+        let samples = draws.samples.dot(&change.t());
+        let mut other = PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional);
+        for (draws, conditional, corrected) in [
+            (&mut draws, &conditional, &corrected),
+            (&mut other, &changed(&conditional), &changed(&corrected)),
+        ] {
+            recolor_to_smoothing_corrected_covariance(draws, Some(conditional), Some(corrected))
+                .expect("two covariances");
+        }
+        let expected = draws.samples.dot(&change.t());
+        for j in 0..3 {
+            let unit = other.posterior_std[j];
+            for (drawn, expected) in other.samples.column(j).iter().zip(expected.column(j)) {
+                approx::assert_abs_diff_eq!(drawn / unit, expected / unit, epsilon = 1e-9);
+            }
+        }
     }
 
     #[test]

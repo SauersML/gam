@@ -1113,14 +1113,6 @@ pub(crate) trait LocationScaleFamilyBuilder {
         fit_custom_family(family, blocks, options).map_err(FitFailure::from)
     }
 
-    fn exact_spatial_joint_supported(&self) -> bool {
-        false
-    }
-
-    fn require_exact_spatial_joint(&self) -> bool {
-        false
-    }
-
     /// The link-wiggle block this model carries after its two primary blocks.
     fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
         None
@@ -1209,47 +1201,6 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
 
     let mean_boot_design = build_term_collection_design(data, builder.meanspec())?;
     let noise_boot_design = build_term_collection_design(data, builder.noisespec())?;
-    let mean_bootspec =
-        freeze_term_collection_from_design(builder.meanspec(), &mean_boot_design)?;
-    let noise_bootspec =
-        freeze_term_collection_from_design(builder.noisespec(), &noise_boot_design)?;
-
-    let require_exact_spatial_joint = builder.require_exact_spatial_joint();
-    let analytic_joint_derivatives_check = if builder.exact_spatial_joint_supported() {
-        builder
-            .build_psiderivative_blocks(
-                data,
-                &mean_bootspec,
-                &noise_bootspec,
-                &mean_boot_design,
-                &noise_boot_design,
-            )
-            .and_then(|blocks| {
-                if blocks.is_empty() {
-                    Err("analytic psi derivative construction produced no parameter blocks"
-                        .to_string())
-                } else {
-                    Ok(())
-                }
-            })
-    } else {
-        Err(
-            "analytic spatial psi derivatives are unavailable for this location-scale family"
-                .to_string(),
-        )
-    };
-    let analytic_joint_derivatives_available = analytic_joint_derivatives_check.is_ok();
-    if require_exact_spatial_joint {
-        // A family that requires the exact path declares its ψ derivatives, and
-        // they differentiate designs built above, so failing to build them is
-        // an engine defect.
-        analytic_joint_derivatives_check.map_err(|err| {
-            FitFailure::raised(
-                FailureCategory::Invariant,
-                format!("exact two-block spatial path requires analytic psi derivatives: {err}"),
-            )
-        })?;
-    }
     let mean_penalty_count = mean_boot_design.penalties.len();
     let noise_penalty_count = noise_boot_design.penalties.len();
 
@@ -1261,11 +1212,10 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
         extra_rho0.as_slice().unwrap_or(&[]),
     );
     // The blocks realized at the seed: every block that owns a ρ
-    // coordinate, the noise ridge and the link wiggle included. The
-    // family reports its capability on them, and the search takes its ρ
-    // domain from them by the #2812 law `fit_custom_family` applies to
-    // the same blocks (#2902 item 15). Neither depends on ρ: the domain
-    // is a function of each block's design and penalties only.
+    // coordinate, the noise ridge and the link wiggle included. The search
+    // takes its ρ domain from them by the #2812 law `fit_custom_family`
+    // applies to the same blocks (#2902 item 15). It doesn't depend on ρ:
+    // it is a function of each block's design and penalties only.
     let seed_blocks = builder
         .build_blocks(
             &rho_seed,
@@ -1327,32 +1277,14 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
     let exact_mode_branch = std::cell::RefCell::new(
         crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
     );
-    let outer_policy = {
-        // The family reports its capability on the seed blocks.
-        let policy_family = builder.build_family(&mean_boot_design, &noise_boot_design);
-        let mut policy = crate::custom_family::CustomFamily::outer_derivative_policy(
-            &policy_family,
-            &seed_blocks,
-            options,
-        );
-        if !analytic_joint_derivatives_available {
-            // Capability must not exceed what the analytic derivatives path can
-            // supply: the evaluation below refuses otherwise.
-            policy.capability =
-                crate::custom_family::ExactOuterDerivativeOrder::First;
-        }
-        policy
-    };
     let mut solved = optimize_spatial_length_scale_exact_joint_typed(
         data,
         &[builder.meanspec().clone(), builder.noisespec().clone()],
         &[mean_terms, noise_terms],
         kappa_options,
         &joint_setup,
-        analytic_joint_derivatives_available,
-        analytic_joint_derivatives_available,
+        true,
         Some(walk_signals),
-        outer_policy,
         // The final coefficient fit: the solver's error is carried whole
         // (#2937). Its blocks are built from designs the engine built
         // from a validated spec, so failing to build them, or a fit
@@ -1436,12 +1368,6 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
          eval_mode,
          _| {
             use gam_problem::EvalMode;
-            if !analytic_joint_derivatives_available {
-                return Err(
-                    "analytic spatial psi derivatives are unavailable for this exact two-block path"
-                        .to_string().into(),
-                );
-            }
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
             let blocks = hinted_blocks(&rho, designs)?;
             let family = builder.build_family(&designs[0], &designs[1]);
@@ -1548,10 +1474,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleTermBuilder {
         &self.noisespec
     }
 
-    fn exact_spatial_joint_supported(&self) -> bool {
-        true
-    }
-
     fn build_blocks(
         &self,
         theta: &Array1<f64>,
@@ -1595,7 +1517,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleTermBuilder {
             mu_design: Some(mean_design.design.clone()),
             log_sigma_design: Some(preparednoise_design),
             sigma_floor: self.sigma_floor,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             cached_row_scalars: std::sync::RwLock::new(None),
         }
     }
@@ -1636,14 +1557,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
 
     fn noisespec(&self) -> &TermCollectionSpec {
         &self.noisespec
-    }
-
-    fn exact_spatial_joint_supported(&self) -> bool {
-        true
-    }
-
-    fn require_exact_spatial_joint(&self) -> bool {
-        true
     }
 
     fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
@@ -1701,7 +1614,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
             sigma_floor: self.sigma_floor,
             wiggle_knots: self.wiggle_knots.clone(),
             wiggle_degree: self.wiggle_degree,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: true,
         }
     }
@@ -1736,14 +1648,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleTermBuilder {
 
     fn noisespec(&self) -> &TermCollectionSpec {
         &self.noisespec
-    }
-
-    fn exact_spatial_joint_supported(&self) -> bool {
-        true
-    }
-
-    fn require_exact_spatial_joint(&self) -> bool {
-        true
     }
 
     fn build_blocks(
@@ -1790,7 +1694,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleTermBuilder {
             link_kind: self.link_kind.clone(),
             threshold_design: Some(mean_design.design.clone()),
             log_sigma_design: Some(raw_log_sigma_design),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         }
     }
@@ -1828,14 +1731,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
 
     fn noisespec(&self) -> &TermCollectionSpec {
         &self.noisespec
-    }
-
-    fn exact_spatial_joint_supported(&self) -> bool {
-        true
-    }
-
-    fn require_exact_spatial_joint(&self) -> bool {
-        true
     }
 
     fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
@@ -1889,7 +1784,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
             log_sigma_design: Some(raw_log_sigma_design),
             wiggle_knots: self.wiggle_knots.clone(),
             wiggle_degree: self.wiggle_degree,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         }
     }
@@ -2229,7 +2123,6 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         weights: weights.clone(),
         link_kind,
         warp: CentredWarp::new(&wiggle_knots, wiggle_degree)?,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         straight: false,
     };
     let pilot_log_lambdas =

@@ -443,8 +443,7 @@ pub(super) struct BernoulliMarginalSlopeExactEvalCache {
     /// row-major into one wide `Array2`).  Several passes read the same primary
     /// Hessian at the same β; materializing each row's once per workspace
     /// avoids rebuilding cell moments + reduced flex jets in each.
-    /// `None` whenever the flex path is inactive (rigid kernel) or the
-    /// caller did not opt in to materialization.
+    /// Empty for a rigid family and where the memory budget doesn't hold them.
     pub(super) row_primary_hessians: RowPrimaryEvalCache,
     /// Each row's `T3[b, ·, ·]` for the marginal and the slope primary `b`, one
     /// row-major matrix after the other. Every ψ moves a row along one of the two, so

@@ -65,7 +65,6 @@ struct Wells {
     members: Option<Arc<Mutex<Vec<f64>>>>,
     declares_one_mode: bool,
     has_fourth_derivative: bool,
-    declares_outer_hessian: bool,
 }
 
 impl Wells {
@@ -76,7 +75,6 @@ impl Wells {
             members: None,
             declares_one_mode: false,
             has_fourth_derivative: true,
-            declares_outer_hessian: true,
         }
     }
 
@@ -128,10 +126,6 @@ impl CustomFamily for Wells {
 
     fn likelihood_blocks_uncoupled(&self) -> bool {
         self.potentials.len() > 1
-    }
-
-    fn outer_hessian_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.declares_outer_hessian && !specs.is_empty()
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
@@ -556,17 +550,16 @@ fn a_fit_publishes_the_negative_curvature_of_its_data_2901() {
     assert_eq!(fit.edf_by_block()[0], 1.0 - trace);
 }
 
-/// Without the second derivative of its curvature a family has no outer Hessian. One that declares
-/// the Hessian all the same is refused with the name of what is missing, and one that does not is
-/// searched on its gradient. At this optimum the Hessian without that term is 3.50 and the complete
+/// Without the second derivative of its curvature a family has no outer Hessian. A fit that asks for
+/// it is refused with the name of what is missing, and one that does not is searched on the
+/// gradient. At this optimum the Hessian without that term is 3.50 and the complete
 /// one 6.77, so Newton steps on it would shrink the error by 0.93 each.
 #[test]
 fn a_missing_second_curvature_derivative_is_named() {
-    let fit = |has_fourth_derivative, declares_outer_hessian| {
-        let family =
-            Wells { has_fourth_derivative, declares_outer_hessian, ..Wells::of(&[double_well]) };
+    let fit = |has_fourth_derivative, use_outer_hessian| {
+        let family = Wells { has_fourth_derivative, ..Wells::of(&[double_well]) };
         let mut setting = Setting::new(family, &[2.0]);
-        setting.options.use_outer_hessian = true;
+        setting.options.use_outer_hessian = use_outer_hessian;
         // One row resolves the criterion to 1/2, and the search then stops where its curvature is
         // negative. A thousand rows resolve its minimum.
         let rows = spec_from_dense("rows", Array2::ones((1000, 1)));
@@ -576,7 +569,7 @@ fn a_missing_second_curvature_derivative_is_named() {
     let complete = fit(true, true).expect("the complete Hessian certifies the minimum");
     let certificate = complete.artifacts.criterion_certificate.as_ref();
     assert_eq!(certificate.expect("a searched fit is certified").hessian_psd(), Some(true));
-    let refused = fit(false, true).expect_err("a declared Hessian needs all its terms").to_string();
+    let refused = fit(false, true).expect_err("a Hessian needs all its terms").to_string();
     let missing = "exact_newton_joint_hessiansecond_directional_derivative";
     assert!(refused.contains(missing), "{refused}");
     let on_gradient = fit(false, false).expect("the gradient alone finds the minimum");

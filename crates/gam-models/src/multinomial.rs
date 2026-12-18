@@ -30,9 +30,6 @@ use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_mo
 use gam_problem::ResponseColumnKind;
 use gam_solve::estimate::PValueUnavailable;
 use gam_solve::pirls::dense_block_xtwx;
-/// The covariance-definition axis, re-exported so a caller of this module's
-/// predict surface names the same enum `gam-predict` and the CLI do rather than
-/// reaching across crates for it.
 pub use gam_solve::model_types::InferenceCovarianceMode;
 use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names};
 use gam_terms::inference::smooth_score_test::SmoothTestResult;
@@ -496,28 +493,10 @@ impl std::fmt::Display for MultinomialSeparationCertificate {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Formula-driven multinomial pipeline
-// ---------------------------------------------------------------------------
-//
-// Slice A of the multinomial integration: a single public entry that takes
-// a parsed `EncodedDataset`, a Wilkinson-style formula, and a uniform initial
-// smoothing parameter, then runs the full
-//
-//     parse → termspec → design (X, S blocks) → one-hot Y → REML λ-selection
-//
-// pipeline. `fit_penalized_multinomial_formula` drives the outer REML/LAML
-// loop (via the custom-family path) to select an independent λ per (class,
-// term); `init_lambda` (default 1.0) is only the warm-start seed for every
-// block. The reference class is the last level of the categorical response
-// column as recorded in the dataset schema.
-
-/// Saved-model payload for a multinomial fit driven by a Wilkinson formula.
+/// A fitted multinomial model: what its predictions, tests and summary read, without a refit.
 ///
-/// This is what the FFI returns to Python. It carries everything the Python
-/// `MultinomialModel.predict` path needs to evaluate `softmax(X_new · β)` on
-/// fresh data using the *training* basis / penalty structure (no refit on
-/// predict, no re-derivation of class levels).
+/// Coefficients, covariances and penalties over all classes are stacked class after class,
+/// `θ[a·P + i] = β[i, a]`, and every matrix is stored row by row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultinomialSavedModel {
@@ -525,53 +504,35 @@ pub struct MultinomialSavedModel {
     pub formula: String,
     /// Where the fitted model differs from the literal request.
     pub inference_notes: Vec<String>,
-    /// Names of the *training* response levels in canonical order. The last
-    /// entry is the reference class (η = 0); the first `K - 1` carry the
-    /// active linear-predictor blocks. Class permutations are forbidden:
-    /// this list is fixed at fit time and predictions emit columns in the
-    /// same order.
+    /// The levels of the response. The last is the reference, `η = 0`; the others have the
+    /// coefficient columns, in this order, and predictions have a column for each level, in this
+    /// order.
     pub class_levels: Vec<String>,
-    /// Index of the reference class within `class_levels` — currently always
-    /// `class_levels.len() - 1`, exposed as a field so future "user-pinned
-    /// reference" gauges (e.g. `family='multinomial', reference='setosa'`)
-    /// can land without changing the on-disk shape.
+    /// The place of the reference in `class_levels`: the last.
     pub reference_class_index: usize,
-    /// Resolved term-collection spec used to build `X` at fit time. Replayed
-    /// on predict via [`gam_terms::smooth::build_term_collection_design`].
+    /// The terms with their fitted bases, from which a prediction builds its design
+    /// ([`gam_terms::smooth::build_term_collection_design`]).
     pub resolved_termspec: TermCollectionSpec,
-    /// Active-class coefficient block, shape `(P, K-1)`. Column `a` is the
-    /// coefficient vector for class `class_levels[a]`. Stored flat in
-    /// row-major order to keep the serde payload self-describing.
+    /// `β`, `(P, K − 1)`.
     pub coefficients_flat: Vec<f64>,
-    /// `P` — coefficient count per active class. Matches the column count of
-    /// the design matrix the saved `resolved_termspec` produces.
+    /// `P`, the columns of the design.
     pub p_per_class: usize,
-    /// Number of active classes (`K - 1`).
+    /// `K − 1`.
     pub n_active_classes: usize,
     /// The training table's columns, in dataset-column order. The term spec refers
     /// to a column by its index here and to a factor level by its code here, and a
     /// new table numbers both in its own way.
     pub training_schema: DataSchema,
-    /// Container type of the training table. `"unknown"` is the explicit value
-    /// for Rust/CLI callers without a typed table container; the field is always
-    /// present so persistence never invents presentation state while loading.
+    /// What kind of table the training data came in, `"unknown"` where the caller has no such
+    /// thing.
     pub training_table_kind: String,
-    /// REML/LAML-selected smoothing parameters, one per `(active class, smooth
-    /// term)`, flattened in block-major order: all of class 0's per-term λ,
-    /// then class 1's, and so on. Per-term penalties (#561) mean each active
-    /// class block selects an *independent* λ for every smooth term, so this
-    /// vector has length `Σ_a (#terms in class a)` = `(K − 1) · #terms`. Use
-    /// [`MultinomialSavedModel::lambdas_per_block`] to segment it by class. An
-    /// unpenalized model (no smooth terms) yields an empty vector.
+    /// The selected smoothing parameters, those of the first class, then those of the second. Every
+    /// class has one for each penalty ([`Self::lambda_labels`]), since classes and smooths differ
+    /// in roughness (#561).
     pub lambdas: Vec<f64>,
-    /// Number of smoothing parameters (smooth terms) in each active class
-    /// block, parallel to `class_levels[0..K-1]`. Segments the flat `lambdas`
-    /// vector: class `a`'s λ are `lambdas[Σ_{b<a} lambdas_per_block[b] ..][..
-    /// lambdas_per_block[a]]`. Every entry is identical in the shared-design
-    /// architecture (all classes share the same term structure), but it is
-    /// stored explicitly so consumers never have to assume that.
+    /// How many of [`Self::lambdas`] belong to each active class.
     pub lambdas_per_block: Vec<usize>,
-    /// Newton iterations executed; recorded for the summary report.
+    /// Newton iterations of the fit.
     pub iterations: usize,
     /// The separation evidence that armed the Jeffreys/Firth proper prior on
     /// this fit, or `None` when the unbiased penalized-REML criterion was
@@ -595,143 +556,58 @@ pub struct MultinomialSavedModel {
     pub penalized_neg_log_likelihood: f64,
     /// Unpenalized deviance `−2 log L(β̂)`.
     pub deviance: f64,
-    /// Per-active-class effective degrees of freedom (hat-matrix trace),
-    /// length `K - 1`: the trace of the influence matrix over the class's own
-    /// coefficients. The classes share no coefficient, so their sum is the
-    /// model's.
+    /// The trace of the influence matrix over each active class' coefficients. The classes share
+    /// none, so the sum is the model's.
     pub edf_per_class: Vec<f64>,
-    /// Per-PENALTY effective degrees of freedom, one entry per smoothing
-    /// parameter (length `== lambdas.len()`), aligned block-major with the flat
-    /// [`Self::lambdas`] / [`Self::lambdas_per_block`] layout. Each entry is the
-    /// penalty-block trace EDF `rank(S_k) − λ_k·tr(H⁻¹ S_k)`, clamped to
-    /// `[0, rank(S_k)]`. This is the per-(class, term, penalty) resolution that
-    /// the per-class [`Self::edf_per_class`] SUM deliberately hides: only the
-    /// per-penalty vector reveals whether an individual smooth collapsed onto its
-    /// polynomial null space (its wiggliness λ driven to the λ-cap), which a
-    /// per-class total cannot show. Unlike `edf_per_class`, the entries do NOT
-    /// sum to the model EDF when several penalties share one coefficient range (a
-    /// double-penalty smooth has `Σ_k rank(S_k) > p_per_class`).
+    /// `rank(S_k) − λ_k·tr(H⁻¹S_k)`, within `[0, rank(S_k)]`, for each of [`Self::lambdas`]: which
+    /// part of a smooth has shrunk to nothing. Penalties of one smooth share its coefficients, so
+    /// these don't sum to the model's.
     pub edf_per_penalty: Vec<f64>,
-    /// Joint posterior coefficient covariance `H⁻¹` (#1101), block-ordered to
-    /// match the stacked active-class coefficient vector `β = [β_0; …; β_{K-2}]`
-    /// (class `a`'s `P` coefficients occupy rows/cols `a·P .. (a+1)·P`). This is
-    /// the Laplace covariance the REML driver already computes from the factored
-    /// penalized Hessian; storing it makes posterior-mean prediction and its
-    /// integrated uncertainty well-defined. Flattened row-major over the
-    /// `(P·M)×(P·M)` matrix. This is required by the versioned persistence
-    /// schema: a payload without covariance is not a usable multinomial model.
+    /// The covariance `H⁻¹` of the stacked coefficients at the selected smoothing.
     pub coefficient_covariance_flat: Vec<f64>,
-    /// The first-order smoothing-parameter-uncertainty correction
-    /// `C = J·Var(ρ̂)·Jᵀ` (#2346), in the SAME raw units and block order as
-    /// [`Self::coefficient_covariance_flat`], flattened row-major over the
-    /// `(P·M)×(P·M)` matrix.
-    ///
-    /// `Self::coefficient_covariance_flat` is `V_cond = Var(β | λ̂)`: it answers
-    /// "how wide is the posterior once the smoothing parameters are known
-    /// exactly", and λ̂ is an estimate, not a known. Every other family in this
-    /// library publishes the pair — `InferenceCovarianceMode::{Conditional,
-    /// SmoothingCorrected}` in `gam-predict`, `beta_covariance` /
-    /// `beta_covariance_corrected` on `FitInference` — and the multinomial is
-    /// the one that never got it, so its bands were conditional-only
-    /// (gam#2612, and the #1871 defect one family over).
-    ///
-    /// `C` is stored rather than `V_c = V_cond + C` deliberately: the sum is
-    /// recoverable exactly by addition (`Self::coefficient_covariance` plus
-    /// `Self::smoothing_correction`) while the difference is not
-    /// — subtracting two nearly-equal covariances would lose every digit of a
-    /// correction that is small relative to `V_cond`, which is the regime this
-    /// matrix is most often in.
-    ///
-    /// `None` is a TYPED ABSENCE, never a silent substitution: the outer solve
-    /// retained no ρ curvature, or every ρ coordinate is railed and so has no
-    /// finite variance to propagate (#2337 Thm 2.3).
+    /// What the estimated smoothing parameters add to it, `C = J·Var(ρ̂)·Jᵀ` to first order
+    /// (#2346). `C` is stored and not the sum: it is often so small that a difference of two
+    /// covariances would have no digit of it. `None` where no smoothing parameter has a finite
+    /// variance.
     pub smoothing_correction_flat: Option<Vec<f64>>,
-    /// Joint coefficient-space influence matrix `F = H⁻¹ X'WX` (#1101),
-    /// block-ordered identically to [`Self::coefficient_covariance_flat`].
-    /// Its per-term diagonal block trace is the term's effective degrees of
-    /// freedom and its `tr(F_jj)²/tr(F_jj²)` the Wood reference d.f., feeding
-    /// the rank-truncated Wald smooth-term test in `summary()`. Flattened
-    /// row-major over the `(P·M)×(P·M)` matrix.
+    /// `F = H⁻¹XᵀWX`. The trace of a term's block is its effective degrees of freedom (#1101).
     pub coefficient_influence_flat: Vec<f64>,
-    /// Per-smooth-term coefficient column range within the `P`-wide class
-    /// block and the term's structural penalties (#1101, #3569). Parallel to
-    /// the smooth terms the design produced; replicated across classes by the
-    /// shared-design architecture. Drives the score-test smooth-term table of
-    /// [`Self::smooth_significance`]. Empty for a wholly parametric (no-smooth)
-    /// model.
+    /// The smooth terms, whose columns are the same in every class.
     pub smooth_term_spans: Vec<MultinomialSmoothTermSpan>,
-    /// Training design in the RAW basis, flattened row-major over `(n, P)`.
-    ///
-    /// # Why a saved multinomial model carries its own rows (#2612)
-    ///
-    /// The published prediction is the posterior MEAN probability
-    /// `E[softmax(x'β)]`, and a Laplace summary — `β̂` plus
-    /// [`Self::coefficient_covariance_flat`] — cannot produce it. That summary
-    /// IS the quadratic model of the log-posterior, and the quadratic model is
-    /// exactly what fails: integrating `softmax` against `N(β̂, H⁻¹)` keeps the
-    /// curvature half of the `O(n⁻¹)` correction to a posterior mean and drops
-    /// the skewness half, which on a (quasi-)separated fit is neither small nor
-    /// the same sign. Computing the estimand honestly means evaluating the
-    /// posterior away from the mode, which means the likelihood, which means the
-    /// rows. See [`crate::multinomial_predictive`].
-    ///
-    /// This is the same choice `mgcv` makes when it stores the model frame with
-    /// the fitted object, and it is required rather than optional: a payload
-    /// without it cannot answer the question `predict` is asked.
+    /// The training design, `(n, P)`. A prediction is the posterior mean of a probability, and mode
+    /// and covariance don't give it: near separation the skewness of the posterior matters as much
+    /// as its curvature. So the posterior is evaluated away from the mode, and that needs the rows
+    /// ([`crate::multinomial_predictive`], #2612).
     pub training_design_flat: Vec<f64>,
-    /// Number of training rows `n`; segments [`Self::training_design_flat`].
+    /// `n`.
     pub training_rows: usize,
-    /// Training class index per row, values in `0..K`, aligned to
-    /// [`Self::class_levels`].
+    /// The class of every training row, as its place in [`Self::class_levels`].
     pub training_class_index: Vec<u32>,
-    /// Training row weights, length `n`.
+    /// The weight of every training row.
     pub training_weights: Vec<f64>,
-    /// How many observations the Jeffreys prior counts for on each training row, length `n`, by
-    /// which the posterior mean carries it ([`crate::multinomial_predictive`]). Zero throughout
-    /// where the fit has no such prior.
+    /// How many observations the Jeffreys prior counts for on each training row, by which the
+    /// posterior mean carries it ([`crate::multinomial_predictive`]). Zero where the fit has no
+    /// such prior.
     pub prior_row_weights: Vec<f64>,
-    /// The joint penalty `S_λ` at the selected smoothing parameters, flattened
-    /// row-major over `(P·M, P·M)` in the same stacked class-major order as
-    /// [`Self::coefficient_covariance_flat`].
-    ///
-    /// Stored rather than rebuilt because the coupled `Σ_t λ_t (M ⊗ S_t)`
-    /// carrier (#1587) is assembled from the family's equivariant specs, which
-    /// the saved payload does not otherwise carry — and because reconstructing
-    /// it as `Σ⁻¹(I − F)` would put an inverse of the very matrix whose
-    /// conditioning is the problem on the prediction path.
+    /// The penalty of the stacked coefficients at the selected smoothing. To recover it from the
+    /// covariance would take the inverse of a matrix that can be nearly singular.
     pub joint_penalty_flat: Vec<f64>,
-    /// One descriptive label per *penalty component* within a single active-class
-    /// block, parallel to that block's λ slice (i.e. length
-    /// `lambdas_per_block[0]`). The Marra–Wood double penalty (and tensor /
-    /// operator smooths) emit **more than one** penalty component — hence more
-    /// than one λ — per smooth term, so this is NOT 1:1 with
-    /// [`Self::smooth_term_spans`]: a single `s(x)` term contributes a primary
-    /// wiggliness λ labelled `s(x)` and a null-space shrinkage λ labelled
-    /// `s(x) [null space]`. The summary renderer pairs `lambdas` with these
-    /// labels component-for-component so no λ is ever dropped (#1544). Built from
-    /// the per-component term name + penalty role at fit time; empty only for a
-    /// wholly parametric model.
+    /// One label for each penalty of a class, `s(x)` for the wiggliness of a smooth and `s(x) [null
+    /// space]` for the shrinkage of what that leaves free, so a smooth can have several (#1544).
     pub lambda_labels: Vec<String>,
 }
 
-/// One smooth term's coefficient span within a class block, its structural
-/// penalties and a display label (#1101). The score test of
-/// [`MultinomialSavedModel::smooth_significance`] tests active class `a`'s
-/// copy of the term at `a·P + col_start .. a·P + col_end`, and all classes'
-/// copies together for the joint row (#3569).
+/// A smooth term as its tests need it ([`MultinomialSavedModel::smooth_significance`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultinomialSmoothTermSpan {
-    /// Human-readable term label (the smooth's formula token), for the table.
+    /// The term as the formula writes it.
     pub label: String,
-    /// Start column of the term within the per-class `P`-wide coefficient block.
+    /// Its first column in the design.
     pub col_start: usize,
-    /// End column (exclusive) of the term within the per-class block.
+    /// The column after its last.
     pub col_end: usize,
-    /// The term's structural penalties `S_l`, one per penalty component the
-    /// design placed on exactly this span, each `w × w` row-major with
-    /// `w = col_end − col_start`, at the scale the basis built them. They are
-    /// the variance-component directions the score test refers the term's
-    /// score to; the fitted `λ` are not part of them.
+    /// The penalties on exactly these columns, `w × w`, as the basis built them and without their
+    /// fitted `λ`: the directions of the variance component that the score test asks for.
     pub structural_penalties: Vec<Vec<f64>>,
 }
 
@@ -758,16 +634,8 @@ impl MultinomialSmoothTermSpan {
     }
 }
 
-/// Descriptive label for one penalty *component* (one λ) within a class block,
-/// for the `summary()` per-class λ rollup (#1544). A smooth term can emit
-/// several penalty components — the Marra–Wood double penalty splits `s(x)`
-/// into a primary wiggliness penalty and a null-space shrinkage penalty, and
-/// tensor / operator smooths emit a component per margin / differential
-/// operator — each with its own independently-selected λ. The label is the
-/// term name (from `PenaltyBlockInfo::termname`) plus a role suffix derived
-/// from the penalty's [`PenaltySource`], so each λ in the summary names both
-/// the term it smooths and the role it plays. `pen_idx` is the global penalty
-/// index, used only as a last-resort fallback label.
+/// The label of one penalty in [`MultinomialSavedModel::lambda_labels`]: its term and what it
+/// penalizes there. `pen_idx` stands in where the term is not recorded.
 fn penalty_component_label(info: Option<&PenaltyBlockInfo>, pen_idx: usize) -> String {
     use gam_terms::basis::PenaltySource;
     let term = info
@@ -912,7 +780,7 @@ impl MultinomialSavedModel {
         Ok(())
     }
 
-    /// Training design as an `(n, P)` `ndarray`.
+    /// [`Self::training_design_flat`] as a matrix.
     pub fn training_design(&self) -> Result<Array2<f64>, EstimationError> {
         Array2::from_shape_vec(
             (self.training_rows, self.p_per_class),
@@ -935,12 +803,12 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// The joint penalty `S_λ` ([`Self::joint_penalty_flat`]).
+    /// [`Self::joint_penalty_flat`] as a matrix.
     pub fn joint_penalty(&self) -> Result<Array2<f64>, EstimationError> {
         self.joint_matrix("joint penalty", &self.joint_penalty_flat)
     }
 
-    /// Active-class coefficient block as an `(P, K-1)` `ndarray` view.
+    /// [`Self::coefficients_flat`] as a matrix, a column for each active class.
     pub fn coefficients_active(&self) -> Result<Array2<f64>, EstimationError> {
         Array2::from_shape_vec(
             (self.p_per_class, self.n_active_classes),
@@ -953,72 +821,38 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// The joint posterior covariance `H⁻¹` ([`Self::coefficient_covariance_flat`]).
+    /// [`Self::coefficient_covariance_flat`] as a matrix.
     pub fn coefficient_covariance(&self) -> Result<Array2<f64>, EstimationError> {
         self.joint_matrix("covariance", &self.coefficient_covariance_flat)
     }
 
-    /// The first-order smoothing correction `C = J·Var(ρ̂)·Jᵀ`, or the typed absence documented on
-    /// [`Self::smoothing_correction_flat`].
+    /// [`Self::smoothing_correction_flat`] as a matrix.
     pub fn smoothing_correction(&self) -> Result<Option<Array2<f64>>, EstimationError> {
         let flat = self.smoothing_correction_flat.as_ref();
         flat.map(|flat| self.joint_matrix("smoothing correction", flat)).transpose()
     }
 
-    /// The influence matrix `F = H⁻¹XᵀWX` ([`Self::coefficient_influence_flat`]).
+    /// [`Self::coefficient_influence_flat`] as a matrix.
     pub fn coefficient_influence(&self) -> Result<Array2<f64>, EstimationError> {
         self.joint_matrix("influence", &self.coefficient_influence_flat)
     }
 
-    /// Posterior-mean class probabilities and their marginal standard
-    /// deviations under an explicitly named covariance definition.
+    /// The posterior mean of every class probability at new rows and its standard error under
+    /// `mode`.
     ///
-    /// # What the two modes are
-    ///
-    /// [`InferenceCovarianceMode::Conditional`] is `sd(p_c | λ̂)`, computed by
-    /// [`crate::multinomial_predictive`] as `√(E[p_c²] − E[p_c]²)` from two
-    /// ratios of normalising constants at the selected smoothing. It is the
-    /// exact posterior spread of the probability GIVEN that `λ̂` is the truth.
-    ///
-    /// [`InferenceCovarianceMode::SmoothingCorrected`] additionally propagates
-    /// the uncertainty in `λ̂` itself, by the law of total variance:
+    /// `Conditional` is the posterior deviation at the selected smoothing
+    /// ([`crate::multinomial_predictive`]). `SmoothingCorrected` adds what the estimated smoothing
+    /// parameters contribute, by the law of total variance:
     ///
     /// ```text
-    ///     Var(p_c) = E_ρ[ Var(p_c | ρ) ]  +  Var_ρ( E[p_c | ρ] )
-    ///              ≈ Var(p_c | ρ̂)         +  (∂E[p_c|ρ]/∂ρ)ᵀ V_ρ (∂E[p_c|ρ]/∂ρ)
+    /// Var(p_c) = E_ρ[Var(p_c | ρ)] + Var_ρ(E[p_c | ρ]) ≈ Var(p_c | ρ̂) + gᵀ C g,   g = ∂p_c/∂θ,
     /// ```
     ///
-    /// and the second term needs no new object. To the order the correction is
-    /// itself computed at, `E[p_c | ρ]` moves with `ρ` through the mode
-    /// `θ̂(ρ)`, so `∂E[p_c|ρ]/∂ρ = gᵀ ∂θ̂/∂ρ` with `g = ∂p_c/∂θ` the softmax
-    /// Jacobian at the mode, and
+    /// with `C` the [`Self::smoothing_correction`]. The mean moves with `ρ` through the mode, and
+    /// `g` is taken there: the posterior mean differs from it by `O(1/n)`, which is beyond the
+    /// order of the term. A model without a correction is refused in this mode.
     ///
-    /// ```text
-    ///     Var_ρ( E[p_c|ρ] ) = gᵀ (J V_ρ Jᵀ) g = gᵀ C g
-    /// ```
-    ///
-    /// with `C` to first order the matrix [`Self::smoothing_correction`] carries,
-    /// which is averaged over `ρ`. That
-    /// is the response-scale statement of `V_c = V_cond + C`: the same
-    /// correction, contracted through the same delta-method Jacobian the rest of
-    /// the library uses on the response scale, with no new constant and no new
-    /// approximation order.
-    ///
-    /// `g` is evaluated at the PLUG-IN probabilities `softmax(x'β̂)` rather than
-    /// at the published posterior mean. Those differ by `O(n⁻¹)`, and `g`
-    /// multiplies a term that is itself the first-order correction, so the
-    /// difference enters at an order neither term is accurate to; the plug-in
-    /// Jacobian is the exact derivative of the leading term.
-    ///
-    /// # Errors
-    ///
-    /// Asking for `SmoothingCorrected` on a model that carries no correction is
-    /// an ERROR, not a silent downgrade — the same contract
-    /// `gam-predict`'s `SmoothingCorrected` mode holds.
-    ///
-    /// Each row's standard errors come back on their own: `Ok` over the `K`
-    /// classes, or `Err` carrying why that row has none. One declined row never
-    /// withholds another row's standard errors (#1082).
+    /// A row whose spread can't be computed says why and leaves the others theirs (#1082).
     pub fn predict_probabilities_with_se_in_mode(
         &self,
         x_new: ArrayView2<'_, f64>,
@@ -1029,8 +863,7 @@ impl MultinomialSavedModel {
         Ok((spread.mean, spread.standard_error))
     }
 
-    /// The posterior spread at fresh design rows under `mode`, with the typed
-    /// reason at each row that has none (#1082).
+    /// [`Self::predict_probabilities_with_se_in_mode`] with the mass that the means miss.
     fn predictive_spread_in_mode(
         &self,
         x_new: ArrayView2<'_, f64>,
@@ -1073,15 +906,9 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// `gᵀ C g` per (row, class): the response-scale variance the smoothing
-    /// parameters' own uncertainty contributes to the mean class probability.
-    ///
-    /// The softmax Jacobian factorises as `g_c = u_c ⊗ x` with
-    /// `u_c[a] = p_c(δ_{ca} − p_a)` over the `M` ACTIVE logits (the reference
-    /// class `c = K−1` is included and simply has `δ_{ca} = 0` for every active
-    /// `a`), so the whole `(row, class)` table costs one `M×M` Gram
-    /// `Q[a,b] = xᵀ C_{ab} x` per row and then `K` quadratic forms of size `M`
-    /// against it — never a `d`-dimensional contraction per class.
+    /// `gᵀ C g` for every row and class. The Jacobian is `g_c = u_c ⊗ x` with `u_c[a] = p_c(δ_ca −
+    /// p_a)`, so a row costs one matrix `xᵀ C_ab x` over the active classes and a quadratic form in
+    /// it for each class.
     fn smoothing_variance_of_class_probability(
         &self,
         x_new: ArrayView2<'_, f64>,
@@ -1114,15 +941,13 @@ impl MultinomialSavedModel {
         Ok(variance.mapv(|value| value.max(0.0)))
     }
 
-    /// The posterior mode in the stacked class-major order the joint covariance,
-    /// the joint penalty and [`crate::multinomial_predictive`] all use:
-    /// `θ[a·P + i] = β[i, a]`.
+    /// The coefficients, class after class.
     pub(crate) fn stacked_mode(&self) -> Result<Array1<f64>, EstimationError> {
         Ok(stacked(&self.coefficients_active()?))
     }
 
-    /// Posterior-predictive moments at fresh design rows, by the ratio of
-    /// normalising constants (#2612, [`crate::multinomial_predictive`]).
+    /// The posterior moments of the class probabilities at new rows
+    /// ([`crate::multinomial_predictive`]).
     fn predictive_moments(
         &self,
         x_new: ArrayView2<'_, f64>,
@@ -1138,40 +963,21 @@ impl MultinomialSavedModel {
         .predictive_moments(x_new, want_second_moments)
     }
 
-    /// The variance-component score test of every smooth term (#1101, #3569).
+    /// The score test of every smooth term (#1101, #3569): one row for each active class, whether
+    /// the term moves that class' log-odds against the reference, and with three classes or more
+    /// one for all of them together, whether it moves any probability. Everything else is nuisance.
     ///
-    /// A term enters the model once per active class, `f_a = X_j·β_{j,a}`
-    /// against the reference class, and the table has two kinds of row:
+    /// It is Lin's test ([`gam_terms::inference::smooth_score_test`]) on the stacked score. It
+    /// never reads the `λ` of the term it tests, so a term smoothed to nothing gives an ordinary
+    /// p-value. The dispersion is known, so the reference law is the exact weighted sum of `χ²₁`.
     ///
-    /// - one per `(active class a, term)`, testing `f_a ≡ 0` (the term does not
-    ///   move class `a`'s log-odds against the reference), with the term's other
-    ///   class copies and every other coefficient as nuisance;
-    /// - one joint row per term when `K ≥ 3`, testing `f_a ≡ 0` for every `a`
-    ///   together (the covariate moves no class probability). At `K = 2` the
-    ///   single class row is that test.
+    /// The score is formed at the mode `θ̂` from `XᵀWz = Gθ̂ + ∇ℓ(θ̂)`, `G = XᵀWX`. `Hθ̂` would be
+    /// the same only without the Jeffreys prior, whose mode is not stationary for `ℓ − ½θᵀS_λθ`
+    /// (#2612).
     ///
-    /// Each row is Lin's `sᵀKs` score test of
-    /// [`gam_terms::inference::smooth_score_test`] on the stacked softmax score.
-    /// It never reads the tested term's own `λ`, so it has no `λ → ∞` atom at
-    /// `p = 1`, and the coupled `Σλ‖f_c − f̄‖²` penalty (#1587) enters only
-    /// through the nuisance fit at `β_j = 0`, which is the null the row tests.
-    ///
-    /// The score is formed at the published mode `θ̂` from the working score
-    /// `b = Gθ̂ + ∇ℓ(θ̂) = XᵀWz`, with `G = XᵀW(θ̂)X` the softmax information and
-    /// `H = G + S_λ`. Reading `b` as `Hθ̂` would be wrong for a fit that armed
-    /// the Jeffreys/Firth prior (#2612), whose mode is not stationary for
-    /// `ℓ − ½θᵀS_λθ`.
-    ///
-    /// The joint row's variance component is `(I_M − 11ᵀ/K) ⊗ S_l`, the
-    /// structure of the fitted penalty itself, whose inverse `(I_M + 11ᵀ) ⊗ S_l⁻`
-    /// is the covariance of the reference contrasts `f_a − f_K` of `K` iid class
-    /// effects. Relabelling the reference class maps that covariance to itself,
-    /// so the joint statistic and its null law do not depend on which class is
-    /// the reference.
-    ///
-    /// The softmax is a known-dispersion family, so every reference law is the
-    /// exact weighted `χ²₁` sum. A row the test cannot be formed for carries the
-    /// typed [`PValueUnavailable`] reason.
+    /// The joint row's variance component is `(I − 11ᵀ/K) ⊗ S_l`, as in the fitted penalty. Its
+    /// inverse is the covariance of the contrasts of `K` independent class effects with the
+    /// reference, so the test doesn't depend on which class that is.
     pub fn smooth_significance(
         &self,
     ) -> Result<Vec<MultinomialSmoothSignificance>, EstimationError> {
@@ -1380,10 +1186,7 @@ impl MultinomialSavedModel {
     }
 }
 
-/// `value` rendered like Python's `format(value, f".{significant}g")`. The
-/// exponent is read after rounding to `significant` digits; notation is fixed
-/// when `-4 <= exponent < significant` and scientific otherwise, with trailing
-/// zeros stripped.
+/// `value` as Python's `format(value, f".{significant}g")` writes it.
 fn format_g(value: f64, significant: usize) -> String {
     if value.is_nan() {
         return "nan".to_string();
@@ -1472,22 +1275,18 @@ mod format_g_tests {
 /// Which class effects a [`MultinomialSmoothSignificance`] row tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultinomialSmoothContrast {
-    /// The term's effect on this active class's log-odds against the
-    /// reference class.
+    /// Its effect on the log-odds of this class against the reference.
     Class(String),
-    /// The term's effect on every class at once: the reference-invariant test
-    /// that the covariate moves no class probability.
+    /// Its effect on every class at once, whichever is the reference.
     Joint,
 }
 
-/// One row of the multinomial smooth-significance table (#1101, #3569): the
-/// variance-component score test of one smooth term for one contrast.
+/// One row of [`MultinomialSavedModel::smooth_significance`].
 #[derive(Debug, Clone)]
 pub struct MultinomialSmoothSignificance {
     pub contrast: MultinomialSmoothContrast,
     pub term_label: String,
-    /// `tr(F)` over the tested coefficients, `F = H⁻¹XᵀWX` the fit's influence
-    /// matrix. Display only: the test does not use it.
+    /// The trace of the influence matrix over the tested coefficients, for display.
     pub edf: f64,
     /// The score test, or why this row has none.
     pub test: Result<SmoothTestResult, PValueUnavailable>,
@@ -1521,11 +1320,8 @@ fn one_hot(classes: &[u32], k: usize) -> Array2<f64> {
     })
 }
 
-/// Build `(TermCollectionSpec, TermCollectionDesign)` from a formula against
-/// a categorical-response dataset. Mirrors the early scaffolding inside
-/// `materialize_standard` (response role resolution, geometry-aware spec
-/// build) without touching the scalar-family resolution path — multinomial
-/// owns its own response kind check.
+/// The terms of `formula` and their design on `data`, with the column, name and kind of the
+/// response. What the softmax has no place for is refused here, for every frontend.
 fn build_formula_design_for_multinomial(
     formula: &str,
     data: &EncodedDataset,
@@ -1636,38 +1432,26 @@ fn scale_multinomial_formula_penalty(penalty: PenaltyMatrix, scale: f64) -> Pena
     }
 }
 
-/// Canonical typed inputs for the formula-driven multinomial fit
-/// ([`fit_penalized_multinomial_formula`]).
-///
-/// Every frontend (Rust, CLI, Python FFI) builds this one request, so the
-/// warm-start / outer-search defaults live here rather than being duplicated
-/// per caller. `config` is the same canonical [`FitConfig`] the scalar formula
-/// families consume: `weight_column` is resolved against the dataset and
-/// honored as per-row case weights, and fields the softmax family cannot
-/// consume (offsets, noise/slope formulas, manual Firth, frailty, ...) are
-/// rejected with a typed error instead of being silently dropped.
+/// What [`fit_penalized_multinomial_formula`] fits. Every frontend builds it, so the defaults are
+/// in [`Self::new`] alone. Of `config` the weights are used; what the softmax cannot use, such as
+/// an offset or a noise formula, is refused.
 #[derive(Clone, Copy)]
 pub struct MultinomialFitRequest<'a> {
     pub data: &'a EncodedDataset,
     pub formula: &'a str,
     pub config: &'a FitConfig,
-    /// Warm-start seed for every per-(class, term) smoothing parameter; λ is
-    /// REML/LAML-selected, so this only seeds the outer search.
+    /// Where the search for every smoothing parameter starts.
     pub init_lambda: f64,
-    /// OUTER REML/LAML smoothing-parameter iteration cap. The search ends on its own progress and
-    /// stationarity certificates (#2817); [`Self::new`] sets no cap
-    /// ([`crate::custom_family::DEFAULT_CUSTOM_FAMILY_OUTER_MAX_ITER`]), and a finite value is a
-    /// caller's resource limit that ends the search without a certificate.
+    /// The most steps of that search. It ends on its own (#2817), and [`Self::new`] sets no limit;
+    /// one set by the caller ends it without a fit.
     pub max_iter: usize,
-    /// Requested accuracy, finite and positive: the convergence target of both
-    /// the inner joint-Newton KKT solve and the outer ρ-stationarity test, each
-    /// floored only by its own certificate's resolution (see the convergence
-    /// note inside the fit).
+    /// How closely the inner solve and the search meet their conditions, positive and finite. Each
+    /// stops at the resolution of its own condition.
     pub tol: f64,
 }
 
 impl<'a> MultinomialFitRequest<'a> {
-    /// The canonical production controls shared by the CLI and the Python FFI.
+    /// The defaults of every frontend.
     pub fn new(data: &'a EncodedDataset, formula: &'a str, config: &'a FitConfig) -> Self {
         Self {
             data,
@@ -1680,10 +1464,8 @@ impl<'a> MultinomialFitRequest<'a> {
     }
 }
 
-/// Reject canonical-config fields the softmax multinomial family cannot
-/// consume. Silently dropping a requested offset / noise model / manual Firth
-/// toggle would quietly change the estimand the caller asked for (SPEC 3), so
-/// every unsupported field is a typed error shared by all frontends.
+/// A setting that the softmax cannot use is refused: to drop it would answer another question than
+/// the one asked.
 fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), EstimationError> {
     if config.offset_column.is_some() || config.noise_offset_column.is_some() {
         crate::bail_invalid_estim!(
@@ -1726,9 +1508,8 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
     Ok(())
 }
 
-/// Resolve the canonical `weight_column` into per-row case weights (`None` ⇒
-/// uniform 1.0). Finiteness / non-negativity are enforced by
-/// [`MultinomialFamily::new`], which owns the weight contract.
+/// The weights of the rows, one each without a weight column. [`MultinomialFamily::new`] checks
+/// them.
 fn resolve_multinomial_row_weights(
     data: &EncodedDataset,
     config: &FitConfig,
@@ -2520,17 +2301,9 @@ fn for_each_predict_design_block(
     Ok(())
 }
 
-/// Replay the saved termspec to build the predict-time design on a fresh
-/// dataset, then evaluate the POSTERIOR-MEAN class probabilities
-/// `E[softmax(x'β) | data]`. The predict dataset must carry the same feature
-/// columns the training data did, matched **by name** — it need not reproduce
-/// the training column order, and in particular need not carry the response
-/// column (prediction is for label-free new data).
-///
-/// The posterior mean is computed as a ratio of normalising constants rather
-/// than by integrating `softmax` over the Laplace Gaussian; see
-/// [`crate::multinomial_predictive`] for why the latter is not an approximation
-/// of this estimand (#2612).
+/// The posterior mean of every class probability for the rows of `data`, `(N, K)`. It needs the
+/// columns that the terms read, by name and in any order, and no response. The mean is not the
+/// softmax averaged over the Laplace normal ([`crate::multinomial_predictive`], #2612).
 pub fn predict_multinomial_formula(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -2579,12 +2352,9 @@ pub fn posterior_predict_multinomial_formula(
     Ok(draws)
 }
 
-/// Why one prediction row has no publishable posterior standard deviation (#1082).
-///
-/// `E[p_c²] − E[p_c]²` at `class` is more negative than the row's own
-/// backward-error envelope: the two expansions disagree by more than the spread
-/// being reported, so a clamped `sd = 0` would be a lie. The decision is the
-/// row's own, and every other row publishes its standard errors.
+/// Why a row has no standard errors (#1082): at `class` the variance `E[p²] − E[p]²` is negative by
+/// more than its own rounding, so the two moments disagree by more than the spread, and a zero
+/// would be false. Other rows keep theirs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MultinomialSpreadDecline {
     pub class: usize,
@@ -2603,17 +2373,13 @@ impl std::fmt::Display for MultinomialSpreadDecline {
     }
 }
 
-/// Why one prediction row's `(1 − α)` interval was not published (#1082).
-///
-/// Decisions about the predictive's accuracy are per row: a row that declines
-/// costs only its own interval, and its mean is published either way.
+/// Why a row has no interval (#1082). Its mean and the other rows stand.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MultinomialIntervalDecline {
-    /// The row's missing predictive mass `|Σ_c E[p_c(x)] − 1|` exceeds `α`. That
-    /// much of the row's posterior is unaccounted for by the expansion, so no
-    /// `(1 − α)` statement about where its probabilities lie can be certified.
+    /// The means of the row miss one by more than `α`, so nothing can be said about `1 − α` of its
+    /// posterior.
     MassDefectExceedsAlpha { mass_defect: f64, alpha: f64 },
-    /// The row has no publishable standard deviation to build an interval on.
+    /// It has no standard errors.
     SpreadDeclined(MultinomialSpreadDecline),
 }
 
@@ -2630,8 +2396,7 @@ impl std::fmt::Display for MultinomialIntervalDecline {
     }
 }
 
-/// The posterior spread at a block of rows: each row's standard errors, or the
-/// typed reason that row has none.
+/// Means and standard errors of a block of rows.
 struct PredictiveSpread {
     mean: Array2<f64>,
     standard_error: Vec<Result<Array1<f64>, MultinomialSpreadDecline>>,
@@ -2645,44 +2410,21 @@ pub struct MultinomialPredictionIntervals {
     pub mean_lower: Array2<f64>,
     pub mean_upper: Array2<f64>,
     pub level: f64,
-    /// Exactly which posterior covariance definition the spread — and therefore
-    /// the band — was built from; see
-    /// [`MultinomialSavedModel::predict_probabilities_with_se_in_mode`].
+    /// What the spread covers ([`MultinomialSavedModel::predict_probabilities_with_se_in_mode`]).
     pub covariance_source: InferenceCovarianceMode,
-    /// Per-row `|Σ_c E[p_c(x)] − 1|` before renormalisation, the predictive's
-    /// measured error at that row (see
-    /// [`crate::multinomial_predictive::MultinomialPredictiveMoments::mass_defect`]).
+    /// By how much the means of each row missed one before they were scaled, which measures their
+    /// error ([`crate::multinomial_predictive::MultinomialPredictiveMoments::mass_defect`]).
     pub mass_defect: Array1<f64>,
-    /// `Some` exactly at the rows whose interval is not published, carrying the
-    /// reason. `standard_error`, `mean_lower` and `mean_upper` are NaN on those
-    /// rows; `mean` is published on every row.
+    /// The reason at every row without an interval. Its standard errors and limits are NaN.
     pub declined: Vec<Option<MultinomialIntervalDecline>>,
 }
 
-/// Build a central posterior interval around the posterior mean class
-/// probability. Centre and spread come from the same posterior
-/// ([`crate::multinomial_predictive`]); no plug-in quantity enters the centre.
+/// Central posterior intervals about the posterior mean of every class probability. They cover the
+/// uncertainty of the smoothing parameters where the fit has it.
 ///
-/// # The band is built on the log-odds scale, not on the probability scale
-///
-/// The endpoints are `expit(logit(m) ± z·sd/(m(1−m)))`, the construction
-/// every `gam_predict` mean band uses for a nonlinear link: build the
-/// symmetric interval where the posterior is closest to Gaussian, then carry
-/// it through a MONOTONE map.
-///
-/// A symmetric `m ± z·sd` band on the probability scale, clamped into `[0, 1]`,
-/// is wrong in two ways that both bite exactly where a class probability lives.
-/// It is symmetric about `m` when the posterior of a bounded quantity is not —
-/// the skew grows without bound as `m` approaches an endpoint — and the clamp
-/// silently DELETES the part of the interval that fell outside, so a nominally
-/// 95% band can carry materially less than 95% of the posterior while still
-/// reporting `level = 0.95`. Transforming a log-odds interval has neither
-/// property: `expit` is a bijection onto `(0, 1)`, so no mass is ever clipped
-/// and the asymmetry is produced by the map rather than approximated away.
-///
-/// At `m = ½` the two constructions agree to first order (`d logit/dp = 4` and
-/// the transform is locally affine), so this is not a re-scaling of well-posed
-/// bands — it is a repair of the ones near the boundary.
+/// The limits are `expit(logit(m) ± z·sd/(m(1 − m)))`, as in every mean band of a nonlinear link. A
+/// symmetric band `m ± z·sd` cut at zero and one would be wrong where a probability is near its
+/// end: the posterior is skewed there, and what the cut takes away is missing from the level.
 pub fn predict_multinomial_formula_with_intervals(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -2696,8 +2438,7 @@ pub fn predict_multinomial_formula_with_intervals(
     predict_multinomial_formula_with_intervals_in_mode(model, data, level, source)
 }
 
-/// The same band under an EXPLICITLY named covariance definition; see
-/// [`MultinomialSavedModel::predict_probabilities_with_se_in_mode`].
+/// [`predict_multinomial_formula_with_intervals`] with a named covariance.
 pub fn predict_multinomial_formula_with_intervals_in_mode(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -2712,8 +2453,6 @@ pub fn predict_multinomial_formula_with_intervals_in_mode(
     model.validate()?;
     let z = gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level)
         .map_err(EstimationError::InvalidInput)?;
-    // A `(1 − α)` interval cannot be certified on a row whose missing predictive
-    // mass exceeds `α`; that row declines alone, and every other row publishes.
     let alpha = 1.0 - level;
     let rows = data.values.nrows();
     let unpublished = Array2::<f64>::from_elem((rows, model.class_levels.len()), f64::NAN);
@@ -2755,17 +2494,8 @@ pub fn predict_multinomial_formula_with_intervals_in_mode(
     Ok(out)
 }
 
-/// `expit(logit(m) ± z·sd/(m(1−m)))`, the monotone-transform central interval
-/// for a probability with posterior mean `m` and posterior standard deviation
-/// `sd`.
-///
-/// The delta-method log-odds spread is `sd / (m(1−m))`; `m(1−m)` is the
-/// Jacobian `dp/dlogit p` at `m`. The degenerate ends are handled where they
-/// arise rather than by a clamp afterwards: at `m ∈ {0, 1}` the log-odds scale
-/// does not exist, and a mean that has reached a vertex of the simplex with
-/// spread `sd` has no interval this transform can express, so the symmetric
-/// probability-scale band is the honest answer THERE and only there. `sd = 0`
-/// is a point interval on either scale.
+/// `expit(logit(m) ± z·sd/(m(1 − m)))`, where `m(1 − m)` is the slope of `expit` at the mean `m`. A
+/// mean that is zero or one has no log-odds, and gets the band `m ± z·sd` within `[0, 1]`.
 fn log_odds_interval(mean: f64, standard_error: f64, z: f64) -> (f64, f64) {
     if !(mean.is_finite() && standard_error.is_finite()) || standard_error <= 0.0 {
         return (mean, mean);

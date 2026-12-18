@@ -134,17 +134,10 @@ impl GpuRuntime {
 
     #[cfg(target_os = "linux")]
     fn probe_loaded_driver() -> Result<GpuAvailability, GpuError> {
-        // #1017 probe-first fix: establish cudarc's primary context P and
-        // initialize the CUDA runtime ON IT as the VERY FIRST CUDA action -- before
-        // gam's libloading libcuda preload, the compute-lib dlopens, and device_count.
-        // The clean cuda_context_for-first path works; the probe-first path failed
-        // because a pre-context CUDA touch left the runtime bound to a non-P context,
-        // so later cuBLAS handle creation on the P-stream returned
-        // NOT_INITIALIZED. Making cuda_context_for the first action replicates the
-        // working clean path (CudaContext::new loads libcuda + retains the primary +
-        // ensure runs the runtime init). The libcuda walk before this call opened the
-        // library CudaContext::new opens, and cuda_context_for walks cudarc's
-        // libcudart names where its first runtime call would load them.
+        // The first CUDA action of the process makes cudarc's primary context current and
+        // initializes the runtime on it. After any earlier CUDA call the runtime can belong to
+        // another context, and cuBLAS handles on the primary one then fail with NOT_INITIALIZED
+        // (#1017).
         let primary_ready = cuda_context_for(0).is_some();
         log::trace!("[GPU] probe pre-init primary context + runtime: {primary_ready}");
         match crate::driver::preload_cuda_driver() {
@@ -155,17 +148,9 @@ impl GpuRuntime {
             Err(error) => return Err(error),
         }
 
-        // Driver-only environments (e.g. large-scale workbench images that expose
-        // `libcuda.so.1` but ship no cuBLAS) used to slip
-        // past the libcuda preflight, enable the runtime, and then panic
-        // out of cudarc's `panic_no_lib_found` on the first `CudaBlas::new`
-        // — the panic crossed the PyO3 FFI boundary as a
-        // `ValueError: fit_table panicked inside Rust boundary: Unable to
-        // dynamically load the "cublas" shared library`. Every dispatch site
-        // calls `CudaBlas::new` eagerly during workspace allocation, so we
-        // refuse to advertise GPU unless cuBLAS loads cleanly here. How a
-        // refusal counts is the loader's own verdict
-        // (`runtime_library_admission`).
+        // A machine can have the driver and no cuBLAS. Every dispatch creates a `CudaBlas` first,
+        // and cudarc panics where the library is missing, so such a machine counts as one without
+        // a device. What kind of absence it is, the loader says (`runtime_library_admission`).
         if let Some(absence) =
             Self::runtime_library_admission(crate::driver::require_cublas(), |error| {
                 format!("libcublas unavailable: {error}")
@@ -308,11 +293,6 @@ impl GpuRuntime {
                 reason: "required CUDA runtime resolved to an absent state".to_string(),
             }
         })
-    }
-
-    #[must_use]
-    pub fn selected_device(&self) -> &GpuDeviceInfo {
-        &self.device
     }
 }
 

@@ -360,8 +360,8 @@ mod tests {
         );
     }
 
-    /// A bound that no draw reaches changes no standard error, and one that the draws meet keeps
-    /// the average over the ridge's strength out of them.
+    /// The strength of a ridge is averaged over, also beside a bound on another coefficient that the
+    /// draws meet. A bound that no draw reaches changes no standard error.
     #[test]
     fn only_a_bound_within_reach_changes_the_correction() {
         use crate::model_types::SmoothingCorrectionMethod;
@@ -380,11 +380,9 @@ mod tests {
                 1.0 + 0.1 * x[[i, 1]] + slope * x[[i, 2]] + 0.3 * (1.7 * (i * i) as f64).sin()
             });
             let bounded = bounded_fit(&x, &y, family.clone(), 1.0);
-            let averaged = matches!(
-                bounded.smoothing_correction_method(),
-                Some(SmoothingCorrectionMethod::AveragedOverStrengths { .. })
-            );
-            assert_eq!(averaged, !met, "slope {slope}");
+            let averaged =
+                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0 };
+            assert_eq!(bounded.smoothing_correction_method(), Some(averaged), "slope {slope}");
             if !met {
                 let free = fit_columns(&x, &y, family.clone(), None);
                 let errors = [&bounded, &free]

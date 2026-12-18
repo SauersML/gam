@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::survival::marginal_slope::test_support::skewed_latent_law;
+use crate::test_support::design_derivative;
 
 /// The single-row time-wiggle fixture of the #2893 gates, with an optional score warp.
 fn timewiggle_marginal_slope_family(score_warp: Option<DeviationRuntime>) -> SurvivalMarginalSlopeFamily {
@@ -383,16 +384,7 @@ fn timewiggle_design_psi_blocks_at(
     t: [f64; 2],
 ) -> Vec<Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>> {
     let axis = |(x_psi, x_psi_psi): (Array2<f64>, Array2<f64>), t: f64| {
-        let width = x_psi.ncols();
-        crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-            None,
-            &x_psi + &(&x_psi_psi * t),
-            Array2::zeros((width, width)),
-            None,
-            Some(vec![x_psi_psi]),
-            None,
-            None,
-        )
+        design_derivative(0, &x_psi + &(&x_psi_psi * t), vec![x_psi_psi])
     };
     let [marginal, slope] = timewiggle_design_psi_rows();
     vec![

@@ -29,70 +29,59 @@ struct Hybrid {
 }
 
 impl Hybrid {
-    fn coefficients(self) -> DuchonPartialFractionCoeffs {
-        duchon_partial_fraction_coeffs(self.p, self.s, 1.0 / self.length_scale)
+    fn kernel(self) -> BlendedKernel {
+        BlendedKernel::new(self.length_scale, self.p, self.s, self.d).expect("the kernel")
     }
 
     fn value(self, r: f64) -> f64 {
-        let Self { p, s, d, length_scale } = self;
-        let coefficients = Some(self.coefficients());
-        duchon_matern_kernel_general_from_distance(
-            r,
-            Some(length_scale),
-            p,
-            s,
-            d,
-            coefficients.as_ref(),
-        )
-        .expect("the kernel")
+        self.kernel().value(r).expect("the value")
     }
 
     fn jets(self, r: f64) -> DuchonRadialJets {
-        let Self { p, s, d, length_scale } = self;
-        duchon_radial_jets(r, length_scale, p, s, d, &self.coefficients()).expect("the jets")
+        self.kernel().jets(r).expect("the jets")
     }
 }
 
-/// `φ, q, t, t', t''` at a part of the length scale: the sums of the kernel's parts with 150 digits,
+/// `φ, q, t` at a part of the length scale: the sums of the kernel's parts with 150 digits,
 /// `NAN` where they have no finite limit at the center. With `2p < d` the library takes the constant
 /// `φ(0)` off the value, which no constrained basis sees, and the table has no value either.
 #[test]
 fn duchon_radial_jets_are_exact_near_a_center() {
     const NAN: f64 = f64::NAN;
     let table = [
-        (2, 3, 4, 0.0, [-0.005748286044745337, -0.00041320539936482874, 9.531843122602739e-05, NAN, NAN]),
-        (2, 3, 4, 2e-05, [-0.005748286044805045, -0.0004132053993510552, 9.531843111424388e-05, -1.2590304843091547e-08, -0.0006746418550658351]),
-        (2, 3, 4, 0.01, [-0.005748300971728196, -0.00041320195623454443, 9.530529440447455e-05, -2.810692462361824e-06, -0.0002647161667392774]),
-        (2, 3, 4, 1.0, [-0.005892060568059317, -0.0003841419316172705, 7.074811454170126e-05, -3.477707823178864e-05, 5.756958741153179e-06]),
-        (2, 1, 4, 0.0, [-0.004148983335452923, NAN, NAN, NAN, NAN]),
-        (2, 1, 4, 2e-05, [-0.004148983341028232, -0.037000310896423284, 10956010.333291305, -1288942393127.422, 2.274604223216586e+17]),
-        (2, 1, 4, 0.01, [-0.00414966632575356, -0.017323240082455726, 43.81992350930026, -10311.453222060147, 3639356.647233003]),
-        (2, 1, 4, 1.0, [-0.00579841029079546, -0.003162206243580502, 0.0035501969762682145, -0.009586260419964975, 0.03533455139214573]),
-        (3, 2, 2, 0.0, [-0.015622868202767405, -0.07223509283561871, -0.020286159188225482, 0.0, -0.0011978067331655665]),
-        (3, 2, 2, 2e-05, [-0.015622868213205377, -0.07223509283855006, -0.020286159188398566, -2.0362714451620034e-08, -0.0011978067310734694]),
-        (3, 2, 2, 0.01, [-0.015625477708732977, -0.07223582567390095, -0.020286202457367605, -1.0180623817815923e-05, -0.0011975628528396631]),
-        (3, 2, 2, 1.0, [-0.04305038216954997, -0.07963632973733147, -0.020679033245287155, -0.0008593466048336265, -0.0007670980495096838]),
-        (2, 1, 3, 0.0, [-0.04887051471315511, -0.02254695027135184, NAN, NAN, NAN]),
-        (2, 1, 3, 2e-05, [-0.04887051471641313, -0.02254678117012668, 585.1222259183063, -34419321.60062394, 4049331953284.533]),
-        (2, 1, 3, 0.01, [-0.048871327189527976, -0.022462624208412926, 1.1640350239640704, -137.67500225130738, 32394.654398922514]),
-        (2, 1, 3, 1.0, [-0.05532731442729641, -0.015946931388643528, 0.007036154670879874, -0.012285145092887136, 0.03166798237319731]),
-        (2, 3, 1, 0.0, [0.5066620699945067, 0.3005410202636718, 0.027731582031249997, 0.0, -0.0025588541666666663]),
-        (2, 3, 1, 2e-05, [0.5066620700379348, 0.30054102026767904, 0.02773158203088024, -4.350052082960475e-08, -0.002558854166008684]),
-        (2, 3, 1, 0.01, [0.5066729270569588, 0.30054202206540304, 0.027731489593629796, -2.1749796598850144e-05, -0.0025586907312898036]),
-        (2, 3, 1, 1.0, [0.6170227253607924, 0.3104007493024794, 0.026875456701006894, -0.001882374658127467, -0.0016790664398410008]),
-        (1, 9, 3, 0.0, [NAN, -3.0336126328967637e-05, 1.937894681648186e-06, 0.0, -1.7416929687216877e-07]),
-        (1, 9, 3, 2e-05, [NAN, -3.0336126328687615e-05, 1.9378946816230183e-06, -2.9608780467756935e-12, -1.7416929686313776e-07]),
-        (1, 9, 3, 0.01, [NAN, -3.0336056322635912e-05, 1.9378883897959296e-06, -1.4804326264733839e-09, -1.7416703913301963e-07]),
-        (1, 9, 3, 1.0, [NAN, -2.9647265221081245e-05, 1.8763094408321625e-06, -1.418287738724989e-07, -1.526497957509236e-07]),
-        (1, 9, 16, 2e-05, [NAN, -1.8010195714636004e-15, 2.4354305652302247e-14, -1.3034042627365297e-10, 7.667083928772384e-06]),
-        (1, 9, 16, 0.01, [NAN, -1.8005971980314034e-15, 1.058434397529888e-14, -2.606190188962452e-13, 3.067423036571903e-11]),
-        (1, 9, 16, 1.0, [NAN, -1.129644484904836e-15, 1.0097778469111175e-15, -1.627989124230774e-15, 3.163257783526846e-15]),
+        (2, 3, 4, 0.0, [-0.005748286044745337, -0.00041320539936482874, 9.531843122602739e-05]),
+        (2, 3, 4, 2e-05, [-0.005748286044805045, -0.0004132053993510552, 9.531843111424388e-05]),
+        (2, 3, 4, 0.01, [-0.005748300971728196, -0.00041320195623454443, 9.530529440447455e-05]),
+        (2, 3, 4, 1.0, [-0.005892060568059317, -0.0003841419316172705, 7.074811454170126e-05]),
+        (2, 1, 4, 0.0, [-0.004148983335452923, NAN, NAN]),
+        (2, 1, 4, 2e-05, [-0.004148983341028232, -0.037000310896423284, 10956010.333291305]),
+        (2, 1, 4, 0.01, [-0.00414966632575356, -0.017323240082455726, 43.81992350930026]),
+        (2, 1, 4, 1.0, [-0.00579841029079546, -0.003162206243580502, 0.0035501969762682145]),
+        (3, 2, 2, 0.0, [-0.015622868202767405, -0.07223509283561871, -0.020286159188225482]),
+        (3, 2, 2, 2e-05, [-0.015622868213205377, -0.07223509283855006, -0.020286159188398566]),
+        (3, 2, 2, 0.01, [-0.015625477708732977, -0.07223582567390095, -0.020286202457367605]),
+        (3, 2, 2, 1.0, [-0.04305038216954997, -0.07963632973733147, -0.020679033245287155]),
+        (2, 1, 3, 0.0, [-0.04887051471315511, -0.02254695027135184, NAN]),
+        (2, 1, 3, 2e-05, [-0.04887051471641313, -0.02254678117012668, 585.1222259183063]),
+        (2, 1, 3, 0.01, [-0.048871327189527976, -0.022462624208412926, 1.1640350239640704]),
+        (2, 1, 3, 1.0, [-0.05532731442729641, -0.015946931388643528, 0.007036154670879874]),
+        (2, 3, 1, 0.0, [0.5066620699945067, 0.3005410202636718, 0.027731582031249997]),
+        (2, 3, 1, 2e-05, [0.5066620700379348, 0.30054102026767904, 0.02773158203088024]),
+        (2, 3, 1, 0.01, [0.5066729270569588, 0.30054202206540304, 0.027731489593629796]),
+        (2, 3, 1, 1.0, [0.6170227253607924, 0.3104007493024794, 0.026875456701006894]),
+        (1, 9, 3, 0.0, [NAN, -3.0336126328967637e-05, 1.937894681648186e-06]),
+        (1, 9, 3, 2e-05, [NAN, -3.0336126328687615e-05, 1.9378946816230183e-06]),
+        (1, 9, 3, 0.01, [NAN, -3.0336056322635912e-05, 1.9378883897959296e-06]),
+        (1, 9, 3, 1.0, [NAN, -2.9647265221081245e-05, 1.8763094408321625e-06]),
+        (1, 9, 16, 2e-05, [NAN, -1.8010195714636004e-15, 2.4354305652302247e-14]),
+        (1, 9, 16, 0.01, [NAN, -1.8005971980314034e-15, 1.058434397529888e-14]),
+        (1, 9, 16, 1.0, [NAN, -1.129644484904836e-15, 1.0097778469111175e-15]),
     ];
     for (p, s, d, part, exact) in table {
         let kernel = Hybrid { p, s, d, length_scale: 0.85 };
         let r = part * kernel.length_scale;
         let jets = kernel.jets(r);
-        let got = [jets.phi, jets.q, jets.t, jets.t_r, jets.t_rr, kernel.value(r)];
+        let got = [jets.phi, jets.q, jets.t, kernel.value(r)];
         for (order, (got, exact)) in got.into_iter().zip(exact.into_iter().chain([exact[0]])).enumerate() {
             if !exact.is_nan() {
                 assert_near(got, exact, 1e-12, format_args!("({p}, {s}, {d}) at {part}, {order}"));
@@ -106,12 +95,8 @@ fn duchon_radial_jets_are_exact_near_a_center() {
 #[test]
 fn the_length_scale_slope_of_a_rough_kernel_has_its_limit_at_a_center() {
     for (p, s, d) in [(2, 1, 4), (2, 0, 2), (2, 1, 3), (2, 1, 2), (3, 2, 4)] {
-        let kernel = Hybrid { p, s, d, length_scale: 0.85 };
-        let coefficients = kernel.coefficients();
-        let at = |r: f64| {
-            duchon_partial_fraction_kernel_psi_triplet(r, 0.85, p, s, d, &coefficients)
-                .expect("the kernel and its slopes")
-        };
+        let kernel = Hybrid { p, s, d, length_scale: 0.85 }.kernel();
+        let at = |r: f64| kernel.psi_triplet(r).expect("the kernel and its slopes");
         let ((value, first, second), beside) = (at(0.0), at(1e-7));
         for (order, (center, near)) in
             [(value, beside.0), (first, beside.1), (second, beside.2)].into_iter().enumerate()
@@ -132,20 +117,13 @@ fn duchon_radial_jets_are_derivatives() {
         let jets = kernel.jets(r);
         let t = slope(|h| kernel.jets(r + h).q, 1e-2 * r) / r;
         assert_near(jets.t, t, 1e-7, format_args!("t at {r}"));
-        let t_r = slope(|h| kernel.jets(r + h).t, 1e-2 * r);
-        assert_near(jets.t_r, t_r, 1e-7, format_args!("t' at {r}"));
-        let t_rr = slope(|h| kernel.jets(r + h).t_r, 1e-2 * r);
-        assert_near(jets.t_rr, t_rr, 1e-6, format_args!("t'' at {r}"));
     }
 }
 
 #[test]
 fn duchon_radial_jets_have_their_limits_at_a_center() {
-    let kernel = |s| Hybrid { p: 2, s, d: 4, length_scale: 0.85 };
-    let smooth = kernel(4);
-    assert_near(smooth.jets(0.0).t, smooth.jets(0.85e-4).t, 1e-2, "t");
-    let smoother = kernel(5);
-    assert_near(smoother.jets(0.0).t_rr, smoother.jets(0.85e-4).t_rr, 1e-2, "t''");
+    let kernel = Hybrid { p: 2, s: 4, d: 4, length_scale: 0.85 };
+    assert_near(kernel.jets(0.0).t, kernel.jets(0.85e-4).t, 1e-2, "t");
 }
 
 /// A single Matérn part in 16 dimensions is not a kernel of a spline, and goes as `r⁻¹⁴`. Its
@@ -156,17 +134,15 @@ fn duchon_radial_jets_near_a_center_in_16_dimensions() {
     for kernel in [single, Hybrid { p: 2, s: 4, ..single }] {
         let r = 1e-5;
         let jets = kernel.jets(r);
-        for value in [jets.phi, jets.q, jets.t, jets.t_r, jets.t_rr] {
+        for value in [jets.phi, jets.q, jets.t] {
             assert!(value.is_finite() && value != 0.0, "{value}");
         }
         assert_near(jets.phi_rr, jets.q + r * r * jets.t, 1e-10, "φ''");
-        assert_near(jets.lap, 16.0 * jets.q + r * r * jets.t, 1e-10, "Δφ");
     }
     let [below, floor] =
         [0.25, 1.0].map(|part| single.jets(part * DUCHON_DERIVATIVE_R_FLOOR_REL));
     assert_near(below.q, floor.q, 1e-12, "q");
     assert_near(below.t, floor.t, 1e-12, "t");
-    assert_near(below.lap, floor.lap, 1e-12, "Δφ");
 }
 
 #[test]
@@ -267,23 +243,6 @@ fn the_roughest_matern_kernel_has_no_ratio_at_a_center() {
     }
     let ladder = MaternLadder::new(0.0, scale, nu, 0.0).expect("the ladder");
     assert_eq!(ladder.rung(1, 2), f64::NEG_INFINITY);
-}
-
-#[test]
-fn collocation_matrices_are_finite_at_centers() {
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-    let duchon = duchon_collocation(
-        centers.view(),
-        centers.view(),
-        0.5,
-        DuchonNullspaceOrder::Linear,
-        None,
-        2,
-        None,
-        &mut BasisWorkspace::default(),
-    )
-    .expect("the matrices");
-    assert!(duchon.d1.iter().chain(&duchon.d2).all(|v| v.is_finite()));
 }
 
 #[test]
@@ -409,7 +368,7 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
         (4, 4, 2, 2, 4e-2, 1e-3),
     ] {
         let kernel = Hybrid { p, s, d, length_scale: 1.0 };
-        assert!(kernel.coefficients().a[d / 2 + j] != 0.0);
+        assert!(kernel.kernel().coefficients.a[d / 2 + j] != 0.0);
         let jets = kernel.jets(0.0);
         let got = if j == 1 { jets.phi_rr } else { 3.0 * jets.t };
         let center = kernel.value(0.0);

@@ -657,6 +657,23 @@ impl DesignMatrix {
         <Self as LinearOperator>::diag_gram(self, weights)
     }
 
+    /// `selfᵀ·diag(weights)·right`. Neither design is formed as a whole.
+    pub fn weighted_cross(
+        &self,
+        weights: &Array1<f64>,
+        right: &Self,
+    ) -> Result<Array2<f64>, String> {
+        if right.nrows() != self.nrows() {
+            return Err(format!(
+                "weighted_cross: {} rows on the left and {} on the right",
+                self.nrows(),
+                right.nrows()
+            ));
+        }
+        certify_signed_weights("DesignMatrix::weighted_cross", weights, self.nrows())?;
+        DesignBlock::from(self).weighted_cross(weights, &right.into())
+    }
+
     pub(crate) fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         <Self as DenseDesignOperator>::quadratic_form_diag(self, middle)
     }

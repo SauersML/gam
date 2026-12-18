@@ -2443,20 +2443,6 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
             packed_hessian.extend_from_slice(&channels[row..]);
         }
         let packed = dimension * (dimension + 1) / 2;
-        let gradient_bits = gradient
-            .iter()
-            .enumerate()
-            .fold(0u128, |bits, (axis, &id)| {
-                bits | (u128::from(!graph.is_zero(id)) << axis)
-            });
-        let hessian_bits = packed_hessian
-            .iter()
-            .enumerate()
-            .fold(0u128, |bits, (slot, &id)| {
-                bits | (u128::from(!graph.is_zero(id)) << slot)
-            });
-        let gradient_bits = Literal::u128_unsuffixed(gradient_bits);
-        let hessian_bits = Literal::u128_unsuffixed(hessian_bits);
         let primary_parameters = if at_zero {
             quote!()
         } else {
@@ -2492,12 +2478,7 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
             #visibility fn #order2_name(
                 #primary_parameters
                 #(#surface_parameters),*
-            ) -> ::gam_math::jet_scalar::StaticOrder2Atom<
-                #dimension,
-                #packed,
-                #gradient_bits,
-                #hessian_bits,
-            > {
+            ) -> ::gam_math::jet_scalar::StaticOrder2Atom<#dimension, #packed> {
                 #body
             }
         });

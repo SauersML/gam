@@ -1743,15 +1743,12 @@ fn non_finite_signed_margin(
 /// contraction `J_iᵀ` (marginal+slope design rows) is applied by the caller.
 ///
 /// It is computed by seeding `z` as a THIRD jet variable (index 2) in the SAME
-/// order-≤2 jet algebra the value/gradient/Hessian path uses, carried by the
-/// packed `Order2<3>`/`Tower2<3>` scalar rather than a dense `Tower4<3>`
-/// (#932 row-jet machinery, packed-scalar perf cutover): the
+/// order-≤2 jet algebra the value/gradient/Hessian path uses, `Order2<3>`. The
 /// rigid standard-normal observed index is `η = q·c(g) + g·(s·z)` with
 /// `c(g) = √(1 + (s·g)²)`, `s = probit_scale`, and `ℓ = −w·log Φ(sign·η)`. The
 /// converged-frame mixed partials of the NLL are the off-diagonal Hessian
 /// entries `tower.h[q][z]` and `tower.h[g][z]`, read off in one composition and
-/// NEGATED to the log-likelihood-score convention — the only extra cost over the
-/// production `Tower4<2>` evaluation is the third jet axis.
+/// NEGATED to the log-likelihood-score convention.
 #[inline]
 pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
     marginal: BernoulliMarginalLinkMap,
@@ -1763,20 +1760,14 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
 ) -> Result<[f64; 2], String> {
     // Three jet axes: q = marginal η (0), g = slope (1), z = latent score (2).
     //
-    // #932 perf: this consumer reads ONLY the two mixed Hessian channels
-    // `h[0][2]`/`h[1][2]`, so it needs only the value/gradient/Hessian stack —
-    // the packed `Order2<3>` scalar (operating on its inner `Tower2<3>`), NOT a
-    // dense `Tower4<3>` that would materialise the unused `K³`/`K⁴` `t3`/`t4`
-    // tensors. The order-≤2 channels are bit-identical to the dense tower
-    // (`Tower2::mul`/`compose_unary` match `Tower4` term-for-term), so the read
-    // entries are unchanged; the `q3`/`q4` marginal-link channels are dropped
-    // because no order-≤2 channel of the composed jet reads them.
-    use gam_math::jet_tower::Tower2;
-    let mut q = Tower2::<3>::constant(marginal.q);
+    // Only `h[0][2]` and `h[1][2]` are read, so second order is enough, and the marginal
+    // link's third and fourth derivatives don't enter.
+    use gam_math::jet_scalar::{JetField, JetScalar, Order2};
+    let mut q = Order2::<3>::constant(marginal.q);
     q.g[0] = marginal.q1;
     q.h[0][0] = marginal.q2;
-    let slope = Tower2::<3>::variable(g, 1);
-    let z_var = Tower2::<3>::variable(z, 2);
+    let slope = Order2::<3>::variable(g, 1);
+    let z_var = Order2::<3>::variable(z, 2);
     let observed_slope = slope * probit_scale;
     let c = (observed_slope * observed_slope + 1.0).sqrt();
     // η = q·c + g·(s·z): z enters linearly through the slope×z product, so the
@@ -1798,9 +1789,7 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
             marginal.q
         ));
     }
-    // Order-≤2 composition consumes only the leading `[f, f', f'']` of the
-    // certified `[f64; 5]` derivative stack.
-    let tower = signed.compose_unary([stack[0], stack[1], stack[2]]);
+    let tower = signed.compose_unary(stack);
     // #1131: `tower` is the NLL `ℓ = −w·log Φ`, so `tower.h[·][z]` is the mixed
     // partial of the NLL. Negate to the LOG-LIKELIHOOD-score convention
     // `s = ∂²(log L)/∂(primary)∂z = −∂²ℓ/∂(primary)∂z`, under which the
@@ -2581,6 +2570,9 @@ mod jet_tower_oracle_tests {
     /// per outcome branch, each a `faster` contract on the shared
     /// [`SpeedGate`], which is what the release lane derives and fails
     /// closed on.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, shipped / by hand: `y = 1`
+    /// 2676 / 2825, `y = 0` 2676 / 2870.
     #[test]
     fn release_measure_rigid_bernoulli_vgh_vs_hand_chain_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
@@ -2594,12 +2586,6 @@ mod jet_tower_oracle_tests {
         ];
         let probit_scale = 0.8;
 
-        // Repetitions x iterations, not rounds x iterations: the arms are timed
-        // adjacent within each repetition and in a randomised order, so drift
-        // slower than one repetition divides out of that repetition's ratio.
-        // The local `best_ns` this replaces timed each arm to completion in a
-        // fixed order and took a minimum, which is the shape that cannot
-        // separate a real margin from a systematic first-versus-second offset.
         // One arm call evaluates ROWS rows: a single row is ~90 ns, of the same
         // order as a closure call, and the harness must not be what is measured.
         const ROWS: usize = 64;
