@@ -5,9 +5,7 @@ use crate::basis::{
 };
 
 use super::term_design::factor_by_level_gate;
-use super::{FactorSmoothFlavour, SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability};
-
-use std::collections::BTreeSet;
+use super::{SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability};
 
 /// Every column the smooth reads: its covariates and, in column order with
 /// them, its `by=` or grouping column.
@@ -52,15 +50,11 @@ fn basis_has_frozen_identifiability(basis: &SmoothBasisSpec) -> bool {
     match basis {
         SmoothBasisSpec::ByVariable { inner, .. } => basis_has_frozen_identifiability(inner),
         SmoothBasisSpec::BSpline1D { spec, .. } => {
-            matches!(
-                spec.identifiability,
-                BSplineIdentifiability::FrozenTransform { .. }
-            )
+            matches!(spec.identifiability, BSplineIdentifiability::FrozenTransform { .. })
         }
-        SmoothBasisSpec::ThinPlate { spec, .. } => matches!(
-            spec.identifiability,
-            SpatialIdentifiability::FrozenTransform { .. }
-        ),
+        SmoothBasisSpec::ThinPlate { spec, .. } => {
+            matches!(spec.identifiability, SpatialIdentifiability::FrozenTransform { .. })
+        }
         SmoothBasisSpec::Sphere { spec, .. } => {
             matches!(spec.center_strategy, CenterStrategy::UserProvided(_))
                 || matches!(
@@ -75,165 +69,90 @@ fn basis_has_frozen_identifiability(basis: &SmoothBasisSpec) -> bool {
                     ConstantCurvatureIdentifiability::FrozenTransform { .. }
                 )
         }
-        SmoothBasisSpec::Matern { spec, .. } => matches!(
-            spec.identifiability,
-            MaternIdentifiability::FrozenTransform { .. }
-        ),
+        SmoothBasisSpec::Matern { spec, .. } => {
+            matches!(spec.identifiability, MaternIdentifiability::FrozenTransform { .. })
+        }
         SmoothBasisSpec::FactorSmooth { spec } => spec.group_frozen_levels.is_some(),
-        SmoothBasisSpec::Duchon { spec, .. } => matches!(
-            spec.identifiability,
-            SpatialIdentifiability::FrozenTransform { .. }
-        ),
+        SmoothBasisSpec::Duchon { spec, .. } => {
+            matches!(spec.identifiability, SpatialIdentifiability::FrozenTransform { .. })
+        }
         SmoothBasisSpec::Pca {
             centered,
             center_mean,
             ..
         } => !*centered || center_mean.is_some(),
-        SmoothBasisSpec::TensorBSpline { spec, .. } => matches!(
-            spec.identifiability,
-            TensorBSplineIdentifiability::FrozenTransform { .. }
-        ),
-    }
-}
-
-fn compare_smooth_ownership_priority(
-    lhs_idx: usize,
-    lhs: &SmoothTermSpec,
-    rhs_idx: usize,
-    rhs: &SmoothTermSpec,
-) -> std::cmp::Ordering {
-    let lhs_cols = smooth_term_feature_cols(lhs);
-    let rhs_cols = smooth_term_feature_cols(rhs);
-    lhs_cols
-        .len()
-        .cmp(&rhs_cols.len())
-        .then_with(|| lhs_cols.cmp(&rhs_cols))
-        .then_with(|| smooth_basis_family_rank(&lhs.basis).cmp(&smooth_basis_family_rank(&rhs.basis)))
-        .then_with(|| lhs.name.cmp(&rhs.name))
-        .then(lhs_idx.cmp(&rhs_idx))
-}
-
-/// The grouping column of a sum-to-zero factor *deviation* smooth
-/// (`s(g, x, bs="sz")`), or `None` for any other smooth.
-///
-/// An sz smooth's per-level design columns are sum-to-zero ACROSS the grouping
-/// factor at every covariate value (the last level's block is `-Σ` of the
-/// others, so each contrast column's across-group sum vanishes pointwise). They
-/// are therefore orthogonal to — never spanned by — any owner smooth that does
-/// not itself vary with that factor. Ownership/orthogonalization against such an
-/// owner (e.g. the shared `s(x)` in the canonical `s(x) + s(g, x, bs="sz")`)
-/// would residualize the genuine deviation away, collapsing every group's curve
-/// to a constant offset (#1605 — the same failure family as the factor-`by`
-/// level gate #1276). The sz block is self-identified by its own sum-to-zero
-/// contrast + penalty, so it needs no owner block.
-///
-/// The curves of `Fs` do overlap a shared `s(x)`. They keep their average because they are
-/// random ([`SmoothBasisSpec::is_random_curve`]).
-fn factor_sum_to_zero_group_col(term: &SmoothTermSpec) -> Option<usize> {
-    match &term.basis {
-        SmoothBasisSpec::FactorSmooth { spec }
-            if matches!(spec.flavour, FactorSmoothFlavour::Sz) =>
-        {
-            Some(spec.group_col)
+        SmoothBasisSpec::TensorBSpline { spec, .. } => {
+            matches!(spec.identifiability, TensorBSplineIdentifiability::FrozenTransform { .. })
         }
-        _ => None,
     }
 }
 
-fn smooth_is_owned_by_prior_term(owner: &SmoothTermSpec, target: &SmoothTermSpec) -> bool {
-    if target.basis.is_random_curve() {
+/// Whether `target` leaves to `owner` what both can describe: it reads all columns of `owner`.
+///
+/// `ti()`, `bs="sz"` and random curves leave nothing to anybody, for the reasons at the three
+/// questions asked here. The curve of one level of a factor `by=` is zero on all other rows, so a
+/// smooth that is not for the same level does not span it: `s(x)` made `s(x, by=g)` zero (#1276).
+/// What such a curve leaves to the effect of its level is up to [`factor_by_level_gate`].
+fn leaves_shared_part(
+    target: &SmoothTermSpec,
+    target_cols: &[usize],
+    owner: &SmoothTermSpec,
+    owner_cols: &[usize],
+) -> bool {
+    let basis = &target.basis;
+    if basis.is_marginally_centered_tensor()
+        || basis.is_sum_to_zero_factor_smooth()
+        || basis.is_random_curve()
+    {
         return false;
     }
-    // A factor-`by=` level smooth is row-gated (zero off its level), so its
-    // columns lie outside the span of any owner that is not gated to the SAME
-    // (by_col, level): the un-gated population smooth `s(x)` does not span the
-    // group deviation `s(x, by=g==level)`. Residualizing the gated deviation
-    // against the population smooth collapses it to zero (#1276). Identifiability
-    // of the deviation comes from its own factor-level gate + penalty, handled
-    // by `factor_by_level_gate` in design construction — not from ownership.
     let gate = factor_by_level_gate(target);
     if gate.is_some() && factor_by_level_gate(owner) != gate {
         return false;
     }
-    // A sum-to-zero factor deviation smooth is orthogonal to any owner that does
-    // not vary with its grouping factor (its columns sum to zero across that
-    // factor). Such an owner cannot span it, so skip ownership — otherwise the
-    // deviation is residualized down to a per-group constant and the curve
-    // shape is lost (#1605).
-    if let Some(group_col) = factor_sum_to_zero_group_col(target) {
-        let owner_features = smooth_term_feature_cols(owner)
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        if !owner_features.contains(&group_col) {
-            return false;
-        }
-    }
-    let owner_features = smooth_term_feature_cols(owner)
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    let target_features = smooth_term_feature_cols(target)
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    owner_features.is_subset(&target_features)
+    owner_cols.iter().all(|column| target_cols.contains(column))
 }
 
-/// Static (spec-only) description of the hierarchical smooth-ownership decomposition.
-///
-/// This is the single source of truth for the deterministic ownership policy that
-/// `place_smooth_terms` uses during the fit: the processing order of
-/// smooth terms, the feature columns each term spans, the candidate lower-order owners of
-/// each term (nested/duplicate feature sets), and the basis-family rank used as a
-/// tie-breaker. The fit engine consumes this structure and additionally applies a numerical
-/// cross-residual overlap test on the realized design columns; the CLI structure-warning
-/// path consumes the same structure for diagnostic messages, so both paths agree on which
-/// smooths own which subspaces.
+/// Which smooth gives up what it shares with which others, by the specs alone. The fit looks in
+/// the design whether they share anything, and the advice about a formula reads the same.
 pub(crate) struct SmoothStructureAnalysis {
-    /// Smooth-term indices sorted into ownership-processing order (lowest priority first):
-    /// lower-order / narrower smooths come first and own their subspaces.
+    /// The smooths with those of fewer columns first, which keep what they share with later ones.
     pub ownership_order: Vec<usize>,
-    /// `term_feature_cols[idx]` are the sorted, deduplicated feature columns that smooth term
-    /// `idx` spans (indexed by the original smooth-term index, not by `ownership_order`).
-    pub term_feature_cols: Vec<Vec<usize>>,
-    /// `term_owners[idx]` are the indices of prior (in `ownership_order`) smooth terms whose
-    /// feature set is a subset of term `idx`'s feature set, i.e. candidate owners of `idx`.
-    /// The list is given in ownership-processing order.
+    /// For each smooth the earlier ones it leaves something to, in their order.
     pub term_owners: Vec<Vec<usize>>,
 }
 
-/// Compute the static hierarchical smooth-ownership decomposition from the smooth-term specs.
-///
-/// `smoothspecs` is the same slice that `place_smooth_terms` receives.
 pub(crate) fn analyze_smooth_ownership(smoothspecs: &[SmoothTermSpec]) -> SmoothStructureAnalysis {
-    let term_feature_cols: Vec<Vec<usize>> =
-        smoothspecs.iter().map(smooth_term_feature_cols).collect();
-
+    let columns: Vec<Vec<usize>> = smoothspecs.iter().map(smooth_term_feature_cols).collect();
+    let priority = |index: usize| {
+        let (term, cols) = (&smoothspecs[index], &columns[index]);
+        (cols.len(), cols, smooth_basis_family_rank(&term.basis), &term.name, index)
+    };
     let mut ownership_order: Vec<usize> = (0..smoothspecs.len()).collect();
-    ownership_order.sort_by(|&lhs, &rhs| {
-        compare_smooth_ownership_priority(lhs, &smoothspecs[lhs], rhs, &smoothspecs[rhs])
-    });
+    ownership_order.sort_by(|&a, &b| priority(a).cmp(&priority(b)));
 
     let mut term_owners = vec![Vec::<usize>::new(); smoothspecs.len()];
-    for (pos, &target_idx) in ownership_order.iter().enumerate() {
-        let target = &smoothspecs[target_idx];
-        term_owners[target_idx] = ownership_order[..pos]
-            .iter()
-            .copied()
-            .filter(|&owner_idx| smooth_is_owned_by_prior_term(&smoothspecs[owner_idx], target))
-            .collect();
+    for (place, &target) in ownership_order.iter().enumerate() {
+        let owns = |&owner: &usize| {
+            leaves_shared_part(
+                &smoothspecs[target],
+                &columns[target],
+                &smoothspecs[owner],
+                &columns[owner],
+            )
+        };
+        term_owners[target] = ownership_order[..place].iter().copied().filter(owns).collect();
     }
-
-    SmoothStructureAnalysis {
-        ownership_order,
-        term_feature_cols,
-        term_owners,
-    }
+    SmoothStructureAnalysis { ownership_order, term_owners }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::basis::{BSplineBasisSpec, BSplineKnotSpec, OneDimensionalBoundary};
-    use crate::smooth::{ByVariableSpec, ShapeConstraint};
+    use crate::smooth::{
+        ByVariableSpec, FactorSmoothFlavour, FactorSmoothSpec, ShapeConstraint, TensorBSplineSpec,
+    };
 
     fn bspline(feature_col: usize) -> SmoothBasisSpec {
         SmoothBasisSpec::BSpline1D {
@@ -292,6 +211,34 @@ mod tests {
             Vec::<usize>::new(),
             "ungated s(x) must not own the row-gated by-factor deviation smooth"
         );
+    }
+
+    /// `ti(x, z)` and `s(g, x, bs="sz")` hold no `s(x)`, and leave nothing to one (#1470, #1605).
+    #[test]
+    fn smooths_without_main_effects_have_no_owner() {
+        let SmoothBasisSpec::BSpline1D { spec: marginal, .. } = bspline(0) else {
+            unreachable!()
+        };
+        let ti = SmoothBasisSpec::TensorBSpline {
+            feature_cols: vec![0, 1],
+            spec: TensorBSplineSpec {
+                identifiability: TensorBSplineIdentifiability::MarginalSumToZero,
+                ..Default::default()
+            },
+        };
+        let sz = SmoothBasisSpec::FactorSmooth {
+            spec: FactorSmoothSpec {
+                feature_col: 0,
+                group_col: 1,
+                marginal,
+                flavour: FactorSmoothFlavour::Sz,
+                group_frozen_levels: None,
+            },
+        };
+        for basis in [ti, sz] {
+            let specs = vec![term("s(x)", bspline(0)), term("rest", basis)];
+            assert!(analyze_smooth_ownership(&specs).term_owners[1].is_empty());
+        }
     }
 
     #[test]
