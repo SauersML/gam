@@ -58,6 +58,19 @@ mod tests {
     use super::*;
     use crate::gamlss::channel_rows::dot;
 
+    /// The fourth derivative `6w/s⁴` of `−w·ln s` is a number in both rows, and `s⁻⁴` alone is not.
+    #[test]
+    fn a_light_row_with_a_small_slope_keeps_its_fourth_derivative_932() {
+        let ones = [1.0; 3];
+        for (event, slope, fourth) in
+            [(1.0e-200, 1.0e-100, 6.0e200), (1.0e200, 1.0e100, 6.0e-200)]
+        {
+            let row = HazardRow { event, per_slope: 1.0 / slope, ..HazardRow::default() };
+            let computed = row.curvature(&[&ones, &ones]).expect("a curvature")[SLOPE][SLOPE];
+            assert!((computed / fourth - 1.0).abs() <= 2e-12, "{computed:e}, not {fourth:e}");
+        }
+    }
+
     /// Every order is the slope of the one below it, from the loss to the fifth derivative, in rows
     /// with and without a late entry and an event.
     #[test]

@@ -6,7 +6,6 @@ use crate::gamlss::likelihood_rows::{PointDerivatives, PointRows};
 use crate::model_types::EstimationError;
 use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_av_into};
 use gam_problem::{Coefficients, HyperOperator, LinearPredictor};
-use gam_row_macros::row_atom;
 use gam_solve::pirls::{
     ConstraintSet, LinearInequalityConstraints, WorkingModel as PirlsWorkingModel, WorkingState,
     array1_l2_norm,
@@ -225,22 +224,6 @@ pub const ENTRY_AT_ORIGIN_THRESHOLD: f64 = 1e-8;
 /// deliberately does not approximate.
 pub(crate) const SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL: f64 = 1.0e-8;
 
-row_atom! {
-    fn cause_specific_row [order2](
-        eta_exit,
-        eta_entry,
-        derivative;
-        weight: scale,
-        entry_active: bool,
-        event: bool
-    ) {
-        weight
-            * (exp(eta_exit)
-                - entry_active * exp(eta_entry)
-                - event * (eta_exit + ln(derivative)))
-    }
-}
-
 /// Frozen local coordinates for exact saved-model ALO replay of one
 /// cause-specific transformation/Weibull survival row.
 pub struct CauseSpecificSurvivalAloRowInput {
@@ -256,16 +239,12 @@ pub struct CauseSpecificSurvivalAloRowInput {
 /// `[eta_exit, eta_entry, derivative_exit]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CauseSpecificSurvivalAloRowGeometry {
-    pub negative_log_likelihood: f64,
     pub nll_score: [f64; 3],
     pub observed_hessian: [[f64; 3]; 3],
 }
 
-/// Evaluate the exact order-two row atom shared with survival fitting.
-///
-/// Inactive entry/event channels are canonicalised before evaluation so their
-/// score and curvature are exactly zero and cannot form `0 * overflow` or
-/// `0 * log(nonpositive)` intermediates.
+/// The score and the curvature of the row that the fit takes its own from. The predictor of a part
+/// that the row does not have is not read.
 pub fn cause_specific_survival_alo_row_geometry(
     input: CauseSpecificSurvivalAloRowInput,
 ) -> Result<CauseSpecificSurvivalAloRowGeometry, String> {
@@ -282,7 +261,6 @@ pub fn cause_specific_survival_alo_row_geometry(
     // score/curvature row into a diagnostic failure.
     if input.prior_weight == 0.0 {
         return Ok(CauseSpecificSurvivalAloRowGeometry {
-            negative_log_likelihood: 0.0,
             nll_score: [0.0; 3],
             observed_hessian: [[0.0; 3]; 3],
         });
@@ -293,56 +271,34 @@ pub fn cause_specific_survival_alo_row_geometry(
             input.eta_exit
         ));
     }
-    let eta_entry = if input.entry_active {
-        if !input.eta_entry.is_finite() {
-            return Err(format!(
-                "cause-specific saved ALO active entry index must be finite, got {}",
-                input.eta_entry
-            ));
-        }
-        input.eta_entry
-    } else {
-        0.0
-    };
-    let derivative_exit = if input.event {
-        if !input.derivative_exit.is_finite() || input.derivative_exit <= 0.0 {
-            return Err(format!(
-                "cause-specific saved ALO event derivative must be positive and finite, got {}",
-                input.derivative_exit
-            ));
-        }
-        input.derivative_exit
-    } else {
-        1.0
-    };
-    let atom = cause_specific_row_order2(
-        input.eta_exit,
-        eta_entry,
-        derivative_exit,
-        input.prior_weight,
-        input.entry_active,
-        input.event,
-    );
-    let gradient = atom.gradient();
-    let observed_hessian =
-        std::array::from_fn(|row| std::array::from_fn(|column| atom.hessian_at(row, column)));
-    if !atom.value().is_finite()
-        || gradient.iter().any(|value| !value.is_finite())
-        || observed_hessian
-            .iter()
-            .flatten()
-            .any(|value| !value.is_finite())
-    {
+    if input.entry_active && !input.eta_entry.is_finite() {
         return Err(format!(
-            "cause-specific saved ALO row geometry is non-finite: nll={}, score={gradient:?}, hessian={observed_hessian:?}",
-            atom.value(),
+            "cause-specific saved ALO active entry index must be finite, got {}",
+            input.eta_entry
         ));
     }
-    Ok(CauseSpecificSurvivalAloRowGeometry {
-        negative_log_likelihood: atom.value(),
-        nll_score: gradient,
-        observed_hessian,
-    })
+    if input.event && !(input.derivative_exit.is_finite() && input.derivative_exit > 0.0) {
+        return Err(format!(
+            "cause-specific saved ALO event derivative must be positive and finite, got {}",
+            input.derivative_exit
+        ));
+    }
+    let weight = input.prior_weight;
+    let mut row = HazardRow { exit: weight * input.eta_exit.exp(), ..HazardRow::default() };
+    if input.entry_active {
+        row.entry = weight * input.eta_entry.exp();
+    }
+    if input.event {
+        (row.event, row.per_slope) = (weight, input.derivative_exit.recip());
+    }
+    let (nll_score, observed_hessian) = (row.gradient()?, row.curvature(&[])?);
+    if !nll_score.iter().chain(observed_hessian.iter().flatten()).all(|value| value.is_finite()) {
+        return Err(format!(
+            "cause-specific saved ALO row geometry is non-finite: score={nll_score:?}, \
+             hessian={observed_hessian:?}"
+        ));
+    }
+    Ok(CauseSpecificSurvivalAloRowGeometry { nll_score, observed_hessian })
 }
 
 pub fn survival_event_code_from_value(value: f64, row_index: usize) -> Result<u8, String> {
@@ -2542,8 +2498,6 @@ mod tests {
             event: true,
         })
         .expect("valid cause-specific row");
-        let expected_nll =
-            weight * (eta_exit.exp() - eta_entry.exp() - eta_exit - derivative_exit.ln());
         let expected_score = [
             weight * (eta_exit.exp() - 1.0),
             -weight * eta_entry.exp(),
@@ -2554,7 +2508,6 @@ mod tests {
             [0.0, -weight * eta_entry.exp(), 0.0],
             [0.0, 0.0, weight / derivative_exit.powi(2)],
         ];
-        assert!((geometry.negative_log_likelihood - expected_nll).abs() <= 2.0e-14);
         for row in 0..3 {
             assert!((geometry.nll_score[row] - expected_score[row]).abs() <= 2.0e-14);
             for column in 0..3 {
@@ -2569,6 +2522,26 @@ mod tests {
             (geometry.observed_hessian[0][0] - score_meat).abs() > 1.0e-2,
             "survival observed W and empirical score meat C must remain separate"
         );
+    }
+
+    #[test]
+    fn saved_cause_specific_alo_does_not_read_the_predictor_of_an_absent_part_932() {
+        let row = |absent: f64| {
+            cause_specific_survival_alo_row_geometry(CauseSpecificSurvivalAloRowInput {
+                eta_exit: 0.4,
+                eta_entry: absent,
+                derivative_exit: absent,
+                prior_weight: 2.2,
+                entry_active: false,
+                event: false,
+            })
+            .expect("a censored row from the origin")
+        };
+        let expected = row(1.0);
+        assert_eq!(expected.nll_score[1..], [0.0; 2]);
+        for absent in [0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(row(absent), expected);
+        }
     }
 
     fn by_cause(hazards: &Array3<f64>) -> Vec<Array2<f64>> {
