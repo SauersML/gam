@@ -132,7 +132,7 @@ fn build_wahba_basis(
         basis.design(kernel.index_axis(Axis(2), 0), low_degree(data).view());
     let (transform, gauge) = sphere_chart(spec, raw_design.ncols())?;
     let roughness = ConstructiveQuadratic::try_from_dense_psd(
-        symmetrize_penalty(&basis.roughness()),
+        symmetrize(&basis.roughness()),
         "Wahba sphere raw roughness",
     )?
     .restricted(&gauge, "Wahba sphere identifiability")?;
@@ -149,7 +149,7 @@ fn build_wahba_basis(
             basis.center_kernel.view(),
             low_degree(basis.centers.view()).view(),
         ));
-        let function_gram = symmetrize_penalty(&fast_ata(&at_centers));
+        let function_gram = symmetrize(&fast_ata(&at_centers));
         if let Some(ridge) = function_space_nullspace_shrinkage(roughness.dense(), &function_gram)? {
             let (ridge, scale) = normalize_penalty(&ridge);
             candidates.push(PenaltyCandidate {
