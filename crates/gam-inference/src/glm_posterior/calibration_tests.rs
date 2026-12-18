@@ -10,7 +10,7 @@ use super::{GlmFlatInputs, sample_glm_posterior};
 use crate::draws::{PosteriorSamples, SamplingConfig};
 use crate::truncated_gaussian::standard_normal;
 use gam_linalg::faer_ndarray::FaerCholesky;
-use gam_linalg::triangular::{back_substitution_lower_transpose, cholesky_solve_vector};
+use gam_linalg::triangular::back_substitution_lower_transpose;
 use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
     StandardLink,
@@ -60,8 +60,7 @@ impl Model {
             let eta = self.x.dot(&beta) + &self.offset;
             let weights = eta.mapv(|eta| self.cumulant(eta).2).insert_axis(Axis(1));
             let hessian = self.x.t().dot(&(&self.x * &weights)) + &self.penalty;
-            let lower = hessian.cholesky(faer::Side::Lower).expect("concave").lower_triangular();
-            let mut step = cholesky_solve_vector(&lower, &gradient);
+            let mut step = hessian.cholesky(faer::Side::Lower).expect("concave").solvevec(&gradient);
             if gradient.dot(&step) < 1e-16 {
                 return (beta, hessian);
             }
