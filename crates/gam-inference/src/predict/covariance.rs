@@ -2,11 +2,11 @@
 //! integrates, and the definition its bands are asked for.
 
 use crate::predict::InferenceCovarianceMode;
-use crate::predict::linalg::PredictionCovarianceBackend;
-use gam_linalg::matrix::SymmetricMatrix;
+use crate::predict::linalg::{FactorizedCovariance, PredictionCovarianceBackend};
 use gam_problem::EstimationError;
 use gam_solve::model_types::{CovarianceDeclined, PosteriorCenter, UnifiedFitResult};
 use ndarray::{Array1, Array2, ArrayView2, s};
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// What the posterior-mean point is conditional on when the fit withheld its coefficient covariance
@@ -127,20 +127,14 @@ pub(crate) fn conditional_covariance<'a>(
             .map_err(EstimationError::InvalidInput)?,
         None => None,
     };
-    PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
-        SymmetricMatrix::Dense(hessian.clone()),
-        scale,
-        correction,
-    )
-    .and_then(|backend| match gauge_lift {
-        Some(lift) => backend.with_gauge_lift(lift),
-        None => Ok(backend),
-    })
-    .map_err(|err| {
+    let mut law = FactorizedCovariance::new(hessian.clone(), scale).map_err(|err| {
         EstimationError::InvalidInput(format!(
             "{label}: failed to build the saved penalized-Hessian precision: {err}"
         ))
-    })
+    })?;
+    law.truncation = correction.map(Cow::Borrowed);
+    law.lift = gauge_lift;
+    Ok(PredictionCovarianceBackend::from_factorized(law))
 }
 
 /// The covariance behind a band, in exactly the definition asked for. A fit that withheld its
@@ -273,36 +267,30 @@ fn smoothing_corrected_factorized_backend<'a>(
         .as_ref()
         .and_then(|geometry| geometry.constrained_posterior.as_ref());
     let scale = fit.coefficient_covariance_scale()?;
-    let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-        SymmetricMatrix::Dense(factors.grown(hessian)),
-        scale * factors.noise,
-    )
-    .and_then(|backend| {
+    let corrected = || -> Result<FactorizedCovariance<'a>, String> {
+        let mut law = FactorizedCovariance::new(factors.grown(hessian), scale * factors.noise)?;
         let shift = posterior
             .map(|posterior| {
                 let slope = posterior.slope_at_mode(hessian, scale)?;
                 let moved = posterior.unconstrained_center()? - &posterior.mode;
-                factors.along(&slope, &moved, scale, |rhs| backend.apply_columns(rhs))
+                factors.along(&slope, &moved, scale, |rhs| law.apply(rhs))
             })
             .transpose()?;
-        backend.with_smoothing_correction(factors.spread, |ambient| match posterior.zip(shift) {
-            Some((posterior, shift)) => {
-                let normals = ambient.apply_columns(&posterior.constraints.a.t().to_owned())?;
-                Ok(posterior.under(normals.view(), &shift)?.correction()?.cloned())
-            }
-            None => Ok(None),
-        })
-    })
-    .and_then(|backend| match gauge_lift {
-        Some(lift) => backend.with_gauge_lift(lift),
-        None => Ok(backend),
-    })
-    .map_err(|reason| {
+        law.smoothing = Some(factors.spread);
+        if let Some((posterior, shift)) = posterior.zip(shift) {
+            let normals = law.apply(&posterior.constraints.a.t().to_owned())?;
+            let truncated = posterior.under(normals.view(), &shift)?;
+            law.truncation = truncated.correction()?.cloned().map(Cow::Owned);
+        }
+        law.lift = gauge_lift;
+        Ok(law)
+    };
+    let law = corrected().map_err(|reason| {
         EstimationError::InvalidInput(format!(
             "{label}: the factorized smoothing-corrected covariance could not be built: {reason}"
         ))
     })?;
-    Ok(Some(backend))
+    Ok(Some(PredictionCovarianceBackend::from_factorized(law)))
 }
 
 #[cfg(test)]
