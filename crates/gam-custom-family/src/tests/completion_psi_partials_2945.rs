@@ -376,8 +376,6 @@ fn the_outer_hessian_needs_both_psi_partials_of_the_completion_2945() {
     let distance = |withheld: Option<Withheld>| {
         let hessian = evaluate(&theta, withheld, EvalMode::ValueGradientHessian)
             .outer_hessian
-            .materialize_dense()
-            .expect("the outer Hessian materializes")
             .expect("the criterion publishes an outer Hessian");
         let distance = (&hessian - &reference).mapv(f64::abs) / &bar;
         eprintln!("[2945] withheld={withheld:?} hessian={hessian} distance in bars={distance}");

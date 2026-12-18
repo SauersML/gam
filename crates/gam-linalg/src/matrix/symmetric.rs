@@ -6,7 +6,7 @@ use super::gram::filled_sparse_gram;
 use super::operator::{FactorizedSystem, LinearOperator};
 use super::weights::FiniteSignedWeightsView;
 use crate::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayBase, Data, Ix2};
 
 /// A unified representation of a symmetric matrix, typically an assembled Hessian.
 #[derive(Clone, Debug)]
@@ -277,27 +277,14 @@ pub fn xt_diag_x_signed(
     xt_diag_x_symmetric(design, &diag.view().to_owned())
 }
 
-/// In-place symmetrization of a square dense matrix: replace each
-/// off-diagonal pair `(m[i,j], m[j,i])` with their average so the result is
-/// exactly symmetric (the diagonal is untouched).
+/// Replaces a square matrix by `(M + Mᵀ)/2`, which rounding in the order of its sums left a little
+/// asymmetric.
 ///
-/// Canonical single source of truth for the "average the transpose" cleanup
-/// that every Hessian/penalty assembly applies to kill the small asymmetry
-/// left by floating-point accumulation order.
-///
-/// The input must be square: the scan is driven by `nrows()` and indexes
-/// `[[j, i]]` for `j < i`, so a wider-than-tall matrix would be read outside
-/// its own column range. Every caller symmetrizes a Gram, a Hessian, a penalty
-/// or a covariance, all square by construction.
-///
-/// This function was `pub` and carried the sentence above while having no
-/// caller outside this crate; four crates (`gam-solve` twice, `gam-inference`,
-/// `gam-terms`) had each re-derived the same loop as a private `fn`. The
-/// bodies agreed, so nothing was numerically wrong -- but "single source of
-/// truth" was a claim about a state that did not hold, and any change made
-/// here would have reached none of them.
+/// The result is symmetric to the bit, because the sum of two numbers does not depend on their
+/// order, and that is what the strict eigensolvers ask for.
 pub fn symmetrize_in_place(matrix: &mut Array2<f64>) {
     let p = matrix.nrows();
+    assert_eq!(matrix.ncols(), p, "only a square matrix has a symmetric part");
     for i in 0..p {
         for j in 0..i {
             let v = 0.5 * (matrix[[i, j]] + matrix[[j, i]]);
@@ -307,11 +294,8 @@ pub fn symmetrize_in_place(matrix: &mut Array2<f64>) {
     }
 }
 
-/// Allocating variant of [`symmetrize_in_place`]: return `0.5 * (M + Mᵀ)`.
-///
-/// Same canonical "average the transpose" cleanup, returning a fresh matrix
-/// for callers that must keep the original intact.
-pub fn symmetrize(matrix: &Array2<f64>) -> Array2<f64> {
+/// `(M + Mᵀ)/2` as a new matrix, see [`symmetrize_in_place`].
+pub fn symmetrize<S: Data<Elem = f64>>(matrix: &ArrayBase<S, Ix2>) -> Array2<f64> {
     (matrix + &matrix.t()) * 0.5
 }
 

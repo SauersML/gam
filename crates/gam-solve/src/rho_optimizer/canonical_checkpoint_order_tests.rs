@@ -39,7 +39,7 @@ fn quartic_eval(theta: &Array1<f64>) -> OuterEval {
             4.0 * WEIGHT[0] * d[0].powi(3),
             4.0 * WEIGHT[1] * d[1].powi(3)
         ],
-        hessian: HessianValue::Dense(array![
+        hessian: Some(array![
             [12.0 * WEIGHT[0] * d[0].powi(2), 0.0],
             [0.0, 12.0 * WEIGHT[1] * d[1].powi(2)]
         ]),
@@ -50,7 +50,7 @@ fn quartic_eval(theta: &Array1<f64>) -> OuterEval {
 fn permuted_search(initial_rho: Array1<f64>) -> OuterProblem {
     OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(initial_rho)
         .with_max_iter(1)
         // Keys out of order: the search runs with the two coordinates swapped.

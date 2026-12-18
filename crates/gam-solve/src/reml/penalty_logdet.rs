@@ -60,6 +60,7 @@ use ndarray::{Array1, Array2, Axis, s};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
+use gam_linalg::dense::trace_product;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, FaerSvd};
 
 /// Which object a spectrum handed to [`PenaltyPseudologdet::from_eigensystem`]
@@ -415,29 +416,6 @@ impl ReducedPenalty {
 }
 
 impl PenaltyPseudologdet {
-    /// Compute tr(A B) = Σ_i Σ_k A[i,k] B[k,i] without materializing the product.
-    #[inline]
-    pub(crate) fn trace_dense_product(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        let diag_len = a.nrows().min(b.ncols());
-        let inner_len = a.ncols().min(b.nrows());
-        let a = a.as_standard_layout();
-        let b = b.as_standard_layout();
-        let a_values = a
-            .as_slice()
-            .expect("standard-layout dense trace left operand is contiguous");
-        let b_values = b
-            .as_slice()
-            .expect("standard-layout dense trace right operand is contiguous");
-        let a_cols = a.ncols();
-        let b_cols = b.ncols();
-        let mut total = 0.0;
-        for i in 0..diag_len {
-            for k in 0..inner_len {
-                total += a_values[i * a_cols + k] * b_values[k * b_cols + i];
-            }
-        }
-        total
-    }
 
     /// Build from block-local `Penalty` values and current lambdas.
     ///
@@ -1512,7 +1490,7 @@ impl PenaltyPseudologdet {
         // tr(Y_a Y_b) over W columns both projections share.
         let trace_pair = |a: &ReducedPenalty, b: &ReducedPenalty| -> f64 {
             match (&a.y, &b.y) {
-                (ReducedY::Dense(ya), ReducedY::Dense(yb)) => Self::trace_dense_product(ya, yb),
+                (ReducedY::Dense(ya), ReducedY::Dense(yb)) => trace_product(ya, yb),
                 (ReducedY::Diagonal(da), ReducedY::Diagonal(db)) => da.dot(db),
                 (ReducedY::Diagonal(d), ReducedY::Dense(y))
                 | (ReducedY::Dense(y), ReducedY::Diagonal(d)) => {
@@ -1585,7 +1563,7 @@ impl PenaltyPseudologdet {
     ) -> f64 {
         let linear = second.map_or(0.0, |second| self.tau_gradient_component(second));
         // `tr(S⁺S_iS⁺S_j) = tr((WᵀS_iW)(WᵀS_jW))`, and both factors are symmetric.
-        let quad = Self::trace_dense_product(&i.kept, &j.kept);
+        let quad = trace_product(&i.kept, &j.kept);
         let leaked = match (&i.leaked, &j.leaked) {
             (Some(i), Some(j)) => self.moving_nullspace_correction(i, j),
             _ => 0.0,
@@ -1685,16 +1663,6 @@ mod tests {
     fn second_along(pld: &PenaltyPseudologdet, first: &Array2<f64>, second: &Array2<f64>) -> f64 {
         let along = pld.reduced_motion(&motion(first.clone()));
         pld.tau_hessian_component(&along, &along, Some(&motion(second.clone())))
-    }
-
-    #[test]
-    fn dense_product_trace_accepts_nonstandard_owned_layouts() {
-        let a = array![[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]].reversed_axes();
-        let b = array![[7.0, 9.0, 11.0], [8.0, 10.0, 12.0]].reversed_axes();
-
-        assert_eq!(a.dim(), (2, 3));
-        assert_eq!(b.dim(), (3, 2));
-        assert_eq!(PenaltyPseudologdet::trace_dense_product(&a, &b), 212.0);
     }
 
     /// Scalar S(ρ) = e^ρ. Then log|S|₊ = ρ, L' = 1, L'' = 0.

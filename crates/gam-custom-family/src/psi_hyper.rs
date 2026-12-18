@@ -525,7 +525,7 @@ mod mode_selection_value_tests {
     /// verdict and the outer Hessian, and at nothing else.
     fn requested_payload(
         gradient: Array1<f64>,
-        outer_hessian: gam_problem::HessianValue,
+        outer_hessian: Option<Array2<f64>>,
         inner_converged: bool,
     ) -> OuterObjectiveEvalResult {
         OuterObjectiveEvalResult {
@@ -561,9 +561,9 @@ mod mode_selection_value_tests {
     /// the fit. A payload of the wrong shape is wrong at every θ, and is the control.
     #[test]
     fn a_payload_the_mode_cannot_produce_here_refuses_the_trial_not_the_fit_3173() {
-        let one_by_one = gam_problem::HessianValue::Dense(Array2::from_elem((1, 1), 1.0));
+        let one_by_one = Some(Array2::from_elem((1, 1), 1.0));
         let steppable = |gradient: Array1<f64>,
-                         hessian: gam_problem::HessianValue,
+                         hessian: Option<Array2<f64>>,
                          inner_converged: bool,
                          eval_mode: EvalMode| {
             let error = validate_requested_best_mode_derivatives(
@@ -581,7 +581,7 @@ mod mode_selection_value_tests {
         // A mode whose curvature is indefinite exposes no analytic outer Hessian here.
         steppable(
             Array1::from_vec(vec![0.25]),
-            gam_problem::HessianValue::Unavailable,
+            None,
             true,
             EvalMode::ValueGradientHessian,
         );
@@ -602,7 +602,7 @@ mod mode_selection_value_tests {
         // The control: shape. Neither a gradient of the wrong length nor a Hessian of the wrong
         // order becomes right by moving θ.
         let structural = |gradient: Array1<f64>,
-                          hessian: gam_problem::HessianValue,
+                          hessian: Option<Array2<f64>>,
                           eval_mode: EvalMode| {
             let error = validate_requested_best_mode_derivatives(
                 &requested_payload(gradient, hessian, true),
@@ -623,7 +623,7 @@ mod mode_selection_value_tests {
         );
         structural(
             Array1::from_vec(vec![0.25]),
-            gam_problem::HessianValue::Dense(Array2::zeros((2, 2))),
+            Some(Array2::zeros((2, 2))),
             EvalMode::ValueGradientHessian,
         );
 
@@ -632,7 +632,7 @@ mod mode_selection_value_tests {
         validate_requested_best_mode_derivatives(
             &requested_payload(
                 Array1::from_vec(vec![0.25]),
-                gam_problem::HessianValue::Unavailable,
+                None,
                 true,
             ),
             EvalMode::ValueAndGradient,
@@ -688,8 +688,7 @@ fn validate_requested_best_mode_derivatives(
     };
     let dense = result
         .outer_hessian
-        .materialize_dense()
-        .map_err(|error| refused(format!("could not be formed: {error}")))?
+        .as_ref()
         .ok_or_else(|| refused("is not analytic at this trial point".to_string()))?;
     if dense.dim() != (expected_theta_dim, expected_theta_dim) {
         return Err(CustomFamilyError::DimensionMismatch {

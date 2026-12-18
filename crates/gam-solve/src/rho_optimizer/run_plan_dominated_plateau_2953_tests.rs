@@ -77,7 +77,7 @@ fn search_flat_top_carrying_the_capped_stop(
 fn run_well(max_iter: usize, from_flat_top: bool, label: &str) -> Result<OuterResult, EstimationError> {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_bounds(array![-6.0], array![6.0])
         .with_initial_rho(array![WELL_START])
         .with_max_iter(max_iter);
@@ -88,7 +88,7 @@ fn run_well(max_iter: usize, from_flat_top: bool, label: &str) -> Result<OuterRe
             Ok(OuterEval {
                 cost: well_value(rho[0]),
                 gradient: array![well_derivative(rho[0])],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -135,7 +135,7 @@ fn slope_derivative(x: f64) -> f64 {
 fn run_slope(max_iter: usize, label: &str) -> Result<OuterResult, EstimationError> {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_bounds(array![-50.0], array![6.0])
         .with_initial_rho(array![SLOPE_START])
         .with_max_iter(max_iter);
@@ -146,7 +146,7 @@ fn run_slope(max_iter: usize, label: &str) -> Result<OuterResult, EstimationErro
             Ok(OuterEval {
                 cost: slope_value(rho[0]),
                 gradient: array![slope_derivative(rho[0])],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -305,7 +305,7 @@ fn ridge_refusal(state: &mut RidgeState, rho: &Array1<f64>) -> Result<(), Estima
 fn ridge_problem(max_iter: usize) -> OuterProblem {
     OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(true)
         .with_fallback_policy(FallbackPolicy::Disabled)
         .with_bounds(array![-6.0, -6.0], array![6.0, 6.0])
@@ -331,7 +331,7 @@ macro_rules! ridge_objective {
                 Ok(OuterEval {
                     cost: ridge_value(rho),
                     gradient: array![well_derivative(rho[0]), -RIDGE_CURVATURE * rho[1]],
-                    hessian: HessianValue::Dense(array![
+                    hessian: Some(array![
                         [well_curvature(rho[0]), 0.0],
                         [0.0, -RIDGE_CURVATURE]
                     ]),
@@ -535,7 +535,7 @@ fn reentry_problem(
 ) -> OuterProblem {
     OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(prefer_gradient_only)
         .with_fallback_policy(fallback)
         .with_bounds(array![-6.0], array![6.0])
@@ -562,7 +562,7 @@ macro_rules! reentry_objective {
                 Ok(OuterEval {
                     cost: well_value(rho[0]),
                     gradient: array![well_derivative(rho[0])],
-                    hessian: HessianValue::Dense(array![[well_curvature(rho[0])]]),
+                    hessian: Some(array![[well_curvature(rho[0])]]),
                     inner_beta_hint: None,
                 })
             },
@@ -755,7 +755,7 @@ fn second_order_refusal(state: &ContinuationState, rho: &Array1<f64>) -> Result<
     Ok(())
 }
 
-fn bowl_eval(rho: &Array1<f64>, hessian: HessianValue) -> OuterEval {
+fn bowl_eval(rho: &Array1<f64>, hessian: Option<Array2<f64>>) -> OuterEval {
     OuterEval {
         cost: bowl_value(rho[0]),
         gradient: array![bowl_derivative(rho[0])],
@@ -764,7 +764,7 @@ fn bowl_eval(rho: &Array1<f64>, hessian: HessianValue) -> OuterEval {
     }
 }
 
-fn well_eval(rho: &Array1<f64>, hessian: HessianValue) -> OuterEval {
+fn well_eval(rho: &Array1<f64>, hessian: Option<Array2<f64>>) -> OuterEval {
     OuterEval {
         cost: well_value(rho[0]),
         gradient: array![well_derivative(rho[0])],
@@ -794,7 +794,7 @@ macro_rules! continuation_objective {
             |state: &mut ContinuationState, rho: &Array1<f64>| {
                 second_order_refusal(state, rho)?;
                 reentry_refusal(&mut state.reentry, rho)?;
-                Ok(bowl_eval(rho, HessianValue::Dense(array![[bowl_curvature(rho[0])]])))
+                Ok(bowl_eval(rho, Some(array![[bowl_curvature(rho[0])]])))
             },
             |state: &mut ContinuationState, rho: &Array1<f64>, order: OuterEvalOrder| {
                 match order {
@@ -809,10 +809,10 @@ macro_rules! continuation_objective {
                     rho,
                     match order {
                         OuterEvalOrder::ValueGradientHessian => {
-                            HessianValue::Dense(array![[bowl_curvature(rho[0])]])
+                            Some(array![[bowl_curvature(rho[0])]])
                         }
                         OuterEvalOrder::Value | OuterEvalOrder::ValueAndGradient => {
-                            HessianValue::Unavailable
+                            None
                         }
                     },
                 ))
@@ -995,7 +995,7 @@ fn a_carried_checkpoint_is_repriced_under_the_current_criterion_before_it_declin
         },
         move |_: &mut (), rho: &Array1<f64>| {
             count_at_eval(rho);
-            Ok(well_eval(rho, HessianValue::Dense(array![[well_curvature(rho[0])]])))
+            Ok(well_eval(rho, Some(array![[well_curvature(rho[0])]])))
         },
         None::<fn(&mut ())>,
         None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,

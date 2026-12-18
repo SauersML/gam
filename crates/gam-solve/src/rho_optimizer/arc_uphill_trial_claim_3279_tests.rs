@@ -36,7 +36,7 @@ fn well_with_plateau(x: f64) -> (f64, f64, f64) {
 fn an_arc_claim_above_the_iterate_it_left_is_declined_as_a_dominated_plateau_3279() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(array![-5.0], array![UPPER])
         .with_initial_rho(array![SHOULDER_START]);
     let mut objective = problem.build_objective(
@@ -47,7 +47,7 @@ fn an_arc_claim_above_the_iterate_it_left_is_declined_as_a_dominated_plateau_327
             Ok(OuterEval {
                 cost,
                 gradient: array![gradient],
-                hessian: HessianValue::Dense(array![[hessian]]),
+                hessian: Some(array![[hessian]]),
                 inner_beta_hint: None,
             })
         },

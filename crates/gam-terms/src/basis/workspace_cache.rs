@@ -146,29 +146,6 @@ pub(crate) fn shared_owned_data_matrix(
     owned
 }
 
-/// Minimal cache-less intern: wraps an `ArrayView2` into an `Arc<Array2<f64>>`.
-///
-/// Used by derivative-operator builders that don't have a `BasisCacheContext`
-/// in scope (e.g. `build_aniso_design_psi_derivatives_shared`). The goal is the
-/// same as `shared_owned_data_matrix`: move the owned payload into an `Arc`
-/// once so that downstream `StreamingRadialState` copies share it via
-/// `Arc::clone` instead of materializing a fresh n×d `Array2<f64>` per axis.
-#[inline]
-pub(crate) fn shared_owned_data_matrix_from_view(data: ArrayView2<'_, f64>) -> Arc<Array2<f64>> {
-    Arc::new(data.to_owned())
-}
-
-/// Minimal cache-less intern for knot centers; mirrors
-/// `shared_owned_data_matrix_from_view`. Centers are typically k×d with k
-/// much smaller than n, but the `Arc::clone` pattern still avoids a k×d
-/// copy per axis when the same operator feeds multiple derivative paths.
-#[inline]
-pub(crate) fn shared_owned_centers_matrix_from_view(
-    centers: ArrayView2<'_, f64>,
-) -> Arc<Array2<f64>> {
-    Arc::new(centers.to_owned())
-}
-
 /// Compute the kernel reparameterisation transform `Z = null(P_centers^T)`.
 ///
 /// `Z` is a `(k, k − C(d+r, r))` orthonormal matrix whose columns span the

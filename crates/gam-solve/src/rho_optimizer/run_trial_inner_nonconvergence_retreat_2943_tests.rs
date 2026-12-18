@@ -54,7 +54,7 @@ fn an_uncertified_trial_retreats_and_the_search_certifies_elsewhere_2943() {
     let trail = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![-2.0])
         .with_max_iter(60);
     let mut objective = problem.build_objective(
@@ -70,7 +70,7 @@ fn an_uncertified_trial_retreats_and_the_search_certifies_elsewhere_2943() {
                 Ok(OuterEval {
                     cost,
                     gradient: array![slope],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             }

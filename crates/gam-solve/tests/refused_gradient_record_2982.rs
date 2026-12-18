@@ -6,7 +6,7 @@
 //! `log` backend it installs.
 
 use gam_problem::{
-    DeclaredHessianForm, Derivative, EfsEval, EstimationError, HessianValue, OuterEval,
+    Derivative, EfsEval, EstimationError, OuterEval,
 };
 use gam_solve::rho_optimizer::OuterProblem;
 use ndarray::{Array1, array};
@@ -43,7 +43,7 @@ fn a_refused_gradient_names_its_reason_and_the_search_goes_on_2982() {
 
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![START])
         .with_max_iter(60);
     let mut objective = problem.build_objective(
@@ -59,7 +59,7 @@ fn a_refused_gradient_names_its_reason_and_the_search_goes_on_2982() {
             Ok(OuterEval {
                 cost: (theta[0] - 1.0).cosh().ln(),
                 gradient: array![(theta[0] - 1.0).tanh()],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },

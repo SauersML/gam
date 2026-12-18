@@ -12,7 +12,7 @@
 use super::{RemlConfig, RemlState};
 use crate::rho_optimizer::OuterEvalOrder;
 use gam_problem::{
-    GlmLikelihoodSpec, HessianValue, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink,
+    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink,
 };
 use ndarray::{Array1, Array2};
 
@@ -186,8 +186,8 @@ fn assert_hessian_matches_fd_on(
             .compute_outer_eval_with_order(&rho, OuterEvalOrder::ValueGradientHessian)
             .expect("analytic Hessian eval");
         let h = match eval.hessian {
-            HessianValue::Dense(h) => h,
-            HessianValue::Operator(_) | HessianValue::Unavailable => {
+            Some(h) => h,
+            None => {
                 panic!("{name}: expected a dense analytic Hessian")
             }
         };

@@ -21,14 +21,12 @@ use crate::startup_stats::{SeedRejection, StartupStats, format_no_seeds_passed};
 use ::opt::{
     Arc as ArcOptimizer, ArcError, Bfgs, BfgsError, Bounds, FallbackPolicy as OptFallbackPolicy,
     FirstOrderObjective, FirstOrderSample, GradientTolerance,
-    HessianMaterialization, HessianOperator, InitialMetric, LineSearchFailureReason,
-    MatrixFreeTrustRegion, MaxIterations,
-    ObjectiveEvalError, ObjectiveEvalKind, OperatorObjective, OperatorSample, OptimizationStatus,
+    InitialMetric, LineSearchFailureReason, MaxIterations, ObjectiveEvalError, ObjectiveEvalKind,
     OptimizerObserver, TerminationReason,
     SecondOrderObjective, SecondOrderSample, Solution, StepInfo, ZerothOrderObjective,
 };
 
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array1, Array2};
 
 use std::sync::Arc;
 
@@ -41,7 +39,6 @@ mod bridges;
 mod capability;
 mod decrement_bands;
 mod flat_tail;
-mod hessian_operator;
 #[cfg(test)]
 #[path = "rho_optimizer/ladder_incumbent_resume_3306_tests.rs"]
 mod ladder_incumbent_resume_3306_tests;
@@ -70,8 +67,7 @@ pub use crate::model_types::{
 };
 pub(crate) use bridges::*;
 pub use capability::*;
-pub use gam_problem::{DeclaredHessianForm, Derivative, HessianValue, OuterEval};
-pub(crate) use hessian_operator::*;
+pub use gam_problem::{Derivative, OuterEval};
 pub use objective::*;
 pub(crate) use rail::*;
 pub(crate) use run::*;

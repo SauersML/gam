@@ -57,7 +57,7 @@ use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 // `split_wiggle_penalty_orders`) are imported inside that block instead, so they
 // are not flagged unused in a non-test `--lib` build; downstream consumers import
 // from `families::wiggle` directly.
-use crate::wiggle::{CentredWarp, SelectedWiggleBasis, WiggleBlockConfig, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_constraints, project_monotone_wiggle_beta_nonnegative, select_centred_warp_from_seed, select_wiggle_basis_from_seed, validate_monotone_wiggle_beta_nonnegative};
+use crate::wiggle::{CentredWarp, SelectedWiggleBasis, WiggleBlockConfig, WigglePenaltyMetadata, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_constraints, project_monotone_wiggle_beta_nonnegative, select_centred_warp_from_seed, select_wiggle_basis_from_seed, validate_monotone_wiggle_beta_nonnegative};
 
 
 use gam_linalg::matrix::SymmetricMatrix;
@@ -157,6 +157,9 @@ pub use gaussian::*;
 
 mod binomial;
 pub use binomial::*;
+
+mod saved_posterior;
+pub use saved_posterior::{LocationScalePosterior, SavedRows};
 
 mod alo_replay;
 pub use alo_replay::{

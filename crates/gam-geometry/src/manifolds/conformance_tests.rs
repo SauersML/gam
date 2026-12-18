@@ -56,11 +56,11 @@
 //! evidence, and a test that reports success having checked nothing is worse
 //! than no test at all.
 
-use gam_linalg::faer_ndarray::FaerQr;
+use gam_linalg::faer_ndarray::{FaerQr, definite_cholesky};
 use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{
-    GeometryError, GeometryResult, ManifoldSpec, RiemannianManifold, cholesky_spd, dot, flatten,
+    GeometryError, GeometryResult, ManifoldSpec, RiemannianManifold, dot, flatten,
     from_flat, inverse, symmetric_eigen, norm,
 };
 
@@ -255,7 +255,7 @@ fn on_manifold_defect(spec: &ManifoldSpec, x: &Array1<f64>) -> f64 {
             }
             // Definiteness is a yes/no property, so a failed Cholesky is
             // reported as a defect of 1 rather than as a small residual.
-            if cholesky_spd(&a).is_err() {
+            if definite_cholesky(&a).is_none() {
                 worst = worst.max(1.0);
             }
             worst

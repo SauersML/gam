@@ -588,7 +588,7 @@ impl<'a> ConstantCurvatureProfile<'a> {
             let jet = self.evaluate_psi(kappa, self.eta_seed)?;
             return Ok((self.eta_seed, jet, RangeSolveOutcome::Pinned));
         };
-        use gam_problem::{Derivative, HessianValue, OuterEval};
+        use gam_problem::{Derivative, OuterEval};
         use gam_solve::rho_optimizer::OuterProblem;
         let context = format!("constant-curvature range solve at κ = {kappa}");
         // A kernel that cannot be evaluated at a trial η is a property of that
@@ -600,7 +600,7 @@ impl<'a> ConstantCurvatureProfile<'a> {
         let problem = OuterProblem::new(1)
             .with_problem_size(self.response.len(), self.p_coefficients)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+            .with_hessian(gam_problem::Derivative::Analytic)
             .with_bounds(Array1::from_vec(vec![lo]), Array1::from_vec(vec![hi]))
             .with_initial_rho(Array1::from_vec(vec![seed.clamp(lo, hi)]));
         let mut objective = problem.build_objective(
@@ -611,7 +611,7 @@ impl<'a> ConstantCurvatureProfile<'a> {
                 Ok(OuterEval {
                     cost: jet.value,
                     gradient: Array1::from_vec(vec![jet.gradient[1]]),
-                    hessian: HessianValue::Dense(Array2::from_elem((1, 1), jet.hessian[1][1])),
+                    hessian: Some(Array2::from_elem((1, 1), jet.hessian[1][1])),
                     inner_beta_hint: None,
                 })
             },
@@ -856,7 +856,7 @@ fn constant_curvature_kappa_problem(
         // route runs. It previously declared `Unavailable` — not because the
         // curvature was unavailable, but because this call site never asked the
         // basis bundle for the seconds it already ships.
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         // #3201: the search runs ARC on that curvature. Every derivative-bearing
         // evaluation of the profile forms `V_p″` with its gradient, so a
         // gradient-only search would discard curvature it has already paid for,
@@ -962,7 +962,7 @@ fn solve_constant_curvature_kappa_profile(
             Ok(gam_problem::OuterEval {
                 cost,
                 gradient: Array1::from_vec(vec![derivative]),
-                hessian: gam_problem::HessianValue::Dense(
+                hessian: Some(
                     Array2::from_shape_vec((1, 1), vec![curvature]).expect("1x1 from one element"),
                 ),
                 inner_beta_hint: None,

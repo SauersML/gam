@@ -1,12 +1,14 @@
 use super::*;
 
-/// The standard workflow's per-term adaptive resolution plan and the
-/// observations each row carries, which size the pilot a missing entry starts
-/// at ([`gam_terms::smooth::starting_resolution`]).
+/// The standard workflow's per-term adaptive resolution plan, the observations
+/// each row carries, which size the pilot a missing entry starts at
+/// ([`gam_terms::smooth::starting_resolution`]), and the lengths at which the
+/// searches for them start ([`FitConfig::start_lengths`]).
 #[derive(Clone, Copy)]
 pub(crate) struct AdaptivePlan<'a> {
     pub(crate) resolutions: &'a [Option<gam_terms::smooth::AdaptiveResolution>],
     pub(crate) observations: ArrayView1<'a, f64>,
+    pub(crate) lengths: &'a [Option<f64>],
 }
 
 /// Builds the terms of one formula with the settings that `smooths` has for them.
@@ -90,6 +92,12 @@ fn apply_adaptive_resolution_plan(
                 ),
             },
         )?;
+    }
+    for (term_index, length) in plan.lengths.iter().enumerate() {
+        if let Some(length) = *length {
+            gam_terms::smooth::set_spatial_length_scale(spec, term_index, length)
+                .map_err(|error| WorkflowError::InvalidConfig { reason: error.to_string() })?;
+        }
     }
     Ok(())
 }

@@ -1,27 +1,11 @@
 //! Shared kernels and outer-evaluation infrastructure for the
 //! marginal-slope family of GAMs (BMS, survival, latent survival).
 
-use crate::cubic_cell_kernel::{self, DenestedPartitionCell, LocalSpanCubic};
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 use gam_math::nested_dual::JetField;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
-
-#[inline]
-pub(crate) const fn eval_coeff4_at(coefficients: &[f64; 4], z: f64) -> f64 {
-    ((coefficients[3] * z + coefficients[2]) * z + coefficients[1]) * z + coefficients[0]
-}
-
-#[inline]
-pub(crate) const fn scale_coeff4(source: [f64; 4], scale: f64) -> [f64; 4] {
-    [
-        source[0] * scale,
-        source[1] * scale,
-        source[2] * scale,
-        source[3] * scale,
-    ]
-}
 
 pub fn probit_frailty_scale(gaussian_frailty_sd: Option<f64>) -> f64 {
     let sigma = gaussian_frailty_sd.unwrap_or(0.0);
@@ -143,64 +127,6 @@ where
         eps_del: zero,
     };
     eval(&variables, &parameter_jet).map(|output| order2_primary_terms(output.eps_del))
-}
-
-fn zero_local_span_cubic() -> LocalSpanCubic {
-    LocalSpanCubic {
-        left: 0.0,
-        right: 1.0,
-        c0: 0.0,
-        c1: 0.0,
-        c2: 0.0,
-        c3: 0.0,
-    }
-}
-
-pub(crate) fn build_denested_partition_cells(
-    a: f64,
-    b: f64,
-    score_warp: Option<&crate::bms::DeviationRuntime>,
-    beta_h: Option<&Array1<f64>>,
-    link_dev: Option<&crate::bms::DeviationRuntime>,
-    beta_w: Option<&Array1<f64>>,
-    scale: f64,
-) -> Result<Vec<DenestedPartitionCell>, String> {
-    let score_breaks = score_warp
-        .map(|runtime| runtime.breakpoints().to_vec())
-        .unwrap_or_default();
-    let link_breaks = link_dev
-        .map(|runtime| runtime.breakpoints().to_vec())
-        .unwrap_or_default();
-
-    let mut cells = cubic_cell_kernel::build_denested_partition_cells_with_tails(
-        a,
-        b,
-        &score_breaks,
-        &link_breaks,
-        |z| {
-            if let (Some(runtime), Some(beta)) = (score_warp, beta_h) {
-                runtime.local_cubic_at(beta.view(), z)
-            } else {
-                Ok(zero_local_span_cubic())
-            }
-        },
-        |u| {
-            if let (Some(runtime), Some(beta)) = (link_dev, beta_w) {
-                runtime.local_cubic_at(beta.view(), u)
-            } else {
-                Ok(zero_local_span_cubic())
-            }
-        },
-    )?;
-    if scale != 1.0 {
-        for partition_cell in &mut cells {
-            partition_cell.cell.c0 *= scale;
-            partition_cell.cell.c1 *= scale;
-            partition_cell.cell.c2 *= scale;
-            partition_cell.cell.c3 *= scale;
-        }
-    }
-    Ok(cells)
 }
 
 pub(crate) fn psi_derivative_location(

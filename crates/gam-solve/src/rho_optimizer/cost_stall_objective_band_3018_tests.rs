@@ -316,7 +316,7 @@ fn drive_arc_3018(
 ) -> (Vec<Result<f64, String>>, usize) {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let config = config_3018();
     let mut obj = problem.build_objective_with_eval_order(
         (),
@@ -332,8 +332,8 @@ fn drive_arc_3018(
                 cost: value_3018(theta[0]),
                 gradient: array![-1.0],
                 hessian: match order {
-                    OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
-                    _ => HessianValue::Unavailable,
+                    OuterEvalOrder::ValueGradientHessian => Some(array![[1.0]]),
+                    _ => None,
                 },
                 inner_beta_hint: None,
             })
@@ -428,97 +428,6 @@ fn arc_stops_on_the_band_sum_not_the_relative_floor_3018() {
     assert_eq!(escapes, 0, "the control: the rounding admits every {step:.3e} step");
 }
 
-/// Drive the matrix-free trust-region bridge over the same trajectory as
-/// [`drive_arc_3018`]. The route observes no seed, so the first iterate is the
-/// incumbent and carries its own band.
-fn drive_operator_3018(
-    step: f64,
-    inner_residual: Option<f64>,
-    steps: usize,
-) -> Vec<Result<f64, String>> {
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
-    let config = config_3018();
-    let mut obj = problem.build_objective_with_eval_order(
-        (),
-        |_: &mut (), theta: &Array1<f64>| Ok(value_3018(theta[0])),
-        |_: &mut (), _: &Array1<f64>| {
-            Err(EstimationError::InvalidInput(
-                "legacy eager eval should not run".to_string(),
-            ))
-        },
-        move |_: &mut (), theta: &Array1<f64>, _: OuterEvalOrder| {
-            publish_3018(inner_residual);
-            Ok(OuterEval {
-                cost: value_3018(theta[0]),
-                gradient: array![-1.0],
-                hessian: HessianValue::Dense(array![[1.0]]),
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-    );
-    let guard = CostStallGuard::new(&config, Arc::new(Mutex::new(None)));
-    let ledger: Arc<AcceptedStepLedger> = Arc::default();
-    let mut bridge = OuterOperatorBridge {
-        obj: &mut obj,
-        layout: OuterThetaLayout::new(1, 0),
-        inner_progress: None,
-        eval_count: 0,
-        last_value_grad_rho: None,
-        cost_stall: Some(guard),
-        cost_stall_bounds: Some((array![-30.0], array![30.0])),
-        unprogressing_stop: Arc::new(Mutex::new(None)),
-        accepted_trials: AcceptedTrialGate::new(Arc::clone(&ledger)),
-    };
-    let mut outcomes = Vec::new();
-    for iter in 0..steps {
-        let rho = (iter + 1) as f64 * step;
-        let outcome = OperatorObjective::eval_value_grad_op(&mut bridge, &array![rho])
-            .and_then(|sample| {
-                report_accepted_trial_3017(&ledger, iter);
-                bridge.settle_pending_trial().map_or(Ok(sample.value), Err)
-            })
-            .map_err(|err| err.into_message());
-        let stopped = outcome.is_err();
-        outcomes.push(outcome);
-        if stopped {
-            break;
-        }
-    }
-    outcomes
-}
-
-/// The matrix-free trust-region route decides on the same band sum.
-#[test]
-fn the_operator_route_stops_on_the_band_sum_not_the_relative_floor_3018() {
-    let steps = 12;
-
-    let (step, inner_residual) = resolvable_3018();
-    let banded = drive_operator_3018(step, Some(inner_residual), steps);
-    assert_eq!(banded.len(), steps, "resolved descent must not be stopped: {banded:?}");
-    assert!(banded.iter().all(Result::is_ok), "{banded:?}");
-    let floored = drive_operator_3018(step, None, steps);
-    assert_eq!(floored.len(), steps, "the control must not be stopped: {floored:?}");
-    assert!(
-        floored.iter().all(Result::is_ok),
-        "the control: the rounding {:.3e} resolves every {step:.3e} step (#3287): {floored:?}",
-        fallback_3018(V0_3018),
-    );
-
-    let (step, inner_residual) = unresolvable_3018();
-    let banded = drive_operator_3018(step, Some(inner_residual), steps);
-    assert!(
-        banded.iter().any(Result::is_err),
-        "steps of {step:.3e} inside a band sum of {:.3e} buy nothing: {banded:?}",
-        4.0 * step,
-    );
-    let floored = drive_operator_3018(step, None, steps);
-    assert!(floored.iter().all(Result::is_ok), "the control never stops: {floored:?}");
-}
-
 /// Drive the first-order bridge from the seed `ρ = 0` over accepted iterates
 /// `ρ_k = k·step`, each accepted by the ledger after its evaluation with the
 /// decrease its linear model predicted, `−gᵀs = step`. The seed carries the
@@ -538,7 +447,7 @@ fn drive_first_order_batches_3018(
 ) -> (usize, bool) {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable);
+        .with_hessian(Derivative::Unavailable);
     let config = config_3018();
     let mut obj = problem.build_objective(
         (),
@@ -548,7 +457,7 @@ fn drive_first_order_batches_3018(
             Ok(OuterEval {
                 cost: value_3018(theta[0]),
                 gradient: array![-1.0],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },

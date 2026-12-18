@@ -26,7 +26,7 @@ pub(crate) use gam_problem::{
     GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LinkFunction, ResponseFamily, RhoPrior,
     SasLinkState, StandardLink,
 };
-pub(crate) use gam_problem::{HessianValue, OuterEval};
+pub(crate) use gam_problem::OuterEval;
 pub(crate) use gam_terms::construction::precompute_reparam_invariant_from_canonical;
 pub(crate) use gam_problem::laplace_sampler_contract::BlockExcessTarget;
 pub(crate) use ndarray::{Array1, Array2, ArrayView1};

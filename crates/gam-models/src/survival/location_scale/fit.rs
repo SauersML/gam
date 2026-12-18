@@ -639,7 +639,7 @@ pub(crate) fn fit_survival_location_scale_terms(
     // The time offsets at baseline θ (#3413): the chart's realization and its
     // θ-tangents, or the spec's fixed offsets for a linear baseline.
     let realize_baseline = |baseline_theta: ArrayView1<'_, f64>| -> Result<
-        Option<crate::survival::construction::SurvivalLocationScaleBaselineOffsets>,
+        Option<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
         String,
     > {
         match spec.baseline_chart.as_ref() {
@@ -654,7 +654,7 @@ pub(crate) fn fit_survival_location_scale_terms(
     };
     let build_spec = |rho: &Array1<f64>,
                       inverse_link: InverseLink,
-                      baseline: Option<&crate::survival::construction::SurvivalLocationScaleBaselineOffsets>,
+                      baseline: Option<&crate::survival::construction::SurvivalBaselineOffsetGeometry>,
                       _: &TermCollectionSpec,
                       _: &TermCollectionSpec,
                       threshold_design: &TermCollectionDesign,
@@ -769,7 +769,13 @@ pub(crate) fn fit_survival_location_scale_terms(
             log_sigma_block,
             timewiggle_block: spec.timewiggle_block.clone(),
             linkwiggle_block,
-            baseline_theta_tangents: baseline.map(|b| Arc::new(b.tangents.clone())),
+            baseline_theta_tangents: baseline.map(|b| {
+                Arc::new(SurvivalBaselineThetaTangents {
+                    entry: b.offset_entry_theta_first.clone(),
+                    exit: b.offset_exit_theta_first.clone(),
+                    deriv: b.derivative_offset_exit_theta_first.clone(),
+                })
+            }),
         })
     };
     // The ρ domain of every block that owns a ρ coordinate (time, threshold,

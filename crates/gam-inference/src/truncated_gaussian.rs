@@ -97,25 +97,6 @@ pub(crate) struct HmcDraws {
 }
 
 impl HmcDraws {
-    /// Draws of a coefficient vector whose parts are independent, from a run for each part.
-    pub(crate) fn of_parts(parts: &[Self]) -> Self {
-        let width = |part: &Self| part.chains.len_of(Axis(2));
-        let (chains, n_samples, _) = parts[0].chains.dim();
-        let coefficients: usize = parts.iter().map(width).sum();
-        let mut joined = Array3::<f64>::zeros((chains, n_samples, coefficients));
-        let mut start = 0;
-        for part in parts {
-            let end = start + width(part);
-            joined.slice_mut(s![.., .., start..end]).assign(&part.chains);
-            start = end;
-        }
-        Self {
-            chains: joined,
-            warmup_transitions: parts.iter().map(|part| part.warmup_transitions).max().unwrap_or(0),
-            accepted: parts.iter().map(|part| part.accepted).sum(),
-        }
-    }
-
     /// The kept draws stacked chain-major as a `(CHAINS·n_samples, p)`
     /// matrix, row `chain·n_samples + draw`.
     pub(crate) fn into_stacked(self) -> Array2<f64> {
@@ -141,31 +122,6 @@ impl HmcDraws {
             )
         }
     }
-}
-
-/// Draws from `N(center, φ·H⁻¹)` truncated to `{β : A β ≥ b}`.
-pub(crate) fn sample_truncated_gaussian_posterior(
-    center: &Array1<f64>,
-    feasible_start: &Array1<f64>,
-    penalized_hessian: &Array2<f64>,
-    sqrt_phi: f64,
-    constraints: &LinearInequalityConstraints,
-    n_samples: usize,
-    seed: u64,
-) -> Result<HmcDraws, String> {
-    let reference = GaussianReference {
-        center,
-        penalized_hessian,
-        sqrt_scale: sqrt_phi,
-    };
-    sample_reflective_hmc(
-        &reference,
-        feasible_start,
-        Some(constraints),
-        None,
-        n_samples,
-        seed,
-    )
 }
 
 /// Draw `n_samples` posterior samples per chain from [`CHAINS`] chains, in
@@ -841,6 +797,31 @@ pub(crate) fn standard_normal<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
 mod tests {
     use super::*;
     use ndarray::array;
+
+    /// Draws from `N(center, φ·H⁻¹)` truncated to `{β : A β ≥ b}`.
+    fn sample_truncated_gaussian_posterior(
+        center: &Array1<f64>,
+        feasible_start: &Array1<f64>,
+        penalized_hessian: &Array2<f64>,
+        sqrt_phi: f64,
+        constraints: &LinearInequalityConstraints,
+        n_samples: usize,
+        seed: u64,
+    ) -> Result<HmcDraws, String> {
+        let reference = GaussianReference {
+            center,
+            penalized_hessian,
+            sqrt_scale: sqrt_phi,
+        };
+        sample_reflective_hmc(
+            &reference,
+            feasible_start,
+            Some(constraints),
+            None,
+            n_samples,
+            seed,
+        )
+    }
 
     fn constraints(a: Array2<f64>, b: Array1<f64>) -> LinearInequalityConstraints {
         LinearInequalityConstraints::new(a, b).expect("valid constraints")

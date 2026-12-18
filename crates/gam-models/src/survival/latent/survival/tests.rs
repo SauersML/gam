@@ -3017,7 +3017,7 @@
                 &age_entry, &age_exit, &seed,
             )
             .expect("seed baseline offsets");
-        let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
             None,
@@ -3169,7 +3169,7 @@
                 &age_entry, &age_exit, &seed,
             )
             .expect("seed baseline offsets");
-        let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
             None,
@@ -3342,7 +3342,7 @@
             HazardLoading::LoadedVsUnloaded,
         )
         .expect("seed loaded right offsets");
-        let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
             Some(&age_right),
@@ -3542,7 +3542,7 @@
                 &age_entry, &age_exit, &weibull,
             )
             .expect("seed baseline offsets");
-        let full_chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let full_chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
             None,
@@ -3571,7 +3571,7 @@
             HazardLoading::LoadedVsUnloaded,
         )
         .expect("seed loaded right offsets");
-        let split_chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let split_chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
             Some(&age_right),
@@ -3669,7 +3669,7 @@
             HazardLoading::LoadedVsUnloaded,
         )
         .expect("seed loaded offsets");
-        let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
             None,
@@ -3809,7 +3809,7 @@
             HazardLoading::LoadedVsUnloaded,
         )
         .expect("seed loaded offsets");
-        let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
             None,

@@ -66,7 +66,7 @@ fn drive_refused_probes_3219(
                 Ok(OuterEval {
                     cost: V0_3219 - theta[0],
                     gradient: array![-1.0],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             } else {

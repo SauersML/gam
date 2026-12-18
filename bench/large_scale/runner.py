@@ -145,8 +145,8 @@ _CMD_TIMEOUT_SEC = _env_int_optional("BENCH_CMD_TIMEOUT_SEC")
 # `do_run_method` sets `LARGE_SCALE_ROUTING_LOG_PATH` to the destination file.
 # `run_cmd_stream` then appends every captured stderr line that contains the
 # `[OUTER]` log marker emitted by `crate::solver::outer_strategy::log_plan` —
-# the line carries the stable `solver=...;hessian=...;matrix-free=...` token
-# defined by `OuterPlan::routing_log_line()`. Bench tests scrape this file.
+# the line carries the plan, `solver=..., search_hessian_source=...`. Bench
+# tests scrape this file.
 _ROUTING_LOG_OUTER_MARKER = "[OUTER]"
 
 
@@ -2855,7 +2855,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Capture `[OUTER]` log lines from the Rust subprocess (which include "
-            "the `solver=...;hessian=...;matrix-free=...` routing token) into a "
+            "the plan, `solver=..., search_hessian_source=...`) into a "
             "sidecar file at <out-dir>/<method>.routing.log. Sets RUST_LOG=gam=info "
             "in the subprocess environment so log_plan output reaches stderr."
         ),

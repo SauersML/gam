@@ -34,7 +34,7 @@ fn well_derivative(x: f64) -> f64 {
 fn well_problem() -> OuterProblem {
     OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_bounds(array![-6.0], array![6.0])
         .with_initial_rho(array![WELL_START])
         .with_max_iter(1)
@@ -48,7 +48,7 @@ fn well_objective() -> impl OuterObjective {
             Ok(OuterEval {
                 cost: well_value(rho[0]),
                 gradient: array![well_derivative(rho[0])],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -180,7 +180,7 @@ fn a_same_rho_gradient_disagreement_does_not_widen_the_stationarity_bound_3531()
     const RECORDED_GRADIENT: f64 = 0.5;
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable);
+        .with_hessian(Derivative::Unavailable);
     let config = problem.config();
     let mut obj = problem.build_objective(
         (),
@@ -189,7 +189,7 @@ fn a_same_rho_gradient_disagreement_does_not_widen_the_stationarity_bound_3531()
             Ok(OuterEval {
                 cost: FLAT_VALUE,
                 gradient: array![CERT_GRADIENT],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },

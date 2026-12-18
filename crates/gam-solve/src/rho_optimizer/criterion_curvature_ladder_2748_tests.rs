@@ -57,7 +57,7 @@ impl OuterObjective for PlantedCriterion {
     fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: Derivative::Analytic,
-            hessian: DeclaredHessianForm::Dense,
+            hessian: Derivative::Analytic,
             n_params: self.gradient.len(),
             psi_dim: 0,
             fixed_point_available: false,
@@ -76,7 +76,7 @@ impl OuterObjective for PlantedCriterion {
         Ok(OuterEval {
             cost: self.value(theta),
             gradient: &self.gradient + &self.criterion_curvature.dot(theta),
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: None,
         })
     }
@@ -94,7 +94,7 @@ impl OuterObjective for PlantedCriterion {
             OuterEvalOrder::Value => OuterEval {
                 cost: full.cost,
                 gradient: Array1::<f64>::zeros(theta.len()),
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             },
             OuterEvalOrder::ValueAndGradient | OuterEvalOrder::ValueGradientHessian => full,

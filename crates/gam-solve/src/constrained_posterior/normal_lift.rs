@@ -46,7 +46,9 @@
 
 use super::cone_laplace::ConeLaplaceRefusal;
 use faer::Side;
+use gam_linalg::dense::trace_product;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
+use gam_linalg::matrix::symmetrize;
 use gam_math::roundoff::accumulation_growth;
 use ndarray::{Array1, Array2, Axis};
 
@@ -140,17 +142,17 @@ impl FaceCurvature {
         // Doubled until `Λ_c` is positive definite, then once more, which keeps every `x + c` above
         // `c/2`. Once `M` is lost in the rounding of `cBᵀB`, the face itself is not positive definite.
         let mut shift = 1.0_f64;
-        while symmetric(&(precision + &(shift * &weight))).cholesky(Side::Lower).is_err() {
+        while symmetrize(&(precision + &(shift * &weight))).cholesky(Side::Lower).is_err() {
             shift *= 2.0;
             if !(shift * weight_scale * f64::EPSILON < precision_scale) {
                 return Err(refused);
             }
         }
         shift *= 2.0;
-        let factor = symmetric(&(precision + &(shift * &weight))).cholesky(Side::Lower).map_err(|_| refused)?;
-        let inverse = symmetric(&factor.solve_mat(&Array2::<f64>::eye(p)));
+        let factor = symmetrize(&(precision + &(shift * &weight))).cholesky(Side::Lower).map_err(|_| refused)?;
+        let inverse = symmetrize(&factor.solve_mat(&Array2::<f64>::eye(p)));
         let solved = inverse.dot(&weighted.t());
-        let coupled = symmetric(&weighted.dot(&solved));
+        let coupled = symmetrize(&weighted.dot(&solved));
         let (values, basis) = coupled.eigh(Side::Lower).map_err(|error| ConeLaplaceRefusal::Singular {
             reason: format!("binding normals: {error:?}"),
         })?;
@@ -203,7 +205,7 @@ impl RaisedPrecision {
         let heights = Array1::from_iter(reciprocal.iter().map(|&s| (floor + shift - s).max(0.0)));
         let on_normals = basis.t().dot(&weighted);
         let added = on_normals.t().dot(&scaled_rows(&heights, &on_normals));
-        Ok(Some(Self { precision: symmetric(&(precision + &added)), lowest }))
+        Ok(Some(Self { precision: symmetrize(&(precision + &added)), lowest }))
     }
 }
 
@@ -277,18 +279,9 @@ pub(super) struct LiftedPosterior {
     partners: Array2<f64>,
 }
 
-fn symmetric(matrix: &Array2<f64>) -> Array2<f64> {
-    0.5 * (matrix + &matrix.t())
-}
-
 /// `X + Xᵀ`.
 fn with_transpose(matrix: &Array2<f64>) -> Array2<f64> {
     matrix + &matrix.t()
-}
-
-/// `tr(XY)`.
-fn trace_of_product(x: &Array2<f64>, y: &Array2<f64>) -> f64 {
-    x.iter().zip(y.t().iter()).map(|(a, b)| a * b).sum()
 }
 
 fn scaled_rows(scale: &Array1<f64>, rows: &Array2<f64>) -> Array2<f64> {
@@ -317,7 +310,7 @@ impl NormalLift {
         }
         let heights = Array1::from_iter(excess.iter().map(|&w| lift(w)));
         let curvature = basis.dot(&scaled_rows(&heights, &basis.t().to_owned()));
-        let (normal_values, normal_vectors) = symmetric(&rows.t().dot(&rows))
+        let (normal_values, normal_vectors) = symmetrize(&rows.t().dot(&rows))
             .eigh(Side::Lower)
             .map_err(|error| singular("zero-slack normals", format!("{error:?}")))?;
         let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&normal_values.to_vec());
@@ -348,7 +341,7 @@ impl NormalLift {
 
     /// `Bᵀh(X)B`.
     pub(super) fn added_precision(&self) -> Array2<f64> {
-        symmetric(&self.weighted.t().dot(&self.curvature.dot(&self.weighted)))
+        symmetrize(&self.weighted.t().dot(&self.curvature.dot(&self.weighted)))
     }
 
     /// `Φ[γ_i, γ_j]`. With `s = 1/γ` it is `s_is_j·h[w_i, w_j]`, and `Φ(0) = 0` where one is infinite.
@@ -497,7 +490,7 @@ impl LiftedPosterior {
             + lift.shift * (weighted.t().dot(&lift.coupled) + lift.weighted.t().dot(&moved_on_solved));
         let solved = lift.inverse.dot(&(&weighted.t() - &precision_on_solved));
         let coupled = lift.in_basis(
-            &(with_transpose(&moved_on_solved) - &symmetric(&lift.solved.t().dot(&precision_on_solved))),
+            &(with_transpose(&moved_on_solved) - &symmetrize(&lift.solved.t().dot(&precision_on_solved))),
         );
         let curvature = lift.basis.dot(&lift.curvature_rate_in_basis(&coupled)).dot(&lift.basis.t());
         let half = lift.curvature.dot(&weighted) + 0.5 * curvature.dot(&lift.weighted);
@@ -552,10 +545,10 @@ impl LiftedPosterior {
         let on_solved = weighted.dot(&lift.solved);
         let (moved_k, moved_l) = (rate_k.weighted.dot(&lift.solved), rate_l.weighted.dot(&lift.solved));
         let shifted = 2.0 * (on_solved.t().dot(&lift.coupled) + moved_k.t().dot(&moved_l));
-        let coupled_twice = 2.0 * trace_of_product(&self.adjoint, &on_solved)
-            + 2.0 * trace_of_product(&self.adjoint, &rate_k.weighted.dot(&rate_l.solved))
-            - 2.0 * trace_of_product(&self.adjoint, &rate_l.solved.t().dot(&rate_k.precision_on_solved))
-            - lift.shift * trace_of_product(&self.adjoint, &shifted)
+        let coupled_twice = 2.0 * trace_product(&self.adjoint, &on_solved)
+            + 2.0 * trace_product(&self.adjoint, &rate_k.weighted.dot(&rate_l.solved))
+            - 2.0 * trace_product(&self.adjoint, &rate_l.solved.t().dot(&rate_k.precision_on_solved))
+            - lift.shift * trace_product(&self.adjoint, &shifted)
             - 2.0 * (&self.partners * precision_pair_rate_on_loads).sum();
         let n = lift.excess.len();
         let mut curved = 0.0;
@@ -571,19 +564,19 @@ impl LiftedPosterior {
                 }
             }
         }
-        let moment_trace = 2.0 * trace_of_product(&lift.curvature, &weighted.dot(&self.moment_on_weighted))
+        let moment_trace = 2.0 * trace_product(&lift.curvature, &weighted.dot(&self.moment_on_weighted))
             + 2.0
-                * trace_of_product(
+                * trace_product(
                     &lift.curvature,
                     &rate_k.weighted.dot(&self.moment.dot(&rate_l.weighted.t())),
                 )
-            + 2.0 * trace_of_product(&rate_l.curvature, &rate_k.weighted.dot(&self.moment_on_weighted))
-            + 2.0 * trace_of_product(&rate_k.curvature, &rate_l.weighted.dot(&self.moment_on_weighted))
+            + 2.0 * trace_product(&rate_l.curvature, &rate_k.weighted.dot(&self.moment_on_weighted))
+            + 2.0 * trace_product(&rate_k.curvature, &rate_l.weighted.dot(&self.moment_on_weighted))
             + coupled_twice
             + 2.0 * curved;
         // `tr(Λ⁻¹(BᵀY + YᵀB)Λ⁻¹X) = 2tr(YΛ⁻¹·XΛ⁻¹Bᵀ)`.
-        let crossed = trace_of_product(&rate_l.half.dot(&self.inverse), &rate_k.lifted_drift_on_normals)
-            + trace_of_product(&rate_k.half.dot(&self.inverse), &rate_l.drift_on_normals);
+        let crossed = trace_product(&rate_l.half.dot(&self.inverse), &rate_k.lifted_drift_on_normals)
+            + trace_product(&rate_k.half.dot(&self.inverse), &rate_l.drift_on_normals);
         0.5 * moment_trace - crossed
     }
 }

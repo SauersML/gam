@@ -36,7 +36,7 @@ fn psi_rail_eval(theta: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: psi_rail_cost(theta),
         gradient: array![theta[0], theta[1], -0.3 - theta[2]],
-        hessian: HessianValue::Dense(array![
+        hessian: Some(array![
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, 0.0, -1.0],
@@ -107,7 +107,7 @@ fn joint_rho_psi_optimum_certifies_when_only_the_psi_coordinate_rails_2425() {
     let problem = OuterProblem::new(3)
         .with_psi_dim(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(lower, upper)
         .with_initial_rho(array![0.0, 0.0, PSI_RAIL_FACE]);
     let mut obj = problem.build_objective(
@@ -173,7 +173,7 @@ fn railed_psi_coordinate_is_in_the_certificates_evidence_not_only_on_its_face_26
     let problem = OuterProblem::new(3)
         .with_psi_dim(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(lower, upper)
         .with_initial_rho(array![0.0, 0.0, PSI_RAIL_FACE]);
     let mut obj = problem.build_objective(
@@ -274,7 +274,7 @@ fn certify_flat_valley_point_2596(
 ) -> Result<OuterCriterionCertificate, EstimationError> {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         move |_: &mut (), rho: &Array1<f64>| Ok(1.0 + 0.5 * curvature * rho[0] * rho[0]),
@@ -290,10 +290,10 @@ fn certify_flat_valley_point_2596(
                 gradient: array![curvature * rho[0]],
                 hessian: match order {
                     OuterEvalOrder::ValueGradientHessian => {
-                        HessianValue::Dense(array![[curvature]])
+                        Some(array![[curvature]])
                     }
                     OuterEvalOrder::Value | OuterEvalOrder::ValueAndGradient => {
-                        HessianValue::Unavailable
+                        None
                     }
                 },
                 inner_beta_hint: None,
