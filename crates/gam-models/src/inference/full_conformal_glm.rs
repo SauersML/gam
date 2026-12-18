@@ -1383,10 +1383,9 @@ impl GlmFullConformalSubstrate {
             .with_gradient(Derivative::Analytic)
             .with_hessian(gam_problem::Derivative::Analytic)
             .with_bounds(lower, upper);
-        let mut objective = problem.build_objective(
+        let mut objective = problem.objective(
             Array1::<f64>::zeros(p),
-            |warm: &mut Array1<f64>, rho: &Array1<f64>| Ok(evaluate(warm, rho)?.value),
-            |warm: &mut Array1<f64>, rho: &Array1<f64>| {
+            |warm: &mut Array1<f64>, rho: &Array1<f64>, _| {
                 let jet = evaluate(warm, rho)?;
                 Ok(OuterEval {
                     cost: jet.value,
@@ -1395,7 +1394,6 @@ impl GlmFullConformalSubstrate {
                     inner_beta_hint: None,
                 })
             },
-            None::<fn(&mut Array1<f64>)>,
         );
         let result = problem
             .run_certified(&mut objective, &context)

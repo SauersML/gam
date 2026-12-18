@@ -13,6 +13,23 @@ fn require_face_in_layout(rho: &Array1<f64>, face: &[usize]) -> Result<(), Estim
     Ok(())
 }
 
+/// The answer of an objective that has no closed form where the strengths of a face go to infinity.
+fn no_face_limit(rho: &Array1<f64>, face: &[usize]) -> Result<RailFaceLimit, FaceDecline> {
+    require_face_in_layout(rho, face)?;
+    Err(FaceDecline::OutsideClosedForm("this objective has no analytic face limit".into()))
+}
+
+/// The answer of an objective that has no closed form where they go to zero.
+fn no_zero_smoothing_face(
+    rho: &Array1<f64>,
+    face: &[usize],
+) -> Result<ZeroSmoothingFace, FaceDecline> {
+    require_face_in_layout(rho, face)?;
+    Err(FaceDecline::OutsideClosedForm(
+        "this objective has no analytic zero-smoothing face law".into(),
+    ))
+}
+
 /// Outcome of [`OuterObjective::seed_inner_state`] when it is not an error.
 ///
 /// - [`SeedOutcome::Installed`]: the β is stored and the next `eval*` starts from it.
@@ -112,11 +129,7 @@ pub trait OuterObjective {
     /// Evaluate cost + gradient + (if capable) Hessian.
     fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError>;
 
-    /// Evaluate the outer objective at the order requested by the active plan.
-    ///
-    /// The default preserves legacy behavior by delegating value-only requests
-    /// to [`OuterObjective::eval_cost`] and derivative requests to
-    /// [`OuterObjective::eval`].
+    /// Evaluate with the derivatives of `order`, or more of them.
     fn eval_with_order(
         &mut self,
         rho: &Array1<f64>,
@@ -148,8 +161,7 @@ pub trait OuterObjective {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimit, FaceDecline> {
-        require_face_in_layout(rho, face)?;
-        Err(FaceDecline::OutsideClosedForm("this objective has no analytic face limit".into()))
+        no_face_limit(rho, face)
     }
 
     /// The criterion's law where the strengths in `face` go to zero (#2348).
@@ -162,10 +174,7 @@ pub trait OuterObjective {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFace, FaceDecline> {
-        require_face_in_layout(rho, face)?;
-        Err(FaceDecline::OutsideClosedForm(
-            "this objective has no analytic zero-smoothing face law".into(),
-        ))
+        no_zero_smoothing_face(rho, face)
     }
 
     /// Directions of the outer coordinate at `theta` along which this criterion is constant by
@@ -264,94 +273,45 @@ pub trait OuterObjective {
     }
 }
 
-/// Closure-based adapter for [`OuterObjective`].
+type FaceHook<'a, S, T> =
+    Box<dyn FnMut(&mut S, &Array1<f64>, &[usize]) -> Result<T, FaceDecline> + 'a>;
+
+/// An [`OuterObjective`] made of closures over a `state`.
 ///
-/// This allows any call site to construct an `OuterObjective` from closures
-/// without needing to define a wrapper struct or modify the state type.
-/// Each call site wraps its existing methods into closures and passes them here.
-pub struct ClosureObjective<
-    S,
-    Fc,
-    Fe,
-    Fr = fn(&mut S),
-    Feo = fn(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-    Fseed = fn(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
-> {
+/// The criterion is one closure. It is told which derivatives an evaluation has to carry, and may
+/// answer with more of them. The `with_…` hooks say what else the objective knows; one left out
+/// answers as the trait does.
+pub struct ClosureObjective<'a, S, F> {
     pub state: S,
-    pub(crate) cap: OuterCapability,
-    pub(crate) cost_fn: Fc,
-    pub(crate) eval_fn: Fe,
-    /// Optional order-aware eval closure. When `None`, `eval_with_order()`
-    /// dispatches value-only work to `cost_fn` and derivative-bearing work to
-    /// `eval_fn`, matching the [`OuterObjective`] default contract.
-    pub(crate) eval_order_fn: Option<Feo>,
-    /// Optional reset closure. When `None`, `reset()` is a no-op.
-    pub(crate) reset_fn: Option<Fr>,
-    /// Optional analytic λ→∞ rail-face limit hook (#2348 Inc 5). Installed by
-    /// objectives whose criterion has an exact closed-form limit at an
-    /// infinite-smoothing face; `None` means the outer certificate falls back
-    /// to measuring the tail.
-    pub(crate) rail_face_limit_fn: Option<
-        Box<
-            dyn FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<RailFaceLimit, FaceDecline>,
-        >,
+    cap: OuterCapability,
+    eval_fn: F,
+    reset_fn: Option<Box<dyn FnMut(&mut S) + 'a>>,
+    rail_face_limit_fn: Option<FaceHook<'a, S, RailFaceLimit>>,
+    zero_smoothing_face_fn: Option<FaceHook<'a, S, ZeroSmoothingFace>>,
+    criterion_invariance_fn:
+        Option<Box<dyn FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>> + 'a>>,
+    criterion_rank_fn: Option<Box<dyn Fn(&S) -> Option<CriterionRank> + 'a>>,
+    incumbent_mode_excess_fn: Option<Box<dyn Fn(&S) -> Option<f64> + 'a>>,
+    seed_fn: Option<
+        Box<dyn FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError> + 'a>,
     >,
-    /// Optional analytic λ→0 zero-smoothing face hook (#2348 Inc 5). `None`
-    /// means the objective has no zero-smoothing face law.
-    pub(crate) zero_smoothing_face_fn: Option<
-        Box<
-            dyn FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<ZeroSmoothingFace, FaceDecline>,
-        >,
-    >,
-    /// Optional criterion-invariance hook (#2676). Installed by objectives whose
-    /// penalty map carries an exact linear redundancy; `None` means "no
-    /// invariance", and the certificate deflates nothing — the pre-#2676
-    /// behaviour, bit for bit.
-    pub(crate) criterion_invariance_fn:
-        Option<Box<dyn FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>>>>,
-    /// Optional kept-rank hook (#2765). Installed by objectives whose criterion is a
-    /// pseudo-log-determinant over a rank that moves with the inner mode; `None` means
-    /// one criterion everywhere.
-    pub(crate) criterion_rank_fn: Option<Box<dyn Fn(&S) -> Option<CriterionRank>>>,
-    /// Optional published-mode hook (gam#3173). Installed by objectives that select their inner
-    /// mode among several starts; `None` means one mode everywhere, or a mode the objective does
-    /// not publish.
-    pub(crate) incumbent_mode_excess_fn: Option<Box<dyn Fn(&S) -> Option<f64>>>,
-    /// Optional inner-state seeding closure. Objectives with PIRLS / Newton
-    /// inner state install cached β here before the first outer eval.
-    pub(crate) seed_fn: Option<Fseed>,
-    /// Analytic evaluator that must install the terminal owned state, whatever
-    /// order the solver itself finalizes at.
-    pub(crate) terminal_eval_order: Option<OuterEvalOrder>,
+    terminal_eval_order: Option<OuterEvalOrder>,
 }
 
-impl<S, Fc, Fe, Fr, Feo, Fseed> OuterObjective
-    for ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed>
+impl<S, F> OuterObjective for ClosureObjective<'_, S, F>
 where
-    Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-    Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-    Fr: FnMut(&mut S),
-    Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-    Fseed: FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
+    F: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
 {
     fn capability(&self) -> OuterCapability {
         self.cap.clone()
     }
 
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        (self.cost_fn)(&mut self.state, rho)
+        Ok(self.eval_with_order(rho, OuterEvalOrder::Value)?.cost)
     }
 
     fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        (self.eval_fn)(&mut self.state, rho)
+        self.eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
     }
 
     fn eval_with_order(
@@ -359,18 +319,7 @@ where
         rho: &Array1<f64>,
         order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
-        match self.eval_order_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho, order),
-            None => match order {
-                OuterEvalOrder::Value => {
-                    let cost = (self.cost_fn)(&mut self.state, rho)?;
-                    Ok(OuterEval::value_only(cost, rho.len(), None))
-                }
-                OuterEvalOrder::ValueAndGradient | OuterEvalOrder::ValueGradientHessian => {
-                    (self.eval_fn)(&mut self.state, rho)
-                }
-            },
-        }
+        (self.eval_fn)(&mut self.state, rho, order)
     }
 
     fn rail_face_limit(
@@ -378,13 +327,11 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimit, FaceDecline> {
+        let Some(limit) = self.rail_face_limit_fn.as_mut() else {
+            return no_face_limit(rho, face);
+        };
         require_face_in_layout(rho, face)?;
-        match self.rail_face_limit_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho, face),
-            None => Err(FaceDecline::OutsideClosedForm(
-                "this objective does not implement an analytic face limit".into(),
-            )),
-        }
+        limit(&mut self.state, rho, face)
     }
 
     fn zero_smoothing_face(
@@ -392,13 +339,11 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFace, FaceDecline> {
+        let Some(law) = self.zero_smoothing_face_fn.as_mut() else {
+            return no_zero_smoothing_face(rho, face);
+        };
         require_face_in_layout(rho, face)?;
-        match self.zero_smoothing_face_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho, face),
-            None => Err(FaceDecline::OutsideClosedForm(
-                "this objective does not implement a zero-smoothing face law".into(),
-            )),
-        }
+        law(&mut self.state, rho, face)
     }
 
     fn criterion_invariant_directions(&mut self, theta: &Array1<f64>) -> Option<Array2<f64>> {
@@ -419,10 +364,8 @@ where
         let rho_dim = layout.rho_dim();
         let rho = theta.slice(ndarray::s![..rho_dim]).to_owned();
         let directions = self.criterion_invariance_fn.as_mut()?(&mut self.state, &rho)?;
-        // A hook answering in the wrong shape is reported as an ABSENCE rather
-        // than spliced in: deflating a direction that is not the criterion's
-        // invariance would remove real curvature from the certificate's view,
-        // which is the one failure this whole mechanism must not have.
+        // An answer of the wrong shape counts as none. Deflating a direction along which the
+        // criterion does change would hide real curvature from the certificate.
         if directions.nrows() != rho_dim
             || directions.ncols() == 0
             || !directions.iter().all(|value| value.is_finite())
@@ -454,18 +397,12 @@ where
     }
 
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
-        // Empty β: by convention, "no warm-start available" — treat as a
-        // no-op install. Distinct from `NoSlot` because the objective may
-        // very well have a slot; the caller just didn't supply a β to fill
-        // it. Reporting `Installed` is correct: the slot's pre-existing
-        // state (cold default) is the post-seed state.
+        // No β is no warm start. The place for one, if there is any, keeps its cold start.
         if beta.is_empty() {
             return Ok(SeedOutcome::Installed);
         }
         match self.seed_fn.as_mut() {
-            Some(f) => f(&mut self.state, beta),
-            // No hook installed — the objective owns no inner-β slot.
-            // The caller logs the cache-provenance event.
+            Some(seed) => seed(&mut self.state, beta),
             None => Ok(SeedOutcome::NoSlot),
         }
     }
@@ -475,119 +412,110 @@ where
     }
 
     fn reset(&mut self) {
-        if let Some(f) = self.reset_fn.as_mut() {
-            f(&mut self.state);
+        if let Some(reset) = self.reset_fn.as_mut() {
+            reset(&mut self.state);
         }
     }
 }
 
-impl<S, Fc, Fe, Fr, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed> {
-    /// Force final state installation through one analytic evaluator order.
-    /// Search-time solver selection remains unchanged.
+impl<'a, S, F> ClosureObjective<'a, S, F>
+where
+    F: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
+{
+    pub(crate) fn new(cap: OuterCapability, state: S, eval_fn: F) -> Self {
+        Self {
+            state,
+            cap,
+            eval_fn,
+            reset_fn: None,
+            rail_face_limit_fn: None,
+            zero_smoothing_face_fn: None,
+            criterion_invariance_fn: None,
+            criterion_rank_fn: None,
+            incumbent_mode_excess_fn: None,
+            seed_fn: None,
+            terminal_eval_order: None,
+        }
+    }
+
+    /// Bring the state back to where it was before the first start. Without this it has nothing to
+    /// bring back.
+    pub fn with_reset(mut self, reset: impl FnMut(&mut S) + 'a) -> Self {
+        self.reset_fn = Some(Box::new(reset));
+        self
+    }
+
+    /// Install the final state by an evaluation of `order`, whichever solver finds the optimum. The
+    /// objective then owns the mode that the fit is assembled from.
     pub fn with_terminal_eval_order(mut self, order: OuterEvalOrder) -> Self {
         self.terminal_eval_order = Some(order);
         self
     }
 
-    /// Install the analytic λ→∞ rail-face limit hook (#2348 Inc 5).
-    pub(crate) fn with_rail_face_limit<Fface>(mut self, limit: Fface) -> Self
-    where
-        Fface: FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<RailFaceLimit, FaceDecline>
-            + 'static,
-    {
+    /// The criterion's limit where strengths go to infinity (#2348).
+    pub(crate) fn with_rail_face_limit(
+        mut self,
+        limit: impl FnMut(&mut S, &Array1<f64>, &[usize]) -> Result<RailFaceLimit, FaceDecline>
+        + 'a,
+    ) -> Self {
         self.rail_face_limit_fn = Some(Box::new(limit));
         self
     }
 
-    /// Install the analytic λ→0 zero-smoothing face hook (#2348 Inc 5).
-    pub(crate) fn with_zero_smoothing_face<Fzero>(mut self, law: Fzero) -> Self
-    where
-        Fzero: FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<ZeroSmoothingFace, FaceDecline>
-            + 'static,
-    {
+    /// The criterion's law where strengths go to zero (#2348).
+    pub(crate) fn with_zero_smoothing_face(
+        mut self,
+        law: impl FnMut(&mut S, &Array1<f64>, &[usize]) -> Result<ZeroSmoothingFace, FaceDecline>
+        + 'a,
+    ) -> Self {
         self.zero_smoothing_face_fn = Some(Box::new(law));
         self
     }
 
     /// The directions along which the criterion is constant by construction (#2676).
     ///
-    /// The closure gets the full outer point and returns orthonormal columns in its coordinates,
-    /// zero outside the block of ρ. A criterion that doesn't stand on a penalty map leaves this
-    /// out: an empty matrix would look like an answer.
-    pub fn with_criterion_invariance<Finv>(mut self, invariance: Finv) -> Self
-    where
-        Finv: FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>> + 'static,
-    {
+    /// The closure is asked at the strengths and returns orthonormal columns in their coordinates.
+    /// A criterion that doesn't stand on a penalty map leaves this out: an empty matrix would look
+    /// like an answer.
+    pub fn with_criterion_invariance(
+        mut self,
+        invariance: impl FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>> + 'a,
+    ) -> Self {
         self.criterion_invariance_fn = Some(Box::new(invariance));
         self
     }
 
-    /// Publish the kept rank of the criterion the most recent evaluation priced (#2765).
-    ///
-    /// The closure reads the state the evaluation closures just wrote. An objective
-    /// whose criterion is one function at every point must not install this hook.
-    pub fn with_criterion_rank<Frank>(mut self, rank: Frank) -> Self
-    where
-        Frank: Fn(&S) -> Option<CriterionRank> + 'static,
-    {
+    /// The rank that the last evaluation kept (#2765), for a criterion that is a
+    /// pseudo-log-determinant over a rank that moves with the mode. One that is the same function
+    /// everywhere leaves this out.
+    pub fn with_criterion_rank(
+        mut self,
+        rank: impl Fn(&S) -> Option<CriterionRank> + 'a,
+    ) -> Self {
         self.criterion_rank_fn = Some(Box::new(rank));
         self
     }
 
-    /// Publish how far the incumbent's own mode sat above the mode the most recent evaluation
-    /// published, at that evaluation's θ (gam#3173).
-    ///
-    /// The closure reads the state the evaluation closures just wrote. An objective whose inner
-    /// problem has one mode, or that publishes no mode, must not install this hook.
-    pub fn with_incumbent_mode_excess<Fexcess>(mut self, excess: Fexcess) -> Self
-    where
-        Fexcess: Fn(&S) -> Option<f64> + 'static,
-    {
+    /// How far the mode reached from the incumbent's start lay above the one that the last
+    /// evaluation published (#3173). An objective whose inner problem has one mode leaves this out.
+    pub fn with_incumbent_mode_excess(
+        mut self,
+        excess: impl Fn(&S) -> Option<f64> + 'a,
+    ) -> Self {
         self.incumbent_mode_excess_fn = Some(Box::new(excess));
+        self
+    }
+
+    /// Start the inner solver of the next evaluation at a given `β`.
+    pub fn with_seed_inner_state(
+        mut self,
+        seed: impl FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError> + 'a,
+    ) -> Self {
+        self.seed_fn = Some(Box::new(seed));
         self
     }
 }
 
-impl<S, Fc, Fe, Fr, Feo> ClosureObjective<S, Fc, Fe, Fr, Feo>
-where
-    Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-    Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-    Fr: FnMut(&mut S),
-    Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-{
-
-    pub fn with_seed_inner_state<Fseed>(
-        self,
-        seed_fn: Fseed,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed>
-    where
-        Fseed: FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
-    {
-        ClosureObjective {
-            state: self.state,
-            cap: self.cap,
-            cost_fn: self.cost_fn,
-            eval_fn: self.eval_fn,
-            eval_order_fn: self.eval_order_fn,
-            reset_fn: self.reset_fn,
-            rail_face_limit_fn: self.rail_face_limit_fn,
-            zero_smoothing_face_fn: self.zero_smoothing_face_fn,
-            criterion_invariance_fn: self.criterion_invariance_fn,
-            criterion_rank_fn: self.criterion_rank_fn,
-            incumbent_mode_excess_fn: self.incumbent_mode_excess_fn,
-            seed_fn: Some(seed_fn),
-            terminal_eval_order: self.terminal_eval_order,
-        }
-    }
-}
 /// Carry an [`EstimationError`] across the outer objective boundary as a typed source.
 ///
 /// Only the producer knows whether a failure is recoverable, so the variant decides it:

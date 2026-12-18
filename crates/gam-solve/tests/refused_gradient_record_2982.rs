@@ -6,7 +6,7 @@
 //! `log` backend it installs.
 
 use gam_problem::{
-    Derivative, EstimationError, OuterEval,
+    Derivative, EstimationError, OuterEval, OuterEvalOrder,
 };
 use gam_solve::rho_optimizer::OuterProblem;
 use ndarray::{Array1, array};
@@ -46,25 +46,22 @@ fn a_refused_gradient_names_its_reason_and_the_search_goes_on_2982() {
         .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![START])
         .with_max_iter(60);
-    let mut objective = problem.build_objective(
-        false,
-        |_: &mut bool, theta: &Array1<f64>| Ok((theta[0] - 1.0).cosh().ln()),
-        |refused: &mut bool, theta: &Array1<f64>| {
-            if theta[0] != START && !*refused {
-                *refused = true;
-                return Err(EstimationError::TrialPointRefused {
-                    reason: PLANTED_REASON.to_string(),
-                });
-            }
-            Ok(OuterEval {
-                cost: (theta[0] - 1.0).cosh().ln(),
-                gradient: array![(theta[0] - 1.0).tanh()],
-                hessian: None,
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut bool)>,
-    );
+    let mut objective = problem.objective(false, |refused: &mut bool, theta: &Array1<f64>, order| {
+        let cost = (theta[0] - 1.0).cosh().ln();
+        if order == OuterEvalOrder::Value {
+            return Ok(OuterEval::value_only(cost, 1, None));
+        }
+        if theta[0] != START && !*refused {
+            *refused = true;
+            return Err(EstimationError::TrialPointRefused { reason: PLANTED_REASON.to_string() });
+        }
+        Ok(OuterEval {
+            cost,
+            gradient: array![(theta[0] - 1.0).tanh()],
+            hessian: None,
+            inner_beta_hint: None,
+        })
+    });
     let result = problem
         .run(&mut objective, "refused gradient #2982")
         .expect("a refused gradient shortens the step and the search goes on");

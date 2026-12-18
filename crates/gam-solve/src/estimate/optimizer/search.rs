@@ -236,12 +236,13 @@ impl SearchProblem<'_> {
             Ok::<_, EstimationError>(rho.to_owned())
         };
         let mut objective = search
-            .build_objective(
+            .objective(
                 state,
-                |state: &mut &mut RemlState<'_>, theta: &Array1<f64>| {
-                    self.criterion_at_shape(state, shape, theta)
-                },
-                |state: &mut &mut RemlState<'_>, theta: &Array1<f64>| {
+                |state: &mut &mut RemlState<'_>, theta: &Array1<f64>, order: OuterEvalOrder| {
+                    if order == OuterEvalOrder::Value {
+                        let cost = self.criterion_at_shape(state, shape, theta)?;
+                        return Ok(OuterEval::value_only(cost, dim, None));
+                    }
                     let rho = at(state, theta)?;
                     let mode = EvalMode::ValueGradientHessian;
                     let mut result = state.evaluate_unified_with_link_ext(&rho, mode)?;
@@ -263,11 +264,11 @@ impl SearchProblem<'_> {
                         inner_beta_hint: state.current_original_basis_beta(),
                     })
                 },
-                Some(|state: &mut &mut RemlState<'_>| {
-                    state.reset_outer_seed_state();
-                    state.install_shape(&self.cfg);
-                }),
             )
+            .with_reset(|state: &mut &mut RemlState<'_>| {
+                state.reset_outer_seed_state();
+                state.install_shape(&self.cfg);
+            })
             .with_criterion_invariance(|state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
                 state.criterion_invariant_directions(rho)
             })
@@ -288,17 +289,13 @@ fn run_over_rho(
     search: &OuterProblem,
 ) -> Result<OuterResult, EstimationError> {
     let mut objective = search
-        .build_objective_with_eval_order(
+        .objective(
             state,
-            |state: &mut &mut RemlState<'_>, rho: &Array1<f64>| state.compute_cost(rho),
-            |state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
-                state.compute_outer_eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
-            },
             |state: &mut &mut RemlState<'_>, rho: &Array1<f64>, order: OuterEvalOrder| {
                 state.compute_outer_eval_with_order(rho, order)
             },
-            Some(|state: &mut &mut RemlState<'_>| state.reset_outer_seed_state()),
         )
+        .with_reset(|state: &mut &mut RemlState<'_>| state.reset_outer_seed_state())
         // Both ends of λ have exact limits, so a certificate can prove a rail
         // there instead of measuring a tail beside the box (#2348).
         .with_rail_face_limit(

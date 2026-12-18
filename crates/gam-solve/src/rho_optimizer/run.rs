@@ -509,64 +509,13 @@ impl OuterProblem {
         }
     }
 
-    /// Construct a [`ClosureObjective`] whose capability is the one this builder
-    /// declares, so no call site hand-copies its flags.
-    pub fn build_objective<S, Fc, Fe, Fr>(
-        &self,
-        state: S,
-        cost_fn: Fc,
-        eval_fn: Fe,
-        reset_fn: Option<Fr>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr>
+    /// The objective `eval` over `state`, with the derivatives that this problem declares. `eval`
+    /// is told which of them an evaluation has to carry.
+    pub fn objective<'a, S, F>(&self, state: S, eval: F) -> ClosureObjective<'a, S, F>
     where
-        Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-        Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-        Fr: FnMut(&mut S),
+        F: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
     {
-        self.objective_of(state, cost_fn, eval_fn, None, reset_fn)
-    }
-
-    /// A [`ClosureObjective`] that is told which derivatives an evaluation has to carry.
-    pub fn build_objective_with_eval_order<S, Fc, Fe, Feo, Fr>(
-        &self,
-        state: S,
-        cost_fn: Fc,
-        eval_fn: Fe,
-        eval_order_fn: Feo,
-        reset_fn: Option<Fr>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo>
-    where
-        Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-        Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-        Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-        Fr: FnMut(&mut S),
-    {
-        self.objective_of(state, cost_fn, eval_fn, Some(eval_order_fn), reset_fn)
-    }
-
-    fn objective_of<S, Fc, Fe, Feo, Fr>(
-        &self,
-        state: S,
-        cost_fn: Fc,
-        eval_fn: Fe,
-        eval_order_fn: Option<Feo>,
-        reset_fn: Option<Fr>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo> {
-        ClosureObjective {
-            state,
-            cap: self.capability(),
-            cost_fn,
-            eval_fn,
-            eval_order_fn,
-            reset_fn,
-            rail_face_limit_fn: None,
-            zero_smoothing_face_fn: None,
-            criterion_invariance_fn: None,
-            criterion_rank_fn: None,
-            incumbent_mode_excess_fn: None,
-            seed_fn: None::<fn(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>>,
-            terminal_eval_order: None,
-        }
+        ClosureObjective::new(self.capability(), state, eval)
     }
 
     /// Run the search. A multistart's seed runs its objective behind its release guard, so that it
