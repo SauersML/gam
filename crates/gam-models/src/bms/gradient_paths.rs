@@ -4,51 +4,6 @@ use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
 use gam_math::probability::normal_logcdf_derivatives;
 use gam_row_macros::row_program;
 
-/// The weighted mean and standard deviation of `z`, refused where the weights
-/// carry fewer than two effective observations or the spread is inside the
-/// weighted mean's rounding band.
-pub(crate) fn weighted_location_scale(
-    z: &Array1<f64>,
-    weights: &Array1<f64>,
-    context: &str,
-) -> Result<(f64, f64), String> {
-    if z.len() != weights.len() {
-        return Err(format!(
-            "{context} latent-score normalization length mismatch: z={}, weights={}",
-            z.len(),
-            weights.len()
-        ));
-    }
-    let weight_sum = weights.iter().copied().sum::<f64>();
-    let weight_sq_sum = weights.iter().map(|&w| w * w).sum::<f64>();
-    if !(weight_sum.is_finite()
-        && weight_sum > 0.0
-        && weight_sq_sum.is_finite()
-        && weight_sq_sum > 0.0)
-    {
-        return Err(format!("{context} requires positive finite total weight"));
-    }
-    let effective_n = weight_sum * weight_sum / weight_sq_sum;
-    if !(effective_n.is_finite() && effective_n > 1.0) {
-        return Err(format!(
-            "{context} requires at least two effective observations for latent-score normalization"
-        ));
-    }
-    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), weight_sum);
-    let sd = var.sqrt();
-    // A spread inside the weighted mean's rounding band `γ_{n+1}·max|z|` is arithmetic,
-    // not variation.
-    let z_magnitude = z.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    if !(sd.is_finite()
-        && sd > gam_linalg::roundoff::accumulation_growth(z.len() + 1) * z_magnitude)
-    {
-        return Err(format!(
-            "{context} requires z with positive finite weighted standard deviation"
-        ));
-    }
-    Ok((mean, sd))
-}
-
 pub fn padded_deviation_seed(seed: &Array1<f64>, min_iqr: f64, pad_fraction: f64) -> Array1<f64> {
     let mut sorted = seed.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));

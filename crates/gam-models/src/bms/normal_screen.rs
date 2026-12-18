@@ -218,91 +218,95 @@ fn poisson_upper_quantile(mean: f64, alpha: f64) -> f64 {
     k
 }
 
+/// The total weight of a score and its Kish effective size, refused below two effective
+/// observations.
+fn effective_sample(
+    z: &Array1<f64>,
+    weights: &Array1<f64>,
+    context: &str,
+) -> Result<(f64, f64), String> {
+    if z.len() != weights.len() {
+        return Err(format!(
+            "{context} latent-score length mismatch: z={}, weights={}",
+            z.len(),
+            weights.len()
+        ));
+    }
+    let total_weight = weights.iter().copied().sum::<f64>();
+    let square_sum = weights.iter().map(|&w| w * w).sum::<f64>();
+    if !(total_weight.is_finite()
+        && total_weight > 0.0
+        && square_sum.is_finite()
+        && square_sum > 0.0)
+    {
+        return Err(format!("{context} requires positive finite total weight"));
+    }
+    let effective_n = total_weight * total_weight / square_sum;
+    if !(effective_n.is_finite() && effective_n > 1.0) {
+        return Err(format!(
+            "{context} requires at least two effective observations of the latent score"
+        ));
+    }
+    Ok((total_weight, effective_n))
+}
+
+/// The weighted mean and standard deviation of `z`, refused where the weights
+/// carry fewer than two effective observations or the spread is inside the
+/// weighted mean's rounding band.
+pub(crate) fn weighted_location_scale(
+    z: &Array1<f64>,
+    weights: &Array1<f64>,
+    context: &str,
+) -> Result<(f64, f64), String> {
+    let (total_weight, _) = effective_sample(z, weights, context)?;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
+    let sd = var.sqrt();
+    // A spread inside the weighted mean's rounding band `γ_{n+1}·max|z|` is arithmetic,
+    // not variation.
+    let z_magnitude = z.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
+    if !(sd.is_finite()
+        && sd > gam_linalg::roundoff::accumulation_growth(z.len() + 1) * z_magnitude)
+    {
+        return Err(format!(
+            "{context} requires z with positive finite weighted standard deviation"
+        ));
+    }
+    Ok((mean, sd))
+}
+
 /// Measure a latent-z sample against the standard-normal adequacy gate,
 /// returning every statistic and bound rather than only the verdict.
 pub(crate) fn latent_z_normal_adequacy(
     z: &Array1<f64>,
     weights: &Array1<f64>,
 ) -> Result<LatentNormalAdequacy, String> {
-    if z.len() != weights.len() {
-        return Err(format!(
-            "latent-measure auto-detection length mismatch: z={}, weights={}",
-            z.len(),
-            weights.len()
-        ));
-    }
-    let weight_sum = weights.iter().copied().sum::<f64>();
-    let weight_sq_sum = weights.iter().map(|&w| w * w).sum::<f64>();
-    if !(weight_sum.is_finite()
-        && weight_sum > 0.0
-        && weight_sq_sum.is_finite()
-        && weight_sq_sum > 0.0)
-    {
-        return Err("latent-measure auto-detection requires positive finite weights".to_string());
-    }
-    let effective_n = weight_sum * weight_sum / weight_sq_sum;
-    if !(effective_n.is_finite() && effective_n > 1.0) {
-        return Err(
-            "latent-measure auto-detection requires at least two effective observations"
-                .to_string(),
-        );
-    }
-    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), weight_sum);
+    let (total_weight, effective_n) =
+        effective_sample(z, weights, "latent-measure auto-detection")?;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
     let sd = var.sqrt();
-    // Every bound depends only on the effective sample size, so they are formed
-    // before the degeneracy check and stated once for both exits.
     let bounds = normal_screen_bounds(effective_n)?;
-    if !(mean.is_finite() && sd.is_finite() && sd > 0.0) {
-        // A constant or non-finite sample has no shape: every standardized
-        // statistic divides by `sd`, so skewness, kurtosis and the tail masses
-        // are UNDEFINED here rather than merely large. `NaN` is the honest
-        // entry -- `passes` rejects it through the same `is_finite` clauses the
-        // conjunction always had, so this exit refuses the standard-normal
-        // kernel exactly as the previous `Ok(false)` did, without reporting a
-        // deviation that was never measured.
-        return Ok(LatentNormalAdequacy {
-            effective_n,
-            mean,
-            mean_tol: bounds.mean,
-            sd,
-            sd_tol: bounds.sd,
-            skew: f64::NAN,
-            skew_tol: bounds.skew,
-            excess_kurtosis: f64::NAN,
-            excess_kurtosis_tol: bounds.excess_kurtosis,
-            ks: f64::NAN,
-            ks_tol: bounds.ks,
-            tail_mass_inner: f64::NAN,
-            tail_bound_inner: bounds.tail_inner,
-            tail_mass_outer: f64::NAN,
-            tail_bound_outer: bounds.tail_outer,
-            max_abs: f64::NAN,
-            max_abs_tol: bounds.max_abs,
-        });
+    // A constant or non-finite sample has no shape: every standardized statistic divides by `sd`,
+    // so each is undefined rather than large. `passes` refuses a `NaN`.
+    let mut shape = [f64::NAN; 6];
+    if mean.is_finite() && sd.is_finite() && sd > 0.0 {
+        let standardized_moment = |order: i32| {
+            z.iter()
+                .zip(weights.iter())
+                .map(|(&zi, &wi)| wi * ((zi - mean) / sd).powi(order))
+                .sum::<f64>()
+                / total_weight
+        };
+        let tail = |cutoff| weighted_tail_mass(z, weights, total_weight, cutoff);
+        shape = [
+            standardized_moment(3),
+            standardized_moment(4) - 3.0,
+            weighted_ks_to_standard_normal(z, weights, total_weight)?,
+            tail(AUTO_Z_NORMAL_TAIL_SIGMA_INNER),
+            tail(AUTO_Z_NORMAL_TAIL_SIGMA_OUTER),
+            z.iter().fold(0.0_f64, |acc, &zi| acc.max(zi.abs())),
+        ];
     }
-    let skew = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| {
-            let centered = (zi - mean) / sd;
-            wi * centered.powi(3)
-        })
-        .sum::<f64>()
-        / weight_sum;
-    let excess_kurtosis = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| {
-            let centered = (zi - mean) / sd;
-            wi * centered.powi(4)
-        })
-        .sum::<f64>()
-        / weight_sum
-        - 3.0;
-    let ks_to_normal = weighted_ks_to_standard_normal(z, weights, weight_sum)?;
-    let tail_mass_4 = weighted_tail_mass(z, weights, weight_sum, AUTO_Z_NORMAL_TAIL_SIGMA_INNER);
-    let tail_mass_6 = weighted_tail_mass(z, weights, weight_sum, AUTO_Z_NORMAL_TAIL_SIGMA_OUTER);
-    let max_abs_z = z.iter().fold(0.0_f64, |acc, &zi| acc.max(zi.abs()));
+    let [skew, excess_kurtosis, ks, tail_mass_inner, tail_mass_outer, max_abs] = shape;
     Ok(LatentNormalAdequacy {
         effective_n,
         mean,
@@ -313,13 +317,13 @@ pub(crate) fn latent_z_normal_adequacy(
         skew_tol: bounds.skew,
         excess_kurtosis,
         excess_kurtosis_tol: bounds.excess_kurtosis,
-        ks: ks_to_normal,
+        ks,
         ks_tol: bounds.ks,
-        tail_mass_inner: tail_mass_4,
+        tail_mass_inner,
         tail_bound_inner: bounds.tail_inner,
-        tail_mass_outer: tail_mass_6,
+        tail_mass_outer,
         tail_bound_outer: bounds.tail_outer,
-        max_abs: max_abs_z,
+        max_abs,
         max_abs_tol: bounds.max_abs,
     })
 }
