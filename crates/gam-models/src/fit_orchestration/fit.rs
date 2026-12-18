@@ -1,7 +1,7 @@
 use super::*;
 use crate::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::LikelihoodScaleMetadata;
-use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
+use gam_solve::estimate::{ChargedPenalty, PenaltySpending};
 use gam_terms::inference::smooth_score_test::{
     ExpectedInformation, PriorPrecision, PriorStrength, PriorUncertainty, WorkingModel,
 };
@@ -1266,173 +1266,6 @@ pub(crate) fn fit_binomial_location_scale_model(
     Ok(BinomialLocationScaleFitResult { fit, wiggle })
 }
 
-/// Penalized effective degrees of freedom of a survival transformation fit, `p − Σ_k λ_k·tr(H⁻¹
-/// S_k)`, with `H = X'W_H X + S(λ)` the converged penalized Hessian and `S_k` the penalty of block
-/// `k` without its `λ_k`. The share of a penalty starts from `rank(S_k)`, not from the width of its
-/// coefficient block, because several penalties can share one.
-fn survival_edf_from_dense_hessian(
-    h_dense: &Array2<f64>,
-    penalty_blocks: &[PenaltyBlock],
-) -> Result<(f64, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>), String> {
-    let p = h_dense.nrows();
-    // The trace is that of the fitted Hessian itself: a ridged one would be another estimand, so a
-    // singular `H` is refused with its flat direction. `X'W_H X` is the observed information, whose
-    // weights can be negative, so `H` can be indefinite. Its trace is still defined and is
-    // published with its rank bound uncertified (#2901). So the solves go through Bunch–Kaufman,
-    // which is backward stable for either sign, and not through `SymmetricMatrix::factorize`, which
-    // refuses such an `H` (#3696). The band below comes from each solve's own residual.
-    //
-    // What is factored is the symmetric part, formed once here: a symmetry band for sums of
-    // positive semidefinite pieces would not hold for the signed `X'W_H X`.
-    let symmetric_part = (h_dense + &h_dense.t()) * 0.5;
-    let factor = gam_linalg::faer_ndarray::factorize_signed_symmetric(&symmetric_part)
-        .map_err(|error| format!("survival edf: penalized-Hessian factorization failed: {error}"))?;
-    let solve_columns = |rhs: &Array2<f64>| -> Result<Array2<f64>, String> {
-        let solved = factor.solve(gam_linalg::faer_ndarray::FaerArrayView::new(rhs).as_ref());
-        let solved = Array2::from_shape_fn(rhs.dim(), |(row, column)| solved[(row, column)]);
-        if solved.iter().all(|value| value.is_finite()) {
-            Ok(solved)
-        } else {
-            Err("the symmetric factor's solve is not finite: the penalized Hessian is singular"
-                .to_string())
-        }
-    };
-    let solve = |values: &mut [f64]| -> Result<(), String> {
-        let rhs = Array2::from_shape_vec((values.len(), 1), values.to_vec())
-            .map_err(|error| error.to_string())?;
-        let solved = solve_columns(&rhs)?;
-        for (slot, value) in values.iter_mut().zip(solved.iter()) {
-            *slot = *value;
-        }
-        Ok(())
-    };
-    let inverse_one_norm = gam_linalg::condition::estimate_inverse_one_norm(p, solve, solve)
-        .map_err(|error| format!("survival edf: inverse-norm estimate failed: {error}"))?;
-    // Each block's trace, the rounding band of the solve behind it and its rank, for the shared
-    // accounting (#2470, #2901). The rank is that of the realized penalty root, as in the
-    // criterion's `rank(S_k)·ρ_k`. The declared `block.nullspace_dim` is from before the pull-back,
-    // which clears it.
-    let mut raw_traces = vec![0.0_f64; penalty_blocks.len()];
-    let mut trace_bands = vec![0.0_f64; penalty_blocks.len()];
-    let mut rank_bounds = Vec::with_capacity(penalty_blocks.len());
-    let mut block_ranks = vec![0_usize; penalty_blocks.len()];
-    // `Σ_k S_k` in the joint layout. Summed UNSCALED on purpose: the penalty
-    // null space is a structural property of the penalty geometry, so the floor
-    // it induces must not move with `λ`.
-    let mut joint_penalty = Array2::<f64>::zeros((p, p));
-    for (kk, block) in penalty_blocks.iter().enumerate() {
-        let block_cols = block.range.end - block.range.start;
-        let root = if block_cols == 0 {
-            Array2::<f64>::zeros((0, 0))
-        } else {
-            penalty_matrix_root(&block.matrix).map_err(|error| {
-                format!("survival edf: penalty {kk} rank factorization failed: {error}")
-            })?
-        };
-        let penalty_rank = root.nrows();
-        block_ranks[kk] = penalty_rank;
-        if block_cols > 0 {
-            let r = block.range.start..block.range.end;
-            let mut target = joint_penalty.slice_mut(ndarray::s![r.clone(), r]);
-            target += &block.matrix;
-        }
-        // #2901: the survival Hessian is observed information, so `H ⪰ λ_k S_k` is
-        // certified per block from the inertia of `H − λ_k S_k` shifted by its rounding
-        // band.
-        let scaled_penalty_block = if block_cols > 0 && block.lambda > 0.0 {
-            &block.matrix * block.lambda
-        } else {
-            Array2::<f64>::zeros((0, 0))
-        };
-        rank_bounds.push(
-            gam_solve::estimate::numerical_rank_bound(
-                h_dense.view(),
-                scaled_penalty_block.view(),
-                block.range.start,
-                gam_runtime::resource::MemoryGovernor::global(),
-            )
-            .map_err(|error| {
-                format!("survival edf: penalty block {kk} rank certificate failed: {error}")
-            })?,
-        );
-        if block.lambda <= 0.0 || block_cols == 0 {
-            raw_traces[kk] = 0.0;
-            continue;
-        }
-        // RHS = the root's modes (`S_k = RᵀR`) placed in the block rows of the
-        // p×rank layout, so λ_k tr(H⁻¹S_k) = λ_k Σ_c r_cᵀ H⁻¹ r_c.
-        let mut rhs = Array2::<f64>::zeros((p, penalty_rank));
-        rhs.slice_mut(ndarray::s![block.range.clone(), ..])
-            .assign(&root.t());
-        let sol = solve_columns(&rhs).map_err(|e| {
-            // A converged fit whose penalized Hessian cannot support a finite
-            // trace solve is an identifiability failure; name the flat direction
-            // (issue #2301, diag a0a9771ca) instead of the opaque solver string.
-            let spectrum_note =
-                match gam_linalg::faer_ndarray::FaerEigh::eigh(h_dense, faer::Side::Lower) {
-                    Ok((eigenvalues, eigenvectors)) => {
-                        let mut min_idx = 0usize;
-                        for (idx, value) in eigenvalues.iter().enumerate() {
-                            if value.abs() < eigenvalues[min_idx].abs() {
-                                min_idx = idx;
-                            }
-                        }
-                        let max_abs = eigenvalues
-                            .iter()
-                            .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
-                        let flat_direction: Vec<f64> =
-                            eigenvectors.column(min_idx).iter().copied().collect();
-                        format!(
-                            "penalized-Hessian spectrum: min_abs_eig={:.6e}, max_abs_eig={:.6e}, \
-                             eigenvalues={:?}, flattest direction (coefficient loadings)={:?}",
-                            eigenvalues[min_idx], max_abs, eigenvalues, flat_direction
-                        )
-                    }
-                    Err(error) => {
-                        format!("penalized-Hessian eigendecomposition also failed: {error:?}")
-                    }
-                };
-            format!(
-                "survival edf trace solve failed for penalty block {kk} \
-                 (lambda={:.6e}, block_cols={block_cols}): {e}; {spectrum_note}",
-                block.lambda
-            )
-        })?;
-        let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
-            block.lambda,
-            rhs.view(),
-            sol.view(),
-            h_dense.view(),
-            inverse_one_norm,
-        )
-        .map_err(|error| format!("survival edf: penalty block {kk} trace band failed: {error}"))?;
-        raw_traces[kk] = trace;
-        trace_bands[kk] = band;
-    }
-    let joint_penalty_rank = penalty_matrix_root(&joint_penalty)
-        .map_err(|error| format!("survival edf: joint penalty rank failed: {error}"))?
-        .nrows();
-    let bundle = gam_solve::estimate::penalized_edf_bundle_within_bands(
-        &raw_traces,
-        &trace_bands,
-        &rank_bounds,
-        &block_ranks,
-        p,
-        (p - joint_penalty_rank.min(p)) as f64,
-    )
-    .map_err(|error| format!("survival edf: {error}"))?;
-    let edf_by_block = bundle.edf_by_block;
-    let penalty_block_trace = bundle.penalty_block_trace;
-    let edf_total = bundle.edf_total;
-    if !edf_total.is_finite()
-        || edf_by_block.iter().any(|v| !v.is_finite())
-        || penalty_block_trace.iter().any(|v| !v.is_finite())
-    {
-        return Err("survival edf: non-finite effective degrees of freedom".to_string());
-    }
-    Ok((edf_total, edf_by_block, penalty_block_trace, bundle.rank_bound))
-}
-
 /// The selected strengths of a survival fit, with the evidence that their search converged, which
 /// assembly needs to certify the fit (#2301).
 ///
@@ -1755,12 +1588,18 @@ fn survival_unified_fit_result(
     for (one, penalties) in solved.iter().zip(penalty_blocks) {
         let mut hessian = one.state.hessian.to_dense();
         gam_linalg::matrix::symmetrize_in_place(&mut hessian);
-        let (edf, by_block, traces, bounds) = survival_edf_from_dense_hessian(&hessian, penalties)?;
+        let spent = penalties
+            .iter()
+            .map(|one| ChargedPenalty::new(one.range.start, one.lambda, one.matrix.clone()))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|penalties| PenaltySpending::of(&hessian, None, &penalties, None))
+            .map_err(|error| format!("degrees of freedom of a survival fit: {error}"))?
+            .accounts;
         hessians.push(hessian);
-        edf_total += edf;
-        edf_by_block.extend(by_block);
-        penalty_block_trace.extend(traces);
-        edf_rank_bound.extend(bounds);
+        edf_total += spent.edf_total;
+        edf_by_block.extend(spent.edf_by_block);
+        penalty_block_trace.extend(spent.penalty_block_trace);
+        edf_rank_bound.extend(spent.rank_bound);
         fitted_blocks.push(gam_solve::estimate::FittedBlock {
             beta: one.beta.clone(),
             role: if solved.len() == 1 {
@@ -1768,7 +1607,7 @@ fn survival_unified_fit_result(
             } else {
                 gam_problem::BlockRole::Time
             },
-            edf,
+            edf: spent.edf_total,
             lambdas: penalties.iter().map(|penalty| penalty.lambda).collect(),
         });
         placed_penalties.extend(penalties.iter().map(|penalty| PenaltyBlock {
@@ -2444,113 +2283,4 @@ pub(crate) fn fit_transformation_normal_model(
         &request.kappa_options,
     )
     .map_err(FitFailure::from)
-}
-
-#[cfg(test)]
-mod survival_edf_tests {
-    use super::*;
-    use crate::survival::PenaltyBlock;
-    use ndarray::array;
-
-    fn penalty_block(matrix: Array2<f64>, lambda: f64, start: usize) -> PenaltyBlock {
-        let cols = matrix.ncols();
-        PenaltyBlock {
-            matrix,
-            lambda,
-            range: start..start + cols,
-            nullspace_dim: 0,
-        }
-    }
-
-    /// Exact penalized EDF on a well-conditioned Hessian, checked against an
-    /// INDEPENDENT analytic trace (a hand-inverted 2×2 block), not the code's own
-    /// solve route.
-    #[test]
-    fn survival_edf_exact_trace_on_well_conditioned_hessian() {
-        // Block-diagonal PD H: a coupled 2×2 leading block plus an isolated
-        // third direction. Penalty is the identity on the leading block.
-        let h = array![[4.0, 1.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, 2.0]];
-        let blocks = vec![penalty_block(array![[1.0, 0.0], [0.0, 1.0]], 1.0, 0)];
-
-        let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
-            survival_edf_from_dense_hessian(&h, &blocks).expect("PD Hessian must compute EDF");
-        // #2901: `H − S` is `[[3, 1], [1, 2]] ⊕ [2]`, positive definite, so the block
-        // is certified numerically.
-        assert!(
-            matches!(
-                rank_bound[0],
-                gam_solve::estimate::EdfRankBound::Certified(
-                    gam_solve::estimate::EdfRankCertificate::Numerical { .. }
-                )
-            ),
-            "{rank_bound:?}"
-        );
-
-        // Leading 2×2 block [[4,1],[1,3]] has det 11 and inverse (1/11)[[3,-1],[-1,4]];
-        // tr(H⁻¹ S) over that block = (3 + 4)/11 = 7/11. p = 3, so
-        // edf_total = 3 − 7/11 = 26/11 and edf_by_block[0] = 2 − 7/11 = 15/11.
-        let expected_trace = 7.0 / 11.0;
-        assert!(
-            (penalty_block_trace[0] - expected_trace).abs() < 1e-9,
-            "penalty trace {:.9} != analytic 7/11",
-            penalty_block_trace[0]
-        );
-        assert!(
-            (edf_by_block[0] - (2.0 - expected_trace)).abs() < 1e-9,
-            "per-block EDF {:.9} != 15/11",
-            edf_by_block[0]
-        );
-        assert!(
-            (edf_total - (3.0 - expected_trace)).abs() < 1e-9,
-            "total EDF {:.9} != 26/11",
-            edf_total
-        );
-    }
-
-    /// #2901: `H ⪰ λS` is what bounds a block's trace by its rank. `H = I` against
-    /// `λS = 4I` on a rank-2 block has no certified rank bound, and its raw trace 8 publishes
-    /// with `edf_by_block = 2 − 8` unclamped, where the old clamp published the rank.
-    #[test]
-    fn survival_edf_publishes_an_uncertified_trace_unclamped_2901() {
-        let h = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let blocks = vec![penalty_block(array![[4.0, 0.0], [0.0, 4.0]], 1.0, 0)];
-        let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
-            survival_edf_from_dense_hessian(&h, &blocks)
-                .expect("an indefinite data curvature publishes its raw trace");
-        assert!(
-            matches!(
-                rank_bound[0],
-                gam_solve::estimate::EdfRankBound::Uncertified { smallest_pivot, band }
-                    if smallest_pivot < -band
-            ),
-            "{rank_bound:?}"
-        );
-        assert!((penalty_block_trace[0] - 8.0).abs() < 1e-12, "{penalty_block_trace:?}");
-        assert!((edf_by_block[0] - (2.0 - 8.0)).abs() < 1e-12, "{edf_by_block:?}");
-        assert!((edf_total - (3.0 - 8.0)).abs() < 1e-12, "{edf_total}");
-    }
-
-    /// #2901: `H ≻ 0` is certified only with the block's rank bound, and the
-    /// transformation baseline's box-constrained mode need not have it. `H = −I`
-    /// against `λS = 4I` is not certified, so its trace −8 below its band publishes raw
-    /// with `edf_by_block = 2 + 8` and `edf_total = 3 + 8` unclamped.
-    #[test]
-    fn survival_edf_publishes_an_uncertified_negative_trace_2901() {
-        let h = array![[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
-        let blocks = vec![penalty_block(array![[4.0, 0.0], [0.0, 4.0]], 1.0, 0)];
-        let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
-            survival_edf_from_dense_hessian(&h, &blocks)
-                .expect("an uncertified negative trace publishes raw");
-        assert!(
-            matches!(
-                rank_bound[0],
-                gam_solve::estimate::EdfRankBound::Uncertified { smallest_pivot, band }
-                    if smallest_pivot < -band
-            ),
-            "{rank_bound:?}"
-        );
-        assert!((penalty_block_trace[0] + 8.0).abs() < 1e-12, "{penalty_block_trace:?}");
-        assert!((edf_by_block[0] - (2.0 + 8.0)).abs() < 1e-12, "{edf_by_block:?}");
-        assert!((edf_total - (3.0 + 8.0)).abs() < 1e-12, "{edf_total}");
-    }
 }
