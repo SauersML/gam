@@ -825,11 +825,12 @@ impl Channels {
             }
             _ => rows,
         };
-        self.designs.iter().map(depth).max().unwrap_or(0) + self.designs.len()
+        self.designs.iter().map(depth).max().unwrap_or(0)
+            + self.moved.iter().map(|primaries| primaries.len()).sum::<usize>()
     }
 
-    /// The sizes of the terms whose sum `s` vanishes at a mode: `Σᵢ |X_ij g_i|` for every
-    /// coefficient `j`.
+    /// The sizes of the terms whose sum `s` vanishes at a mode: `Σᵢ |X_ij g_ia|`, over the
+    /// primaries `a` that coefficient `j` moves too.
     pub(crate) fn gradient_accumulation<const K: usize, R: RowLoss<K> + Sync>(
         &self,
         rows: &[R],
@@ -840,7 +841,6 @@ impl Channels {
         })
     }
 
-    /// `Σᵢ |X_ij g_i|` for every coefficient `j`.
     fn score_term_sums<const K: usize, R: RowLoss<K> + Sync>(
         &self,
         rows: &[R],
@@ -1277,6 +1277,15 @@ mod shared_primary_tests {
         (Channels::moving(parts.iter().map(stored)), parts)
     }
 
+    fn exponentials() -> Vec<Exponential> {
+        (0..ROWS)
+            .map(|i| Exponential {
+                size: 0.5 + 0.4 * wave(i, 0, 6),
+                slopes: std::array::from_fn(|a| 0.6 * wave(i, a, 7)),
+            })
+            .collect()
+    }
+
     fn close(what: &str, walked: ArrayView2<'_, f64>, reference: &Array2<f64>) {
         assert_eq!(walked.dim(), reference.dim(), "{what}");
         let size = reference.iter().fold(0.0_f64, |size, entry| size.max(entry.abs()));
@@ -1292,12 +1301,7 @@ mod shared_primary_tests {
     fn walks_through_shared_primaries_are_those_of_the_whole_jacobian_932() {
         for levels in [false, true] {
             let (channels, parts) = channels(levels);
-            let rows: Vec<Exponential> = (0..ROWS)
-                .map(|i| Exponential {
-                    size: 0.5 + 0.4 * wave(i, 0, 6),
-                    slopes: std::array::from_fn(|a| 0.6 * wave(i, a, 7)),
-                })
-                .collect();
+            let rows = exponentials();
             let whole = |i: usize| {
                 let mut slope = Array1::<f64>::zeros(TOTAL);
                 for (start, design, moved) in &parts {
@@ -1361,6 +1365,35 @@ mod shared_primary_tests {
             let slope = |b: &Array1<f64>| Array1::from_elem(1, energy(b));
             close("∇t", gradient.insert_axis(Axis(1)).view(), &table(&slope));
             close("∇²t", curvature.to_dense().view(), &matrix(&energy));
+        }
+    }
+
+    /// The rows' terms cancel in the gradient, so a band read off the gradient would be too narrow:
+    /// the accumulation adds each term's size.
+    #[test]
+    fn gradient_accumulation_sums_each_rows_formed_term_in_absolute_value_2976() {
+        for levels in [false, true] {
+            let (channels, parts) = channels(levels);
+            let rows = exponentials();
+            let mut reference = Array1::<f64>::zeros(TOTAL);
+            for (i, row) in rows.iter().enumerate() {
+                let score = row.gradient().expect("a closed form");
+                for (start, design, moved) in &parts {
+                    for (j, entry) in design.row(i).iter().enumerate() {
+                        for &a in moved {
+                            reference[start + j] += (entry * score[a]).abs();
+                        }
+                    }
+                }
+            }
+            let accumulation = channels.gradient_accumulation(&rows).expect("the terms' sizes");
+            let sums = accumulation.absolute_sums.view().insert_axis(Axis(1));
+            close("Σ|X g|", sums, &reference.clone().insert_axis(Axis(1)));
+            let gradient = channels.gradient(&rows).expect("s");
+            for (j, (sum, entry)) in reference.iter().zip(&gradient).enumerate() {
+                assert!(entry.abs() < 0.9 * sum, "coefficient {j}'s terms do not cancel");
+            }
+            assert!(accumulation.accumulation_depth > parts.len());
         }
     }
 

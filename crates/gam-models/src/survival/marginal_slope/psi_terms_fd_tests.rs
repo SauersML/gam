@@ -430,7 +430,7 @@ fn hyper_layout(axis: PsiAxis) -> CustomFamilyHyperLayout {
 ///   `PsiCalculus` folds its `objective_psi` into `a` beside
 ///   `+½ βᵀS_ψβ` — so `a` is `∂_ψ(NLL + penalty)`, the criterion's own sign;
 /// * `exact_newton_joint_gradient_evaluation` publishes the opposite one:
-///   `log_likelihood = −Σ nll` and `gradient = −row_kernel_gradient = +∇_β ℓ`;
+///   `log_likelihood = −Σ nll` and `gradient = +∇_β ℓ`;
 /// * `exact_newton_joint_hessian` publishes `H = −∇²_β ℓ`, i.e. already NLL-signed
 ///   (its trait doc states `H = -∇² log L`).
 ///
