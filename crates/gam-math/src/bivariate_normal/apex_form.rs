@@ -443,9 +443,8 @@ fn edge(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
 /// continued back past the apex along `w ∈ [−V, 0]`, `V = (k − apex)/√c`, to the edge `Y = k`.
 ///
 /// With `s = −w` and the apex's `a = −(h + τ·apex)/√c`, `b = −(apex + τh)/√c`, the mass is
-/// `c·φ₂(h, apex)·J` with `J = ∫₀^V g`, `g(s) = e^{bs − s²/2} R(a − τs)`. The ray ends at
-/// `a − τV = −n₁/√c ≥ 0`, so `R`'s argument never goes below it: `R` decreases along the ray, and
-/// nothing cancels.
+/// `c·φ₂(h, apex)·J` with `J = ∫₀^V g`, `g(s) = e^{bs − s²/2} R(a − τs)`. `R`'s argument falls
+/// along the ray, down to `a − τV = −n₁/√c ≥ 0` at its end, and nothing cancels.
 /// - **Floor.** `R(a − τs) ≥ R(a)`, so `J ≥ R(a)·G` with `G = ∫₀^V e^{bs − s²/2} ds`. The
 ///   integrand is least at an end, so `G ≥ V·min(1, e^{bV − V²/2})`, and
 ///   `G = √(2π) e^{b²/2} P(−b ≤ Z ≤ V − b)`; the floor is the larger of the two.
