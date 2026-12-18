@@ -1025,7 +1025,7 @@ fn new_collection_frame(
         Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
             Array2::zeros((local.design.ncols(), 0))
         }
-        chart => chart?,
+        chart => along_penalty_axes(chart?, &local.active_penalties)?,
     };
     let correction = Array2::zeros((block.ncols(), coefficient_transform.ncols()));
     let chart = ParametricResidualizationChart {
@@ -1130,6 +1130,69 @@ fn penalty_balanced_collection_chart(
         }
     }
     Ok(fast_ab(&frame, &balance))
+}
+
+/// `T·Q`, with the orthogonal `Q` in which a smooth's roughness and its ridge are diagonal. What
+/// [`penalty_balanced_collection_chart`] says of `T` holds for every `Q`.
+///
+/// The fit reads the spectrum of the penalties at every set of strengths. Of diagonal ones it reads
+/// it off, others it decomposes each time. The ridge acts on the functions that the roughness leaves
+/// free and on no others, so both have one set of axes. A smooth with more than one curvature has
+/// none in general and keeps `T`.
+fn along_penalty_axes(
+    transform: Array2<f64>,
+    active_penalties: &[ActivePenalty],
+) -> Result<Array2<f64>, BasisError> {
+    use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd, fast_ab, rrqr_nullspace_basis};
+    let mut curvatures =
+        active_penalties.iter().filter(|penalty| penalty.info.source.is_curvature());
+    let (Some(roughness), None) = (curvatures.next(), curvatures.next()) else {
+        return Ok(transform);
+    };
+    if transform.ncols() == 0 {
+        return Ok(transform);
+    }
+    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
+    let in_chart = |penalty: &ActivePenalty| {
+        penalty.quadratic("smooth penalty")?.restricted(&gauge, "restricted smooth penalty")
+    };
+    // `span·V`, on which the penalty of `factor` is diagonal.
+    let turned = |span: Array2<f64>, factor: &Array2<f64>| -> Result<Array2<f64>, BasisError> {
+        if span.ncols() == 0 {
+            return Ok(span);
+        }
+        let on_span = fast_ab(factor, &span);
+        // The right factor is complete only where every column has a row.
+        let mut rows = Array2::<f64>::zeros((on_span.nrows().max(span.ncols()), span.ncols()));
+        rows.slice_mut(s![..on_span.nrows(), ..]).assign(&on_span);
+        let (_, _, right) = rows.svd(false, true).map_err(BasisError::LinalgError)?;
+        let right = right.ok_or(BasisError::LinalgError(FaerLinalgError::SvdNoConvergence {
+            context: "axes of a smooth's penalty: no right singular vectors",
+        }))?;
+        Ok(fast_ab(&span, &right.t()))
+    };
+    let roughness = in_chart(roughness)?;
+    let axes = match crate::basis::free_functions(&roughness)? {
+        None => turned(Array2::eye(transform.ncols()), roughness.factor())?,
+        Some(free) => {
+            let (charged, _) = rrqr_nullspace_basis(&free).map_err(BasisError::LinalgError)?;
+            let ridge = active_penalties
+                .iter()
+                .find(|penalty| penalty.info.source == PenaltySource::DoublePenaltyNullspace)
+                .map(in_chart)
+                .transpose()?;
+            let free = match ridge {
+                Some(ridge) => turned(free, ridge.factor())?,
+                None => free,
+            };
+            let charged = turned(charged, roughness.factor())?;
+            let mut axes = Array2::<f64>::zeros((free.nrows(), charged.ncols() + free.ncols()));
+            axes.slice_mut(s![.., ..charged.ncols()]).assign(&charged);
+            axes.slice_mut(s![.., charged.ncols()..]).assign(&free);
+            axes
+        }
+    };
+    Ok(fast_ab(&transform, &axes))
 }
 
 /// A smooth's own build in the place its collection has for it: the block `X·T − C·R`, and its
@@ -1351,6 +1414,10 @@ fn penalties_in_collection_chart(
         }
         None => candidates,
     };
+    let candidates = candidates
+        .into_iter()
+        .map(|candidate| PenaltyCandidate { matrix: candidate.matrix.on_axes(), ..candidate })
+        .collect();
     // `filter_penalty_candidates` counts from 0, but its input are the active penalties of the
     // smooth's own build, whose dropped ones are in `local_dropped` (#2817).
     let build_numbering: Vec<usize> = active_penalties

@@ -1244,6 +1244,9 @@ pub trait FaerSvd {
 
 impl<S: Data<Elem = f64>> FaerSvd for ArrayBase<S, Ix2> {
     fn svd(&self, compute_u: bool, computevt: bool) -> Result<ThinSvd, FaerLinalgError> {
+        if let Some(read_off) = svd_of_single_entries(self.view(), compute_u, computevt) {
+            return Ok(read_off);
+        }
         faer_svd(self.view(), compute_u, computevt).or_else(|refused| {
             if self.iter().all(|value| value.is_finite()) {
                 svd_through_qr(self.view(), compute_u, computevt)
@@ -1252,6 +1255,45 @@ impl<S: Data<Elem = f64>> FaerSvd for ArrayBase<S, Ix2> {
             }
         })
     }
+}
+
+/// The SVD of a matrix with no more than one entry in a row or a column, `None` for any other. The
+/// singular values are the sizes of the entries, and the vectors are coordinate vectors.
+///
+/// The root of diagonal penalties is one, at every set of smoothing parameters.
+fn svd_of_single_entries(
+    a: ndarray::ArrayView2<'_, f64>,
+    compute_u: bool,
+    computevt: bool,
+) -> Option<ThinSvd> {
+    let (rows, cols) = a.dim();
+    let rank = rows.min(cols);
+    let (mut row_taken, mut column_taken) = (vec![false; rows], vec![false; cols]);
+    let mut entries = Vec::with_capacity(rank);
+    for (row, values) in a.rows().into_iter().enumerate() {
+        let mut own = values.iter().enumerate().filter(|&(_, &value)| value != 0.0);
+        let Some((column, &value)) = own.next() else { continue };
+        if own.next().is_some() || column_taken[column] || !value.is_finite() {
+            return None;
+        }
+        (row_taken[row], column_taken[column]) = (true, true);
+        entries.push((row, column, value));
+    }
+    entries.sort_by(|left, right| right.2.abs().total_cmp(&left.2.abs()));
+    let free = |taken: Vec<bool>| (0..taken.len()).filter(move |&index| !taken[index]);
+    let empty = free(row_taken).zip(free(column_taken)).map(|(row, column)| (row, column, 0.0));
+    entries.extend(empty.take(rank - entries.len()));
+    let mut u = compute_u.then(|| Array2::<f64>::zeros((rows, rank)));
+    let mut vt = computevt.then(|| Array2::<f64>::zeros((rank, cols)));
+    for (index, &(row, column, value)) in entries.iter().enumerate() {
+        if let Some(u) = &mut u {
+            u[[row, index]] = if value < 0.0 { -1.0 } else { 1.0 };
+        }
+        if let Some(vt) = &mut vt {
+            vt[[index, column]] = 1.0;
+        }
+    }
+    Some((u, entries.iter().map(|entry| entry.2.abs()).collect(), vt))
 }
 
 /// The SVD of `A` from that of its triangular factor: with `A = QR` and `R = UΣVᵀ` it is
@@ -1312,6 +1354,32 @@ fn faer_svd(
 
 pub trait FaerEigh {
     fn eigh(&self, side: Side) -> Result<(Array1<f64>, Array2<f64>), FaerLinalgError>;
+}
+
+/// The eigenvalues of a diagonal matrix, ascending, and its coordinate vectors. `None` where the
+/// triangle `side` has anything beside the diagonal.
+fn eigh_of_diagonal(
+    a: ndarray::ArrayView2<'_, f64>,
+    side: Side,
+) -> Option<(Array1<f64>, Array2<f64>)> {
+    let n = a.nrows();
+    let beside = |(row, values): (usize, ndarray::ArrayView1<'_, f64>)| {
+        let named = match side {
+            Side::Lower => values.slice_move(ndarray::s![..row]),
+            Side::Upper => values.slice_move(ndarray::s![row + 1..]),
+        };
+        named.iter().any(|&value| value != 0.0)
+    };
+    if a.rows().into_iter().enumerate().any(beside) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&left, &right| a[[left, left]].total_cmp(&a[[right, right]]));
+    let mut vectors = Array2::<f64>::zeros((n, n));
+    for (index, &own) in order.iter().enumerate() {
+        vectors[[own, index]] = 1.0;
+    }
+    Some((order.iter().map(|&own| a[[own, own]]).collect(), vectors))
 }
 
 /// Self-adjoint eigendecomposition `A = U diag(S) Uᵀ` of the triangle `side`
@@ -1410,6 +1478,9 @@ impl<S: Data<Elem = f64>> FaerEigh for ArrayBase<S, Ix2> {
             return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
                 context: "self-adjoint eigendecomposition input validation",
             });
+        }
+        if let Some(read_off) = eigh_of_diagonal(self.view(), side) {
+            return Ok(read_off);
         }
         let view = FaerArrayView::new(self);
         let (values, vectors) =
@@ -1848,6 +1919,30 @@ mod tests {
             assert_orthonormal(&vt.t().to_owned());
             assert!((&singular - &direct).iter().all(|gap| gap.abs() < 1e-12), "{singular} {direct}");
         }
+    }
+
+    /// What is read off is a decomposition, with complete vectors where rows or columns are empty.
+    #[test]
+    fn a_matrix_of_single_entries_is_its_own_decomposition() {
+        let mut a = Array2::<f64>::zeros((5, 4));
+        (a[[3, 0]], a[[0, 2]], a[[4, 1]]) = (-2.0, 0.5, 3.0);
+        let even = -1.5 * Array2::<f64>::eye(3);
+        for a in [a.clone(), a.reversed_axes(), Array2::zeros((3, 3)), even] {
+            let (u, singular, vt) =
+                svd_of_single_entries(a.view(), true, true).expect("single entries");
+            let (u, vt) = (u.expect("left vectors"), vt.expect("right vectors"));
+            assert_eq!((&u * &singular).dot(&vt), a);
+            assert_orthonormal(&u);
+            assert_orthonormal(&vt.t().to_owned());
+            assert!(singular.windows(2).into_iter().all(|pair| pair[0] >= pair[1]), "{singular}");
+        }
+        for beside in [array![[1.0, 0.1], [0.0, 2.0]], array![[1.0, 0.0], [0.1, 0.0]]] {
+            assert!(svd_of_single_entries(beside.view(), true, true).is_none());
+        }
+        let below = array![[2.0, 0.0], [0.1, 1.0]];
+        assert!(eigh_of_diagonal(below.view(), Side::Lower).is_none());
+        let (values, vectors) = eigh_of_diagonal(below.view(), Side::Upper).expect("a diagonal");
+        assert_eq!((values, vectors), (array![1.0, 2.0], array![[0.0, 1.0], [1.0, 0.0]]));
     }
 
     /// `A = V·diag(λ)·Vᵀ` with the eigenvalues ascending, so equal ones stand together, which the
