@@ -17,6 +17,11 @@
 - **`gam predict` writes a limit that is infinite.** Under the links `inverse` and `inverse-squared` the mean
   has no upper limit where the interval of the linear predictor reaches zero. One such row stopped the whole
   file. It now holds `inf`, as the table in Python does.
+- **The bands of a term's curve and of `difference_smooth` are those of `predict`.** Under a curved link they
+  used the curvature at the fitted coefficients, and `predict` the posterior itself. The two differ most where
+  the data say little, as for a group without events. The curve stays the one at the coefficients, so it need
+  not run through the middle of its band. Fits too wide to store their covariance have both bands too; they
+  were refused.
 - **Rust: a basis is described by less.** `BSplineBasisSpec` has no `boundary` and `TensorBSplineSpec` no
   `periods`: a spline goes round when its knots are `PeriodicUniform`. Saved models still load.
   `BasisWorkspace` is gone, with the `..._withworkspace` builders and the last argument of

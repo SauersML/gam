@@ -42,25 +42,27 @@ def gaussian():
 
 
 def _block(model, term, rows):
-    """The columns of ``term`` at ``rows``, with its coefficients and their covariance."""
+    """The columns of ``term`` at ``rows``, its coefficients, and the centre and covariance of
+    their posterior."""
     (block,) = [b for b in model.term_blocks if b.name == term]
     part = slice(block.start, block.end)
-    summary = model.summary()
-    beta = np.array([row["estimate"] for row in summary.coefficients])
-    return model.design_matrix(rows).matrix[:, part], beta[part], summary.covariance[part, part]
+    design = model.design_matrix(rows)
+    covariance = design.covariance_smoothing_corrected[part, part]
+    return design.matrix[:, part], design.coefficients[part], design.posterior_center[part], covariance
 
 
-def _assert_effect(effect, columns, beta, covariance):
+def _assert_effect(effect, columns, beta, center, covariance):
     np.testing.assert_allclose(effect.fit, columns @ beta, rtol=0.0, atol=1e-10)
     error = np.sqrt(np.einsum("ij,jk,ik->i", columns, covariance, columns))
     np.testing.assert_allclose(effect.se, error, rtol=1e-8)
+    middle = columns @ center
     for prefix, critical in (
         ("", effect.pointwise_critical),
         ("simultaneous_", effect.simultaneous_critical),
     ):
         for side, sign in (("lower", -1.0), ("upper", 1.0)):
             bound = getattr(effect, prefix + side)
-            np.testing.assert_allclose(bound, effect.fit + sign * critical * effect.se, rtol=1e-10)
+            np.testing.assert_allclose(bound, middle + sign * critical * effect.se, atol=1e-9)
 
 
 @pytest.mark.parametrize("term", AXES)
@@ -81,7 +83,7 @@ def test_an_effect_is_the_block_of_its_term(data, model, term):
     _assert_effect(effect, *blocks[0])
     # Points that are off together need no wider band: those of a line, which has one coefficient,
     # and the levels of a group, which share the error of the intercept.
-    columns, _, covariance = blocks[0]
+    columns, _, _, covariance = blocks[0]
     correlation = columns @ covariance @ columns.T / np.outer(effect.se, effect.se)
     ratio = effect.simultaneous_critical / effect.pointwise_critical
     # The numerator is simulated.
@@ -100,7 +102,7 @@ def test_the_effects_add_up_to_the_predictor(data, model):
     by_level = dict(zip(levels.labels(), levels.fit))
     assert by_level["b"] - by_level["a"] == pytest.approx(SHIFTS["b"], abs=0.15)
     assert by_level["c"] - by_level["a"] == pytest.approx(SHIFTS["c"], abs=0.15)
-    _, (intercept,), _ = _block(model, model.term_blocks[0].name, data)
+    _, (intercept,), _, _ = _block(model, model.term_blocks[0].name, data)
     assert abs(intercept) > 1.0
     total = intercept + np.array([by_level[level] for level in data["g"]])
     for term, axes in AXES.items():
@@ -167,6 +169,24 @@ def test_a_smooth_by_a_level_is_shown_at_that_level(levels):
         assert effect.held == {"g": level}
         assert np.max(np.abs(effect.fit)) > 0.5
         _assert_effect(effect, *_block(fit, term, {"x": effect.x, "g": [level] * 25}))
+
+
+def test_a_group_without_events_has_the_spread_of_its_posterior():
+    """The curvature at the coefficients, which the summary shows, gives it another one."""
+    g = np.repeat(["a", "b", "c"], 40)
+    y = np.concatenate([np.arange(40) % 2, np.arange(40) % 4 == 0, np.zeros(40)]).astype(float)
+    model = gamfit.fit({"g": g, "y": y}, "y ~ g", family="binomial")
+    effect = model.partial_dependence("g")
+    columns, *posterior = _block(model, "g", {"g": effect.labels()})
+    _assert_effect(effect, columns, *posterior)
+    (block,) = [b for b in model.term_blocks if b.name == "g"]
+    part = slice(block.start, block.end)
+    at_coefficients = columns @ model.summary().covariance[part, part] @ columns.T
+    assert abs(effect.se[2] / np.sqrt(at_coefficients[2, 2]) - 1.0) > 0.01
+    (axis,) = model.plot_terms("g")
+    (points,) = [line for line in axis.lines if line.get_label() == "fit"]
+    np.testing.assert_array_equal(points.get_ydata(), effect.fit)
+    plt.close("all")
 
 
 def test_a_smooth_by_a_number_is_linear_in_it_beyond_the_data(gaussian):

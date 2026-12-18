@@ -97,26 +97,19 @@ def _draw_curve(effect: PartialEffect, ax: Any) -> None:
 def _draw_levels(effect: PartialEffect, ax: Any) -> None:
     pointwise, simultaneous = _band_labels(effect)
     positions = np.arange(effect.fit.size)
-    ax.errorbar(
-        positions,
-        effect.fit,
-        yerr=[effect.fit - effect.simultaneous_lower, effect.simultaneous_upper - effect.fit],
-        fmt="none",
-        ecolor=_POINTWISE,
-        elinewidth=1,
-        capsize=6,
-        label=simultaneous,
-    )
-    ax.errorbar(
-        positions,
-        effect.fit,
-        yerr=[effect.fit - effect.lower, effect.upper - effect.fit],
-        fmt="o",
-        color=_LINE,
-        elinewidth=2,
-        capsize=3,
-        label=pointwise,
-    )
+    # Under a curved link the fitted value is not the middle of its band.
+    for lower, upper, label, style in (
+        (
+            effect.simultaneous_lower,
+            effect.simultaneous_upper,
+            simultaneous,
+            {"ecolor": _POINTWISE, "elinewidth": 1, "capsize": 6},
+        ),
+        (effect.lower, effect.upper, pointwise, {"ecolor": _LINE, "elinewidth": 2, "capsize": 3}),
+    ):
+        middle, half = 0.5 * (lower + upper), 0.5 * (upper - lower)
+        ax.errorbar(positions, middle, yerr=half, fmt="none", label=label, **style)
+    ax.plot(positions, effect.fit, "o", color=_LINE, label="fit")
     ax.axhline(0.0, color="#94a3b8", linestyle="--", linewidth=1)
     ax.set_xticks(positions)
     ax.set_xticklabels(effect.labels(0))

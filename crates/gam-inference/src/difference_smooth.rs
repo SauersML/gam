@@ -5,12 +5,11 @@
 //! assembly, nuisance-column policy, contrast orientation, covariance-band
 //! configuration, and final report rows.
 
-use crate::effects::{
-    self, BandOptions, CovarianceSource, PointwiseBandOptions, SimultaneousBandOptions,
-};
+use crate::effects::{self, BandOptions, PointwiseBandOptions, SimultaneousBandOptions};
 use crate::interval_reference::IntervalReference;
 use gam_data::{ColumnKindTag, DataSchema};
 use gam_models::fit_orchestration::{FitFailure, WorkflowError};
+use gam_solve::model_types::InferenceCovarianceMode;
 use gam_terms::smooth::{TermCollectionSpec, frozen_term_collection_layout};
 use ndarray::{Array2, ArrayView1, ArrayView2, s};
 use serde::Serialize;
@@ -55,9 +54,12 @@ pub struct DifferenceSmoothInputs<'a> {
     pub schema: &'a DataSchema,
     pub training_feature_ranges: &'a [(f64, f64)],
     pub termspec: &'a TermCollectionSpec,
+    /// The coefficients of the curves that are compared.
     pub beta: ArrayView1<'a, f64>,
+    /// The centre and the covariance of their posterior, which the bands are of.
+    pub center: ArrayView1<'a, f64>,
     pub covariance: ArrayView2<'a, f64>,
-    pub covariance_source: CovarianceSource,
+    pub covariance_source: InferenceCovarianceMode,
     /// Law of the standardized band pivot, from [`IntervalReference::of_fit`]:
     /// Student-t on `n − edf` when `covariance` carries an estimated
     /// dispersion, normal otherwise.
@@ -200,8 +202,9 @@ pub fn difference_smooth_report(
     } else {
         BandOptions::Pointwise(PointwiseBandOptions { level })
     };
-    let covariance_kind = inputs.covariance_source.to_string();
-    let covariance_corrected = inputs.covariance_source == CovarianceSource::SmoothingCorrected;
+    let source = inputs.covariance_source;
+    let covariance_kind = source.as_str().to_string();
+    let covariance_corrected = source == InferenceCovarianceMode::SmoothingCorrected;
     let mut output = Vec::with_capacity(pairs.len() * grid.len());
 
     for (level_1, level_2) in pairs {
@@ -234,8 +237,9 @@ pub fn difference_smooth_report(
         if !request.group_means {
             zero_ranges(&mut contrast, &group_ranges)?;
         }
+        let difference = contrast.dot(&inputs.beta);
         let report = effects::effect_report(
-            inputs.beta,
+            inputs.center,
             inputs.covariance,
             contrast.view(),
             band_options,
@@ -247,7 +251,7 @@ pub fn difference_smooth_report(
                 group: group.clone(),
                 level_1: levels[level_1].clone(),
                 level_2: levels[level_2].clone(),
-                diff: report.center[index],
+                diff: difference[index],
                 se: report.se[index],
                 lower: report.lower[index],
                 upper: report.upper[index],
@@ -388,6 +392,18 @@ mod tests {
         beta: &Array1<f64>,
         request: DifferenceSmoothRequest,
     ) -> Vec<DifferenceSmoothRow> {
+        report_about(schema, ranges, spec, beta, beta, request)
+    }
+
+    /// The report of a posterior centred on `center`.
+    fn report_about(
+        schema: &DataSchema,
+        ranges: &[(f64, f64)],
+        spec: &TermCollectionSpec,
+        beta: &Array1<f64>,
+        center: &Array1<f64>,
+        request: DifferenceSmoothRequest,
+    ) -> Vec<DifferenceSmoothRow> {
         let covariance = Array2::<f64>::eye(beta.len()) * 0.1;
         difference_smooth_report(
             DifferenceSmoothInputs {
@@ -395,8 +411,9 @@ mod tests {
                 training_feature_ranges: ranges,
                 termspec: spec,
                 beta: beta.view(),
+                center: center.view(),
                 covariance: covariance.view(),
-                covariance_source: CovarianceSource::Conditional,
+                covariance_source: InferenceCovarianceMode::Conditional,
                 reference: IntervalReference::Normal,
             },
             request,
@@ -425,15 +442,19 @@ mod tests {
             level: ModelLevel::Intercept,
         };
         let beta = Array1::from_vec(vec![0.0, 0.0, 1.5]);
-        let rows = report(
-            &schema,
-            &[(0.0, 1.0), (0.0, 1.0)],
-            &termspec,
-            &beta,
-            request(("B", "A"), false, true),
-        );
+        let ranges = [(0.0, 1.0), (0.0, 1.0)];
+        let asked = || request(("B", "A"), false, true);
+        let rows = report(&schema, &ranges, &termspec, &beta, asked());
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| (row.diff - 1.5).abs() < 1.0e-12));
+
+        // The bands lie around the centre of the posterior, and the curves stay the fitted ones.
+        let center = Array1::from_vec(vec![0.0, 0.25, 2.0]);
+        let beside = report_about(&schema, &ranges, &termspec, &beta, &center, asked());
+        for (row, about_beta) in beside.iter().zip(&rows) {
+            assert_eq!((row.diff, row.se), (about_beta.diff, about_beta.se));
+            assert!((0.5 * (row.lower + row.upper) - 1.75).abs() < 1.0e-12);
+        }
     }
 
     /// #3522: without a global intercept column the linear term owns column 0
