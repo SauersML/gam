@@ -66,8 +66,8 @@ pub(crate) fn assert_states_match_specs(
 
 /// Check the block states given to a hook without their specs (`exact_newton_outer_curvature`,
 /// ...). A NaN beta or eta is no point to take a curvature at. A family that returns `None`, the
-/// trait's default, would pass the NaN on to the caller's fallback, where nobody can tell which
-/// block a non-finite outer derivative came from.
+/// trait's default, would pass the NaN on to its caller, where nobody can tell which block a
+/// non-finite outer derivative came from.
 pub(crate) fn assert_blockstates_are_a_point(states: &[ParameterBlockState], context: &str) {
     for (block, state) in states.iter().enumerate() {
         assert!(

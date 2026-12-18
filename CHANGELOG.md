@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
+  Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
+  for one was refused. The search now runs on the exact gradient there.
 - **The criterion of a skewed fit no longer steps where two directions of the posterior swap places.** A
   yes/no, count or other non-Gaussian fit with few events integrates its most skewed directions exactly.
   While the smoothing changed, they were followed by the order of their curvatures. On 300 rows with
@@ -55,9 +58,9 @@
   of several variables, the closed direction was penalized 24 times less than the open one under
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **A `matern()` fit needs a third of the steps to find its length.** The search now follows the exact
-  second derivatives of the criterion, which it computed only at the end. `matern(x, z)` takes 0.5 instead
-  of 0.9 s on 500 rows, `matern(x, z, w)` 16 instead of 29 s on 5,000 rows. The scores and the errors are
-  the same.
+  second derivatives of the criterion, which it computed only at the end. Over 19 fits with a normal
+  response, of 300 to 20,000 rows, it evaluates the criterion 1,310 instead of 4,704 times. The scores and
+  the errors are the same.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
 - **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
@@ -152,7 +155,9 @@
 - **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
   the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
   larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
-  data get almost the same knots as before. `knot_placement=uniform` now keeps even knots at every size.
+  data get almost the same knots as before. A curve that bends in the thin tail as well would need very
+  many of them, so a smooth that grows takes even knots where fewer of those do as well.
+  `knot_placement=uniform` now keeps even knots at every size.
 
 - **A learned link beside smooths of default size is no longer fitted several times over.** The whole
   model was fitted again for every size that a smooth might need, and once more at the size chosen.

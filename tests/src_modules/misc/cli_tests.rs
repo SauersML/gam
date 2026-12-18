@@ -1491,7 +1491,7 @@ fn prediction_id_column_echoes_the_written_ids() {
     let err = IdColumn::read(&path, Some("id"), 3)
         .err()
         .expect("an id column whose length differs from the predictions is refused");
-    assert!(err.contains("row count 4"), "unexpected error: {err}");
+    assert!(err.to_string().contains("row count 4"), "unexpected error: {err}");
 }
 
 /// A fit weighted by `w` on `rows` rows of `x`, `z` and `y`, whose noise has standard deviation
