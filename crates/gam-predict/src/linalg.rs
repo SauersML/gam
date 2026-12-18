@@ -39,9 +39,9 @@ enum Operator<'a> {
         /// is the truncation of the ambient covariance this backend applies:
         /// the conditional one's, or `Vp`'s own when `smoothing_factor` is set.
         constrained_correction: Option<Cow<'a, ConstrainedPosteriorCorrection>>,
-        /// The smoothing correction's square-root factor `B` on the active
-        /// coordinates, when the backend applies the smoothing-corrected
-        /// `Vp = Vb + B·Bᵀ` of a fit whose inference stayed factorized (#3283).
+        /// The spread `B` of the smoothing correction on the active coordinates,
+        /// when the backend applies the smoothing-corrected law of a fit whose
+        /// inference stayed factorized (#3283). `B·Bᵀ` is added after the solve.
         smoothing_factor: Option<Array2<f64>>,
         /// The coefficient gauge's section `T` when the factorized precision
         /// lives on active coordinates `θ` of `β = T·θ + a` rather than on the
@@ -136,10 +136,9 @@ impl<'a> PredictionCovarianceBackend<'a> {
         }))
     }
 
-    /// Carry a conditional factorized backend (built with no truncation) to
-    /// the smoothing-corrected law `Vp = Vb + B·Bᵀ` of a fit whose inference
-    /// stayed factorized (#3283). `smoothing_factor` is `B` on the backend's
-    /// active coordinates. `truncation` builds a constrained fit's truncation from
+    /// Add the spread `B·Bᵀ` of the smoothing correction to a factorized backend
+    /// built with no truncation, for a fit whose inference stayed factorized
+    /// (#3283). `smoothing_factor` is `B` on the backend's active coordinates. `truncation` builds a constrained fit's truncation from
     /// this wider ambient law, which it reads through [`Self::apply_columns`]:
     /// the corrected law is truncated once, at `Vp`, as the fit publishes it.
     pub fn with_smoothing_correction(

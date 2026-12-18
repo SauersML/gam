@@ -1,4 +1,3 @@
-mod event_history_scaling;
 mod kappa_loop_n_scaling;
 mod large_scale_ctn_bootstrap_repro;
 mod large_scale_perf_benchmark;

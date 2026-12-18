@@ -97,7 +97,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// 54 has no anchor correction beside a score warp or a link deviation, which no fit made.
 ///
 /// 55 keeps a score warp and a link deviation as the tables the fit evaluates, of any degree.
-pub const MODEL_PAYLOAD_VERSION: u32 = 55;
+///
+/// 56 averages over the smoothing parameters of a fit without a dense covariance too, and keeps what
+/// that narrows beside what it widens (`SmoothingFactors`).
+pub const MODEL_PAYLOAD_VERSION: u32 = 56;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

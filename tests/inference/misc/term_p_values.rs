@@ -509,13 +509,27 @@ fn a_real_ridged_linear_slope_is_detected() {
     }
 }
 
-/// `w` follows `z`, `y` is a wave of `z` that all groups share, plus `slope·w`, and no term says so.
-fn beside_random_curves(formula: &str, rep: u64, slope: f64) -> StandardFitResult {
+/// `w` follows `z`, and `y` is a wave of `z` plus `slope·w`. All groups share the wave, which no term
+/// says, or each has its own, of a random size and phase.
+#[derive(Clone, Copy)]
+enum Wave {
+    Shared,
+    Own,
+}
+
+fn beside_random_curves(formula: &str, wave: Wave, rep: u64, slope: f64) -> StandardFitResult {
     let mut rng = StdRng::seed_from_u64(0xF5_0000 + rep);
+    let waves: Vec<(f64, f64)> = (0..5)
+        .map(|_| match wave {
+            Wave::Shared => (1.0, 0.0),
+            Wave::Own => (normal(1.0, &mut rng), TAU * logistic(1.7 * normal(1.0, &mut rng))),
+        })
+        .collect();
     let rows = (0..100).map(|i| {
         let (a, b) = (normal(1.0, &mut rng), normal(1.0, &mut rng));
         let (z, w, group) = (logistic(1.7 * a), 0.95 * a + 0.3 * b, i % 5);
-        let y = (3.0 * TAU * z).sin() + slope * w + normal(0.3, &mut rng);
+        let (size, phase) = waves[group];
+        let y = size * (3.0 * TAU * z + phase).sin() + slope * w + normal(0.3, &mut rng);
         let [z, w, arm, y] = [z, w, (group % 2) as f64, y].map(|value| value.to_string());
         StringRecord::from(vec![z, w, format!("g{group}"), arm, y])
     });
@@ -536,22 +550,34 @@ fn slope_row(fit: &StandardFitResult, name: &str) -> f64 {
 /// `w`, and about half of such tables had p < 0.05.
 #[test]
 fn a_curve_that_the_groups_share_is_no_effect_of_another_covariate() {
-    let formula = "y ~ w + s(z, g, bs=fs)";
-    let p_values = replicate(200, |rep| slope_row(&beside_random_curves(formula, rep, 0.0), "w"));
-    let rate = rejection_rate(&p_values, 0.05);
+    assert_no_effect_beside_curves(Wave::Shared);
+}
+
+/// Curves that REML smoothed away were in neither the scale of the test nor its priors, and one in
+/// ten such tables had p < 0.05.
+#[test]
+fn curves_of_the_groups_own_are_no_effect_of_another_covariate() {
+    assert_no_effect_beside_curves(Wave::Own);
+}
+
+fn assert_no_effect_beside_curves(wave: Wave) {
+    let p_value = |rep, slope| {
+        slope_row(&beside_random_curves("y ~ w + s(z, g, bs=fs)", wave, rep, slope), "w")
+    };
+    let rate = rejection_rate(&replicate(200, |rep| p_value(rep, 0.0)), 0.05);
     println!("without an effect: {rate} of 200");
     assert!(rate <= 0.05 + 3.0 * standard_error(0.05, 200), "p < 0.05 in {rate} of the tables");
-    assert_power("w", |rep| slope_row(&beside_random_curves(formula, rep, 0.5), "w"));
+    assert_power("w", |rep| p_value(rep, 0.5));
 }
 
 /// A term of the curves' own covariates describes their average, and that stays in its test.
 #[test]
 fn a_term_of_the_curves_own_covariate_keeps_their_average() {
-    let fit = beside_random_curves("y ~ s(z) + s(z, g, bs=fs)", 0, 0.0);
+    let fit = beside_random_curves("y ~ s(z) + s(z, g, bs=fs)", Wave::Shared, 0, 0.0);
     let rows = smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default());
     let shared = rows.iter().find(|row| row.name == "s(z)").expect("row of s(z)");
     assert!(shared.pvalue.expect("p-value") < 1e-4, "{:?}", shared.pvalue);
-    let fit = beside_random_curves("y ~ arm + s(z, g, bs=fs, by=arm)", 0, 0.0);
+    let fit = beside_random_curves("y ~ arm + s(z, g, bs=fs, by=arm)", Wave::Shared, 0, 0.0);
     assert_probability("arm", slope_row(&fit, "arm"));
 }
 

@@ -3,6 +3,7 @@
 //! workspace's options.
 
 use super::*;
+use gam_problem::{DenseMatrixHyperOperator, HyperOperator};
 
 pub(crate) struct SurvivalMarginalSlopePsiWorkspace {
     family: SurvivalMarginalSlopeFamily,
@@ -82,6 +83,21 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         Ok(terms.map(|(_, _, hessian)| hessian))
     }
 
+    fn directional_derivative_operators(
+        &self,
+        d_beta_flats: &[Array1<f64>],
+    ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
+        let axes: Vec<_> = d_beta_flats.iter().map(JointAxis::Coefficients).collect();
+        let composition = self.family.row_composition(&self.block_states)?;
+        let Some(terms) = composition.terms(&axes, &self.options)? else {
+            return Ok(vec![None; axes.len()]);
+        };
+        let operator = |(_, _, matrix): JointTerms| -> Option<Arc<dyn HyperOperator>> {
+            Some(Arc::new(DenseMatrixHyperOperator { matrix }))
+        };
+        Ok(terms.into_iter().map(operator).collect())
+    }
+
     fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
         self.family
             .row_composition(&self.block_states)?
@@ -99,6 +115,19 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
             .row_composition(&self.block_states)?
             .pair_terms(axes, &self.options)?;
         Ok(terms.map(|(_, _, hessian)| hessian))
+    }
+
+    fn projected_second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Option<Array1<f64>>, String> {
+        self.family
+            .row_composition(&self.block_states)?
+            .second_correction_traces(factor, second_modes, directions, pairs, &self.options)
+            .map(Some)
     }
 }
 

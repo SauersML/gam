@@ -31,8 +31,8 @@ use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
     BasisMetadata, BasisOptions, Dense, ISplineBoundary, KnotSource, OneDimensionalBoundary,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
-    ispline_columns_varying_on, ispline_modelling_interval, ispline_value,
-    ispline_value_and_first_derivative, quantile_knot_support,
+    generate_full_knot_vector_quantile, ispline_columns_varying_on, ispline_modelling_interval,
+    ispline_value, ispline_value_and_first_derivative, quantile_knot_support,
 };
 use gam_terms::inference::formula_dsl::{LinkWiggleFormulaSpec, parse_link_choice};
 use ndarray::{Array1, Array2, Array3, array, s};
@@ -1528,43 +1528,16 @@ pub fn build_survival_time_basis(
             .min(dim_cap.max(1))
     }
 
-    /// Knots for an I-spline baseline of `degree`, and the degree they carry.
-    ///
-    /// The I-spline of degree `d` needs the clamped knots of the B-splines of
-    /// degree `d + 1`, and `build_bspline_basis_1d` lowers that degree when the
-    /// data are too few for it (issue #340: 4 rows cannot carry degree 4).
+    /// Knots for an I-spline baseline of `degree`: the clamped knots of the B-splines of
+    /// degree `degree + 1`.
     fn infer_survival_time_knots(
         combined: &Array1<f64>,
         degree: usize,
         num_internal_knots: usize,
-    ) -> Result<(Array1<f64>, usize), String> {
-        let built = build_bspline_basis_1d(
-            combined.view(),
-            &BSplineBasisSpec {
-                degree: degree + 1,
-                penalty_order: 2,
-                knotspec: BSplineKnotSpec::Automatic {
-                    num_internal_knots: data_capped_internal_knots(
-                        combined,
-                        degree,
-                        num_internal_knots,
-                    ),
-                    placement: gam_terms::basis::BSplineKnotPlacement::Quantile,
-                    adaptive: false,
-                },
-                double_penalty: false,
-                identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
-                boundary_conditions: BSplineBoundaryConditions::default(),
-            },
-        )
-        .map_err(|e| format!("failed to infer survival time knots: {e}"))?;
-        match built.metadata {
-            BasisMetadata::BSpline1D { knots, degree: Some(carried), .. } if carried > 1 => {
-                Ok((knots, carried - 1))
-            }
-            _ => Err("the survival times are too few to carry an I-spline baseline".to_string()),
-        }
+    ) -> Result<Array1<f64>, String> {
+        let internal = data_capped_internal_knots(combined, degree, num_internal_knots);
+        generate_full_knot_vector_quantile(combined.view(), internal, degree + 1)
+            .map_err(|e| format!("failed to infer survival time knots: {e}"))
     }
 
     match cfg {
@@ -1618,31 +1591,17 @@ pub fn build_survival_time_basis(
             knots,
             keep_cols,
         } => {
-            let requested_bspline_degree = degree
+            let bspline_degree = degree
                 .checked_add(1)
                 .ok_or_else(|| "ispline degree overflow while building knot basis".to_string())?;
-            // Every consumer below -- the derivative basis at `bspline_degree`
-            // and both i-spline bases at `degree` -- is sized from these two
-            // numbers, so they must describe the vector we HAVE rather than the
-            // one we asked for. Inference can shrink the degree on data too
-            // sparse to carry it (4 rows cannot support degree 4), and the
-            // shrunk vector was previously handed to a degree-4 consumer:
-            //
-            //   Insufficient knots for degree 4 spline: need at least 10 knots
-            //   but only 9 were provided.
-            //
-            // An explicit knot vector is the user's own geometry and is never
-            // re-derived, so it keeps the requested degrees.
-            let (knotvec, degree, bspline_degree) = if knots.is_empty() {
+            let knotvec = if knots.is_empty() {
                 let num_internal_knots = infer_knots_if_needed.ok_or_else(|| {
                     "internal error: ispline time basis requested without knot source".to_string()
                 })?;
                 let combined = survival_time_knot_input(&log_entry, &log_exit);
-                let (knotvec, degree) =
-                    infer_survival_time_knots(&combined, degree, num_internal_knots)?;
-                (knotvec, degree, degree + 1)
+                infer_survival_time_knots(&combined, degree, num_internal_knots)?
             } else {
-                (knots, degree, requested_bspline_degree)
+                knots
             };
 
             // ONE boundary convention for the baseline value AND its slope
@@ -8199,11 +8158,11 @@ mod tests {
 
     /// #3179 item 7: survival places its inferred time knots with the shared
     /// quantile builder on the shared exact support, so tied event times give
-    /// the same knot vector `gam_terms::basis::auto_knot_vector_1d_quantile`
+    /// the same knot vector `gam_terms::basis::generate_full_knot_vector_quantile`
     /// gives, with no interior knot count beyond the distinct interior times.
     #[test]
     fn survival_time_knots_are_the_shared_quantile_placement_on_tied_times_3179() {
-        use gam_terms::basis::{auto_knot_vector_1d_quantile, quantile_knot_support};
+        use gam_terms::basis::{generate_full_knot_vector_quantile, quantile_knot_support};
         // 40 distinct exit times, each observed three times; every entry is at
         // the origin, so the knot input is the log exit times alone.
         let distinct: Vec<f64> = (1..=40)
@@ -8244,12 +8203,12 @@ mod tests {
             "interior knots must increase strictly, got {interior:?}"
         );
 
-        let shared = auto_knot_vector_1d_quantile(log_exit.view(), interior_count, knot_degree)
-            .expect("shared quantile placement");
-        assert!(!shared.shrunk);
+        let shared =
+            generate_full_knot_vector_quantile(log_exit.view(), interior_count, knot_degree)
+                .expect("shared quantile placement");
         assert_eq!(
             knots,
-            shared.knots.to_vec(),
+            shared.to_vec(),
             "survival must place its time knots with the shared quantile builder"
         );
     }

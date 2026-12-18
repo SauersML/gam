@@ -3,7 +3,8 @@
 //! Every family and link the solver fits takes one route: Hamiltonian Monte Carlo
 //! split around the Laplace approximation the fit carries, with a Metropolis test
 //! on the exact likelihood ([`crate::truncated_gaussian`]). A Gaussian-identity
-//! posterior is its own Laplace approximation, so nothing is rejected there.
+//! posterior is its own Laplace approximation, so nothing is rejected there. Where the
+//! fit held its coefficients to constraints, the draws reflect off them.
 
 use gam_linalg::faer_ndarray::{fast_atv, fast_av_into};
 use gam_problem::types::{
@@ -12,12 +13,10 @@ use gam_problem::types::{
 };
 use gam_solve::estimate::reml::FirthDenseOperator;
 use gam_solve::estimate::{UnifiedFitResult, validate_explicit_dense_hessian_for_whitening};
+use gam_solve::pirls::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
-use crate::hmc_io::{
-    HmcError, NUTS_CHAINS, NutsConfig, NutsResult, PosteriorSampler, chain_stream_seed,
-    validate_nuts_config,
-};
+use crate::draws::{CHAINS, PosteriorSampler, PosteriorSamples, SamplingConfig, chain_stream_seed};
 use crate::truncated_gaussian::{GaussianReference, LogDensity, sample_reflective_hmc};
 
 /// A fitted GLM as the sampler reads it: its data, penalty, mode and curvature.
@@ -36,6 +35,15 @@ pub struct GlmFlatInputs<'a> {
     pub firth_bias_reduction: bool,
     /// The fixed offset of `η = Xβ + offset` (#882).
     pub offset: Option<ArrayView1<'a, f64>>,
+    pub cone: Option<Cone<'a>>,
+}
+
+/// The constraints a fit held its coefficients to.
+pub struct Cone<'a> {
+    pub constraints: &'a LinearInequalityConstraints,
+    /// The maximum of the quadratic expansion at the mode. Where a constraint holds the mode, it
+    /// lies on the other side.
+    pub center: &'a Array1<f64>,
 }
 
 /// The penalized Hessian the fit certified, refusing a fit that does not carry one.
@@ -70,9 +78,9 @@ pub fn explicit_fit_hessian_for_whitening<'a>(
 pub fn sample_glm_posterior(
     likelihood: LikelihoodSpec,
     glm: &GlmFlatInputs<'_>,
-    config: &NutsConfig,
-) -> Result<NutsResult, String> {
-    validate_nuts_config(config).map_err(String::from)?;
+    config: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    config.validate()?;
     validate_hmc_arrays(
         glm.x.view(),
         glm.y,
@@ -80,26 +88,20 @@ pub fn sample_glm_posterior(
         glm.penalty_matrix,
         glm.mode,
         glm.hessian,
-        "GLM posterior",
-    )
-    .map_err(String::from)?;
+    )?;
     let (likelihood, cov_scale) = resolve_hmc_likelihood(
         GlmLikelihoodSpec {
             spec: likelihood,
             scale: glm.likelihood_scale,
         },
         glm.dispersion,
-    )
-    .map_err(String::from)?;
+    )?;
     if glm.firth_bias_reduction && !likelihood.spec.supports_firth() {
-        return Err(HmcError::FirthUnsupported {
-            reason: format!(
-                "the Jeffreys prior requires a Binomial inverse link with a Fisher-weight jet; {} \
-                 does not have one",
-                likelihood.spec.pretty_name()
-            ),
-        }
-        .into());
+        return Err(format!(
+            "the Jeffreys prior requires a Binomial inverse link with a Fisher-weight jet; {} \
+             does not have one",
+            likelihood.spec.pretty_name()
+        ));
     }
     if matches!(
         likelihood.spec.response,
@@ -115,10 +117,7 @@ pub fn sample_glm_posterior(
     if let Some(offset) = glm.offset
         && !(offset.len() == n && offset.iter().all(|value| value.is_finite()))
     {
-        return Err(HmcError::InvalidConfig {
-            reason: format!("GLM posterior: the offset must hold {n} finite values"),
-        }
-        .into());
+        return Err(format!("GLM posterior: the offset must hold {n} finite values"));
     }
     let log_likelihood = |beta: &Array1<f64>, eta: &mut Array1<f64>, score: &mut Array1<f64>| {
         fast_av_into(glm.x, beta, eta);
@@ -165,19 +164,19 @@ pub fn sample_glm_posterior(
     };
     let draws = sample_reflective_hmc(
         &GaussianReference {
-            center: &mode,
+            center: glm.cone.as_ref().map_or(&mode, |cone| cone.center),
             penalized_hessian: &glm.hessian.to_owned(),
             sqrt_scale: cov_scale.sqrt(),
         },
         &mode,
-        None,
+        glm.cone.as_ref().map(|cone| cone.constraints),
         Some(&evaluator),
         config.n_samples,
         chain_stream_seed(config.seed, 0, 0x0F65_83B2_BC71_4D9E),
     )?;
     let sampler = PosteriorSampler::ReflectiveHmc {
         accepted: draws.accepted,
-        proposals: NUTS_CHAINS * config.n_samples,
+        proposals: CHAINS * config.n_samples,
     };
     Ok(draws.into_result(sampler))
 }
@@ -193,56 +192,42 @@ pub fn sample_glm_posterior(
 fn resolve_hmc_likelihood(
     likelihood: GlmLikelihoodSpec,
     dispersion: gam_solve::model_types::Dispersion,
-) -> Result<(GlmLikelihoodSpec, f64), HmcError> {
+) -> Result<(GlmLikelihoodSpec, f64), String> {
     let resolved_scale = likelihood
         .resolved_scale()
-        .map_err(|error| HmcError::InvalidConfig {
-            reason: format!("HMC likelihood scale metadata is unresolved: {error}"),
-        })?;
+        .map_err(|error| format!("HMC likelihood scale metadata is unresolved: {error}"))?;
     let phi = dispersion.phi();
     let inv_phi = dispersion
         .reciprocal()
-        .map_err(|error| HmcError::InvalidConfig {
-            reason: format!("HMC likelihood requires a finite positive dispersion: {error}"),
-        })?;
+        .map_err(|error| format!("HMC likelihood requires a finite positive dispersion: {error}"))?;
 
     if matches!(resolved_scale, ResolvedLikelihoodScale::ProfiledGaussian) {
         if !dispersion.is_estimated() {
-            return Err(HmcError::InvalidConfig {
-                reason: "profiled-Gaussian HMC requires an estimated fitted dispersion".to_string(),
-            });
+            return Err("profiled-Gaussian HMC requires an estimated fitted dispersion".to_string());
         }
     } else {
         // The standard-deviation argument is consulted only by the profiled
         // Gaussian branch handled above. Every resolved non-profiled family
         // derives its response dispersion entirely from typed metadata.
         let expected = gam_solve::estimate::dispersion_from_likelihood(&likelihood, None).map_err(
-            |error| HmcError::InvalidConfig {
-                reason: format!("HMC likelihood scale metadata is inconsistent: {error}"),
-            },
+            |error| format!("HMC likelihood scale metadata is inconsistent: {error}"),
         )?;
         if expected.phi().to_bits() != phi.to_bits()
             || expected.is_estimated() != dispersion.is_estimated()
         {
-            return Err(HmcError::InvalidConfig {
-                reason: format!(
-                    "HMC dispersion {dispersion:?} disagrees with likelihood metadata dispersion {expected:?}"
-                ),
-            });
+            return Err(format!(
+                "HMC dispersion {dispersion:?} disagrees with likelihood metadata dispersion {expected:?}"
+            ));
         }
     }
 
     let cov_scale = likelihood
         .coefficient_covariance_scale(phi)
-        .map_err(|error| HmcError::InvalidConfig {
-            reason: format!("HMC coefficient-covariance scale is unresolved: {error}"),
-        })?;
+        .map_err(|error| format!("HMC coefficient-covariance scale is unresolved: {error}"))?;
     if !(cov_scale.is_finite() && cov_scale > 0.0) {
-        return Err(HmcError::InvalidConfig {
-            reason: format!(
-                "HMC coefficient-covariance scale must be finite and positive, got {cov_scale}"
-            ),
-        });
+        return Err(format!(
+            "HMC coefficient-covariance scale must be finite and positive, got {cov_scale}"
+        ));
     }
 
     let mut target = likelihood;
@@ -263,18 +248,15 @@ fn validate_hmc_arrays(
     penalty: ArrayView2<f64>,
     mode: ArrayView1<f64>,
     hessian: ArrayView2<f64>,
-    context: &str,
-) -> Result<(), HmcError> {
+) -> Result<(), String> {
     let n = x.nrows();
     let p = x.ncols();
     if y.len() != n || weights.len() != n {
-        return Err(HmcError::DimensionMismatch {
-            reason: format!(
-                "{context}: row mismatch X={n}, y={}, weights={}",
-                y.len(),
-                weights.len()
-            ),
-        });
+        return Err(format!(
+            "GLM posterior: row mismatch X={n}, y={}, weights={}",
+            y.len(),
+            weights.len()
+        ));
     }
     if mode.len() != p
         || penalty.nrows() != p
@@ -282,14 +264,12 @@ fn validate_hmc_arrays(
         || hessian.nrows() != p
         || hessian.ncols() != p
     {
-        return Err(HmcError::DimensionMismatch {
-            reason: format!(
-                "{context}: coefficient geometry mismatch X columns={p}, mode={}, penalty={:?}, hessian={:?}",
-                mode.len(),
-                penalty.dim(),
-                hessian.dim(),
-            ),
-        });
+        return Err(format!(
+            "GLM posterior: coefficient geometry mismatch X columns={p}, mode={}, penalty={:?}, hessian={:?}",
+            mode.len(),
+            penalty.dim(),
+            hessian.dim(),
+        ));
     }
     for (name, values) in [
         ("design", x.iter()),
@@ -297,11 +277,9 @@ fn validate_hmc_arrays(
         ("hessian", hessian.iter()),
     ] {
         if let Some((index, value)) = values.enumerate().find(|(_, value)| !value.is_finite()) {
-            return Err(HmcError::NonFiniteState {
-                reason: format!(
-                    "{context}: {name} has non-finite entry {value} at flat index {index}"
-                ),
-            });
+            return Err(format!(
+                "GLM posterior: {name} has non-finite entry {value} at flat index {index}"
+            ));
         }
     }
     if let Some((index, value)) = mode
@@ -309,31 +287,25 @@ fn validate_hmc_arrays(
         .enumerate()
         .find(|(_, value)| !value.is_finite())
     {
-        return Err(HmcError::NonFiniteState {
-            reason: format!("{context}: mode has non-finite entry {value} at index {index}"),
-        });
+        return Err(format!("GLM posterior: mode has non-finite entry {value} at index {index}"));
     }
     if let Some((index, weight)) = weights
         .iter()
         .enumerate()
         .find(|(_, weight)| !(weight.is_finite() && **weight >= 0.0))
     {
-        return Err(HmcError::InvalidConfig {
-            reason: format!(
-                "{context}: observation weight at row {index} must be finite and non-negative, got {weight}"
-            ),
-        });
+        return Err(format!(
+            "GLM posterior: observation weight at row {index} must be finite and non-negative, got {weight}"
+        ));
     }
     for row in 0..p {
         for col in (row + 1)..p {
             if penalty[[row, col]] != penalty[[col, row]] {
-                return Err(HmcError::InvalidConfig {
-                    reason: format!(
-                        "{context}: penalty must be exactly symmetric; ({row},{col})={} but ({col},{row})={}",
-                        penalty[[row, col]],
-                        penalty[[col, row]],
-                    ),
-                });
+                return Err(format!(
+                    "GLM posterior: penalty must be exactly symmetric; ({row},{col})={} but ({col},{row})={}",
+                    penalty[[row, col]],
+                    penalty[[col, row]],
+                ));
             }
         }
     }

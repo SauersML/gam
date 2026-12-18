@@ -1,5 +1,27 @@
 ## Unreleased
 
+- **`sample()` draws from the exact posterior of a GLM with constraints.** A model with a shape constraint
+  or a slope kept in a range by `min=` or `max=` drew from a normal distribution cut at the constraint,
+  unless it was Gaussian, where that is exact. All of them now draw from their own likelihood and
+  report `method == "hmc"`. With few events the difference is large: for two events in ten rows, the
+  old draws put the intercept half a standard deviation too high, with four fifths of its spread. A
+  `flexible(...)` link still draws from the normal approximation.
+- **A learned link has a sensible number of degrees of freedom.** For a link much steeper than the
+  probit the total was -26, and `summary()` refused it. The count read a curvature that can be
+  negative, both across a bound that holds the link up and through a term with the sign of the
+  residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
+  bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
+  bounds leave free, as in all other fits.
+- **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
+  was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
+  The penalty decides what the data can't, as for every other model with more functions than rows. Two
+  requests are still cut, and now say so: `knot_placement=quantile` has at most one knot for each
+  distinct value inside the range, where it was refused on two or three values, and a margin of `te()`
+  has at most one function for each.
+- **`s(x, bs='cr')` stays a cubic regression spline on a covariate with two values.** It was built from
+  B-splines there, with a warning. On two values the spline is a straight line, and the default fit is
+  the same as before. With `double_penalty=false` nothing holds that line back now. `k=2` gives it for
+  any covariate, where it was raised to 3 without a word.
 - **A marginal-slope model with a score warp or link deviation predicts every row.** Under a normal
   latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
   its uncertainty was refused. Such rows are now computed like all others.
@@ -209,6 +231,7 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 - p-values of expectile fits were too small.
 - Forecasts of rare events in event histories were too high, and two latent factors on one mark got a wrong likelihood.
 - Latent survival models left out the hazard before time 1e-9 for people without delayed entry. With a very small Weibull shape that is most of it.
+- Survival location-scale fits counted some coefficients as free that are not: those that the model fixes to be identified, and those held by a bound. Their degrees of freedom and AIC were too high.
 - Survival marginal-slope models with a score warp or link deviation predicted another function than the fitted one.
 - `sample()` on a survival fit drew from another model than the fitted one.
 - `sample()` on a marginal-slope fit that withholds its covariance, because the score was estimated from the same data, returned draws that were too narrow, without a warning. It now ends with an error that gives the fit's reason, as `predict` does for an interval.

@@ -7,7 +7,7 @@
 #![cfg(test)]
 
 use super::{GlmFlatInputs, sample_glm_posterior};
-use crate::hmc_io::{NutsConfig, NutsResult};
+use crate::draws::{PosteriorSamples, SamplingConfig};
 use crate::truncated_gaussian::standard_normal;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::triangular::{back_substitution_lower_transpose, cholesky_solve_vector};
@@ -90,7 +90,7 @@ impl Model {
         })
     }
 
-    fn draw(&self, y: &Array1<f64>, n_samples: usize, seed: u64) -> NutsResult {
+    fn draw(&self, y: &Array1<f64>, n_samples: usize, seed: u64) -> PosteriorSamples {
         let (mode, hessian) = self.mode_and_hessian(y);
         let likelihood = GlmLikelihoodSpec {
             spec: LikelihoodSpec {
@@ -116,8 +116,9 @@ impl Model {
                 dispersion: dispersion_from_likelihood(&likelihood, None).expect("dispersion"),
                 firth_bias_reduction: false,
                 offset: Some(self.offset.view()),
+                cone: None,
             },
-            &NutsConfig { n_samples, seed },
+            &SamplingConfig { n_samples, seed },
         )
         .unwrap_or_else(|error| panic!("{}: {error}", self.name))
     }

@@ -28,7 +28,7 @@ def test_sampling_and_diagnostics_regressions():
     table_rows, _ = normalize_table(rows)
     payload = ffi.sample_table(model._prediction_model, table_rows, cfg["samples"], cfg["seed"])
     direct_draws = PosteriorSamples.from_ffi_payload(payload, model=model._prediction_model)
-    assert np.array_equal(py_draws.samples, direct_draws.samples), "Python Model.sample and direct Rust sample_table should return identical NUTS draws for the same seed."
+    assert np.array_equal(py_draws.samples, direct_draws.samples), "Python Model.sample and direct Rust sample_table should return identical draws for the same seed."
 
     diag = model.diagnose(rows)
     observed = [row["y"] for row in rows]

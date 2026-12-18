@@ -70,8 +70,9 @@ pub(crate) fn coordinate_parts<'e>(
 ///     `V`'s units ([`InnerResidualCharge`]): the iterative inner Newton's own
 ///     final penalized gradient, or a direct solve's normal-equation residual
 ///     `(XᵀWX + S_λ)β̂ − XᵀWz`, including the moving-Hessian log-det response
-///     where the IFT correction formed it. Where the evaluation can form no
-///     residual, no verdict is taken;
+///     where the IFT correction formed it. A deviance read off the factorization of a direct solve
+///     adds its rounding, which grows with the coefficients and which `B_channels` doesn't see.
+///     Where the evaluation can form no residual, no verdict is taken;
 ///
 /// `Err` names why no bands can be formed, and the caller's first-order ladder
 /// decides instead: the route declares no problem size (no formation count to

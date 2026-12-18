@@ -406,25 +406,6 @@ pub enum EstimationError {
     #[error("{}", hessian_not_positive_definite_message(*min_eigenvalue))]
     HessianNotPositiveDefinite { min_eigenvalue: f64 },
 
-    /// A penalized Hessian at a certified mode with a negative eigenvalue beyond its
-    /// rounding band. It is not a Laplace precision, so the mode has no covariance;
-    /// the inertia names how many directions are positive, numerically zero and
-    /// negative.
-    #[error(
-        "{context}: the penalized Hessian at the certified mode is indefinite (inertia: \
-         {} positive, {} zero, {} negative; minimum eigenvalue {min_eigenvalue:.3e} below \
-         −{band:.3e}), so it is not a Laplace precision and no covariance exists",
-        .inertia.positive(),
-        .inertia.zero(),
-        .inertia.negative()
-    )]
-    LaplacePrecisionIndefinite {
-        context: String,
-        inertia: crate::Inertia,
-        min_eigenvalue: f64,
-        band: f64,
-    },
-
     /// A posterior-predictive spread was requested from a fit whose objective
     /// carried a term beyond the penalized likelihood, and that term's
     /// second-order model around the published mode does not describe a proper
@@ -854,14 +835,8 @@ pub enum EstimationError {
         upper: f64,
     },
 
-    #[error("Calibrator training failed: {0}")]
-    CalibratorTrainingFailed(String),
-
     #[error("Invalid specification: {0}")]
     InvalidSpecification(String),
-
-    #[error("Prediction error")]
-    PredictionError,
 }
 
 /// The open feasibility interval `(lower, upper)` of a link's linear predictor,
@@ -1042,7 +1017,6 @@ impl EstimationError {
             | Self::PrefitUnpenalizedSpaceExceedsObservations { .. }
             | Self::PrefitRankDeficientDesignDetected { .. }
             | Self::HessianNotPositiveDefinite { .. }
-            | Self::LaplacePrecisionIndefinite { .. }
             | Self::IdentifiedRankNotLocallyConstant { .. }
             | Self::EdfTraceOutsideRank { .. }
             | Self::PredictiveIntervalsDeclined { .. }
@@ -1062,9 +1036,7 @@ impl EstimationError {
             | Self::ExactTweedieSeriesWorkLimit { .. }
             | Self::DenseMaterializationRefused { .. }
             | Self::LogStrengthDomainViolation { .. }
-            | Self::CalibratorTrainingFailed { .. }
-            | Self::InvalidSpecification { .. }
-            | Self::PredictionError { .. } => false,
+            | Self::InvalidSpecification { .. } => false,
         }
     }
 
@@ -1226,8 +1198,7 @@ impl EstimationError {
             | Self::ProfiledResidualUnresolved { .. }
             // A statement about the size of the data the caller supplied.
             | Self::DenseMaterializationRefused { .. }
-            | Self::InvalidSpecification(_)
-            | Self::PredictionError => FailureCategory::Input,
+            | Self::InvalidSpecification(_) => FailureCategory::Input,
             Self::LinearSystemSolveFailed(_)
             | Self::EigendecompositionFailed(_)
             | Self::InnerSolveUnresolvedAtRho { .. }
@@ -1239,12 +1210,9 @@ impl EstimationError {
             // the current coefficients.
             | Self::ParameterConstraintViolation(_)
             | Self::HessianNotPositiveDefinite { .. }
-            | Self::LaplacePrecisionIndefinite { .. }
             | Self::InverseLinkDomainViolation { .. }
             | Self::PirlsRowGeometryUnrepresentable { .. }
             | Self::LogStrengthDomainViolation { .. } => FailureCategory::Numerical,
-            // Prose from the calibrator's own trainer; no producer names a kind.
-            Self::CalibratorTrainingFailed(_) => FailureCategory::Unclassified,
         }
     }
 
@@ -1309,9 +1277,6 @@ impl EstimationError {
             Self::HessianNotPositiveDefinite { .. } => {
                 "EstimationError::HessianNotPositiveDefinite"
             }
-            Self::LaplacePrecisionIndefinite { .. } => {
-                "EstimationError::LaplacePrecisionIndefinite"
-            }
             Self::PredictiveIntervalsDeclined { .. } => {
                 "EstimationError::PredictiveIntervalsDeclined"
             }
@@ -1362,9 +1327,7 @@ impl EstimationError {
             Self::LogStrengthDomainViolation { .. } => {
                 "EstimationError::LogStrengthDomainViolation"
             }
-            Self::CalibratorTrainingFailed(_) => "EstimationError::CalibratorTrainingFailed",
             Self::InvalidSpecification(_) => "EstimationError::InvalidSpecification",
-            Self::PredictionError => "EstimationError::PredictionError",
         }
     }
 }

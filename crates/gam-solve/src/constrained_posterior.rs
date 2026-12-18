@@ -902,14 +902,29 @@ impl ConstrainedPosteriorGeometry {
         conditional: &Array2<f64>,
         average: impl Fn(Option<&Walls>) -> Result<Option<AveragedCorrection>, String>,
     ) -> Result<Option<AveragedCorrection>, String> {
+        self.averaged(average, |added| {
+            let mut ambient = conditional + &added.matrix;
+            gam_linalg::matrix::symmetrize_in_place(&mut ambient);
+            Ok(ambient.dot(&self.constraints.a.t()))
+        })
+    }
+
+    /// [`Self::averaged_correction`] for a covariance in whatever form: `normals` is
+    /// `(Σ + C)·Aᵀ` for the average's `C`.
+    pub(crate) fn averaged<T>(
+        &self,
+        average: impl Fn(Option<&Walls>) -> Result<Option<T>, String>,
+        normals: impl Fn(&T) -> Result<Array2<f64>, String>,
+    ) -> Result<Option<T>, String> {
         let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
         if out_of_reach(self) {
             let Some(added) = average(None)? else {
                 return Ok(None);
             };
-            let unmoved = Array1::zeros(conditional.nrows());
-            let widened = self.smoothing_corrected(conditional, &added.matrix, &unmoved);
-            if widened.is_ok_and(|(_, law)| out_of_reach(&law)) {
+            let unmoved = Array1::zeros(self.mode.len());
+            let widened =
+                normals(&added).and_then(|normals| self.under(normals.view(), &unmoved));
+            if widened.is_ok_and(|law| out_of_reach(&law)) {
                 return Ok(Some(added));
             }
         }

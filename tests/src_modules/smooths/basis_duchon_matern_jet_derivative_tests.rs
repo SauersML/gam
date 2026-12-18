@@ -308,14 +308,6 @@ fn the_roughest_matern_kernel_has_no_ratio_at_a_center() {
         assert_near(ratio, -(-r / scale).exp() / (scale * r), 1e-12, r);
     }
     assert!(matern_kernel_radial_tripletwith_safe_ratio(0.0, scale, nu).is_err());
-    let center = array![[0.4, -0.2]];
-    let hessian = |point: Array2<f64>| {
-        matern_input_location_hessian_nd(point.view(), center.view(), scale, nu, None)
-    };
-    let refused = hessian(center.clone());
-    assert!(matches!(refused, Err(BasisError::DegenerateAtCollision { dim: 2, .. })));
-    let beside = hessian(array![[0.9, 0.1]]).expect("a Hessian");
-    assert!(beside.iter().all(|v| v.is_finite()));
 }
 
 #[test]

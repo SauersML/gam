@@ -211,10 +211,6 @@ pub(crate) struct ObservedDenestedCellPartials {
     pub(crate) dc_daa: [f64; 4],
     pub(crate) dc_dab: [f64; 4],
     pub(crate) dc_dbb: [f64; 4],
-    pub(crate) dc_daaa: [f64; 4],
-    pub(crate) dc_daab: [f64; 4],
-    pub(crate) dc_dabb: [f64; 4],
-    pub(crate) dc_dbbb: [f64; 4],
 }
 
 impl ObservedDenestedCellPartials {
@@ -232,8 +228,6 @@ impl ObservedDenestedCellPartials {
             cubic_cell_kernel::denested_cell_coefficient_partials(score_span, link_span, a, b);
         let (dc_daa, dc_dab, dc_dbb) =
             cubic_cell_kernel::denested_cell_second_partials(score_span, link_span, a, b);
-        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) =
-            cubic_cell_kernel::denested_cell_third_partials(link_span);
         Self {
             coeff: scaled(cubic_cell_kernel::denested_cell_coefficients(score_span, link_span, a, b)),
             dc_da: scaled(dc_da),
@@ -241,10 +235,6 @@ impl ObservedDenestedCellPartials {
             dc_daa: scaled(dc_daa),
             dc_dab: scaled(dc_dab),
             dc_dbb: scaled(dc_dbb),
-            dc_daaa: scaled(dc_daaa),
-            dc_daab: scaled(dc_daab),
-            dc_dabb: scaled(dc_dabb),
-            dc_dbbb: scaled(dc_dbbb),
         }
     }
 }

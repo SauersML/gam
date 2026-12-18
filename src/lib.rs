@@ -129,7 +129,6 @@ mod gpu_dispatch_tests {
 
 pub use gam_geometry as geometry;
 pub use gam_gpu as gpu;
-pub use gam_identifiability as identifiability;
 pub use gam_inference as inference;
 pub use gam_linalg as linalg;
 pub use gam_models as families;
@@ -166,7 +165,6 @@ pub use geometry::{
     CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
     RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
 };
-pub use inference::hmc_io as hmc;
 pub use inference::{generative, model_comparison, probability, quadrature, sample};
 pub use solver::{
     estimate, gaussian_reml, mixture_link, pirls, progress_log,
@@ -186,6 +184,7 @@ pub mod smooth {
 }
 
 pub use families::custom_family;
+pub use families::custom_family::identifiability;
 pub use families::gamlss;
 pub use families::transformation_normal;
 pub use gam_models::fit_orchestration::{
