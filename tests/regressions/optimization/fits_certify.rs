@@ -35,7 +35,8 @@ fn load(file: &str) -> EncodedDataset {
 
 /// Training folds of small samples. In the nearly separated ones the block correction
 /// multiplied a rounding error by a huge penalty, so the criterion was noise. The odds of the
-/// last two are lines, so the penalty of their curvature grows without a limit (#3305).
+/// two lines have no curvature, so its penalty grows without a limit (#3305). In the blobs the
+/// directions of the correction changed places, and the criterion jumped (#3113).
 #[test]
 fn small_binomial_samples_certify_3239() {
     let cancer = "y ~ s(age) + s(year) + s(nodes)";
@@ -48,6 +49,7 @@ fn small_binomial_samples_certify_3239() {
         ("haberman_fold0", "y ~ s(age, k=20) + s(year, k=20) + s(nodes, k=20)"),
         ("line_slope2_n200", "y ~ s(x)"),
         ("line_slope2_5_n200", "y ~ s(x)"),
+        ("blobs_n21", "y ~ x + z"),
     ] {
         eprintln!("{file}");
         certifies(formula, &load(&format!("pygam_outer_certify/{file}.csv")), "binomial");
