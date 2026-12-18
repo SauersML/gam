@@ -1,11 +1,5 @@
 use super::*;
 
-/// Tagged component used only for an algebraic raw-axis ψ jet at an exact
-/// direct-PFD Duchon collision. Genuine metric components are non-negative, so
-/// this value is outside their domain and adds no parallel mask allocation to
-/// the O(n·k·d) radial cache.
-pub(crate) const ALGEBRAIC_PER_AXIS_COMPONENT: f64 = -1.0;
-
 /// Which radial kernel family is being used. Stored in the streaming operator
 /// so that (q, t) scalars can be recomputed on the fly without a closure.
 #[derive(Debug, Clone)]
@@ -136,7 +130,7 @@ impl RadialScalarKind {
                 // (q, t) individually diverge at r = 0 for ThinPlate
                 // (q = 2 log r + 1 → −∞ in dim 2, q = −1/r → −∞ in dim 3,
                 // t = 3/r → ∞ in dim 1, …) but the chain-rule coefficient
-                // `c = raw_psi_isotropic_share` is 0 for ThinPlate, so every
+                // The kernel has no factor `κ^δ`, so every
                 // consumer multiplies q by a squared displacement s_a and t
                 // by s_a · s_b before use (design row uses φ alone, and
                 // φ(0) = 0). The products
@@ -257,8 +251,8 @@ impl RadialScalarKind {
     ///
     /// The ordinary `(q,t,s_a)` representation cannot express these values:
     /// every genuine `s_a` is zero. Return an algebraic `(q,t)` pair together
-    /// with `marked=true`; `ImplicitDesignPsiDerivative` recognizes the
-    /// negative component marker and evaluates the direct jet. Away from the
+    /// with `marked=true`; [`ALGEBRAIC_PER_AXIS_COMPONENT`] then stands
+    /// for every component. Away from the
     /// collision the usual geometric carrier remains authoritative.
     pub(crate) fn eval_per_axis_psi_carriers(
         &self,
@@ -323,34 +317,14 @@ impl RadialScalarKind {
         )
     }
 
-    #[inline]
-    pub(crate) fn scalar_total_psi_component(&self, r_squared: f64) -> f64 {
+    /// `δ` of a kernel `κ^δ H(κr)`.
+    pub(crate) fn scaling_exponent(&self) -> f64 {
         match self {
-            RadialScalarKind::Duchon {
-                p_order,
-                s_order,
-                dim,
-                ..
-            } if !duchon_hybrid_stable_integral_applies(*p_order, *s_order, *dim) => 1.0,
-            _ => r_squared,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn raw_psi_isotropic_share(&self) -> f64 {
-        match self {
-            RadialScalarKind::Matern { .. } => 0.0,
-            RadialScalarKind::Duchon {
-                p_order,
-                s_order,
-                dim,
-                ..
-            } => duchon_scaling_exponent(*p_order, *s_order, *dim) / *dim as f64,
-            // `d − 2(p + s)`, which is minus the block's own exponent.
-            RadialScalarKind::PureDuchon { block, dim } => -block.power / *dim as f64,
-            // ThinPlate is a pure radial kernel φ(z) with no κ^δ prefactor;
-            // the chain rule has no isotropic share term.
-            RadialScalarKind::ThinPlate { .. } => 0.0,
+            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. } => 0.0,
+            RadialScalarKind::Duchon { p_order, s_order, dim, .. } => {
+                duchon_scaling_exponent(*p_order, *s_order, *dim)
+            }
+            RadialScalarKind::PureDuchon { block, .. } => -block.power,
         }
     }
 
@@ -370,26 +344,6 @@ impl RadialScalarKind {
         matches!(
             self,
             RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. }
-        )
-    }
-
-    /// Whether the radial-kind enforces a hard guard against accidental
-    /// dense `(n × p)` ψ-derivative materialization. Duchon-family terms
-    /// always do (they are streaming-only at any scale). ThinPlate joins
-    /// the guard list because the new scalar-streaming routing makes it
-    /// genuine to rely on the implicit operator at large scale, and a
-    /// downstream consumer that sneaks in a `materialize_dense()` call
-    /// would silently re-introduce the same `n × p` allocation we wired
-    /// streaming to avoid. The guard panics only when the resource
-    /// policy says the materialization would exceed budget — small `n`
-    /// problems still get the dense fast path.
-    #[inline]
-    pub(crate) fn enforces_dense_materialization_budget(&self) -> bool {
-        matches!(
-            self,
-            RadialScalarKind::Duchon { .. }
-                | RadialScalarKind::PureDuchon { .. }
-                | RadialScalarKind::ThinPlate { .. }
         )
     }
 }
@@ -786,256 +740,6 @@ mod banded_rows_design_tests {
                     &dense.slice(s![window, ..]).to_owned(),
                 );
                 close(&design.into_design_matrix().to_dense(), &dense);
-            }
-        }
-    }
-}
-
-/// Data stored for streaming (on-the-fly) recomputation of radial jet scalars.
-/// Instead of persisting O(n*k*(d+2)) arrays, the operator stores the original
-/// data/centers/eta and recomputes q/t/s per chunk during matvec operations.
-#[derive(Debug, Clone)]
-pub(crate) enum StreamingAxisMode {
-    /// Per-axis anisotropic ψ_a derivatives: expose one `s_a` component per axis.
-    PerAxis { metric_weights: Arc<[f64]> },
-    /// Scalar ψ derivative: expose a single component equal to the total
-    /// scaled squared radius r² = Σ_a exp(2η_a) h_a².
-    ScalarTotal { metric_weights: Arc<[f64]> },
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct StreamingRadialState {
-    /// Data matrix, shape (n, d).
-    pub(crate) data: Arc<Array2<f64>>,
-    /// Center matrix, shape (k, d).
-    pub(crate) centers: Arc<Array2<f64>>,
-    /// How per-pair axis components are exposed to the derivative operator.
-    pub(crate) axis_mode: StreamingAxisMode,
-    /// Which radial kernel family to use for recomputation.
-    pub(crate) radial_kind: RadialScalarKind,
-    /// Lazily materialized radial-scalar cache. (phi, q, t) per (i, j) pair
-    /// — independent of axis, identical across every per-axis chunk loop —
-    /// so collapses (axes × calls × chunks × n × n_knots) streaming radial
-    /// evaluations into a single O(n × n_knots) sweep per operator. The
-    /// inner `Option` is `None` when the parallel fill encountered a radial
-    /// evaluation error (e.g. a non-finite r); callers fall back to the
-    /// streaming path which propagates the error through `compute_pair`.
-    pub(crate) triplet_cache: Arc<std::sync::OnceLock<Option<StreamingTripletCache>>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct StreamingTripletCache {
-    pub(crate) phi: Vec<f64>,
-    pub(crate) q: Vec<f64>,
-    pub(crate) t: Vec<f64>,
-}
-
-/// Memory cap (bytes) above which we keep streaming the radial scalars
-/// instead of materializing the (phi, q, t) triplet cache. Three `Vec<f64>`
-/// arrays of length `n × n_knots` consume `24 × n × n_knots` bytes; the cap
-/// keeps the resident footprint bounded for designs that would blow past a
-/// few hundred MiB.
-pub(crate) const STREAMING_TRIPLET_CACHE_BYTE_BUDGET: usize = 1 << 30;
-
-impl StreamingRadialState {
-    pub(crate) fn cache_fits_budget(&self) -> bool {
-        let total = self
-            .data
-            .nrows()
-            .saturating_mul(self.centers.nrows())
-            .saturating_mul(std::mem::size_of::<f64>())
-            .saturating_mul(3);
-        total <= STREAMING_TRIPLET_CACHE_BYTE_BUDGET
-    }
-
-    pub(crate) fn ensure_triplet_cache(&self) -> Option<&StreamingTripletCache> {
-        if !self.cache_fits_budget() {
-            return None;
-        }
-        let n = self.data.nrows();
-        let n_knots = self.centers.nrows();
-        if n == 0 || n_knots == 0 {
-            return None;
-        }
-        // The OnceLock holds `Option<StreamingTripletCache>` so a fill that
-        // hits an invalid `eval_design_triplet` (e.g. a non-finite r) does
-        // not poison the cache silently — consumers see `None` and fall back
-        // to the streaming `compute_pair` path that propagates the error
-        // through `Result<…, BasisError>`.
-        self.triplet_cache
-            .get_or_init(|| self.materialize_triplet_cache())
-            .as_ref()
-    }
-
-    pub(crate) fn materialize_triplet_cache(&self) -> Option<StreamingTripletCache> {
-        let n = self.data.nrows();
-        let n_knots = self.centers.nrows();
-        let total = n * n_knots;
-        let mut phi = vec![0.0_f64; total];
-        let mut q = vec![0.0_f64; total];
-        let mut t = vec![0.0_f64; total];
-
-        let metric_weights: &[f64] = match &self.axis_mode {
-            StreamingAxisMode::PerAxis { metric_weights }
-            | StreamingAxisMode::ScalarTotal { metric_weights } => metric_weights,
-        };
-        let dim = metric_weights.len();
-        assert_eq!(dim, self.data.ncols());
-        assert_eq!(dim, self.centers.ncols());
-
-        // SERIAL fill: `ensure_triplet_cache` is called from inside outer
-        // `into_par_iter` workers (e.g. the per-axis cross-trace sweep at
-        // `projected_operator_terms_batched`). A nested `par_chunks_mut`
-        // inside this `OnceLock::get_or_init` closure would deadlock the
-        // global rayon pool — every outer worker blocks on the OnceLock
-        // while the one that won the race tries to schedule child tasks no
-        // worker is free to pick up (see `feedback_oncelock_rayon_deadlock`).
-        //
-        // The serial sweep is only affordable when the per-pair radial
-        // evaluation is cheap. For the 16-D power-9 hybrid Duchon kernel a
-        // single exact `eval_design_triplet` costs tens of microseconds
-        // across its partial-fraction blocks, and at the large-scale
-        // conditional-PGS shape (n·k ≈ 480k pairs) this loop was ~15–20 s
-        // of single-threaded work per κ-trial — the dominant cost of the
-        // whole CTN stage-1 fit (#979; the cost model in the previous
-        // version of this comment assumed a cheap kernel). For large sweeps
-        // we therefore build a certified 1-D Chebyshev radial profile once
-        // (a few hundred exact evaluations, see `radial_profile`) from a
-        // distance-only pre-pass over the radius range, and answer per-pair
-        // queries with a Clenshaw contraction; out-of-range or uncertified
-        // cases fall back to the exact evaluator per pair.
-        let pair_radius = |i: usize, j: usize| -> f64 {
-            let mut r2 = 0.0_f64;
-            for a in 0..dim {
-                // SAFETY: the constructors set n=data.nrows(), n_knots=centers.nrows(),
-                // and require dim=data.ncols()=centers.ncols(); the loop ranges
-                // therefore keep both uget reads in-bounds.
-                let h = unsafe { self.data.uget((i, a)) - self.centers.uget((j, a)) };
-                r2 += metric_weights[a] * h * h;
-            }
-            r2.sqrt()
-        };
-        // The low-dimensional hybrid Duchon carriers are exact per pair, so a
-        // scalar sweep over them would not read a profile.
-        let exact_scalar_carrier =
-            matches!(self.axis_mode, StreamingAxisMode::ScalarTotal { .. })
-                && self
-                    .radial_kind
-                    .uses_algebraic_per_axis_collision_carrier();
-        let profile = if exact_scalar_carrier {
-            None
-        } else {
-            radial_profile::RadialProfile::for_sweep(&self.radial_kind, total, || {
-                radial_profile::radius_range(0..n, n_knots, &pair_radius)
-            })
-        };
-        for i in 0..n {
-            let row_off = i * n_knots;
-            for j in 0..n_knots {
-                let r = pair_radius(i, j);
-                let exact_axis_collision = matches!(
-                    self.axis_mode,
-                    StreamingAxisMode::PerAxis { .. }
-                ) && r == 0.0
-                    && self
-                        .radial_kind
-                        .uses_algebraic_per_axis_collision_carrier();
-                let triplet = if exact_scalar_carrier {
-                    self.radial_kind
-                        .eval_scalar_total_psi_carriers(r)
-                        .map(|(phi, q, t, _)| (phi, q, t))
-                } else if exact_axis_collision {
-                    self.radial_kind
-                        .eval_per_axis_psi_carriers(r)
-                        .map(|(phi, q, t, _)| (phi, q, t))
-                } else {
-                    match profile.as_ref() {
-                        Some(profile) => profile.eval_or_exact(&self.radial_kind, r),
-                        None => self.radial_kind.eval_design_triplet(r),
-                    }
-                };
-                match triplet {
-                    Ok((pv, qv, tv)) => {
-                        phi[row_off + j] = pv;
-                        q[row_off + j] = qv;
-                        t[row_off + j] = tv;
-                    }
-                    Err(_) => return None,
-                }
-            }
-        }
-        Some(StreamingTripletCache { phi, q, t })
-    }
-
-    #[inline]
-    pub(crate) fn fill_s_buf(&self, i: usize, j: usize, s_buf: &mut [f64]) -> f64 {
-        match &self.axis_mode {
-            StreamingAxisMode::PerAxis { metric_weights } => {
-                let dim = metric_weights.len();
-                assert_eq!(s_buf.len(), dim);
-                for a in 0..dim {
-                    // SAFETY: compute_pair/ensure_triplet_cache callers pass i <
-                    // data.nrows() and j < centers.nrows(); streaming constructors
-                    // require dim=data.ncols()=centers.ncols(), and this loop has a < dim.
-                    let h = unsafe { self.data.uget((i, a)) - self.centers.uget((j, a)) };
-                    s_buf[a] = metric_weights[a] * h * h;
-                }
-                let r2 = s_buf.iter().sum();
-                if r2 == 0.0
-                    && self
-                        .radial_kind
-                        .uses_algebraic_per_axis_collision_carrier()
-                {
-                    s_buf.fill(ALGEBRAIC_PER_AXIS_COMPONENT);
-                }
-                r2
-            }
-            StreamingAxisMode::ScalarTotal { metric_weights } => {
-                assert_eq!(s_buf.len(), 1);
-                let dim = metric_weights.len();
-                let mut r2 = 0.0;
-                for a in 0..dim {
-                    // SAFETY: compute_pair/ensure_triplet_cache callers pass i <
-                    // data.nrows() and j < centers.nrows(); streaming constructors
-                    // require dim=data.ncols()=centers.ncols(), and this loop has a < dim.
-                    let h = unsafe { self.data.uget((i, a)) - self.centers.uget((j, a)) };
-                    r2 += metric_weights[a] * h * h;
-                }
-                s_buf[0] = self.radial_kind.scalar_total_psi_component(r2);
-                r2
-            }
-        }
-    }
-
-    /// Compute `(phi, q, t, s_a[0..d])` for a single `(data_row i, center j)` pair.
-    ///
-    /// Returns `(phi, q, t)` and writes per-axis components into `s_buf` (length d).
-    #[inline]
-    pub(crate) fn compute_pair(
-        &self,
-        i: usize,
-        j: usize,
-        s_buf: &mut [f64],
-    ) -> Result<(f64, f64, f64), BasisError> {
-        assert!(i < self.data.nrows() && j < self.centers.nrows());
-        let r2 = self.fill_s_buf(i, j, s_buf);
-        match &self.axis_mode {
-            StreamingAxisMode::PerAxis { .. } => self
-                .radial_kind
-                .eval_per_axis_psi_carriers(r2.sqrt())
-                .map(|(phi, q, t, marked)| {
-                    if marked {
-                        s_buf.fill(ALGEBRAIC_PER_AXIS_COMPONENT);
-                    }
-                    (phi, q, t)
-                }),
-            StreamingAxisMode::ScalarTotal { .. } => {
-                self.radial_kind
-                    .eval_scalar_total_psi_carriers(r2.sqrt())
-                    .map(|(phi, q, t, carrier)| {
-                        s_buf[0] = carrier;
-                        (phi, q, t)
-                    })
             }
         }
     }

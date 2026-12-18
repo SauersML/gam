@@ -692,6 +692,7 @@ struct FittedLocationScale {
     fit: BlockwiseTermFitResult,
     wiggle_knots: Option<Array1<f64>>,
     wiggle_degree: Option<usize>,
+    wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     beta_link_wiggle: Option<Vec<f64>>,
 }
 
@@ -722,6 +723,7 @@ fn fit_location_scale_with_optional_wiggle<S: Clone>(
             fit,
             wiggle_knots: None,
             wiggle_degree: None,
+            wiggle_penalty_metadata: None,
             beta_link_wiggle: None,
         });
     };
@@ -738,6 +740,7 @@ fn fit_location_scale_with_optional_wiggle<S: Clone>(
         fit: solved.fit,
         wiggle_knots: Some(solved.wiggle_knots),
         wiggle_degree: Some(solved.wiggle_degree),
+        wiggle_penalty_metadata: Some(solved.wiggle_penalty_metadata),
     })
 }
 
@@ -841,86 +844,48 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         "Gaussian location-scale response rescale must be finite and positive, got {s}"
     );
     let ln_s = s.ln();
-    // Intercept columns of the log-σ (Scale) design, expressed as offsets into
-    // the Scale block's coefficient vector (the block β is laid out in noise
-    // design column order). These are the only constant directions in η_σ
-    // (smooths are sum-to-zero), so shifting them adds `ln(s)` to η_σ uniformly.
-    let scale_intercept_range = result.fit.noise_design.intercept_range.clone();
-
-    // Per-block coefficient surgery. `blocks` is authoritative for
-    // `block_by_role` (predict, the FFI payload, and the reference tests all
-    // read it), and the joint `beta` / `block_states` mirror it.
-    let mut joint_offset = 0usize;
-    for (block_idx, block) in result.fit.fit.blocks.iter_mut().enumerate() {
-        let block_len = block.beta.len();
-        match block.role {
-            BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => {
-                block.beta.mapv_inplace(|v| v * s);
-                if result.fit.fit.beta.len() >= joint_offset + block_len {
-                    for i in 0..block_len {
-                        result.fit.fit.beta[joint_offset + i] *= s;
-                    }
-                }
-                if let Some(state) = result.fit.fit.block_states.get_mut(block_idx) {
-                    state.beta.mapv_inplace(|v| v * s);
-                }
-            }
-            BlockRole::Scale => {
-                for col in scale_intercept_range.clone() {
-                    if col < block.beta.len() {
-                        block.beta[col] += ln_s;
-                    }
-                    let joint_col = joint_offset + col;
-                    if joint_col < result.fit.fit.beta.len() {
-                        result.fit.fit.beta[joint_col] += ln_s;
-                    }
-                    if let Some(state) = result.fit.fit.block_states.get_mut(block_idx)
-                        && col < state.beta.len()
-                    {
-                        state.beta[col] += ln_s;
-                    }
-                }
-            }
-            BlockRole::Time | BlockRole::Threshold => {
-                // Survival-only roles are never produced by the Gaussian
-                // location-scale path; leave them untouched if ever present.
-            }
-        }
-        joint_offset += block_len;
-    }
-
-    // The link-wiggle knots/coefficients live on the mean (identity) channel.
-    if let Some(knots) = result.wiggle_knots.as_mut() {
-        knots.mapv_inplace(|v| v * s);
-    }
-    if let Some(beta_w) = result.beta_link_wiggle.as_mut() {
-        for coef in beta_w.iter_mut() {
-            *coef *= s;
-        }
-    }
-
     // The change of units is one affine map on the saved coefficients, `β_raw = D·β_internal + a`:
     // `D` is `s` on the location and wiggle rows and 1 on the scale rows, `a` is `ln(s)` on the
-    // scale intercepts and 0 elsewhere. A covariance becomes `D·Σ·D`.
+    // intercepts of log σ, its only constant directions, and 0 elsewhere. A covariance becomes
+    // `D·Σ·D`.
+    let scale_intercepts = result.fit.noise_design.intercept_range.clone();
     let mut row_factors: Vec<f64> = Vec::new();
     let mut raw_shift: Vec<f64> = Vec::new();
     for block in &result.fit.fit.blocks {
-        let f = match block.role {
-            BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => s,
-            BlockRole::Scale | BlockRole::Time | BlockRole::Threshold => 1.0,
-        };
-        let block_start = raw_shift.len();
-        row_factors.extend(std::iter::repeat_n(f, block.beta.len()));
-        raw_shift.extend(std::iter::repeat_n(0.0, block.beta.len()));
-        if matches!(block.role, BlockRole::Scale) {
-            for col in scale_intercept_range.clone() {
-                if col < block.beta.len() {
-                    raw_shift[block_start + col] = ln_s;
-                }
-            }
+        for column in 0..block.beta.len() {
+            let (factor, shift) = match block.role {
+                BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => (s, 0.0),
+                BlockRole::Scale if scale_intercepts.contains(&column) => (1.0, ln_s),
+                BlockRole::Scale | BlockRole::Time | BlockRole::Threshold => (1.0, 0.0),
+            };
+            row_factors.push(factor);
+            raw_shift.push(shift);
         }
     }
     let raw_shift = Array1::from(raw_shift);
+    let to_raw = |beta: &mut Array1<f64>, start: usize| {
+        let map = row_factors.iter().zip(&raw_shift).skip(start);
+        for (value, (factor, shift)) in beta.iter_mut().zip(map) {
+            *value = *value * factor + shift;
+        }
+    };
+    let fit = &mut result.fit.fit;
+    to_raw(&mut fit.beta, 0);
+    let mut start = 0;
+    for (index, block) in fit.blocks.iter_mut().enumerate() {
+        to_raw(&mut block.beta, start);
+        if let Some(state) = fit.block_states.get_mut(index) {
+            to_raw(&mut state.beta, start);
+        }
+        start += block.beta.len();
+    }
+    // The link wiggle bends the mean, so its knots are in the units of the response.
+    if let Some(knots) = result.wiggle_knots.as_mut() {
+        knots.mapv_inplace(|v| v * s);
+    }
+    if let Some(beta) = result.beta_link_wiggle.as_mut() {
+        beta.iter_mut().for_each(|value| *value *= s);
+    }
     if let Some(cov) = result.fit.fit.covariance_conditional.as_mut() {
         rescale_covariance_coordinates(cov, &row_factors);
     }
@@ -1006,32 +971,20 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
     // by `ln(s)`, and the REML/LAML objective moves with it. The deviance is `Σ w (y − μ)²` (#2786)
     // and scales by `s²`.
     result.fit.fit.deviance *= s * s;
-    // The number of observations is the fitted eta length for any parameter
-    // block. Use the first block state instead of optional geometry so the
-    // public objective fields stay in one unit system even when covariance or
-    // ALO geometry was not retained.
-    if let Some(n_obs) = result
+    let rows = result.fit.fit.block_states.first().map_or(0, |state| state.eta.len());
+    let shift = rows as f64 * ln_s;
+    result.fit.fit.log_likelihood -= shift;
+    if let Some(mode_log_likelihood) = result
         .fit
         .fit
-        .block_states
-        .first()
-        .map(|state| state.eta.len() as f64)
-        .filter(|&n| n > 0.0)
+        .geometry
+        .as_mut()
+        .and_then(|geometry| geometry.constrained_posterior.as_mut())
+        .and_then(|constrained| constrained.mode_log_likelihood.as_mut())
     {
-        let ln_s = s.ln();
-        result.fit.fit.log_likelihood -= n_obs * ln_s;
-        if let Some(mode_log_likelihood) = result
-            .fit
-            .fit
-            .geometry
-            .as_mut()
-            .and_then(|geometry| geometry.constrained_posterior.as_mut())
-            .and_then(|constrained| constrained.mode_log_likelihood.as_mut())
-        {
-            *mode_log_likelihood -= n_obs * ln_s;
-        }
-        result.fit.fit.shift_criterion(n_obs * ln_s);
+        *mode_log_likelihood -= shift;
     }
+    result.fit.fit.shift_criterion(shift);
 
     result.response_scale = s;
     publish_raw_gaussian_location_scale_predictors(result, raw_offsets)
@@ -1190,6 +1143,7 @@ pub(crate) fn fit_gaussian_location_scale_model(
         fit: fitted.fit,
         wiggle_knots: fitted.wiggle_knots,
         wiggle_degree: fitted.wiggle_degree,
+        wiggle_penalty_metadata: fitted.wiggle_penalty_metadata,
         beta_link_wiggle: fitted.beta_link_wiggle,
         // Still in standardized units; the remap below sets the factor it applies.
         response_scale: 1.0,
@@ -1347,6 +1301,7 @@ pub(crate) fn fit_binomial_location_scale_model(
         fit: fitted.fit,
         wiggle_knots: fitted.wiggle_knots,
         wiggle_degree: fitted.wiggle_degree,
+        wiggle_penalty_metadata: fitted.wiggle_penalty_metadata,
         beta_link_wiggle: fitted.beta_link_wiggle,
     })
 }
@@ -1363,7 +1318,8 @@ fn survival_transformation_edf(
     (f64, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>, Array2<f64>),
     String,
 > {
-    let h_dense = state.hessian.to_dense();
+    let mut h_dense = state.hessian.to_dense();
+    gam_linalg::matrix::symmetrize_in_place(&mut h_dense);
     let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
         survival_edf_from_dense_hessian(&h_dense, penalty_blocks)?;
     Ok((edf_total, edf_by_block, penalty_block_trace, rank_bound, h_dense))
@@ -1716,7 +1672,7 @@ fn optimize_survival_transformation_smoothing(
     // Prices the average over the baseline's total rise instead of one mode (#4593).
     averaged: Option<&RiseAverage>,
 ) -> Result<Option<SurvivalSmoothingSelection>, FitFailure> {
-    use gam_problem::{Derivative, HessianValue, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
     // One outer coordinate per penalty block: every block is REML-selected.
     let num_smoothing = penalty_blocks.len();
@@ -1795,7 +1751,7 @@ fn optimize_survival_transformation_smoothing(
     // λ, re-run the constrained inner PIRLS, and evaluate the unified survival
     // LAML. A line-search value probe discards any gradient, so it asks for none.
     let eval_at = |rho_smooth: &Array1<f64>, order: OuterEvalOrder| -> Result<
-        (f64, Option<Array1<f64>>, HessianValue),
+        (f64, Option<Array1<f64>>, Option<Array2<f64>>),
         gam_solve::estimate::EstimationError,
     > {
         if let Some(averaged) = averaged {
@@ -1814,13 +1770,13 @@ fn optimize_survival_transformation_smoothing(
                 warm_beta.borrow_mut().clone_from(cached_beta);
                 match (wants_hessian, wants_gradient, cached_grad) {
                     (false, false, _) => {
-                        return Ok((*cached_cost, None, HessianValue::Unavailable));
+                        return Ok((*cached_cost, None, None));
                     }
                     (false, true, Some(gradient)) => {
                         return Ok((
                             *cached_cost,
                             Some(gradient.clone()),
-                            HessianValue::Unavailable,
+                            None,
                         ));
                     }
                     _ => Some(cached_beta.clone()),
@@ -1965,7 +1921,7 @@ fn optimize_survival_transformation_smoothing(
         .with_gradient(Derivative::Analytic)
         // The search uses the exact Hessian (#2912). On the gradient alone it stopped short of the
         // certificate with six coupled strengths, several of them near `λ → ∞` (#3201).
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(lower.clone(), upper.clone())
         .with_initial_rho(start_rho);
     let mut obj = problem.build_objective_with_eval_order(
@@ -2287,7 +2243,7 @@ fn survival_unified_fit_result(
     };
     let covariance_conditional = match constrained_posterior.as_ref() {
         Some(geometry) => geometry.covariance(&ambient_conditional)?,
-        None => ambient_conditional.clone(),
+        None => ambient_conditional,
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
     // owns the negative-diagonal judgement (`gam_problem::se_from_covariance`),
@@ -2297,156 +2253,60 @@ fn survival_unified_fit_result(
     gam_problem::se_from_covariance(&covariance_conditional).map_err(|reason| {
         format!("survival transformation conditional standard errors are invalid: {reason}")
     })?;
-    let penalized_hessian = gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian);
+    let geometry = gam_solve::estimate::FitGeometry {
+        coefficient_gauge: gam_problem::gauge::Gauge::identity(&[beta.len()]),
+        penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian),
+        constrained_posterior,
+        working: None,
+    };
 
     // Strengths that are constants of the model and no estimates (`outer_iterations == 0` without a
     // certificate, as in a parametric Weibull fit) have no variance, so the corrected covariance is
     // `Vp = Vb` exactly. It is published, because predictions ask for the corrected one by default
-    // (#2627).
-    //
-    // Selected strengths give `Vp = Vb + C`, the correction averaged over every strength
-    // (`gam_solve::strength_average`), with `V_ρ` from the Hessian the certificate judged (#2912).
-    // A strength at its limit has no finite variance in `ρ` (#2337), but the data still allow it
-    // smaller values, and the average carries those. The first-order correction `A·V_ρ·A'`, `A =
-    // Vb·U`, stays beside it for the corrected degrees of freedom. Column `k` of `U` is `∂(S_λ
-    // β̂)/∂ρ_k = λ_k S_k β̂` over the range of block `k`. A refused interior keeps its typed
-    // absence: `Vb` in its place would under-report every interval. Where draws meet the baseline
-    // cone, the strengths of the baseline keep the first-order correction
-    // (`ConstrainedPosteriorGeometry::averaged_correction`).
+    // (#2627). A strength at its limit has no finite variance in `ρ` (#2337). A refusal keeps its
+    // typed absence: `Vb` in its place would under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
-    let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
-        (None, None)
-    } else {
-        // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
-        // correction is built from the ambient `Vb`, and the corrected law is
-        // truncated afterwards at its own `Vp`.
-        match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
-            (Some(outer_hessian), Some(certificate)) => {
-                let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                for rail in certificate.stationarity.rails() {
-                    if !excluded.contains(&rail.index) {
-                        excluded.push(rail.index);
-                    }
-                }
-                let mut u_mat = Array2::<f64>::zeros((beta.len(), lambdas.len()));
-                for (coordinate, block) in penalty_blocks.iter().enumerate() {
-                    let s_beta = block.matrix.dot(&beta.slice(s![block.range.clone()]));
-                    u_mat
-                        .slice_mut(s![block.range.clone(), coordinate])
-                        .scaled_add(lambdas[coordinate], &s_beta);
-                }
-                let no_gradient = Array1::<f64>::zeros(0);
-                let gradient = outer_gradient.as_ref().unwrap_or(&no_gradient);
-                let failed =
-                    |reason: String| format!("survival transformation smoothing correction: {reason}");
-                match gam_solve::estimate::invert_identified_rho_hessian(
-                    outer_hessian,
-                    0,
-                    gradient,
-                    None,
-                    &excluded,
-                    &[],
-                ) {
-                    Ok(inverted) => {
-                        let slopes = ambient_conditional.dot(&u_mat);
-                        let factor = slopes.dot(&inverted.root);
-                        let mut first_order = factor.dot(&factor.t());
-                        gam_linalg::matrix::symmetrize_in_place(&mut first_order);
-                        let inverse_root = {
-                            use gam_linalg::faer_ndarray::{FaerCholesky, inverse_of_upper};
-                            let factor = penalized_hessian
-                                .as_array()
-                                .cholesky(faer::Side::Lower)
-                                .map_err(|error| failed(error.to_string()))?;
-                            inverse_of_upper(&factor.lower_triangular().reversed_axes())
-                        };
-                        let average = |walls: Option<&gam_solve::strength_average::Walls>| {
-                            let penalties = survival_canonical_penalties(penalty_blocks, beta.len())?;
-                            gam_solve::strength_average::QuadraticFit {
-                                gram: &weighted_gram,
-                                response: &(weighted_gram.dot(&beta) - &likelihood.gradient),
-                                penalties: &penalties,
-                                strengths: &lambdas,
-                                noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
-                            }
-                            .averaged_correction(
-                                &inverse_root,
-                                &inverted.inverse(),
-                                &slopes,
-                                walls,
-                            )
-                        };
-                        let averaged = match constrained_posterior.as_ref() {
-                            Some(law) => law.averaged_correction(&ambient_conditional, average),
-                            None => average(None),
-                        }
-                        .map_err(failed)?;
-                        use gam_solve::model_types::SmoothingCorrectionMethod;
-                        let corrected = match averaged {
-                            Some(averaged) => (averaged.matrix, (averaged.method, Some(first_order))),
-                            None => {
-                                let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                    active_rank: inverted.root.ncols(),
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (first_order, (method, None))
-                            }
-                        };
-                        (Some(corrected), None)
-                    }
-                    Err(refusal) => (
-                        None,
-                        Some(
-                            gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
-                                refusal,
-                            },
-                        ),
-                    ),
-                }
-            }
-            (None, _) => {
-                log::debug!(
-                    "[smoothing-correction] branch=unavailable reason=outer-hessian-not-published \
-                     rho_dimension={}",
-                    lambdas.len(),
-                );
-                (
-                    None,
-                    Some(gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
-                        reason: gam_solve::model_types::OuterHessianAbsence::NotPublished,
-                    }),
-                )
-            }
-            _ => (None, None),
+    let absence = gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
+        reason: gam_solve::model_types::OuterHessianAbsence::NotPublished,
+    };
+    let corrected = match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
+        _ if lambda_is_fixed => None,
+        (None, _) => Some(Err(absence)),
+        (Some(_), None) => None,
+        (Some(hessian), Some(certificate)) => {
+            let mut excluded = certificate.lambdas_railed.clone();
+            excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
+            let corrected = gam_custom_family::smoothing_corrected(
+                &geometry,
+                &covariance_conditional,
+                gam_custom_family::LikelihoodQuadratic {
+                    mode: beta.clone(),
+                    response: weighted_gram.dot(&beta) - &likelihood.gradient,
+                    gram: weighted_gram.clone(),
+                    criterion_gram: None,
+                },
+                &gam_custom_family::OuterOptimum {
+                    strengths: lambdas.clone(),
+                    penalties: survival_canonical_penalties(penalty_blocks, beta.len())?,
+                    searched: lambdas.len(),
+                    psi_scores: None,
+                    hessian,
+                    gradient: outer_gradient.as_ref().unwrap_or(&Array1::zeros(0)),
+                    excluded: &excluded,
+                },
+            )
+            .map_err(|error| format!("survival transformation smoothing correction: {error}"))?;
+            Some(corrected)
         }
     };
-    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
-    // same slope at the mode, truncated once.
+    let (corrected, smoothing_correction_absence) = match corrected.transpose() {
+        Ok(corrected) => (corrected, None),
+        Err(absence) => (None, Some(absence)),
+    };
     let covariance_corrected = if lambda_is_fixed {
         Some(covariance_conditional.clone())
     } else {
-        match (smoothing_corrected.as_ref(), constrained_posterior.as_ref()) {
-            (Some((correction, _)), Some(geometry)) => {
-                let truncated = geometry
-                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
-                    .and_then(|slope| {
-                        geometry.smoothing_corrected(&ambient_conditional, correction, &slope)
-                    })
-                    .and_then(|(ambient, law)| law.covariance(&ambient));
-                match truncated {
-                    Ok(truncated) => Some(truncated),
-                    Err(detail) => {
-                        smoothing_correction_absence = Some(
-                            gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
-                                detail,
-                            },
-                        );
-                        None
-                    }
-                }
-            }
-            (terms, _) => terms.map(|(correction, _)| &ambient_conditional + correction),
-        }
+        corrected.as_ref().map(|corrected| corrected.covariance.clone())
     };
     covariance_corrected
         .as_ref()
@@ -2455,8 +2315,10 @@ fn survival_unified_fit_result(
         .map_err(|reason| {
             format!("survival transformation corrected standard errors are invalid: {reason}")
         })?;
-    let (smoothing_correction, provenance) = smoothing_corrected.unzip();
-    let (smoothing_correction_method, smoothing_correction_first_order) = provenance.unzip();
+    let (smoothing_correction, smoothing_correction_method, smoothing_correction_first_order) =
+        corrected.map_or((None, None, None), |corrected| {
+            (Some(corrected.correction), Some(corrected.method), corrected.first_order)
+        });
 
     let inference = gam_solve::estimate::FitInference {
         edf_by_block: edf_by_block.clone(),
@@ -2465,9 +2327,9 @@ fn survival_unified_fit_result(
         edf_total,
         smoothing_correction_method,
         smoothing_correction,
-        smoothing_correction_first_order: smoothing_correction_first_order.flatten(),
+        smoothing_correction_first_order,
         smoothing_correction_absence,
-        penalized_hessian: penalized_hessian.clone(),
+        penalized_hessian: geometry.penalized_hessian.clone(),
         dispersion: gam_solve::estimate::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,
@@ -2482,9 +2344,10 @@ fn survival_unified_fit_result(
     // reproduces its own statistics (gam#2921). The REML score, penalized
     // objective and penalty stay the certified criterion at the mode; the mode's
     // log-likelihood is kept on the geometry beside the mode.
-    let (published_beta, log_likelihood, deviance) = match constrained_posterior.as_ref() {
-        Some(geometry) => {
-            let mean = geometry.posterior_mean()?;
+    let posterior = geometry.constrained_posterior.as_ref();
+    let (published_beta, log_likelihood, deviance) = match posterior {
+        Some(posterior) => {
+            let mean = posterior.posterior_mean()?;
             let published = evaluate_at(&mean)?;
             gam_solve::estimate::ensure_finite_scalar(
                 "survival posterior-mean log_likelihood",
@@ -2533,12 +2396,7 @@ fn survival_unified_fit_result(
         covariance_corrected,
         inference: Some(inference),
         fitted_link: FittedLinkState::Standard(None),
-        geometry: Some(gam_solve::estimate::FitGeometry {
-            coefficient_gauge: gam_problem::gauge::Gauge::identity(&[beta.len()]),
-            penalized_hessian,
-            constrained_posterior,
-            working: None,
-        }),
+        geometry: Some(geometry),
         block_states: Vec::new(),
         pirls_status: summary.status,
         max_abs_eta: summary.max_abs_eta,

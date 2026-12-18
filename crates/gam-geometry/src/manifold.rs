@@ -1,6 +1,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
+pub(crate) use gam_linalg::matrix::symmetrize as sym;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -408,16 +409,6 @@ pub(crate) fn identity(n: usize) -> Array2<f64> {
 pub(crate) fn wrap_angle(theta: f64) -> f64 {
     let two_pi = std::f64::consts::PI * 2.0;
     (theta + std::f64::consts::PI).rem_euclid(two_pi) - std::f64::consts::PI
-}
-
-pub(crate) fn sym(a: &Array2<f64>) -> Array2<f64> {
-    let mut out = a.clone();
-    for i in 0..a.nrows() {
-        for j in 0..a.ncols() {
-            out[[i, j]] = 0.5 * (a[[i, j]] + a[[j, i]]);
-        }
-    }
-    out
 }
 
 pub(crate) fn from_flat(
@@ -991,115 +982,6 @@ pub(crate) fn matrix_det(a: &Array2<f64>) -> f64 {
         }
     }
     det
-}
-
-/// Cholesky factor `L` of a symmetric positive-definite matrix (`A = L Lᵀ`).
-///
-/// This is a *positive-definiteness* test, not a conditioning test: a genuine
-/// SPD matrix of any scale (e.g. `[[1e-16]]`, or `diag(1, 1e-13)`) must factor
-/// successfully. A pivot `a_jj − Σ_{k<j} l_jk²` is one rounded square and one
-/// subtraction per eliminated term, so it rounds by at most
-/// `γ_{2j+1}·(|a_jj| + Σ_{k<j} l_jk²)`. A pivot is rejected when it is
-/// non-finite or lies inside that band: a zero, negative, or roundoff pivot is
-/// an indefinite or singular direction, while a pivot that is merely small
-/// relative to the rest of the matrix is resolved and factors.
-///
-/// Callers needing a *conditioning* margin (a lower bound on the smallest
-/// eigenvalue) must check that separately. No current caller (only
-/// `SpdManifold::matrix`, which validates SPD membership) depends on a
-/// conditioning margin here.
-pub(crate) fn cholesky_spd(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
-    let n = a.nrows();
-    if n != a.ncols() {
-        return Err(GeometryError::InvalidPoint(
-            "Cholesky requires square input",
-        ));
-    }
-    let mut l = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[[i, j]];
-            let mut magnitude = sum.abs();
-            for k in 0..j {
-                let term = l[[i, k]] * l[[j, k]];
-                sum -= term;
-                magnitude += term.abs();
-            }
-            if i == j {
-                let pivot_band = gam_linalg::roundoff::accumulation_growth(2 * j + 1) * magnitude;
-                if !sum.is_finite() || sum <= pivot_band {
-                    return Err(GeometryError::InvalidPoint(
-                        "matrix is not positive definite",
-                    ));
-                }
-                l[[i, j]] = sum.sqrt();
-            } else {
-                l[[i, j]] = sum / l[[j, j]];
-            }
-        }
-    }
-    Ok(l)
-}
-
-#[cfg(test)]
-mod cholesky_tests {
-    use super::{GeometryError, cholesky_spd};
-    use ndarray::Array2;
-
-    /// A genuine SPD matrix with a uniformly tiny spectrum (`[[1e-16]]`) must
-    /// factor: the issue is positive-definiteness, not absolute scale. The old
-    /// absolute `1e-12` floor wrongly rejected it.
-    #[test]
-    fn cholesky_accepts_tiny_spd() {
-        let mut a = Array2::<f64>::zeros((1, 1));
-        a[[0, 0]] = 1.0e-16;
-        let l = cholesky_spd(&a).expect("tiny positive 1x1 must be SPD");
-        assert!((l[[0, 0]] - 1.0e-8).abs() <= 1.0e-16);
-    }
-
-    /// A well-scaled SPD matrix factors and reproduces `L Lᵀ = A`.
-    #[test]
-    fn cholesky_accepts_well_scaled_spd() {
-        // [[4, 2], [2, 3]] is SPD (eigenvalues ≈ 5.56, 1.44).
-        let mut a = Array2::<f64>::zeros((2, 2));
-        a[[0, 0]] = 4.0;
-        a[[0, 1]] = 2.0;
-        a[[1, 0]] = 2.0;
-        a[[1, 1]] = 3.0;
-        let l = cholesky_spd(&a).expect("well-scaled SPD must factor");
-        let recon = l.dot(&l.t());
-        for i in 0..2 {
-            for j in 0..2 {
-                assert!(
-                    (recon[[i, j]] - a[[i, j]]).abs() <= 1.0e-12,
-                    "L Lᵀ != A at ({i},{j})"
-                );
-            }
-        }
-    }
-
-    /// A zero pivot (singular) and an indefinite matrix must be rejected as not
-    /// positive definite — the scale-relative floor still catches the genuine
-    /// non-PD case.
-    #[test]
-    fn cholesky_rejects_zero_and_indefinite() {
-        let zero = Array2::<f64>::zeros((1, 1));
-        match cholesky_spd(&zero) {
-            Err(GeometryError::InvalidPoint(_)) => {}
-            other => panic!("expected non-PD rejection of zero pivot, got {other:?}"),
-        }
-        // [[1, 2], [2, 1]] has eigenvalues 3 and −1 (indefinite): the Schur
-        // complement pivot 1 − 4 = −3 is negative.
-        let mut indef = Array2::<f64>::zeros((2, 2));
-        indef[[0, 0]] = 1.0;
-        indef[[0, 1]] = 2.0;
-        indef[[1, 0]] = 2.0;
-        indef[[1, 1]] = 1.0;
-        match cholesky_spd(&indef) {
-            Err(GeometryError::InvalidPoint(_)) => {}
-            other => panic!("expected non-PD rejection of indefinite matrix, got {other:?}"),
-        }
-    }
 }
 
 #[cfg(test)]

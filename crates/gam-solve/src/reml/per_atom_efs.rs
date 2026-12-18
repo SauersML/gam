@@ -339,7 +339,7 @@ pub fn run_per_atom_efs(
 mod tests {
     use super::*;
     use crate::rho_optimizer::SeedOutcome;
-    use gam_problem::{DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval};
+    use gam_problem::{Derivative, EfsEval, OuterEval};
     use ndarray::{Array2, array};
 
     /// Quadratic mock objective `f(ρ) = ½ (ρ − t)ᵀ A (ρ − t)`.
@@ -370,7 +370,7 @@ mod tests {
         fn capability(&self) -> OuterCapability {
             OuterCapability {
                 gradient: Derivative::Analytic,
-                hessian: DeclaredHessianForm::Dense,
+                hessian: Derivative::Analytic,
                 n_params: self.a.nrows(),
                 psi_dim: 0,
                 fixed_point_available: true,
@@ -385,7 +385,7 @@ mod tests {
             Ok(OuterEval {
                 cost: self.cost(rho),
                 gradient: self.grad(rho),
-                hessian: HessianValue::Dense(self.a.clone()),
+                hessian: Some(self.a.clone()),
                 inner_beta_hint: None,
             })
         }
@@ -430,7 +430,7 @@ mod tests {
             fn capability(&self) -> OuterCapability {
                 OuterCapability {
                     gradient: Derivative::Analytic,
-                    hessian: DeclaredHessianForm::Unavailable,
+                    hessian: Derivative::Unavailable,
                     n_params: 1,
                     psi_dim: 0,
                     fixed_point_available: true,
@@ -586,7 +586,7 @@ mod tests {
             fn capability(&self) -> OuterCapability {
                 OuterCapability {
                     gradient: Derivative::Analytic,
-                    hessian: DeclaredHessianForm::Unavailable,
+                    hessian: Derivative::Unavailable,
                     n_params: 1,
                     psi_dim: 0,
                     fixed_point_available: true,

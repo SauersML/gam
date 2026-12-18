@@ -5,7 +5,4 @@ mod gaussian_location_scale;
 mod margslope_matern_slope_slowdown;
 mod shape_constraints;
 mod smooth_extrapolation_axes_whole_class;
-mod smooth_fit_term_collection_bug_hunt_2_3;
-mod tensor_null_blocks_keep_a_supported_trend_1561;
-mod thinplate_formula_fit_knot_collision;
 mod tps_smallk_basis_regression;

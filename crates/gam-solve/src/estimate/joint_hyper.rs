@@ -503,7 +503,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         context: &str,
         order: crate::rho_optimizer::OuterEvalOrder,
         design_revision: Option<u64>,
-    ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+    ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
         self.anchor_fit_nuisance(theta.len() - rho_dim)?;
         let hyper_dirs = self.prepare_eval_state(
             x,

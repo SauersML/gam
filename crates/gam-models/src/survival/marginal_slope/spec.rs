@@ -18,7 +18,7 @@ pub enum SurvivalMarginalSlopeBaselineHyperSpec {
         config: crate::survival::construction::SurvivalBaselineConfig,
     },
     Nonlinear {
-        chart: crate::survival::construction::SurvivalMarginalSlopeFrozenOffsetChart,
+        chart: crate::survival::construction::SurvivalBaselineOffsetChart,
     },
 }
 

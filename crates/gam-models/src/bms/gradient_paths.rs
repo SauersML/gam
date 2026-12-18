@@ -1132,7 +1132,8 @@ pub(super) fn rigid_prescale_intercept_derivative_abs(
     probit_scale: f64,
 ) -> f64 {
     let c = rigid_observed_scale(slope, probit_scale);
-    probit_scale * normal_pdf(marginal_eta) / c
+    let unit = crate::latent_anchor::CalibrationUnit::new(marginal_eta);
+    probit_scale * unit.density(marginal_eta) / c
 }
 
 #[inline]

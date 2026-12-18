@@ -1,29 +1,23 @@
 use super::*;
 
-pub(crate) fn materialize_link_outer_hessian(
-    hessian: gam_problem::HessianValue,
+pub(crate) fn link_outer_hessian(
+    hessian: Option<Array2<f64>>,
     theta_dim: usize,
 ) -> Result<Array2<f64>, EstimationError> {
-    match hessian.materialize_dense() {
-        Ok(Some(h)) => {
-            if h.nrows() != theta_dim || h.ncols() != theta_dim {
-                crate::bail_invalid_estim!(
-                    "unified evaluator Hessian shape {}x{} != theta_dim {}",
-                    h.nrows(),
-                    h.ncols(),
-                    theta_dim
-                );
-            }
-            Ok(h)
-        }
-        Ok(None) => Err(EstimationError::InvalidInput(
+    let Some(h) = hessian else {
+        crate::bail_invalid_estim!(
             "unified evaluator returned no analytic Hessian in ValueGradientHessian mode"
-                .to_string(),
-        )),
-        Err(err) => Err(EstimationError::InvalidInput(format!(
-            "failed to materialize analytic link Hessian: {err}"
-        ))),
+        );
+    };
+    if h.dim() != (theta_dim, theta_dim) {
+        crate::bail_invalid_estim!(
+            "unified evaluator Hessian shape {}x{} != theta_dim {}",
+            h.nrows(),
+            h.ncols(),
+            theta_dim
+        );
     }
+    Ok(h)
 }
 
 /// Evaluate the analytic gradient of the external REML objective.

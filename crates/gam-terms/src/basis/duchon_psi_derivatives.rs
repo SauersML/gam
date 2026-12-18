@@ -1320,21 +1320,21 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
         None,
     )
     .design_chart();
-    build_scalar_design_psi_derivatives_shared(
+    build_design_psi_derivatives(
         data,
         centers,
         spec.aniso_log_scales.as_deref(),
+        false,
         Some(z_kernel),
         identifiability_transform.cloned(),
         poly_cols,
-        RadialScalarKind::Duchon {
+        &RadialScalarKind::Duchon {
             length_scale,
             p_order,
             s_order,
             dim: data.ncols(),
             coeffs,
         },
-        duchon_scaling_exponent(p_order, s_order, data.ncols()),
         chart,
     )
 }
@@ -1350,7 +1350,7 @@ pub(crate) fn duchon_operator_penalties_requested(spec: &DuchonOperatorPenaltySp
 /// (gam#2735).
 ///
 /// The design half is the family-agnostic
-/// `build_aniso_design_psi_derivatives_shared`, which already handles
+/// `build_aniso_design_psi_derivatives`, which already handles
 /// `RadialScalarKind::Duchon` including its `δ/d` prefactor share; the penalty
 /// half is the `_in_directions` entries, called once with `[Axis(0) … Axis(d−1)]`
 /// so the whole per-axis surface costs one pass over the pairs.
@@ -1403,9 +1403,6 @@ pub fn build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspa
             zf.nrows()
         );
     }
-    let p_final = identifiability_transform
-        .map(|zf| zf.ncols())
-        .unwrap_or(p_padded);
     // gam#979: same chart as the isotropic sibling — the forward design is
     // `α·K` in the anisotropic metric too.
     let chart = duchon_kernel_chart(
@@ -1419,15 +1416,14 @@ pub fn build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspa
         None,
     )
     .design_chart();
-    let mut result = build_aniso_design_psi_derivatives_shared(
+    let mut result = build_aniso_design_psi_derivatives(
         data,
         centers,
         &eta,
-        p_final,
         Some(z_kernel),
         identifiability_transform.cloned(),
         poly_cols,
-        RadialScalarKind::Duchon {
+        &RadialScalarKind::Duchon {
             length_scale,
             p_order,
             s_order,

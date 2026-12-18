@@ -35,7 +35,7 @@ pub(crate) fn exact_newton_joint_hessian_symmetrized<
             reason: format!("{context}: got {:?}, expected {total}x{total}", h.dim()),
         });
     }
-    symmetrize_dense_in_place(&mut h);
+    symmetrize_in_place(&mut h);
     Ok(h)
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn symmetrized_square_matrix(
             reason: format!("{context}: matrix contains non-finite values"),
         });
     }
-    symmetrize_dense_in_place(&mut matrix);
+    symmetrize_in_place(&mut matrix);
     Ok(matrix)
 }
 
@@ -394,8 +394,8 @@ pub fn custom_family_outer_derivatives<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
-) -> (gam_problem::Derivative, gam_problem::DeclaredHessianForm) {
-    use gam_problem::{DeclaredHessianForm, Derivative};
+) -> (gam_problem::Derivative, gam_problem::Derivative) {
+    use gam_problem::Derivative;
 
     // The outer declaration follows the family's capability: what it can
     // compute analytically, whatever the problem size.
@@ -406,9 +406,9 @@ pub fn custom_family_outer_derivatives<F: CustomFamily + ?Sized>(
         Derivative::Unavailable
     };
     let hessian = if custom_family_outer_hessian_absence(family, specs, options).is_none() {
-        DeclaredHessianForm::Either
+        Derivative::Analytic
     } else {
-        DeclaredHessianForm::Unavailable
+        Derivative::Unavailable
     };
 
     (gradient, hessian)
@@ -813,8 +813,6 @@ pub(crate) fn coefficient_line_search_options(
     early_exit_threshold: f64,
 ) -> BlockwiseFitOptions {
     let mut line_search_options = options.clone();
-    // The trial keeps the model's rows, or the trust-region ratio compares two objectives.
-    line_search_options.auto_outer_subsample = false;
     line_search_options.early_exit_threshold = Some(early_exit_threshold);
     line_search_options
 }

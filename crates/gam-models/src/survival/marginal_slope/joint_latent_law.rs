@@ -3485,10 +3485,10 @@ mod joint_latent_law_tests {
         let declared = |family: &SurvivalMarginalSlopeFamily| {
             custom_family_outer_derivatives(family, &specs, &BlockwiseFitOptions::default()).1
         };
-        assert_eq!(declared(&family), gam_problem::DeclaredHessianForm::Either);
+        assert_eq!(declared(&family), gam_problem::Derivative::Analytic);
         // The Jeffreys term needs one derivative more, which a slope per score doesn't have.
         family.jeffreys_armed = true;
-        assert_eq!(declared(&family), gam_problem::DeclaredHessianForm::Unavailable);
+        assert_eq!(declared(&family), gam_problem::Derivative::Unavailable);
     }
 
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the

@@ -1125,9 +1125,7 @@ fn solve_on_face(
     }
 
     let mut multipliers = Array1::<f64>::zeros(face.a.nrows());
-    let Some(solved) = upper_triangular_back_substitution(&r, &(target - along)) else {
-        crate::bail_invalid_estim!("the multipliers of a {}-row face are not finite", held.len());
-    };
+    let solved = back_substitution_lower_transpose(r.t(), &(target - along));
     for (&row, &value) in held.iter().zip(&solved) {
         multipliers[row] = value;
     }
@@ -1692,27 +1690,6 @@ fn thin_qr_reorthogonalized(columns: &[Array1<f64>]) -> Option<(Vec<Array1<f64>>
     Some((basis.into_directions(), r))
 }
 
-/// Back substitution against an upper-triangular `R` (`R x = y`).
-fn upper_triangular_back_substitution(r: &Array2<f64>, y: &Array1<f64>) -> Option<Array1<f64>> {
-    let k = y.len();
-    if r.nrows() != k || r.ncols() != k {
-        return None;
-    }
-    let mut x = Array1::<f64>::zeros(k);
-    for row in (0..k).rev() {
-        let mut sum = y[row];
-        for column in (row + 1)..k {
-            sum -= r[[row, column]] * x[column];
-        }
-        let pivot = r[[row, row]];
-        if !(pivot.is_finite() && pivot != 0.0) {
-            return None;
-        }
-        x[row] = sum / pivot;
-    }
-    if array_is_finite(&x) { Some(x) } else { None }
-}
-
 /// One violated row plus its scaled violation, as produced by a full scan.
 struct ViolatedConstraintRow {
     row: usize,
@@ -2071,13 +2048,13 @@ fn solve_operator_metric_projection_dual_active_set(
                     };
                     let projections =
                         Array1::from_iter(q.iter().map(|basis| basis.dot(&whitened_normal)));
-                    let Some(dual_direction) = upper_triangular_back_substitution(&r, &projections)
-                    else {
+                    let dual_direction = back_substitution_lower_transpose(r.t(), &projections);
+                    if !array_is_finite(&dual_direction) {
                         crate::bail_invalid_estim!(
                             "operator metric projection could not solve its {}-row dual direction",
                             active.len()
                         );
-                    };
+                    }
                     let mut tangent = whitened_normal.clone();
                     for (basis, projection) in q.iter().zip(projections.iter()) {
                         tangent.scaled_add(-projection, basis);

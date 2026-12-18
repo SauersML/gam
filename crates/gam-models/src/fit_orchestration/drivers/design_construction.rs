@@ -3021,6 +3021,7 @@ fn fit_bounded_term_collection_with_design(
         );
     }
 
+    let family = gam_solve::estimate::with_link_state(family, options)?;
     let glm_likelihood = gam_problem::GlmLikelihoodSpec::canonical(family);
     let resolved_likelihood_scale = glm_likelihood
         .resolved_scale()
@@ -3178,8 +3179,8 @@ fn fit_bounded_term_collection_with_design(
         .map_err(EstimationError::InvalidInput)?;
     let beta_user = conditioning.backtransform_beta(&beta_user_internal);
 
-    // `eta_state` is read at unit dispersion (deviance and working weights on
-    // the unscaled contract); the precision is the fitted curvature lifted back
+    // `eta_state` is read at unit dispersion (working weights on the unscaled
+    // contract); the precision is the fitted curvature lifted back
     // to unit dispersion, so a bounded prior's log-density keeps the weight the
     // fit gave it.
     let (eta_state, _, _, _) = family_adapter
@@ -3251,7 +3252,13 @@ fn fit_bounded_term_collection_with_design(
     // quadratic form unchanged, and a latent shrinkage ridge reads the latent
     // coordinate it is centred on.
     let penalty_term = latent_beta.dot(&s_lambda_internal.dot(&latent_beta));
-    let deviance = -2.0 * eta_state.log_likelihood;
+    let deviance = gam_solve::pirls::calculate_deviance_from_eta(
+        y,
+        &eta_state.eta,
+        &glm_likelihood,
+        &glm_likelihood.spec.link,
+        weights,
+    )?;
 
     // Dispersion. The bounded fit's working weight is scale-free for a profiled
     // Gaussian (`W = priorweights`), so the unscaled penalized Hessian carries
@@ -3285,6 +3292,14 @@ fn fit_bounded_term_collection_with_design(
         profiled_gaussian_standard_deviation,
     )?;
     let standard_deviation = dispersion.phi().sqrt();
+    let log_likelihood = gam_solve::pirls::fitted_log_likelihood(
+        y,
+        eta_state.eta.view(),
+        &glm_likelihood,
+        standard_deviation,
+        weights,
+    )?;
+    let fitted_link = gam_solve::estimate::FittedLinkState::from(glm_likelihood.spec.link.clone());
     let cov_scale = glm_likelihood
         .coefficient_covariance_scale(dispersion.phi())
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
@@ -3411,8 +3426,8 @@ fn fit_bounded_term_collection_with_design(
                 lambdas,
                 likelihood_scale: glm_likelihood.scale,
                 likelihood_family: Some(glm_likelihood.spec),
-                log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::UserProvided,
-                log_likelihood: eta_state.log_likelihood,
+                log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
+                log_likelihood,
                 deviance,
                 reml_score: fit_objective,
                 stable_penalty_term: penalty_term,
@@ -3425,7 +3440,7 @@ fn fit_bounded_term_collection_with_design(
                 covariance_conditional,
                 covariance_corrected,
                 inference: Some(inf),
-                fitted_link: gam_solve::estimate::FittedLinkState::Standard(None),
+                fitted_link,
                 geometry,
                 block_states: Vec::new(),
                 pirls_status: pirls_status_val,
@@ -3739,7 +3754,7 @@ fn evaluate_joint_reml_outer_eval_at_theta(
     warm_start_beta: Option<ArrayView1<'_, f64>>,
     order: gam_solve::rho_optimizer::OuterEvalOrder,
     design_revision: Option<u64>,
-) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
     evaluator.evaluate_with_order(
         &design.design,
         &design.penalties,

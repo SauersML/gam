@@ -57,7 +57,7 @@ fn quadratic_eval(
     Ok(OuterEval {
         cost: 0.5 * rho.dot(rho),
         gradient: rho.clone(),
-        hessian: HessianValue::Dense(array![[1.0]]),
+        hessian: Some(array![[1.0]]),
         inner_beta_hint: None,
     })
 }
@@ -66,7 +66,7 @@ fn quadratic_eval(
 fn quadratic_problem(bounds: Option<(Array1<f64>, Array1<f64>)>) -> OuterProblem {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![0.0])
         .with_problem_size(8, 3);
     match bounds {

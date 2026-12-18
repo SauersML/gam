@@ -2570,12 +2570,14 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
         pub(crate) phi_psi_psi: f64,
     }
 
-    let n_tiles = k.div_ceil(THIN_PLATE_PENALTY_PSI_TILE_ROWS);
+    /// Centers that one task takes.
+    const TILE_ROWS: usize = 32;
+    let n_tiles = k.div_ceil(TILE_ROWS);
     let omega_tiles: Result<Vec<Vec<ThinPlatePsiTileEntry>>, BasisError> = (0..n_tiles)
         .into_par_iter()
         .map(|tile_idx| {
-            let row_start = tile_idx * THIN_PLATE_PENALTY_PSI_TILE_ROWS;
-            let row_end = (row_start + THIN_PLATE_PENALTY_PSI_TILE_ROWS).min(k);
+            let row_start = tile_idx * TILE_ROWS;
+            let row_end = (row_start + TILE_ROWS).min(k);
             let tile_pairs = (row_start..row_end).map(|i| i + 1).sum::<usize>();
             let mut entries = Vec::with_capacity(tile_pairs);
             for i in row_start..row_end {
@@ -2852,18 +2854,18 @@ pub(crate) fn build_thin_plate_scalar_design_psi_derivatives(
     } else {
         z_kernel
     };
-    build_scalar_design_psi_derivatives_shared(
+    build_design_psi_derivatives(
         data,
         centers,
         None,
+        false,
         Some(kernel_transform),
         identifiability_transform.cloned(),
         order.polynomials(),
-        RadialScalarKind::ThinPlate {
+        &RadialScalarKind::ThinPlate {
             length_scale: spec.length_scale,
             kernel: order.kernel(),
         },
-        0.0,
         DesignKernelChart::IDENTITY,
     )
 }

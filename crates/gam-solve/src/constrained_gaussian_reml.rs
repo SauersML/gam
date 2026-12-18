@@ -25,8 +25,9 @@ use crate::gaussian_reml::{
     rho_is_box_active,
 };
 use faer::Side;
+use gam_linalg::dense::trace_product;
 use gam_linalg::faer_ndarray::{FaerCholesky, rrqr_nullspace_basis, rrqr_with_permutation};
-use gam_linalg::matrix::symmetrize_in_place;
+use gam_linalg::matrix::{symmetrize, symmetrize_in_place};
 use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
@@ -167,7 +168,7 @@ pub fn constrained_gaussian_reml_forward(
 
     let n = problem.x.nrows();
     let p = problem.x.ncols();
-    let penalty = symmetric_average(problem.penalty);
+    let penalty = symmetrize(&problem.penalty);
     let weights = problem
         .weights
         .map_or_else(|| Array1::ones(n), |values| values.to_owned());
@@ -650,7 +651,7 @@ fn face_state(
     face: &ActiveFace,
 ) -> Result<FaceState, EstimationError> {
     let n = problem.x.nrows();
-    let penalty = symmetric_average(problem.penalty);
+    let penalty = symmetrize(&problem.penalty);
     let weights = problem
         .weights
         .map_or_else(|| Array1::ones(n), |values| values.to_owned());
@@ -782,7 +783,7 @@ fn add_mode_vjp(
     out.weights += &(&xu * &state.residual).sum_axis(Axis(1));
     let s_beta = state.penalty.dot(&state.beta);
     let raw_penalty = u.dot(&state.beta.t());
-    out.penalty -= &(symmetric_average(raw_penalty.view()) * problem.lambda);
+    out.penalty -= &(symmetrize(&raw_penalty) * problem.lambda);
     out.lambda -= (&u * &s_beta).sum();
 }
 
@@ -935,7 +936,7 @@ fn add_gram_vjp(
     scale: f64,
     out: &mut VjpAccumulator,
 ) {
-    let symmetric = symmetric_average(gram_seed.view());
+    let symmetric = symmetrize(gram_seed);
     let x_seed = x.dot(&symmetric) * (2.0 * scale);
     out.x += &(&x_seed * &weights.view().insert_axis(Axis(1)));
     out.weights += &(row_quadratic(x, &symmetric) * scale);
@@ -946,16 +947,8 @@ fn row_quadratic(x: ArrayView2<'_, f64>, matrix: &Array2<f64>) -> Array1<f64> {
     (&xm * &x).sum_axis(Axis(1))
 }
 
-fn symmetric_average(matrix: ArrayView2<'_, f64>) -> Array2<f64> {
-    (&matrix + &matrix.t()) * 0.5
-}
-
 fn trace(matrix: &Array2<f64>) -> f64 {
     matrix.diag().sum()
-}
-
-fn trace_product(left: &Array2<f64>, right: &Array2<f64>) -> f64 {
-    (&left.t() * right).sum()
 }
 
 #[cfg(test)]

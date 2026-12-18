@@ -23,7 +23,6 @@
 
 use super::*;
 use crate::survival::WorkingModelSurvival;
-use gam_problem::HessianValue;
 use gam_solve::constrained_posterior::ConeLaplace;
 use gam_solve::estimate::EstimationError;
 use gam_solve::line_average::{Line, LineAverage, LineError, LinePoint, average_over_line};
@@ -129,7 +128,7 @@ impl RiseAverage {
         &self,
         rho: &Array1<f64>,
         order: OuterEvalOrder,
-    ) -> Result<(f64, Option<Array1<f64>>, HessianValue), EstimationError> {
+    ) -> Result<(f64, Option<Array1<f64>>, Option<Array2<f64>>), EstimationError> {
         let known = self.last.borrow().as_ref().filter(|(at, _)| at == rho).map(|(_, all)| all.clone());
         let (cost, gradient, hessian) = match known {
             Some(all) => all,
@@ -140,9 +139,9 @@ impl RiseAverage {
             }
         };
         Ok(match order {
-            OuterEvalOrder::Value => (cost, None, HessianValue::Unavailable),
-            OuterEvalOrder::ValueAndGradient => (cost, Some(gradient), HessianValue::Unavailable),
-            OuterEvalOrder::ValueGradientHessian => (cost, Some(gradient), HessianValue::Dense(hessian)),
+            OuterEvalOrder::Value => (cost, None, None),
+            OuterEvalOrder::ValueAndGradient => (cost, Some(gradient), None),
+            OuterEvalOrder::ValueGradientHessian => (cost, Some(gradient), Some(hessian)),
         })
     }
 
@@ -265,7 +264,6 @@ impl RiseAverage {
         let state = held.update_state(&coefficients)?;
         let (cost, gradient, hessian, _) =
             held.unified_lamlobjective_and_rhogradient(&coefficients, &state, rho, mode)?;
-        let hessian = hessian.materialize_dense().map_err(|error| refused(error.to_string()))?;
         let (mean, covariance) = if moments {
             let constraints = held
                 .monotonicity_linear_constraints()

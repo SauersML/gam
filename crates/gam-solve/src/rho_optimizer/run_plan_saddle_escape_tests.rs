@@ -83,7 +83,7 @@ impl BimodalTerminalObjective {
         OuterEval {
             cost,
             gradient: rho.clone(),
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: None,
         }
     }
@@ -93,7 +93,7 @@ impl OuterObjective for BimodalTerminalObjective {
     fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: Derivative::Analytic,
-            hessian: DeclaredHessianForm::Unavailable,
+            hessian: Derivative::Unavailable,
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
@@ -121,7 +121,7 @@ impl OuterObjective for BimodalTerminalObjective {
             OuterEvalOrder::Value => Ok(OuterEval {
                 cost: self.basin_value(rho),
                 gradient: rho.clone(),
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             }),
             // Derivative-bearing orders are warm-started solves and DO advance
@@ -184,7 +184,7 @@ fn run_bimodal_terminal(owns_terminal: bool) -> (f64, f64) {
     // the two values compared here would agree or not by its parity.
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_bounds(array![-0.9], array![0.9])
         .with_initial_rho(array![0.0]);
     let result = problem
@@ -263,7 +263,7 @@ fn saddle_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: saddle_cost(rho),
         gradient: array![r0, r1 * r1 * r1 - r1],
-        hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, 3.0 * r1 * r1 - 1.0]]),
+        hessian: Some(array![[1.0, 0.0], [0.0, 3.0 * r1 * r1 - 1.0]]),
         inner_beta_hint: None,
     }
 }
@@ -271,7 +271,7 @@ fn saddle_eval(rho: &Array1<f64>) -> OuterEval {
 fn saddle_problem() -> OuterProblem {
     OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![0.0, 0.0])
 }
 
@@ -356,7 +356,7 @@ fn railed_saddle_eval(rho: &Array1<f64>) -> OuterEval {
         // is only semidefinite; the indefinite direction lives entirely in the
         // un-railed {ρ₀, ρ₁} block.
         gradient: array![r0, r1 * r1 * r1 - r1, -0.3],
-        hessian: HessianValue::Dense(array![
+        hessian: Some(array![
             [1.0, 0.0, 0.0],
             [0.0, 3.0 * r1 * r1 - 1.0, 0.0],
             [0.0, 0.0, 0.0],
@@ -374,7 +374,7 @@ fn railed_saddle_problem() -> OuterProblem {
     // ρ₂ = RAILED_SADDLE_FACE sits exactly on the upper rail.
     OuterProblem::new(3)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(
             Array1::from_elem(3, -RAILED_SADDLE_FACE),
             Array1::from_elem(3, RAILED_SADDLE_FACE),
@@ -544,7 +544,7 @@ fn lying_hessian_eval(rho: &Array1<f64>) -> OuterEval {
         cost: lying_hessian_cost(rho),
         gradient: rho.clone(),
         // The true Hessian is `I`. This one is sign-flipped in ρ₁.
-        hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, -1.0]]),
+        hessian: Some(array![[1.0, 0.0], [0.0, -1.0]]),
         inner_beta_hint: None,
     }
 }
@@ -553,7 +553,7 @@ fn lying_hessian_eval(rho: &Array1<f64>) -> OuterEval {
 fn criterion_contradicts_a_lying_hessian_and_the_point_certifies_2612() {
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![0.0, 0.0]);
     let mut obj = problem.build_objective(
         (),
@@ -617,7 +617,7 @@ fn audit_with_curvature(
 ) -> Result<OuterResult, OuterStationaryPointRejection> {
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![0.0, 0.0]);
     let mut obj = problem.build_objective(
         (),
@@ -646,7 +646,7 @@ fn audit_with_curvature(
 #[test]
 fn an_incomplete_hessian_is_reported_as_not_checked() {
     let bowl = |rho: &Array1<f64>| OuterEval {
-        hessian: HessianValue::Dense(ndarray::Array2::eye(2)),
+        hessian: Some(ndarray::Array2::eye(2)),
         ..lying_hessian_eval(rho)
     };
     for eval in [bowl as fn(&Array1<f64>) -> OuterEval, lying_hessian_eval] {
@@ -684,7 +684,7 @@ fn an_incomplete_hessian_bounds_no_gradient() {
     let tilted_bowl: fn(&Array1<f64>) -> OuterEval = |rho| OuterEval {
         cost: 0.5 * rho.dot(rho) + 1.0e-4 * rho[0],
         gradient: rho + &array![1.0e-4, 0.0],
-        hessian: HessianValue::Dense(ndarray::Array2::eye(2)),
+        hessian: Some(ndarray::Array2::eye(2)),
         inner_beta_hint: None,
     };
     assert!(audit_with_curvature(tilted_bowl, false).is_ok());
@@ -718,7 +718,7 @@ fn narrow_well_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: narrow_well_cost(rho),
         gradient: array![r0, 8.0 * r1 * r1 * r1 - 0.01 * r1],
-        hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, 24.0 * r1 * r1 - 0.01]]),
+        hessian: Some(array![[1.0, 0.0], [0.0, 24.0 * r1 * r1 - 0.01]]),
         inner_beta_hint: None,
     }
 }
@@ -740,7 +740,7 @@ fn escape_reaches_a_descent_below_the_old_fixed_ladder_2612() {
 
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![0.0, 0.0]);
     let mut obj = problem.build_objective(
         (),
@@ -893,7 +893,7 @@ fn unresolvable_well_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: unresolvable_well_cost(rho),
         gradient: array![r0, 0.08 * r1 * r1 * r1 - 1.0e-4 * r1],
-        hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, 0.24 * r1 * r1 - 1.0e-4]]),
+        hessian: Some(array![[1.0, 0.0], [0.0, 0.24 * r1 * r1 - 1.0e-4]]),
         inner_beta_hint: None,
     }
 }
@@ -938,7 +938,7 @@ fn a_descent_below_the_criterion_resolution_is_not_an_escape_2612() {
 
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![0.0, 0.0]);
     let mut obj = problem.build_objective(
         (),
@@ -1029,7 +1029,7 @@ fn ridge_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: ridge_cost(rho),
         gradient: array![rho[0], -RIDGE_CURVATURE * rho[1]],
-        hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, -RIDGE_CURVATURE]]),
+        hessian: Some(array![[1.0, 0.0], [0.0, -RIDGE_CURVATURE]]),
         inner_beta_hint: None,
     }
 }
@@ -1042,7 +1042,7 @@ const RIDGE_BOX_FACE: f64 = 30.0;
 fn ridge_problem() -> OuterProblem {
     OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(
             array![-RIDGE_BOX_FACE, -RIDGE_BOX_FACE],
             array![RIDGE_BOX_FACE, RIDGE_BOX_FACE],
@@ -1249,7 +1249,7 @@ fn corner_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: corner_cost(rho),
         gradient,
-        hessian: HessianValue::Dense(hessian),
+        hessian: Some(hessian),
         inner_beta_hint: None,
     }
 }
@@ -1258,7 +1258,7 @@ fn corner_problem() -> OuterProblem {
     let dim = CORNER_CURVATURES.len() + 1;
     OuterProblem::new(dim)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(true)
         .with_bounds(
             Array1::from_elem(dim, -CORNER_BOX_FACE),
@@ -1380,7 +1380,7 @@ fn valley_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: valley_cost(rho),
         gradient: array![VALLEY_WALL * u, cross * u + r1.powi(3) / s2 - r1],
-        hessian: HessianValue::Dense(valley_hessian(rho)),
+        hessian: Some(valley_hessian(rho)),
         inner_beta_hint: None,
     }
 }
@@ -1390,7 +1390,7 @@ fn valley_eval(rho: &Array1<f64>) -> OuterEval {
 fn valley_problem(initial_rho: Array1<f64>) -> OuterProblem {
     OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(true)
         .with_tolerance(VALLEY_BAND)
         .with_problem_size(VALLEY_N_OBS, 2)
@@ -1416,7 +1416,7 @@ impl OuterObjective for RecordingValley {
     fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: Derivative::Analytic,
-            hessian: DeclaredHessianForm::Dense,
+            hessian: Derivative::Analytic,
             n_params: 2,
             psi_dim: 0,
             fixed_point_available: false,
@@ -1441,7 +1441,7 @@ impl OuterObjective for RecordingValley {
         self.requests.push(ValleyRequest::Ordered(order, rho.clone()));
         let mut eval = valley_eval(rho);
         if !hessian_requested {
-            eval.hessian = HessianValue::Unavailable;
+            eval.hessian = None;
         }
         Ok(eval)
     }
@@ -1723,7 +1723,7 @@ fn stationary_point_with_refused_trials_3036(
     // problem declares only its derivatives.
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense);
+        .with_hessian(Derivative::Analytic);
     let refused = |rho: &Array1<f64>| {
         EstimationError::RemlOptimizationFailed(format!(
             "the planted #3036 trial point rho={:?} has no converged inner solve",
@@ -1747,7 +1747,7 @@ fn stationary_point_with_refused_trials_3036(
                 Ok(OuterEval {
                     cost: UNRESOLVABLE_VALUE_3036,
                     gradient: array![0.0],
-                    hessian: HessianValue::Dense(array![[curvature]]),
+                    hessian: Some(array![[curvature]]),
                     inner_beta_hint: None,
                 })
             } else {
