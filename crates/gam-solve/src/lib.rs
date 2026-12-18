@@ -13,7 +13,6 @@ pub mod gaussian_reml_multi_penalty;
 pub mod inference;
 pub mod line_average;
 pub mod strength_average;
-pub mod loop_guard;
 pub mod mixture_link;
 pub mod model_types;
 pub mod objective_base;
