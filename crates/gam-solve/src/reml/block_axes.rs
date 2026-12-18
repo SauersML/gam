@@ -22,6 +22,7 @@
 
 use super::*;
 use gam_linalg::faer_ndarray::{FaerSvd, fast_ab, fast_atb};
+use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
 
 /// `H⁻¹M` through the eigensystem of `H`, whose curvature is infinite along a
 /// direction the criterion leaves out.

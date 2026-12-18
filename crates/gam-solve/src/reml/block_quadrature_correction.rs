@@ -15,6 +15,7 @@
 use super::block_axes::BlockAxes;
 use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
 use super::*;
+use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
 use gam_problem::laplace_sampler_contract::{
     LaplaceMarginalCorrector, select_block_quadrature_orders,
 };
@@ -275,7 +276,6 @@ impl<'a> RemlState<'a> {
         own_value_band: f64,
         corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
         use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
