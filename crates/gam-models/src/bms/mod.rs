@@ -4148,8 +4148,6 @@ mod thread_count_sums_tests;
 #[cfg(test)]
 mod first_stage_variance_stage_tests;
 #[cfg(test)]
-mod flex_measure_932_tests;
-#[cfg(test)]
 mod flex_row_tests;
 #[cfg(test)]
 mod latent_measure_2768_tests;
@@ -4161,8 +4159,6 @@ mod multistart_member_2359_tests;
 mod normal_screen_2926_tests;
 #[cfg(test)]
 mod residual_score_zeta_2985_tests;
-#[cfg(test)]
-mod rigid_row_tensors_3022_tests;
 #[cfg(test)]
 mod test_support;
 

@@ -273,11 +273,9 @@ fn generated_binomial_ls_matches_strongest_hand_932() {
         "fixture never reached a resolvable log-scale curvature (largest {largest:e})"
     );
 
-    // Parity above runs in every build; the speed contract opens only in the
-    // release profile (`SpeedGate::open` documents why) and takes one paired,
-    // interleaved, order-randomised measurement per channel. Every channel is
-    // `faster`: the generated lowering must beat the retired production hand
-    // schedule of the same contract.
+    // Last timed 2026-12-18 on a Xeon 6975P-C, ns per 512 rows, generated / by hand: order 2 789 /
+    // 780, third 1587 / 1834, fourth 2678 / 3679. Order 2 is a tie within the noise, which `faster`
+    // does not accept.
     if cfg!(debug_assertions) {
         return;
     }

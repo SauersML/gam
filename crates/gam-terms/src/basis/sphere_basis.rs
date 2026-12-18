@@ -7,10 +7,20 @@ pub fn build_spherical_spline_basis(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
 ) -> Result<BasisBuildResult, BasisError> {
+    build_spherical_spline_basis_realizing(data, spec, true)
+}
+
+/// [`build_spherical_spline_basis`], without penalties where `realize_penalties` is false: a
+/// prediction reads the design alone.
+pub(crate) fn build_spherical_spline_basis_realizing(
+    data: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+    realize_penalties: bool,
+) -> Result<BasisBuildResult, BasisError> {
     validate_sphere_request(data, spec)?;
     match spec.method {
-        SphereMethod::Harmonic => build_spherical_harmonic_basis(data, spec),
-        SphereMethod::Wahba => build_wahba_basis(data, spec),
+        SphereMethod::Harmonic => build_spherical_harmonic_basis(data, spec, realize_penalties),
+        SphereMethod::Wahba => build_wahba_basis(data, spec, realize_penalties),
     }
 }
 
@@ -121,6 +131,7 @@ fn sphere_chart(
 fn build_wahba_basis(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
+    realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
     let basis = WahbaBasis::new(sphere_centers(data, spec)?, spec)?;
     let low_degree = |points: ArrayView2<'_, f64>| {
@@ -131,35 +142,30 @@ fn build_wahba_basis(
     let raw_design =
         basis.design(kernel.index_axis(Axis(2), 0), low_degree(data).view());
     let (transform, gauge) = sphere_chart(spec, raw_design.ncols())?;
-    let roughness = ConstructiveQuadratic::try_from_dense_psd(
-        symmetrize(&basis.roughness()),
-        "Wahba sphere raw roughness",
-    )?
-    .restricted(&gauge, "Wahba sphere identifiability")?;
-    let (_, scale) = normalize_penalty(roughness.dense());
-    let mut candidates = vec![PenaltyCandidate {
-        matrix: roughness.scaled(1.0 / scale, "normalized Wahba roughness")?,
-        source: PenaltySource::Primary,
-        normalization_scale: scale,
-    }];
-    if spec.double_penalty {
-        // The ridge measures the functions without roughness by their values at the centers. In
-        // coefficients it would depend on the chart.
-        let at_centers = gauge.restrict_design(&basis.design(
-            basis.center_kernel.view(),
-            low_degree(basis.centers.view()).view(),
-        ));
-        let function_gram = symmetrize(&fast_ata(&at_centers));
-        if let Some(ridge) = function_space_nullspace_shrinkage(roughness.dense(), &function_gram)? {
-            let (ridge, scale) = normalize_penalty(&ridge);
-            candidates.push(PenaltyCandidate {
-                matrix: ConstructiveQuadratic::try_from_dense_psd(
-                    ridge,
-                    "Wahba sphere null-function ridge",
-                )?,
-                source: PenaltySource::DoublePenaltyNullspace,
-                normalization_scale: scale,
-            });
+    let mut candidates = Vec::new();
+    if realize_penalties {
+        let roughness = ConstructiveQuadratic::try_from_dense_psd(
+            symmetrize(&basis.roughness()),
+            "Wahba sphere raw roughness",
+        )?
+        .with_structural_null_frame(basis.free_functions(), "harmonics of the Wahba sphere")?
+        .restricted(&gauge, "Wahba sphere identifiability")?;
+        let free = if spec.double_penalty { free_functions(&roughness)? } else { None };
+        candidates.push(normalize_constructive_penalty_candidate(
+            roughness,
+            PenaltySource::Primary,
+        )?);
+        if let Some(free) = free {
+            // The ridge measures a function by its values at the centers. In coefficients it would
+            // depend on the chart.
+            let at_centers = gauge.restrict_design(&basis.design(
+                basis.center_kernel.view(),
+                low_degree(basis.centers.view()).view(),
+            ));
+            candidates.push(normalize_constructive_penalty_candidate(
+                ridge_on_values(&at_centers, &free, "Wahba sphere null-function ridge")?,
+                PenaltySource::DoublePenaltyNullspace,
+            )?);
         }
     }
     let design = gauge.restrict_design_owned(raw_design);
@@ -169,6 +175,7 @@ fn build_wahba_basis(
 fn build_spherical_harmonic_basis(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
+    realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
     let degree = spherical_harmonic_degree(data.nrows(), spec)?;
     let design =
@@ -184,16 +191,19 @@ fn build_spherical_harmonic_basis(
             std::iter::repeat_n(laplacian.powi(spec.penalty_order as i32), 2 * l + 1)
         })
         .collect();
-    let mut candidates = vec![PenaltyCandidate {
-        matrix: ConstructiveQuadratic::try_from_dense_psd(
-            Array2::from_diag(&eigenvalues),
-            "spherical-harmonic raw roughness",
-        )?
-        .restricted(&gauge, "spherical-harmonic identifiability")?,
-        source: PenaltySource::Primary,
-        normalization_scale: 1.0,
-    }];
-    if spec.double_penalty {
+    let mut candidates = Vec::new();
+    if realize_penalties {
+        candidates.push(PenaltyCandidate {
+            matrix: ConstructiveQuadratic::try_from_dense_psd(
+                Array2::from_diag(&eigenvalues),
+                "spherical-harmonic raw roughness",
+            )?
+            .restricted(&gauge, "spherical-harmonic identifiability")?,
+            source: PenaltySource::Primary,
+            normalization_scale: 1.0,
+        });
+    }
+    if realize_penalties && spec.double_penalty {
         // Every column has a roughness, so the second penalty is a ridge on all of them.
         let ridge = ConstructiveQuadratic::try_from_dense_psd(
             Array2::eye(columns),
@@ -323,6 +333,14 @@ impl WahbaBasis {
         out.slice_mut(s![.., ..smooth.ncols()]).assign(&smooth);
         out.slice_mut(s![.., smooth.ncols()..]).assign(&low);
         out
+    }
+
+    /// The functions without a roughness as an orthonormal frame, which are the harmonics.
+    fn free_functions(&self) -> Array2<f64> {
+        let smooth = self.kernel_basis.ncols();
+        Array2::from_shape_fn((smooth + self.harmonics.len(), self.harmonics.len()), |(i, j)| {
+            if i == smooth + j { 1.0 } else { 0.0 }
+        })
     }
 
     /// `cᵀKc`, the squared norm of `K c` in the kernel's own space. The harmonics have none.

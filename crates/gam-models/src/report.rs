@@ -203,7 +203,7 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
         plots.extend(new);
     }
     if !input.smooth_plots.is_empty() {
-        let new = input.smooth_plots.iter().map(smooth_plot).collect::<Result<Vec<_>, _>>()?;
+        let new = input.smooth_plots.iter().enumerate().map(smooth_plot).collect::<Result<Vec<_>, _>>()?;
         sections.push(Section {
             id: "sec-smooth",
             nav: "Smooth Terms",
@@ -672,16 +672,16 @@ impl Plot {
         let script = format!(
             "Plotly.newPlot('{id}',[{traces}],Object.assign({{margin:{{t:44,b:48,l:56,r:24}},\
              font:{{family:'Inter,system-ui,sans-serif'}},\
-             title:{{text:'{title}',font:{{size:14,color:'#1e293b'}}}},\
-             xaxis:{{title:'{x}',gridcolor:'#f0f0f0',zeroline:false}},\
-             yaxis:{{title:'{y}',gridcolor:'#f0f0f0',zeroline:false}},\
+             title:{{text:{title},font:{{size:14,color:'#1e293b'}}}},\
+             xaxis:{{title:{x},gridcolor:'#f0f0f0',zeroline:false}},\
+             yaxis:{{title:{y},gridcolor:'#f0f0f0',zeroline:false}},\
              plot_bgcolor:'#fafafa',paper_bgcolor:'white',hoverlabel:{{font:{{size:12}}}}}},\
              {{{layout}}}),{{responsive:true,displaylogo:false,\
              modeBarButtonsToRemove:['lasso2d','select2d']}});",
             traces = traces.join(","),
-            title = js_escape(title),
-            x = js_escape(x),
-            y = js_escape(y),
+            title = script_string(title),
+            x = script_string(x),
+            y = script_string(y),
         );
         Self { id: id.to_string(), script }
     }
@@ -745,7 +745,7 @@ fn diagnostic_plots(diagnostics: &DiagnosticsInput) -> Result<Vec<Plot>, String>
         let sqrt_abs: Vec<f64> = residuals.values.iter().map(|r| r.abs().sqrt()).collect();
         plots.push(Plot::new(
             "scale_loc",
-            ["Scale-Location", "Fitted Value", &format!("&radic;|{label}|")],
+            ["Scale-Location", "Fitted Value", &format!("√|{label}|")],
             &[trace(fitted, &sqrt_abs, POINTS)?],
             "",
         ));
@@ -777,10 +777,10 @@ fn diagnostic_plots(diagnostics: &DiagnosticsInput) -> Result<Vec<Plot>, String>
     Ok(plots)
 }
 
-fn smooth_plot(smooth: &SmoothPlotData) -> Result<Plot, String> {
+fn smooth_plot((index, smooth): (usize, &SmoothPlotData)) -> Result<Plot, String> {
     let name = smooth.name.as_str();
     Ok(Plot::new(
-        &format!("smooth_{}", to_html_id(name)),
+        &format!("smooth_{index}"),
         [&format!("s({name})"), name, "Partial Effect"],
         &[trace(
             &smooth.x,
@@ -799,23 +799,10 @@ fn esc(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn js_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-}
-
-fn to_html_id(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+/// `text` as a string of the page's script. JSON leaves `<` as it is, and a `</script>` in the name of
+/// a column would end the script there.
+fn script_string(text: &str) -> String {
+    serde_json::Value::from(text).to_string().replace('<', "\\u003c")
 }
 
 /// `value` to six significant digits in C's `%g` form: fixed notation for
@@ -955,129 +942,6 @@ mod tests {
         assert!(html.contains(&criterion_display(None)));
     }
 
-    // ── esc ──────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn esc_passthrough_safe_text() {
-        assert_eq!(esc("hello world"), "hello world");
-    }
-
-    #[test]
-    fn esc_empty_string() {
-        assert_eq!(esc(""), "");
-    }
-
-    #[test]
-    fn esc_ampersand() {
-        assert_eq!(esc("a&b"), "a&amp;b");
-    }
-
-    #[test]
-    fn esc_angle_brackets() {
-        assert_eq!(esc("<script>"), "&lt;script&gt;");
-    }
-
-    #[test]
-    fn esc_double_quote() {
-        assert_eq!(esc("\"x\""), "&quot;x&quot;");
-    }
-
-    #[test]
-    fn esc_single_quote() {
-        assert_eq!(esc("it's"), "it&#39;s");
-    }
-
-    #[test]
-    fn esc_all_entities() {
-        assert_eq!(esc("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&#39;f");
-    }
-
-    // ── js_escape ─────────────────────────────────────────────────────────────
-
-    #[test]
-    fn js_escape_passthrough_safe_text() {
-        assert_eq!(js_escape("hello"), "hello");
-    }
-
-    #[test]
-    fn js_escape_backslash() {
-        assert_eq!(js_escape("a\\b"), "a\\\\b");
-    }
-
-    #[test]
-    fn js_escape_single_quote() {
-        assert_eq!(js_escape("it's"), "it\\'s");
-    }
-
-    #[test]
-    fn js_escape_double_quote() {
-        assert_eq!(js_escape("say \"hi\""), "say \\\"hi\\\"");
-    }
-
-    #[test]
-    fn js_escape_newline() {
-        assert_eq!(js_escape("line\nnext"), "line\\nnext");
-    }
-
-    // ── to_html_id ───────────────────────────────────────────────────────────
-
-    #[test]
-    fn to_html_id_passthrough_alphanumeric() {
-        assert_eq!(to_html_id("hello123"), "hello123");
-    }
-
-    #[test]
-    fn to_html_id_hyphen_and_underscore_preserved() {
-        assert_eq!(to_html_id("x-var_1"), "x-var_1");
-    }
-
-    #[test]
-    fn to_html_id_dot_becomes_underscore() {
-        assert_eq!(to_html_id("x.1"), "x_1");
-    }
-
-    #[test]
-    fn to_html_id_parens_become_underscore() {
-        assert_eq!(to_html_id("s(x)"), "s_x_");
-    }
-
-    #[test]
-    fn to_html_id_empty_string() {
-        assert_eq!(to_html_id(""), "");
-    }
-
-    // ── format_significant (every number the report prints) ─────────────────
-
-    #[test]
-    fn format_significant_is_six_significant_digits_in_fixed_range() {
-        assert_eq!(format_significant(1.5), "1.5");
-        assert_eq!(format_significant(-3.14), "-3.14");
-        assert_eq!(format_significant(9999.0), "9999");
-        assert_eq!(format_significant(10000.0), "10000");
-        assert_eq!(format_significant(0.011), "0.011");
-        assert_eq!(format_significant(0.01), "0.01");
-        assert_eq!(format_significant(1234.56789), "1234.57");
-    }
-
-    #[test]
-    fn format_significant_switches_to_scientific_by_decimal_exponent() {
-        assert_eq!(format_significant(123456.7), "123457");
-        assert_eq!(format_significant(1234567.0), "1.23457e+06");
-        assert_eq!(format_significant(2.5e-4), "0.00025");
-        assert_eq!(format_significant(1.25e-5), "1.25e-05");
-    }
-
-    #[test]
-    fn format_significant_names_zero_and_non_finite_values() {
-        assert_eq!(format_significant(0.0), "0");
-        assert_eq!(format_significant(-0.0), "0");
-        assert_eq!(format_significant(f64::NAN), "nan");
-        assert_eq!(format_significant(f64::INFINITY), "inf");
-        assert_eq!(format_significant(f64::NEG_INFINITY), "-inf");
-    }
-
-    // ── render_html smoke test ────────────────────────────────────────────────
-
     fn minimal_input(formula: &str) -> ReportInput {
         ReportInput {
             model_path: "model.gam".to_string(),
@@ -1112,24 +976,6 @@ mod tests {
             basis_checks: vec![],
             notes: vec![],
         }
-    }
-
-    #[test]
-    fn render_html_produces_doctype() {
-        let html = render_html(&minimal_input("y ~ s(x)")).unwrap();
-        assert!(
-            html.starts_with("<!doctype html>"),
-            "expected HTML doctype at start"
-        );
-    }
-
-    #[test]
-    fn render_html_contains_formula() {
-        let html = render_html(&minimal_input("y ~ s(x)")).unwrap();
-        assert!(
-            html.contains("y ~ s(x)"),
-            "formula not found in rendered HTML"
-        );
     }
 
     fn stationary_certificate() -> OuterCriterionCertificate {
@@ -1194,32 +1040,45 @@ mod tests {
         assert!(html.contains("|g|=2.000e-9"));
     }
 
+    /// A column can be called anything. In the page its name is text, also inside the script that draws
+    /// the charts.
     #[test]
-    fn render_html_escapes_formula_special_chars() {
-        let html = render_html(&minimal_input("y ~ <bad>")).unwrap();
-        assert!(
-            html.contains("&lt;bad&gt;"),
-            "HTML special chars in formula must be escaped"
-        );
-        assert!(
-            !html.contains("<bad>"),
-            "raw unescaped <bad> must not appear"
-        );
+    fn the_name_of_a_column_stays_text_everywhere_in_the_page() {
+        let hostile = "</script><img src=x onerror=alert('1')>\r\n\\\"&";
+        let mut input = minimal_input(&format!("y ~ s({hostile})"));
+        input.notes = vec![hostile.to_string()];
+        input.smooth_plots = vec![SmoothPlotData {
+            name: hostile.to_string(),
+            x: vec![0.0, 1.0],
+            y: vec![-0.5, 0.5],
+        }];
+        let html = render_html(&input).expect("report");
+        let own_scripts = render_html(&minimal_input("y ~ x")).expect("report").matches("</script>").count();
+        assert_eq!(html.matches("</script>").count(), own_scripts, "{html}");
+        assert!(!html.contains("<img"), "{html}");
+        let shown = "&lt;/script&gt;&lt;img src=x onerror=alert(&#39;1&#39;)&gt;\r\n\\&quot;&amp;";
+        assert!(html.contains(&format!("y ~ s({shown})")), "{html}");
+        let drawn = r#"xaxis:{title:"\u003c/script>\u003cimg src=x onerror=alert('1')>\r\n\\\"&""#;
+        assert!(html.contains(drawn), "{html}");
     }
 
+    /// Each smooth is drawn into an element of its own, also where names differ only in characters an
+    /// element's id doesn't take.
     #[test]
-    fn render_html_notes_are_escaped() {
-        let mut input = minimal_input("y ~ s(x)");
-        input.notes = vec!["<script>alert('xss')</script>".to_string()];
-        let html = render_html(&input).unwrap();
-        assert!(
-            !html.contains("<script>alert"),
-            "raw <script> tag must not appear in output"
-        );
-        assert!(
-            html.contains("&lt;script&gt;"),
-            "script tag must be HTML-escaped"
-        );
+    fn every_smooth_has_a_chart_of_its_own() {
+        let names = ["x.1", "x_1", "α", "β"];
+        let mut input = minimal_input("y ~ s(x.1) + s(x_1) + s(α) + s(β)");
+        input.smooth_plots = names
+            .iter()
+            .map(|name| SmoothPlotData { name: name.to_string(), x: vec![0.0, 1.0], y: vec![0.0, 1.0] })
+            .collect();
+        let html = render_html(&input).expect("report");
+        let elements: std::collections::BTreeSet<&str> =
+            html.split("<div id=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        assert_eq!(elements.len(), names.len(), "{elements:?}");
+        for id in elements {
+            assert_eq!(html.matches(&format!("Plotly.newPlot('{id}'")).count(), 1, "{id}");
+        }
     }
 
     #[test]
@@ -1267,9 +1126,15 @@ mod tests {
         assert!(html.contains("<td class=\"mono\">0.1, 20</td>"), "{html}");
     }
 
+    /// Six significant digits. The notation follows the exponent after rounding.
     #[test]
-    fn significant_notation_uses_the_rounded_decimal_exponent() {
+    fn a_printed_number_has_six_significant_digits() {
         for (value, expected) in [
+            (0.0, "0"), (-0.0, "0"), (f64::NAN, "nan"),
+            (f64::INFINITY, "inf"), (f64::NEG_INFINITY, "-inf"),
+            (1.5, "1.5"), (-3.25, "-3.25"), (10000.0, "10000"), (0.01, "0.01"),
+            (1234.56789, "1234.57"), (123456.7, "123457"), (1234567.0, "1.23457e+06"),
+            (2.5e-4, "0.00025"), (1.25e-5, "1.25e-05"),
             (999999.4, "999999"), (999999.6, "1e+06"),
             (-999999.6, "-1e+06"), (0.00009999994, "9.99999e-05"),
             (0.00009999996, "0.0001"), (-0.00009999996, "-0.0001"),

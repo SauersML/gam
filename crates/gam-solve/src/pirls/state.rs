@@ -580,54 +580,23 @@ impl PirlsResult {
         relative_gradient_residual(self.lastgradient_norm, self.gradient_natural_scale)
     }
 
+    /// Without what the design, the response and the final predictor give back
+    /// ([`Self::rehydrate_after_reml_cache`]). The penalized gradient stays: it needs the
+    /// transformed design, and the inner-KKT correction of the criterion reads it.
     pub(crate) fn compact_for_reml_cache(&self) -> Self {
+        let no_rows = || ArcArray1::zeros(0);
         Self {
-            likelihood: self.likelihood.clone(),
-            beta_transformed: self.beta_transformed.clone(),
-            penalized_hessian_transformed: self.penalized_hessian_transformed.clone(),
-            stabilizedhessian_transformed: self.stabilizedhessian_transformed.clone(),
-            final_kkt_tolerance: self.final_kkt_tolerance,
-            deviance: self.deviance,
-            edf: self.edf,
-            stable_penalty_term: self.stable_penalty_term,
-            firth: self.firth.clone(),
-            finalweights: ArcArray1::zeros(0),
-            final_offset: ArcArray1::zeros(0),
-            final_eta: self.final_eta.clone(),
-            finalmu: ArcArray1::zeros(0),
-            solveweights: self.solveweights.clone(),
-            solveworking_response: self.solveworking_response.clone(),
-            solvemu: self.solvemu.clone(),
-            solve_dmu_deta: ArcArray1::zeros(0),
-            solve_d2mu_deta2: ArcArray1::zeros(0),
-            solve_d3mu_deta3: ArcArray1::zeros(0),
-            solve_c_array: self.solve_c_array.clone(),
-            solve_c_nontrivial: self.solve_c_nontrivial,
-            solve_d_array: self.solve_d_array.clone(),
-            status: self.status,
-            iteration: self.iteration,
-            max_abs_eta: self.max_abs_eta,
-            lastgradient_norm: self.lastgradient_norm,
-            gradient_natural_scale: self.gradient_natural_scale,
-            // Length-p vector; carried across compaction/rehydration so the
-            // inner-KKT envelope correction survives an LRU round-trip without
-            // rebuilding the score from the (dropped) transformed design.
-            penalized_gradient_transformed: self.penalized_gradient_transformed.clone(),
-            last_deviance_change: self.last_deviance_change,
-            last_step_halving: self.last_step_halving,
-            hessian_curvature: self.hessian_curvature,
-            exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_accept_rho: self.final_accept_rho,
-            constraint_kkt: self.constraint_kkt.clone(),
-            linear_constraints_transformed: self.linear_constraints_transformed.clone(),
-            reparam_result: self.reparam_result.clone(),
+            finalweights: no_rows(),
+            final_offset: no_rows(),
+            finalmu: no_rows(),
+            solve_dmu_deta: no_rows(),
+            solve_d2mu_deta2: no_rows(),
+            solve_d3mu_deta3: no_rows(),
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 Array2::zeros((0, 0)),
             )),
-            coordinate_frame: self.coordinate_frame,
             cache_compacted: true,
-            min_penalized_deviance: self.min_penalized_deviance,
-            penalized_root: self.penalized_root.clone(),
+            ..self.clone()
         }
     }
 
@@ -685,50 +654,17 @@ impl PirlsResult {
             }
         };
         Ok(Self {
-            likelihood: self.likelihood.clone(),
-            beta_transformed: self.beta_transformed.clone(),
-            penalized_hessian_transformed: self.penalized_hessian_transformed.clone(),
-            stabilizedhessian_transformed: self.stabilizedhessian_transformed.clone(),
-            final_kkt_tolerance: self.final_kkt_tolerance,
-            deviance: self.deviance,
-            edf: self.edf,
-            stable_penalty_term: self.stable_penalty_term,
-            firth: self.firth.clone(),
             finalweights,
             final_offset: offset.to_owned().into(),
-            final_eta: self.final_eta.clone(),
             finalmu: self.solvemu.clone(),
-            solveweights: self.solveweights.clone(),
-            solveworking_response: self.solveworking_response.clone(),
-            solvemu: self.solvemu.clone(),
             solve_dmu_deta: solve_dmu_deta.into(),
             solve_d2mu_deta2: solve_d2mu_deta2.into(),
             solve_d3mu_deta3: solve_d3mu_deta3.into(),
             solve_c_array,
-            solve_c_nontrivial: self.solve_c_nontrivial,
             solve_d_array,
-            status: self.status,
-            iteration: self.iteration,
-            max_abs_eta: self.max_abs_eta,
-            lastgradient_norm: self.lastgradient_norm,
-            gradient_natural_scale: self.gradient_natural_scale,
-            // Length-p vector; carried across compaction/rehydration so the
-            // inner-KKT envelope correction survives an LRU round-trip without
-            // rebuilding the score from the (dropped) transformed design.
-            penalized_gradient_transformed: self.penalized_gradient_transformed.clone(),
-            last_deviance_change: self.last_deviance_change,
-            last_step_halving: self.last_step_halving,
-            hessian_curvature: self.hessian_curvature,
-            exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_accept_rho: self.final_accept_rho,
-            constraint_kkt: self.constraint_kkt.clone(),
-            linear_constraints_transformed: self.linear_constraints_transformed.clone(),
-            reparam_result: self.reparam_result.clone(),
             x_transformed,
-            coordinate_frame: self.coordinate_frame,
             cache_compacted: false,
-            min_penalized_deviance: self.min_penalized_deviance,
-            penalized_root: self.penalized_root.clone(),
+            ..self.clone()
         })
     }
 }

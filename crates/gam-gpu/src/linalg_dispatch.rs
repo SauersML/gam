@@ -100,10 +100,8 @@ fn runtime_for_dispatch(policy: GpuPolicy) -> Option<&'static GpuRuntime> {
     })
 }
 
-/// Preserve the semantic difference between an optional Auto acceleration and
-/// a user-mandated device execution at this module's legacy `Option` boundary.
-/// `gam-linalg` uses `None` to continue on the CPU, so returning it under
-/// `gpu=required` would silently violate the configured execution contract.
+/// `None` tells `gam-linalg` to go on with the processor. Under `gpu=required` that would break
+/// the user's order without a word, so there it is an error.
 #[inline]
 #[track_caller]
 fn decline_gpu<T>(operation: &'static str, reason: &'static str) -> Option<T> {
@@ -119,8 +117,7 @@ fn decline_gpu_with_policy<T>(
     gpu_policy: GpuPolicy,
 ) -> Option<T> {
     if gpu_policy == GpuPolicy::Required {
-        // SAFETY: this legacy `Option` hook has no typed error channel and
-        // `None` explicitly authorizes CPU execution, which Required forbids.
+        // The `Option` has no room for an error, and `None` would allow the processor.
         panic!("gpu=required operation '{operation}' cannot execute on the GPU: {reason}");
     }
     None
@@ -225,9 +222,7 @@ pub fn route_through_gpu(op: DispatchOp) -> Option<&'static GpuRuntime> {
     route_through_gpu_with_policy(op, super::global_policy())
 }
 
-/// Per-request counterpart of [`route_through_gpu`]. This is the device seam
-/// for solvers whose policy is part of an immutable fit request rather than the
-/// legacy process-wide configuration.
+/// [`route_through_gpu`] for a solver whose policy comes with its fit request.
 #[inline]
 #[must_use]
 pub fn route_through_gpu_with_policy(
@@ -263,16 +258,10 @@ fn route_whole_to_device(
 }
 
 // ---------------------------------------------------------------------------
-// Dispatch entry points. Each takes views to keep the call site allocation-
-// free and returns Some(result) iff the GPU actually produced one. Under Auto,
-// the CPU fast path resumes only on a pre-admission None (typed absence or an
-// unprofitable workload). Every post-admission failure is fatal at this legacy
-// Option boundary; Required additionally makes pre-admission declines fatal.
-//
-// CUDA kernels are compiled into the runtime through cudarc's dynamic loader.
-// Auto admits only profitable workloads. Required bypasses profitability gates
-// and fails if no CUDA runtime path is available. An admitted backend failure
-// is an execution fault under every policy and never falls through to the CPU.
+// Dispatch entry points. Each returns `Some` only if a device produced the result. Under Auto the
+// processor takes over only on a `None` from before admission: no device, or a product that
+// doesn't pay. Under Required that is an error. A failure after admission is an error under every
+// policy and never falls through to the processor.
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -375,21 +364,13 @@ pub fn try_fast_xt_diag_x(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Opt
 #[cfg(target_os = "linux")]
 const LEVERAGE_CHUNKS_PER_DEVICE: usize = 4;
 
-/// GPU-offloaded spectral leverage diagonal `h[i] = ‖(X G)_{i,:}‖²`.
+/// The spectral leverages `h[i] = ‖(X G)_{i,:}‖²` on the device pool, for the `(p × rank)` factor
+/// `G` with `G_ε(H) = G Gᵀ`.
 ///
-/// `G` is the `(p × rank)` spectral factor with `G_ε(H) = G Gᵀ`; the per-row
-/// leverage is the squared norm of the i-th row of `X G`. This is the dominant
-/// n-dependent cost of every REML outer evaluation at large scale (issue
-/// #922), and historically ran only on the CPU while the device pool idled.
-///
-/// The row dimension is split into byte-balanced chunks scattered across the
-/// whole device pool via [`super::pool::scatter_batched`], and each tile runs one
-/// cuBLAS GEMM `X_chunk · G` on its bound ordinal before reducing row-wise
-/// sum-of-squares. The arithmetic is identical f64 to the CPU faer path (modulo
-/// IEEE-754 reduction order). On no device or a below-threshold shape, Auto
-/// returns `None` and the caller runs its deterministic CPU stream; Required
-/// fails at the dispatch boundary. A tile failure after admission is fatal
-/// under every policy.
+/// The rows are split over the devices ([`super::pool::scatter_batched`]). Each part is one GEMM
+/// and a sum of squares per row, the same arithmetic as on the processor up to the order of the
+/// sums. Without a device or below the threshold, Auto returns `None` and the caller computes, and
+/// Required fails. A failure after admission is fatal under every policy.
 #[inline]
 #[must_use]
 pub fn try_fast_spectral_leverage_diagonal(
@@ -700,12 +681,9 @@ mod tests {
         );
     }
 
-    /// The transpose-free `gemm_cuda` path (`Cᵀ = op(B)ᵀ·op(A)ᵀ`, no host
-    /// `to_col_major`/`from_col_major`) must match a CPU oracle across all
-    /// four `(trans_a, trans_b)` combinations AND non-square, tall-skinny
-    /// shapes — the regime (200000×200 · 200×k) where the host transpose
-    /// previously dominated. This guards the leading-dimension/operand-swap
-    /// derivation against silent index bugs.
+    /// `gemm_cuda` computes `Cᵀ = op(B)ᵀ·op(A)ᵀ` so that no operand is transposed on the host. Its
+    /// swapped operands and leading dimensions are checked in all four combinations, and for tall
+    /// shapes that aren't square.
     #[cfg(target_os = "linux")]
     #[test]
     fn transpose_free_gemm_declines_without_cuda_else_matches_cpu_all_trans_and_shapes() {

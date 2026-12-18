@@ -315,7 +315,6 @@ fn a_binomial_location_scale_log_likelihood_survives_a_rounded_probability() {
             link_kind: InverseLink::Standard(link),
             threshold_design: Some(design.clone()),
             log_sigma_design: Some(design.clone()),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         };
         let states = [threshold, array![0.0, 0.0]]
@@ -359,7 +358,6 @@ pub(crate) fn gls_workspace_fixture() -> (
         mu_design: Some(mu_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
         sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let states = vec![
@@ -421,7 +419,6 @@ pub(crate) fn bls_workspace_fixture() -> (
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(threshold_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let states = vec![
@@ -585,7 +582,6 @@ fn gaussian_working_sets_are_exact_from_the_floor_to_the_far_tail() {
         mu_design: None,
         log_sigma_design: None,
         sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let states = |eta: &Array1<f64>| {
@@ -636,7 +632,6 @@ pub(crate) fn gaussian_exact_joint_path_refuses_unrepresentable_scale_atomically
         mu_design: Some(mu_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
         sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let beta_mu = array![0.0];
@@ -746,7 +741,6 @@ pub(crate) fn binomial_location_scale_exact_probit_tailobjects_stay_finite() {
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(threshold_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let beta_t = array![250.0];
@@ -1063,7 +1057,6 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
         log_sigma_design: Some(DesignMatrix::Dense(
             gam_linalg::matrix::DenseDesignMatrix::from(x_ls0_mat.clone()),
         )),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let specs = vec![
@@ -1090,13 +1083,14 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
     ];
 
     let psi2_terms = family
-        .exact_newton_joint_psisecond_order_terms(
+        .exact_newton_joint_psi_workspace(
             &states,
             &specs,
             &test_design_hyper_layout(&derivative_blocks),
-            0,
-            0,
         )
+        .expect("psi workspace")
+        .expect("the design moves")
+        .second_order_terms(0, 0)
         .expect("joint psi psi terms")
         .expect("expected gaussian psi psi terms");
 
@@ -1409,7 +1403,6 @@ pub(crate) fn gls_wiggle_workspace_fixture() -> (
         sigma_floor: TEST_SIGMA_FLOOR,
         wiggle_knots: knots,
         wiggle_degree: 2,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
     };
     // The wiggle block has dynamic geometry (q0-dependent basis): the
@@ -1512,7 +1505,6 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
             link_kind: link.clone(),
             threshold_design: None,
             log_sigma_design: None,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: true,
         };
         let states = states_at(&beta);

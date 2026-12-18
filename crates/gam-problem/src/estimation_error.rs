@@ -514,9 +514,8 @@ pub enum EstimationError {
     #[error(
         "Fit assembly rejected a non-converged optimization state: inner status \
          {inner_status}, outer status {outer_status}, after {outer_iterations} outer \
-         iteration(s); final objective {}; stationarity {stationarity}, \
-         step {step}. The best rho checkpoint is \
-         {rho_checkpoint:?}; no fitted-model API was constructed.",
+         iteration(s); final objective {}; stationarity {stationarity}. The best rho checkpoint \
+         is {rho_checkpoint:?}; no fitted-model API was constructed.",
         .final_value.map_or_else(
             || "unavailable (this fit has no criterion value)".to_string(),
             |value| format!("{value:.6e}"),
@@ -534,9 +533,6 @@ pub enum EstimationError {
         final_value: Option<f64>,
         /// The first-order residual and its bound.
         stationarity: FitStationarityEvidence,
-        /// The accepted step and its bound. The one production site has no such comparison to
-        /// report and passes `NoComparison`.
-        step: FitStationarityEvidence,
         /// Smoothing parameters to resume from. Not a fit.
         rho_checkpoint: Vec<f64>,
     },

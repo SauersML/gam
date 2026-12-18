@@ -1,14 +1,5 @@
-//! Typed error for the `src/gpu/*` modules.
-//!
-//! Every fallible path inside the GPU layer (driver dlopen, CUDA driver
-//! API calls, cuBLAS handle lifecycle, on-device
-//! allocations and memcpys, throughput calibration) constructs one of the
-//! variants below.  Module-internal `Result<_, String>` surfaces convert
-//! via `From<GpuError> for String`, which preserves the exact bytes of
-//! the prior `format!` / `to_string` payloads so logged messages are
-//! byte-equivalent to the pre-refactor strings.
-//!
-//! Only the variants actually constructed by the GPU layer are kept.
+//! The error of every fallible step on a device: loading the driver, its calls, cuBLAS handles,
+//! allocations and copies, and the calibration of the throughput.
 
 /// Typed error for `src/gpu/*.rs` operations.
 #[derive(Debug, Clone)]
