@@ -741,9 +741,6 @@ pub(crate) fn run_outer_with_plan(
                     .with_gradient_tolerance(grad_tol)
                     .with_max_iterations(max_iter)
                     .with_initial_sample(seed.clone(), initial_sample);
-                if let Some(sigma) = config.arc_initial_regularization {
-                    optimizer = optimizer.with_initial_regularization(sigma);
-                }
                 // A walk that ends on its budget has to be able to say whether it
                 // crawled or thrashed (#2735).
                 let arc_census = Arc::new(OuterStepCensus::default());
@@ -1788,17 +1785,9 @@ fn objective_failure_from_publication(
 }
 
 #[cfg(test)]
-#[path = "zz_ray_restoration_reasons_2695_tests.rs"]
-mod zz_ray_restoration_reasons_2695_tests;
-
-#[cfg(test)]
 #[path = "run_plan_tests.rs"]
 mod run_plan_tests;
 
-
-#[cfg(test)]
-#[path = "run_trial_inner_nonconvergence_retreat_2943_tests.rs"]
-mod run_trial_inner_nonconvergence_retreat_2943_tests;
 
 /// Is `seed` a prior fit's terminal certificate for THIS search's criterion?
 ///

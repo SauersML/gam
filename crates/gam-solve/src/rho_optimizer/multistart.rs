@@ -1309,20 +1309,3 @@ pub fn probe_face_for_a_lower_basin<S>(
 #[cfg(test)]
 #[path = "multistart_tests.rs"]
 mod multistart_tests;
-
-#[cfg(test)]
-mod test_support {
-    use super::*;
-
-    impl SeedQuorum {
-        /// Block until an optimum is confirmed, or `timeout` elapses; the floor if one
-        /// exists by then.
-        pub(crate) fn wait_floor(&self, timeout: std::time::Duration) -> Option<f64> {
-            let deadline = std::time::Instant::now() + timeout;
-            while self.floor().is_none() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            self.floor()
-        }
-    }
-}

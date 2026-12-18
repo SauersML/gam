@@ -56,7 +56,7 @@ use super::chain::{
 };
 use super::cohort::{EventHistoryError, SubjectNodes};
 use super::scalar::{Jet, add_real, exp, ln, recip, sqrt, square};
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_math::roundoff::accumulation_growth;
 use ndarray::ArrayView2;
 use std::collections::HashMap;

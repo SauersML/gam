@@ -73,8 +73,7 @@ use crate::vector_response::{
 };
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_xt_diag_x};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
-use gam_math::jet_scalar::JetScalar;
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::{JetField, JetScalar};
 use gam_problem::penalty_matrix::kronecker_product;
 use gam_problem::{HyperOperator, PseudoLogdetMode};
 use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan;

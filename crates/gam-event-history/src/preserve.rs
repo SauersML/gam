@@ -10,7 +10,7 @@ use super::chain::{GaussHermite, Grid, SplitDensity, axis_order, log_standard_pr
 use super::cohort::{EventHistoryError, MarkKind};
 use super::marginal::{condition, conditioned_density, node_likelihood, predict, transitions_across};
 use super::scalar::{Jet, ln};
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 
 /// The reference population of every stratum: which covariate row its profile

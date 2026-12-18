@@ -112,7 +112,6 @@ struct RawBody {
 #[derive(Default)]
 struct EmissionSurfaces {
     generic: bool,
-    runtime: bool,
     order2: bool,
     third: bool,
     fourth: bool,
@@ -126,7 +125,6 @@ impl EmissionSurfaces {
     fn insert(&mut self, surface: &Ident) -> Result<()> {
         let selected = match surface.to_string().as_str() {
             "generic" => &mut self.generic,
-            "runtime" => &mut self.runtime,
             "order2" => &mut self.order2,
             "third" => &mut self.third,
             "fourth" => &mut self.fourth,
@@ -137,7 +135,7 @@ impl EmissionSurfaces {
             _ => {
                 return Err(syn::Error::new_spanned(
                     surface,
-                    "row_program emission surface must be one of `generic`, `runtime`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`",
+                    "row_program emission surface must be one of `generic`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`",
                 ));
             }
         };
@@ -153,7 +151,6 @@ impl EmissionSurfaces {
 
     fn is_empty(&self) -> bool {
         !(self.generic
-            || self.runtime
             || self.order2
             || self.third
             || self.fourth
@@ -647,56 +644,6 @@ fn rust_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenStream2 {
             let stack = leaves[*leaf].rust_application(quote!(value.value()), arguments);
             quote!({
                 let value = #value_ident;
-                let stack = #stack;
-                value.compose_unary([stack[0], stack[1], stack[2], stack[3], stack[4]])
-            })
-        }
-    }
-}
-
-fn rust_runtime_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenStream2 {
-    match expression {
-        ProgramExpr::Path(ident) => quote!(#ident.clone()),
-        ProgramExpr::Zero => quote!(S::constant(
-            0.0,
-            __row_program_dimension,
-            __row_program_workspace
-        )),
-        ProgramExpr::Neg(value) => {
-            let value = rust_runtime_expression(value, leaves);
-            quote!({ let value = #value; value.neg() })
-        }
-        ProgramExpr::Scale(value, scalar) => {
-            let value = rust_runtime_expression(value, leaves);
-            quote!({ let value = #value; value.scale(#scalar) })
-        }
-        ProgramExpr::AddConstant(value, scalar) => {
-            let value = rust_runtime_expression(value, leaves);
-            quote!({
-                let value = #value;
-                value.add_constant(#scalar)
-            })
-        }
-        ProgramExpr::Add(left, right) => {
-            let left = rust_runtime_expression(left, leaves);
-            let right = rust_runtime_expression(right, leaves);
-            quote!({ let left = #left; let right = #right; left.add(&right) })
-        }
-        ProgramExpr::Mul(left, right) => {
-            let left = rust_runtime_expression(left, leaves);
-            let right = rust_runtime_expression(right, leaves);
-            quote!({ let left = #left; let right = #right; left.mul(&right) })
-        }
-        ProgramExpr::Compose {
-            leaf,
-            value,
-            arguments,
-            ..
-        } => {
-            let value_ident = value;
-            let stack = leaves[*leaf].rust_application(quote!(value.value()), arguments);
-            quote!({
-                let value = #value_ident.clone();
                 let stack = #stack;
                 value.compose_unary([stack[0], stack[1], stack[2], stack[3], stack[4]])
             })
@@ -4709,7 +4656,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
     let result = parse_program_expr(&body.result, &bindings, &constant_names, &leaf_indices)?;
     let has_information_surfaces = primaries.len() > 2
         && !(emissions.generic
-            || emissions.runtime
             || emissions.fifth
             || emissions.full
             || emissions.witnesses);
@@ -4782,55 +4728,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
                 #(#rust_statements)*
                 let emitted_row_program_value = #rust_result;
                 (emitted_row_program_value, [#(#witness_values),*])
-            }
-        }
-    } else {
-        quote!()
-    };
-
-    let runtime_function = if emissions.runtime {
-        let runtime_name = format_ident!("{}_runtime", name);
-        let runtime_primary_bindings = primaries
-            .iter()
-            .map(|primary| quote!(let #primary = (*#primary).clone();));
-        let runtime_statements = statements.iter().map(|statement| match statement {
-            Statement::Local {
-                name,
-                mutable,
-                value,
-            } => {
-                let value = rust_runtime_expression(value, &leaves);
-                if *mutable {
-                    quote!(let mut #name = #value;)
-                } else {
-                    quote!(let #name = #value;)
-                }
-            }
-            Statement::If {
-                condition,
-                assignments,
-            } => {
-                let assignments = assignments.iter().map(|(target, value)| {
-                    let value = rust_runtime_expression(value, &leaves);
-                    quote!(#target = #value;)
-                });
-                quote!(if #condition { #(#assignments)* })
-            }
-        });
-        let runtime_result = rust_runtime_expression(&result, &leaves);
-        let runtime_witness_values = witnesses.iter().map(|witness| quote!(#witness.value()));
-        quote! {
-            #[inline(always)]
-            #visibility fn #runtime_name<'arena, S: ::gam_math::jet_scalar::RuntimeJetScalar<'arena>>(
-                #(#primaries: &S,)*
-                #(#constant_parameters,)*
-                __row_program_dimension: usize,
-                __row_program_workspace: &'arena S::Workspace,
-            ) -> (S, [f64; #witness_count]) {
-                #(#runtime_primary_bindings)*
-                #(#runtime_statements)*
-                let emitted_row_program_value = #runtime_result;
-                (emitted_row_program_value, [#(#runtime_witness_values),*])
             }
         }
     } else {
@@ -5094,7 +4991,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
 
     Ok(quote! {
         #generic_function
-        #runtime_function
         #order2_function
         #third_function
         #fourth_function
@@ -5149,7 +5045,7 @@ mod tests {
     fn emits_every_surface_of_one_program() {
         let input = syn::parse2::<Input>(quote! {
             pub(crate) fn sample(q, g; weight, event, scale)
-            emit [generic, runtime, order2, third, fourth, full, witnesses];
+            emit [generic, order2, third, fourth, full, witnesses];
             leaves {
                 sqrt => sqrt_stack,
                 log => log_stack,
@@ -5170,8 +5066,6 @@ mod tests {
         .expect("parse row program");
         let expanded = expand(input).expect("expand row program").to_string();
         assert!(expanded.contains("JetScalar < __ROW_PROGRAM_DERIVATIVE_DIMENSION >"));
-        assert!(expanded.contains("RuntimeJetScalar"));
-        assert!(expanded.contains("fn sample_runtime"));
         assert!(expanded.contains("fn sample_order2"));
         assert!(expanded.contains("fn sample_third_contracted"));
         assert!(expanded.contains("fn sample_fourth_contracted"));
@@ -5191,7 +5085,7 @@ mod tests {
     fn emits_exactly_the_mandatory_per_program_surfaces() {
         let names = emitted_item_names(quote! {
             fn selective(x; shift)
-            emit [runtime, order2, third, fourth];
+            emit [order2, third, fourth];
             leaves { curve => curve_stack }
             witnesses [curved];
             {
@@ -5204,7 +5098,6 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "selective_runtime".to_owned(),
                 "selective_order2".to_owned(),
                 "selective_third_contracted".to_owned(),
                 "selective_fourth_contracted".to_owned(),
@@ -5310,18 +5203,18 @@ mod tests {
         });
         assert!(
             unknown.contains(
-                "must be one of `generic`, `runtime`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`"
+                "must be one of `generic`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`"
             )
         );
 
         let duplicate = parse_error(quote! {
             fn duplicate(x;)
-            emit [runtime, runtime];
+            emit [order2, order2];
             leaves {}
             witnesses [];
             { return x; }
         });
-        assert!(duplicate.contains("duplicate row_program emission surface `runtime`"));
+        assert!(duplicate.contains("duplicate row_program emission surface `order2`"));
     }
 
     #[test]
@@ -5336,43 +5229,6 @@ mod tests {
         .expect("parse row program");
         let error = expand(input).expect_err("empty witness surface must be rejected");
         assert!(error.to_string().contains("no declared witnesses"));
-    }
-
-    #[test]
-    fn runtime_rust_schedule_clones_reusable_bindings_and_uses_runtime_workspace() {
-        let rust = emitted_function(
-            quote! {
-                fn runtime_formula(x, y; take, shift)
-                emit [runtime];
-                leaves { curve => curve_stack }
-                witnesses [curved];
-                {
-                    let sum = add(x, y);
-                    let shifted = add_constant(sum, shift);
-                    let curved = compose(curve, shifted);
-                    let mut out = zero();
-                    if (take > 0.0) { out = add(curved, x); }
-                    return add(out, curved);
-                }
-            },
-            "runtime_formula_runtime",
-        )
-        .replace(' ', "");
-
-        for formula in [
-            "S:::gam_math::jet_scalar::RuntimeJetScalar<'arena>",
-            "letx=(*x).clone();",
-            "lety=(*y).clone();",
-            "value.add_constant(shift)",
-            "S::constant(0.0,__row_program_dimension,__row_program_workspace)",
-            "letvalue=shifted.clone();",
-            "[curved.value()]",
-        ] {
-            assert!(
-                rust.contains(formula),
-                "missing generated runtime formula: {formula}\n{rust}"
-            );
-        }
     }
 
     #[test]
@@ -5756,7 +5612,7 @@ mod tests {
         let program = |constants: TokenStream2, leaves: TokenStream2, compose: TokenStream2| {
             quote! {
                 fn given(x, y; #constants)
-                emit [generic, runtime, order2, third, fourth, full, witnesses];
+                emit [generic, order2, third, fourth, full, witnesses];
                 leaves { #leaves }
                 witnesses [out];
                 {

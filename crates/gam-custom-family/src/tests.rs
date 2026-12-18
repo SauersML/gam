@@ -1700,6 +1700,10 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
             Ok(flat_evaluation(block_states))
         }
 
+        fn joint_jeffreys_term_required(&self) -> bool {
+            true
+        }
+
         fn joint_jeffreys_information_with_specs(
             &self,
             block_states: &[ParameterBlockState],
