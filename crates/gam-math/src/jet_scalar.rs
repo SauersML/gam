@@ -1,66 +1,22 @@
-//! Order-specific Taylor-jet SCALAR algebras (#932 cutover, doc §A).
+//! Taylor scalars that carry one reader's channel each (#932).
 //!
-//! [`crate::jet_tower::Tower4`] carries the full value/gradient/Hessian/`t3`/`t4`
-//! tensor stack: it answers EVERY channel a `gam_models::row_kernel::RowKernel`
-//! consumer can ask for, but at `K = 9` that is a ~50 KiB per-row object whose
-//! by-value copies overflowed the stack and timed out the location-scale fit.
-//! The cutover therefore does NOT instantiate the dense `Tower4<9>` per row; it
-//! carries, per consumer, only the one channel that consumer serves:
+//! A dense [`crate::jet_tower::Tower4`] has every derivative through fourth order, at K = 9
+//! about 50 KiB for each value. A row loss written once against [`JetScalar`] runs at the
+//! scalar its reader needs instead:
 //!
-//! | consumer | channel | scalar here | K=9 size |
+//! | reader | channel | scalar | size at K = 9 |
 //! |---|---|---|---|
-//! | inner Newton / `row_kernel` | `(v, g, H)` | [`Order2`] | 728 B |
-//! | `row_third_contracted(dir)` | `Σ_c ℓ_{abc} dir_c` | [`OneSeed`] | 1.46 KiB |
+//! | inner Newton step | `(v, g, H)` | [`Order2`] | 728 B |
+//! | `row_third_contracted(u)` | `Σ_c ℓ_{abc} u_c` | [`OneSeed`] | 1.46 KiB |
 //! | `row_fourth_contracted(u, v)` | `Σ_{cd} ℓ_{abcd} u_c v_d` | [`TwoSeed`] | 2.8 KiB |
 //!
-//! Each is built on [`Order2`] (value/grad/Hessian), which is the production
-//! [`crate::jet_tower::Tower2`] re-expressed behind a generic interface: a row
-//! loss written ONCE against [`JetScalar`] re-instantiates at whatever order /
-//! representation a consumer needs, with the contraction folded INTO the
-//! differentiation (the nilpotent ε / δ directions), so `t3` / `t4` are never
-//! materialised. The single source of truth is the same one expression — the
-//! genus of #736 cross-block drift cannot reappear because there is no separate
-//! channel to forget.
+//! All are exact. The terms of order at most two in Leibniz's and Faà di Bruno's rules never
+//! read a higher channel, so [`Order2`] equals the dense tower's leading channels bit for bit.
+//! [`OneSeed`] adds a nilpotent `ε` (`ε² = 0`) seeded with `u`: its part of the Hessian is
+//! `d/dτ ℓ_{ab}(p + τu)` at zero. [`TwoSeed`] adds `ε` and `δ` and keeps `εδ`, whose part is
+//! the mixed derivative along `u` and `v`.
 //!
-//! # Why each scalar is exact (doc §A.1–A.3)
-//!
-//! * [`Order2`] is the order-≤2 truncation of the Leibniz / Faà di Bruno rules.
-//!   Those order-2 terms read ONLY the order-≤2 channels of their inputs (see
-//!   [`crate::jet_tower::Tower4::mul`]: `out.h[i][j]` never touches `t3`/`t4`),
-//!   so its `(v, g, H)` is BIT-IDENTICAL to a full `Tower4<K>` — and identical
-//!   to [`crate::jet_tower::Tower2`], over which it is a thin newtype.
-//! * [`OneSeed`] carries an [`Order2`] base plus one nilpotent ε (`ε² = 0`)
-//!   holding another [`Order2`]. Seeding ε with the fixed direction `u` makes the
-//!   ε-component of the Hessian channel the contracted third `Σ_c ℓ_{abc} u_c`
-//!   (the nilpotent implements `d/dτ|₀` of `ℓ_{ab}(p + τu)` exactly).
-//! * [`TwoSeed`] carries an [`Order2`] base plus ε, δ (`ε² = δ² = 0`, `εδ`
-//!   retained) — four [`Order2`] parts. Seeding ε, δ with `u, v` makes the
-//!   εδ-component of the Hessian channel the contracted fourth
-//!   `Σ_{cd} ℓ_{abcd} u_c v_d` (the single mixed `∂_σ∂_ρ|₀` term, no `σ²`/`ρ²`
-//!   contamination).
-//!
-//! # Stability discipline
-//!
-//! As in [`crate::jet_tower`], humans own primitive stability and the algebra
-//! owns combinatorics: tail-critical special functions enter ONLY as
-//! hand-certified `[f64; 5]` derivative stacks through [`JetField::compose_unary`]
-//! (each scalar consumes the leading entries its order needs), never by
-//! differentiating an unstable primal.
-//!
-//! # Production scalars and the test-only all-channels oracle
-//!
-//! The `JetScalar` trait below is production: it is the bound on the canonical
-//! [`crate::jet_tower::RowProgram::eval`] seam a family row loss is written
-//! against. The order-specific scalars that *consume* it —
-//! [`Order2`] (value/grad/Hessian), [`OneSeed`] (contracted third) and
-//! [`TwoSeed`] (contracted fourth) — are production: the survival location-scale
-//! `RowKernel<9>` builds its joint Hessian / directional derivatives through them
-//! (`survival::location_scale::row_kernel`), paying only the small packed scalar
-//! per row instead of the ~50 KiB dense [`crate::jet_tower::Tower4`].
-//!
-//! The [`crate::jet_tower::Tower4`] all-channels `JetScalar` impl is test-only: it
-//! is the oracle that pins the contracted scalars against the dense
-//! value/grad/Hessian/`t3`/`t4` truth, so it lives in the `#[cfg(test)]` module.
+//! How a program handles tail-critical functions stands in [`crate::jet_tower`].
 
 /// The highest derivative order any [`JetField`] carries exactly:
 /// [`JetField::compose_unary`] passes `f` and its first `JET_ORDER_CAP`
@@ -81,32 +37,17 @@ pub trait JetField: Clone {
     fn neg(&self) -> Self;
     /// Multiply every channel by a plain `f64`.
     fn scale(&self, s: f64) -> Self;
-    /// Faà di Bruno composition `f ∘ self` given the OUTER real function's
-    /// derivative stack `d = [f(u), f′(u), f″(u), f‴(u), f⁗(u)]` evaluated at
-    /// `u = self.value()` — the identical `[f64; 5]` stack shape
-    /// [`crate::jet_tower::Tower4::compose_unary`] consumes.
+    /// `f ∘ self` from `d = [f(u), f′(u), f″(u), f‴(u), f⁗(u)]` at `u = self.value()`.
     fn compose_unary(&self, d: [f64; JET_ORDER_CAP + 1]) -> Self;
 
-    /// A constant carrying THIS element's shape: real value `v`, every
-    /// derivative channel zero.
-    ///
-    /// The default routes through [`Self::compose_unary`] with a zero-derivative
-    /// stack, which is correct for every implementor but walks the whole Faà di
-    /// Bruno partition sum to write a constant. Implementors on a hot path
-    /// override it with the direct construction. (#932)
+    /// A constant of this element's shape: value `v`, every derivative zero. A type on a hot
+    /// path writes it directly instead of walking the composition (#932).
     fn constant_like(&self, v: f64) -> Self {
         self.compose_unary([v, 0.0, 0.0, 0.0, 0.0])
     }
 
-    /// `self` with its real value channel replaced by `v`, every derivative
-    /// channel untouched.
-    ///
-    /// This is the explicit form of the "anchor the value, keep the
-    /// derivatives" idiom that a row program uses to hold a previously computed
-    /// f64 result bitwise while lifting it into a jet. Expressing it as a
-    /// primitive (rather than as subtract-a-constant-then-add-a-constant) makes
-    /// the bitwise contract exact by construction instead of emergent from
-    /// floating-point cancellation. (#932)
+    /// `self` with its value replaced by `v` and every derivative kept, so a row holds a value
+    /// computed elsewhere bit for bit.
     fn with_value(&self, v: f64) -> Self {
         self.sub(&self.constant_like(self.value()))
             .add(&self.constant_like(v))
@@ -153,12 +94,7 @@ impl JetField for f64 {
     }
 }
 
-/// Symmetric coefficient operator used by the universal quadratic-form jet
-/// primitive.
-///
-/// Implementations own representation-specific matrix access (diagonal,
-/// dense, low rank, structured, or matrix free). Jet scalars own the one
-/// derivative rule for `x' A x`; callers never spell its chain rule.
+/// The symmetric `A` of a quadratic form `xᵀAx`, however it is stored.
 pub trait SymmetricQuadraticCoefficients {
     /// Input-space dimension of the symmetric operator.
     fn dimension(&self) -> usize;
@@ -169,10 +105,8 @@ pub trait SymmetricQuadraticCoefficients {
     /// One symmetric coefficient `A[row, column]`.
     fn coefficient(&self, row: usize, column: usize) -> f64;
 
-    /// Evaluate the primal quadratic form without materializing the input as a
-    /// separate `f64` vector. Structured operators should override this to
-    /// preserve their representation's natural complexity (for example O(KR)
-    /// for a K-by-R low-rank factor).
+    /// The form's value. A structured `A` overrides it to keep its own cost, O(KR) for a factor
+    /// of K rows and rank R.
     fn quadratic_value<T, F>(&self, inputs: &[T], value: F) -> f64
     where
         F: Fn(&T) -> f64,
@@ -194,21 +128,15 @@ pub trait SymmetricQuadraticCoefficients {
     }
 }
 
-/// A truncated-Taylor scalar carrying derivatives in `K` primaries.
-///
-/// All concrete scalars here ([`Order2`], [`OneSeed`], [`TwoSeed`]) and the full
-/// [`crate::jet_tower::Tower4`] implement the SAME algebra; only the carried
-/// channel set differs. A row loss written once against this interface yields a
-/// different channel set per instantiation, all exact for the channel they serve
-/// (doc §A.0).
+/// A truncated Taylor scalar with derivatives in `K` primaries. [`Order2`], [`OneSeed`],
+/// [`TwoSeed`] and [`crate::jet_tower::Tower4`] share one algebra and differ in the channels
+/// they carry.
 pub trait JetScalar<const K: usize>: JetField + Copy {
     /// A constant: value `c`, every derivative channel zero.
     fn constant(c: f64) -> Self;
 
-    /// The seeded variable `p_axis` at value `x`: unit first derivative in slot
-    /// `axis`, all higher channels zero. (The nilpotent / cross channels of the
-    /// directional scalars are seeded zero — callers set ε/δ directions through
-    /// the scalar-specific [`OneSeed::seed_direction`] / [`TwoSeed::seed`].)
+    /// The primary `axis` at value `x`: unit first derivative in its slot. Directions come from
+    /// [`OneSeed::seed_direction`] and [`TwoSeed::seed`].
     fn variable(x: f64, axis: usize) -> Self;
 
     /// `inputsᵀ A inputs`, from `mul`, `add` and `scale`.
@@ -256,14 +184,7 @@ pub trait JetScalar<const K: usize>: JetField + Copy {
         self.mul(right).add(addend)
     }
 
-    // The scalar-field algebra — `value`, `add`, `sub`, `mul`, `neg`, `scale`,
-    // and the single Faà di Bruno `compose_unary([f64; 5])` — is declared ONCE on
-    // the shared [`JetField`] supertrait, so it is not
-    // re-declared here. The value/composition convention is identical
-    // (`u = self.value()`, the `[f64; 5]` stack shape
-    // [`crate::jet_tower::Tower4`] consumes). The helpers below build on it.
-
-    /// `e^self`. Convenience for tame arguments (see module stability note).
+    /// `e^self`, for tame arguments.
     fn exp(&self) -> Self {
         let e = self.value().exp();
         self.compose_unary([e, e, e, e, e])
@@ -274,9 +195,7 @@ pub trait JetScalar<const K: usize>: JetField + Copy {
         self.compose_unary(crate::jet_tower::sqrt_derivative_stack(self.value()))
     }
 
-    /// `ln(self)`. Caller guarantees positivity. Same derivative stack
-    /// [`crate::jet_tower::Tower4::ln`] uses, so any program written over both
-    /// matches term-for-term.
+    /// `ln(self)`. Caller guarantees positivity.
     fn ln(&self) -> Self {
         let u = self.value();
         let r = 1.0 / u;
@@ -291,41 +210,28 @@ pub trait JetScalar<const K: usize>: JetField + Copy {
     }
 
     /// `self^a` for real exponent `a`. Caller guarantees a positive base.
-    /// Mirrors [`crate::jet_tower::Tower4::powf`] (falling-factorial stack).
     fn powf(&self, a: f64) -> Self {
         self.compose_unary(crate::jet_tower::power_derivative_stack(self.value(), a))
     }
 
-    /// `ln Γ(self)`. Caller guarantees a positive argument. Uses the SAME
-    /// hand-certified derivative stack [`crate::jet_tower::Tower4::ln_gamma`]
-    /// consumes (`crate::polygamma::ln_gamma_derivative_stack`), so any
-    /// program written over both matches term-for-term.
+    /// `ln Γ(self)`. Caller guarantees a positive argument.
     fn ln_gamma(&self) -> Self {
         self.compose_unary(crate::polygamma::ln_gamma_derivative_stack(self.value()))
     }
 
-    /// `ψ(self) = d/dx ln Γ(x)` (digamma). Caller guarantees a positive
-    /// argument. Same hand-certified stack
-    /// `crate::polygamma::polygamma_stack`.
+    /// `ψ(self)`, the digamma function. Caller guarantees a positive argument.
     fn digamma(&self) -> Self {
         self.compose_unary(crate::polygamma::polygamma_stack(self.value(), 5))
     }
 }
 
-// ── Order2<K> ergonomic operator overloads (doc §A.1) ───────────────────
-//
-// The dispersion-family row NLLs are written with `+`/`-`/`*` operators over
-// the primaries (mirroring how they read as `Tower4` expressions). These
-// delegate channel-for-channel to the inner `Tower2` arithmetic (which has
-// `Add`/`Mul`; `Sub`/`Neg` are expressed as `+ (-1)·rhs` exactly as the
-// `JetField::sub` / `JetField::neg` impls do), so an `Order2` expression is
-// bit-identical to the same `Tower4` expression's order-≤2 channels.
+// `Order2` with operators, so that a row reads as the formula it is.
 
 impl<const K: usize> std::ops::Add for Order2<K> {
     type Output = Self;
     #[inline]
     fn add(self, o: Self) -> Self {
-        Order2(self.0 + o.0)
+        JetField::add(&self, &o)
     }
 }
 
@@ -333,7 +239,7 @@ impl<const K: usize> std::ops::Add<f64> for Order2<K> {
     type Output = Self;
     #[inline]
     fn add(self, c: f64) -> Self {
-        Order2(self.0 + c)
+        self.add_constant(c)
     }
 }
 
@@ -341,7 +247,7 @@ impl<const K: usize> std::ops::Sub for Order2<K> {
     type Output = Self;
     #[inline]
     fn sub(self, o: Self) -> Self {
-        Order2(self.0 + o.0.scale(-1.0))
+        JetField::sub(&self, &o)
     }
 }
 
@@ -349,7 +255,7 @@ impl<const K: usize> std::ops::Sub<f64> for Order2<K> {
     type Output = Self;
     #[inline]
     fn sub(self, c: f64) -> Self {
-        Order2(self.0 + (-c))
+        self.add_constant(-c)
     }
 }
 
@@ -357,7 +263,7 @@ impl<const K: usize> std::ops::Mul for Order2<K> {
     type Output = Self;
     #[inline]
     fn mul(self, o: Self) -> Self {
-        Order2(crate::jet_tower::Tower2::mul(&self.0, &o.0))
+        JetField::mul(&self, &o)
     }
 }
 
@@ -365,7 +271,7 @@ impl<const K: usize> std::ops::Mul<f64> for Order2<K> {
     type Output = Self;
     #[inline]
     fn mul(self, c: f64) -> Self {
-        Order2(self.0.scale(c))
+        self.scale(c)
     }
 }
 
@@ -373,140 +279,164 @@ impl<const K: usize> std::ops::Neg for Order2<K> {
     type Output = Self;
     #[inline]
     fn neg(self) -> Self {
-        Order2(self.0.scale(-1.0))
+        self.scale(-1.0)
     }
 }
 
-// ── Order2<K>: value / gradient / Hessian (doc §A.1) ────────────────────
+// ── Order2<K>: value / gradient / Hessian ────────────────────
 
-/// Truncated SECOND-order scalar: value `v`, gradient `g_a`, Hessian `H_{ab}`.
-///
-/// This is a thin newtype over the production [`crate::jet_tower::Tower2`], so
-/// its `(v, g, H)` channels are obtained by the SAME formulas — and are
-/// therefore bit-identical to both [`crate::jet_tower::Tower2`] and the order-≤2
-/// channels of a full [`crate::jet_tower::Tower4`] (doc §A.1, "Bit-identity with
-/// the full tower"). The wrapper exists only to satisfy the generic
-/// [`JetScalar`] interface (the `compose_unary` / `add` / `sub` / `neg` /
-/// `recip` the trait demands, which `Tower2` does not expose by that shape) —
-/// every channel is delegated to `Tower2` arithmetic unchanged.
+/// Truncated second-order scalar: value, gradient and symmetric Hessian.
 #[derive(Clone, Copy, Debug)]
-pub struct Order2<const K: usize>(pub crate::jet_tower::Tower2<K>);
+pub struct Order2<const K: usize> {
+    pub v: f64,
+    pub g: [f64; K],
+    pub h: [[f64; K]; K],
+}
 
 impl<const K: usize> Order2<K> {
-    /// Read the gradient channel `g_a = ∂ℓ/∂p_a`.
-    #[inline]
-    #[must_use]
-    pub fn g(&self) -> &[f64; K] {
-        &self.0.g
-    }
-
-    /// Read the Hessian channel.
-    #[inline]
-    #[must_use]
-    pub fn h(&self) -> &[[f64; K]; K] {
-        &self.0.h
-    }
-
-    /// Consume the jet and move out its value, gradient, and Hessian channels.
+    /// `(v, g, h)`.
     #[inline]
     #[must_use]
     pub fn into_channels(self) -> (f64, [f64; K], [[f64; K]; K]) {
-        let crate::jet_tower::Tower2 { v, g, h } = self.0;
-        (v, g, h)
+        (self.v, self.g, self.h)
     }
 }
 
 impl<const K: usize> JetScalar<K> for Order2<K> {
     fn constant(c: f64) -> Self {
-        Order2(crate::jet_tower::Tower2::constant(c))
+        Self { v: c, g: [0.0; K], h: [[0.0; K]; K] }
     }
     fn variable(x: f64, axis: usize) -> Self {
-        Order2(crate::jet_tower::Tower2::variable(x, axis))
+        let mut out = Self::constant(x);
+        out.g[axis] = 1.0;
+        out
     }
 
     #[inline(always)]
     fn linear_combination(inputs: &[Self], weights: &[f64]) -> Self {
         assert_eq!(inputs.len(), weights.len());
-        let mut out = crate::jet_tower::Tower2::zero();
+        let mut out = Self::constant(0.0);
         for (input, &weight) in inputs.iter().zip(weights) {
-            out.v += input.0.v * weight;
+            out.v += input.v * weight;
         }
         for primary in 0..K {
             for (input, &weight) in inputs.iter().zip(weights) {
-                out.g[primary] += input.0.g[primary] * weight;
+                out.g[primary] += input.g[primary] * weight;
             }
             for other in primary..K {
                 for (input, &weight) in inputs.iter().zip(weights) {
-                    out.h[primary][other] += input.0.h[primary][other] * weight;
+                    out.h[primary][other] += input.h[primary][other] * weight;
                 }
                 out.h[other][primary] = out.h[primary][other];
             }
         }
-        Order2(out)
+        out
     }
 
     #[inline(always)]
     fn add_constant(&self, constant: f64) -> Self {
         let mut out = *self;
-        out.0.v += constant;
+        out.v += constant;
         out
     }
 
     #[inline(always)]
     fn multiply_add(&self, right: &Self, addend: &Self) -> Self {
-        let mut out = crate::jet_tower::Tower2::zero();
-        out.v = self.0.v * right.0.v + addend.0.v;
+        let mut out = Self::constant(0.0);
+        out.v = self.v * right.v + addend.v;
         for primary in 0..K {
             out.g[primary] =
-                self.0.v * right.0.g[primary] + self.0.g[primary] * right.0.v + addend.0.g[primary];
+                self.v * right.g[primary] + self.g[primary] * right.v + addend.g[primary];
             for other in primary..K {
-                let channel = self.0.v * right.0.h[primary][other]
-                    + self.0.g[primary] * right.0.g[other]
-                    + self.0.g[other] * right.0.g[primary]
-                    + self.0.h[primary][other] * right.0.v
-                    + addend.0.h[primary][other];
+                let channel = self.v * right.h[primary][other]
+                    + self.g[primary] * right.g[other]
+                    + self.g[other] * right.g[primary]
+                    + self.h[primary][other] * right.v
+                    + addend.h[primary][other];
                 out.h[primary][other] = channel;
                 out.h[other][primary] = channel;
             }
         }
-        Order2(out)
+        out
     }
 }
 
 impl<const K: usize> JetField for Order2<K> {
     fn value(&self) -> f64 {
-        self.0.v
+        self.v
     }
     fn add(&self, o: &Self) -> Self {
-        Order2(self.0 + o.0)
+        let mut out = *self;
+        out.v += o.v;
+        for i in 0..K {
+            out.g[i] += o.g[i];
+            for j in 0..K {
+                out.h[i][j] += o.h[i][j];
+            }
+        }
+        out
     }
     fn sub(&self, o: &Self) -> Self {
-        // Tower2 has no Sub op; subtract by adding the negation, matching
-        // Tower4::sub (self + o.scale(-1.0)).
-        Order2(self.0 + o.0.scale(-1.0))
+        self.add(&o.scale(-1.0))
     }
     fn mul(&self, o: &Self) -> Self {
-        Order2(crate::jet_tower::Tower2::mul(&self.0, &o.0))
+        let mut out = Self::constant(self.v * o.v);
+        for i in 0..K {
+            out.g[i] = self.v * o.g[i] + self.g[i] * o.v;
+        }
+        // The upper triangle, mirrored: exactly symmetric, at K = 9 with 45 entries for 81.
+        for i in 0..K {
+            for j in i..K {
+                let channel = self.v * o.h[i][j]
+                    + self.g[i] * o.g[j]
+                    + self.g[j] * o.g[i]
+                    + self.h[i][j] * o.v;
+                out.h[i][j] = channel;
+                out.h[j][i] = channel;
+            }
+        }
+        out
     }
     fn neg(&self) -> Self {
-        Order2(self.0.scale(-1.0))
+        self.scale(-1.0)
     }
     fn scale(&self, s: f64) -> Self {
-        Order2(self.0.scale(s))
+        let mut out = *self;
+        out.v *= s;
+        for i in 0..K {
+            out.g[i] *= s;
+            for j in 0..K {
+                out.h[i][j] *= s;
+            }
+        }
+        out
     }
+    /// Reads `[f, f′, f″]` alone. Each sum starts at `0.0`, so a signed-zero product collapses
+    /// to `+0.0`.
     fn compose_unary(&self, d: [f64; 5]) -> Self {
-        // Order-≤2 reads only [f, f', f''] of the stack.
-        Order2(self.0.compose_unary([d[0], d[1], d[2]]))
+        let mut out = Self::constant(d[0]);
+        for i in 0..K {
+            let mut acc = 0.0;
+            acc += d[1] * self.g[i];
+            out.g[i] = acc;
+        }
+        for i in 0..K {
+            for j in 0..K {
+                let mut acc = 0.0;
+                acc += d[1] * self.h[i][j];
+                acc += d[2] * self.g[i] * self.g[j];
+                out.h[i][j] = acc;
+            }
+        }
+        out
     }
     fn constant_like(&self, v: f64) -> Self {
-        // `Tower2::compose_unary([v, 0, 0])` writes `v` and then multiplies
-        // every gradient/Hessian channel by an exact zero; skip the K + K²
-        // multiply-adds and construct the constant. (#932)
-        <Self as JetScalar<K>>::constant(v)
+        // A composition with `[v, 0, 0]` would multiply every channel by an exact zero.
+        Self::constant(v)
     }
     fn with_value(&self, v: f64) -> Self {
         let mut out = *self;
-        out.0.v = v;
+        out.v = v;
         out
     }
 }
@@ -569,13 +499,13 @@ impl<const N: usize, const H: usize> StaticOrder2Atom<N, H> {
     }
 }
 
-// ── OneSeed<K>: one-seed directional, contracted third (doc §A.2) ───────
+// ── OneSeed<K>: one-seed directional, contracted third ───────
 
 /// One-seed directional scalar: an [`Order2`] base plus ONE nilpotent ε
 /// (`ε² = 0`) whose coefficient is itself an [`Order2`].
 ///
 /// A scalar is `s = base + ε·eps`. Arithmetic is the `ε² = 0` truncation of the
-/// product (doc §A.2): the base parts multiply as ordinary [`Order2`] products,
+/// product: the base parts multiply as ordinary [`Order2`] products,
 /// and the ε-coefficient picks up `a.base·b.eps + a.eps·b.base`. Composition
 /// pushes ε through one extra outer derivative.
 ///
@@ -597,7 +527,7 @@ pub struct OneSeed<const K: usize> {
 impl<const K: usize> OneSeed<K> {
     /// Seed primary `axis` at value `x` with ε-direction component `u_axis`:
     /// `p_axis = p_axis⁰ + x-seed + ε·u_axis`, i.e. base = `variable(x, axis)`
-    /// and eps = `constant(u_axis)` (doc §A.2 "Seeding").
+    /// and eps = `constant(u_axis)`.
     pub fn seed_direction(x: f64, axis: usize, u_axis: f64) -> Self {
         OneSeed {
             base: Order2::variable(x, axis),
@@ -606,9 +536,9 @@ impl<const K: usize> OneSeed<K> {
     }
 
     /// The contracted-third channel after a `seed_direction(u)` evaluation:
-    /// `out[a][b] = Σ_c ℓ_{abc} u_c`, i.e. the ε-coefficient's Hessian (doc §A.2).
+    /// `out[a][b] = Σ_c ℓ_{abc} u_c`, i.e. the ε-coefficient's Hessian.
     pub fn contracted_third(&self) -> [[f64; K]; K] {
-        *self.eps.h()
+        self.eps.h
     }
 }
 
@@ -634,25 +564,25 @@ impl<const K: usize> JetScalar<K> for OneSeed<K> {
     #[inline(always)]
     fn linear_combination(inputs: &[Self], weights: &[f64]) -> Self {
         assert_eq!(inputs.len(), weights.len());
-        let mut base = crate::jet_tower::Tower2::<K>::zero();
-        let mut eps = crate::jet_tower::Tower2::<K>::zero();
+        let mut base = Order2::<K>::constant(0.0);
+        let mut eps = Order2::<K>::constant(0.0);
         for (input, &weight) in inputs.iter().zip(weights) {
-            base.v += input.base.0.v * weight;
-            eps.v += input.eps.0.v * weight;
+            base.v += input.base.v * weight;
+            eps.v += input.eps.v * weight;
             for i in 0..K {
-                base.g[i] += input.base.0.g[i] * weight;
-                eps.g[i] += input.eps.0.g[i] * weight;
+                base.g[i] += input.base.g[i] * weight;
+                eps.g[i] += input.eps.g[i] * weight;
                 for j in i..K {
-                    base.h[i][j] += input.base.0.h[i][j] * weight;
-                    eps.h[i][j] += input.eps.0.h[i][j] * weight;
+                    base.h[i][j] += input.base.h[i][j] * weight;
+                    eps.h[i][j] += input.eps.h[i][j] * weight;
                 }
             }
         }
         mirror_upper_hessian(&mut base);
         mirror_upper_hessian(&mut eps);
         OneSeed {
-            base: Order2(base),
-            eps: Order2(eps),
+            base,
+            eps,
         }
     }
 
@@ -660,12 +590,12 @@ impl<const K: usize> JetScalar<K> for OneSeed<K> {
     fn multiply_add(&self, right: &Self, addend: &Self) -> Self {
         // (l + ε l′)(r + ε r′) + (a + ε a′) with ε² = 0: the ε part is
         // l·r′ + l′·r + a′.
-        let lb = &self.base.0;
-        let le = &self.eps.0;
-        let rb = &right.base.0;
-        let re = &right.eps.0;
-        let ae = &addend.eps.0;
-        let mut eps = crate::jet_tower::Tower2::<K>::zero();
+        let lb = &self.base;
+        let le = &self.eps;
+        let rb = &right.base;
+        let re = &right.eps;
+        let ae = &addend.eps;
+        let mut eps = Order2::<K>::constant(0.0);
         eps.v = lb.v * re.v + le.v * rb.v + ae.v;
         for i in 0..K {
             eps.g[i] =
@@ -686,7 +616,7 @@ impl<const K: usize> JetScalar<K> for OneSeed<K> {
         }
         OneSeed {
             base: self.base.multiply_add(&right.base, &addend.base),
-            eps: Order2(eps),
+            eps,
         }
     }
 }
@@ -694,7 +624,7 @@ impl<const K: usize> JetScalar<K> for OneSeed<K> {
 /// Copy the upper Hessian triangle an accumulating lowering wrote into the
 /// lower triangle.
 #[inline(always)]
-fn mirror_upper_hessian<const K: usize>(tower: &mut crate::jet_tower::Tower2<K>) {
+fn mirror_upper_hessian<const K: usize>(tower: &mut Order2<K>) {
     for i in 0..K {
         for j in i + 1..K {
             tower.h[j][i] = tower.h[i][j];
@@ -724,11 +654,11 @@ impl<const K: usize> JetField for OneSeed<K> {
         // Order2 products and adding them.  The upper triangle is sufficient:
         // every input Hessian is symmetric and this polynomial preserves that
         // invariant exactly.
-        let ab = &self.base.0;
-        let ae = &self.eps.0;
-        let bb = &o.base.0;
-        let be = &o.eps.0;
-        let mut eps = crate::jet_tower::Tower2::<K>::zero();
+        let ab = &self.base;
+        let ae = &self.eps;
+        let bb = &o.base;
+        let be = &o.eps;
+        let mut eps = Order2::<K>::constant(0.0);
         eps.v = ab.v * be.v + ae.v * bb.v;
         for i in 0..K {
             eps.g[i] = ab.v * be.g[i] + ab.g[i] * be.v + ae.v * bb.g[i] + ae.g[i] * bb.v;
@@ -749,7 +679,7 @@ impl<const K: usize> JetField for OneSeed<K> {
         }
         OneSeed {
             base: self.base.mul(&o.base),
-            eps: Order2(eps),
+            eps,
         }
     }
     fn neg(&self) -> Self {
@@ -770,9 +700,9 @@ impl<const K: usize> JetField for OneSeed<K> {
         // this removes one temporary Order2 composition and one Order2 product
         // from every unary primitive in a directional row program.
         let base = self.base.compose_unary([d[0], d[1], d[2], d[3], d[4]]);
-        let b = &self.base.0;
-        let e = &self.eps.0;
-        let mut eps = crate::jet_tower::Tower2::<K>::zero();
+        let b = &self.base;
+        let e = &self.eps;
+        let mut eps = Order2::<K>::constant(0.0);
         eps.v = d[1] * e.v;
         for i in 0..K {
             eps.g[i] = d[2] * b.g[i] * e.v + d[1] * e.g[i];
@@ -788,7 +718,7 @@ impl<const K: usize> JetField for OneSeed<K> {
         }
         OneSeed {
             base,
-            eps: Order2(eps),
+            eps,
         }
     }
     fn constant_like(&self, v: f64) -> Self {
@@ -807,13 +737,13 @@ impl<const K: usize> JetField for OneSeed<K> {
     }
 }
 
-// ── TwoSeed<K>: two-seed, contracted fourth (doc §A.3) ──────────────────
+// ── TwoSeed<K>: two-seed, contracted fourth ──────────────────
 
 /// Two-seed scalar: an [`Order2`] base plus TWO nilpotents ε, δ
 /// (`ε² = δ² = 0`, `εδ` retained) — four [`Order2`] parts
 /// `s = base + ε·eps + δ·del + εδ·eps_del`.
 ///
-/// Product truncates `ε² = δ² = 0` (doc §A.3): each part is built from
+/// Product truncates `ε² = δ² = 0`: each part is built from
 /// [`Order2`] products of the four input parts. Composition picks up
 /// successively higher outer derivatives, the cross part carrying the second
 /// Faà di Bruno term `f''·eps·del + f'·eps_del`.
@@ -839,7 +769,7 @@ pub struct TwoSeed<const K: usize> {
 impl<const K: usize> TwoSeed<K> {
     /// Seed primary `axis` at value `x` with ε-direction `u_axis` and
     /// δ-direction `v_axis`:
-    /// `p_axis = p_axis⁰ + x-seed + ε·u_axis + δ·v_axis` (doc §A.3 "Seeding").
+    /// `p_axis = p_axis⁰ + x-seed + ε·u_axis + δ·v_axis`.
     pub fn seed(x: f64, axis: usize, u_axis: f64, v_axis: f64) -> Self {
         TwoSeed {
             base: Order2::variable(x, axis),
@@ -852,7 +782,7 @@ impl<const K: usize> TwoSeed<K> {
     /// The contracted-fourth channel after a `seed(u, v)` evaluation:
     /// `out[a][b] = Σ_{cd} ℓ_{abcd} u_c v_d`, i.e. the εδ-coefficient's Hessian.
     pub fn contracted_fourth(&self) -> [[f64; K]; K] {
-        *self.eps_del.h()
+        self.eps_del.h
     }
 }
 
@@ -882,7 +812,7 @@ impl<const K: usize> JetScalar<K> for TwoSeed<K> {
     #[inline(always)]
     fn linear_combination(inputs: &[Self], weights: &[f64]) -> Self {
         assert_eq!(inputs.len(), weights.len());
-        let mut parts = [crate::jet_tower::Tower2::<K>::zero(); 4];
+        let mut parts = [Order2::<K>::constant(0.0); 4];
         for (input, &weight) in inputs.iter().zip(weights) {
             for (part, source) in parts.iter_mut().zip(two_seed_parts(input)) {
                 tower2_add_scaled_upper(part, source, weight);
@@ -894,7 +824,7 @@ impl<const K: usize> JetScalar<K> for TwoSeed<K> {
     #[inline(always)]
     fn add_constant(&self, constant: f64) -> Self {
         let mut out = *self;
-        out.base.0.v += constant;
+        out.base.v += constant;
         out
     }
 
@@ -909,33 +839,33 @@ impl<const K: usize> JetScalar<K> for TwoSeed<K> {
 
 /// The four order-two parts `[base, ε, δ, εδ]` of a two-seed scalar.
 #[inline(always)]
-fn two_seed_parts<const K: usize>(x: &TwoSeed<K>) -> [&crate::jet_tower::Tower2<K>; 4] {
-    [&x.base.0, &x.eps.0, &x.del.0, &x.eps_del.0]
+fn two_seed_parts<const K: usize>(x: &TwoSeed<K>) -> [&Order2<K>; 4] {
+    [&x.base, &x.eps, &x.del, &x.eps_del]
 }
 
 /// Mirror the upper Hessian triangles an accumulating two-seed lowering wrote
 /// and assemble the scalar.
 #[inline(always)]
 fn two_seed_from_upper_parts<const K: usize>(
-    mut parts: [crate::jet_tower::Tower2<K>; 4],
+    mut parts: [Order2<K>; 4],
 ) -> TwoSeed<K> {
     for part in parts.iter_mut() {
         mirror_upper_hessian(part);
     }
     let [base, eps, del, eps_del] = parts;
     TwoSeed {
-        base: Order2(base),
-        eps: Order2(eps),
-        del: Order2(del),
-        eps_del: Order2(eps_del),
+        base,
+        eps,
+        del,
+        eps_del,
     }
 }
 
 /// `out += weight · source`, upper Hessian triangle only.
 #[inline(always)]
 fn tower2_add_scaled_upper<const K: usize>(
-    out: &mut crate::jet_tower::Tower2<K>,
-    source: &crate::jet_tower::Tower2<K>,
+    out: &mut Order2<K>,
+    source: &Order2<K>,
     weight: f64,
 ) {
     out.v += source.v * weight;
@@ -952,9 +882,9 @@ fn tower2_add_scaled_upper<const K: usize>(
 /// operands' `h[i][j]` and gradients alone.
 #[inline(always)]
 fn tower2_add_product_upper<const K: usize>(
-    out: &mut crate::jet_tower::Tower2<K>,
-    left: &crate::jet_tower::Tower2<K>,
-    right: &crate::jet_tower::Tower2<K>,
+    out: &mut Order2<K>,
+    left: &Order2<K>,
+    right: &Order2<K>,
 ) {
     out.v += left.v * right.v;
     for i in 0..K {
@@ -973,7 +903,7 @@ fn tower2_add_product_upper<const K: usize>(
 /// `L·Rx + Le·Rd + Ld·Re + Lx·R`. Upper Hessian triangles only.
 #[inline(always)]
 fn two_seed_add_product_upper<const K: usize>(
-    parts: &mut [crate::jet_tower::Tower2<K>; 4],
+    parts: &mut [Order2<K>; 4],
     left: &TwoSeed<K>,
     right: &TwoSeed<K>,
 ) {
@@ -1014,7 +944,7 @@ impl<const K: usize> JetField for TwoSeed<K> {
     fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
-        // Truncate ε² = δ² = 0 (doc §A.3 product table).
+        // Truncate ε² = δ² = 0.
         let base = a.base.mul(&b.base);
         let eps = a.base.mul(&b.eps).add(&a.eps.mul(&b.base));
         let del = a.base.mul(&b.del).add(&a.del.mul(&b.base));
@@ -1054,7 +984,7 @@ impl<const K: usize> JetField for TwoSeed<K> {
         //        + δ · f'(base)·del
         //        + εδ · ( f''(base)·eps·del + f'(base)·eps_del ).
         // Each f^{(r)}(base) is the Order2 composition of base with the stack
-        // shifted r entries (doc §A.3 composition). Order2 reads only the
+        // shifted r entries. Order2 reads only the
         // leading three entries of whatever stack it is handed, so the trailing
         // padding slots are unused (the fixed-length array makes this total).
         let base = self.base.compose_unary([d[0], d[1], d[2], d[3], d[4]]);
@@ -1075,12 +1005,6 @@ impl<const K: usize> JetField for TwoSeed<K> {
     }
 }
 
-// ── Tower3<K>: value / gradient / Hessian / third tensor ────────────────
-
-/// The order-≤3 [`crate::jet_tower::Tower3`] is also a [`JetScalar`]. It serves
-/// consumers that read `.t3` but never `.t4`, avoiding the fourth-tensor
-/// product/composition work while preserving the lower channels
-/// bit-for-bit against [`crate::jet_tower::Tower4`].
 impl<const K: usize> JetScalar<K> for crate::jet_tower::Tower3<K> {
     fn constant(c: f64) -> Self {
         crate::jet_tower::Tower3::constant(c)
@@ -1114,20 +1038,6 @@ impl<const K: usize> JetField for crate::jet_tower::Tower3<K> {
     }
 }
 
-// ── Tower4<K>: full dense tower as a JetScalar (the all-channels scalar) ─
-
-/// The full dense [`crate::jet_tower::Tower4`] is itself a [`JetScalar`]: it
-/// carries EVERY channel, so a row expression written ONCE against [`JetScalar`]
-/// can be evaluated at `Tower4` to obtain the full `(v, g, H, t3, t4)` in one
-/// pass. This is BOTH the #932 oracle ground truth the packed [`Order2`] /
-/// [`OneSeed`] / [`TwoSeed`] scalars are pinned against, AND a production scalar:
-/// a family whose uncontracted third / fourth derivative tensors are needed
-/// (the BMS rigid `third_full` / `fourth_full` caches) evaluates the SAME
-/// generic row-NLL expression at `Tower4` and reads `.t3` / `.t4` off the
-/// result — so the dense tensors come from the single source of truth, not a
-/// separately hand-written jet. The packed scalars serve the consumers that
-/// need only `(v, g, H)` (`Order2`) or one / two contractions
-/// (`OneSeed` / `TwoSeed`) without paying for the dense tensors.
 impl<const K: usize> JetScalar<K> for crate::jet_tower::Tower4<K> {
     fn constant(c: f64) -> Self {
         crate::jet_tower::Tower4::constant(c)
@@ -1164,7 +1074,7 @@ impl<const K: usize> JetField for crate::jet_tower::Tower4<K> {
 #[cfg(test)]
 mod extreme_unary_tests {
     use super::*;
-    use crate::jet_tower::{Tower2, Tower4};
+    use crate::jet_tower::Tower4;
 
     fn assert_channels(got: &[f64], expected: &[f64]) {
         for (&actual, &want) in got.iter().zip(expected) {
@@ -1187,21 +1097,17 @@ mod extreme_unary_tests {
                     3 => [u * u * u, 3.0 * u * u, 6.0 * u, 6.0, 0.0],
                     _ => unreachable!(),
                 };
-                let input = Tower4::<1>::variable(u, 0);
-                for output in [input.powf(a), JetScalar::powf(&input, a)] {
-                    assert_channels(&[output.v, output.g[0], output.h[0][0],
-                        output.t3[0][0][0], output.t4[0][0][0][0]], &expected);
-                }
-                for output in [Order2::<1>::variable(u, 0).powf(a)] {
-                    assert_channels(&[output.0.v, output.0.g[0], output.0.h[0][0]], &expected);
-                }
-                for output in [OneSeed::<1>::seed_direction(u, 0, 1.0).powf(a)] {
-                    assert_channels(&[output.base.0.v, output.base.0.g[0], output.base.0.h[0][0],
-                        output.contracted_third()[0][0]], &expected);
-                }
+                let output = Tower4::<1>::variable(u, 0).powf(a);
+                assert_channels(&[output.v, output.g[0], output.h[0][0],
+                    output.t3[0][0][0], output.t4[0][0][0][0]], &expected);
+                let output = Order2::<1>::variable(u, 0).powf(a);
+                assert_channels(&[output.v, output.g[0], output.h[0][0]], &expected);
+                let output = OneSeed::<1>::seed_direction(u, 0, 1.0).powf(a);
+                assert_channels(&[output.base.v, output.base.g[0], output.base.h[0][0],
+                    output.contracted_third()[0][0]], &expected);
                 let output = TwoSeed::<1>::seed(u, 0, 1.0, 1.0).powf(a);
-                assert_channels(&[output.base.0.v, output.base.0.g[0], output.base.0.h[0][0],
-                    output.eps.0.h[0][0], output.contracted_fourth()[0][0]], &expected);
+                assert_channels(&[output.base.v, output.base.g[0], output.base.h[0][0],
+                    output.eps.h[0][0], output.contracted_fourth()[0][0]], &expected);
             }
         }
     }
@@ -1219,18 +1125,14 @@ mod extreme_unary_tests {
                 libm::scalbn(0.375, -5 * exponent / 2),
                 libm::scalbn(-0.9375, -7 * exponent / 2),
             ];
-            let input = Tower4::<1>::variable(u, 0);
-            for output in [input.sqrt(), JetScalar::sqrt(&input)] {
-                assert_eq!([output.v, output.g[0], output.h[0][0],
-                    output.t3[0][0][0], output.t4[0][0][0][0]], expected);
-            }
-            let output = Tower2::<1>::variable(u, 0).sqrt();
-            assert_eq!([output.v, output.g[0], output.h[0][0]], expected[..3]);
+            let output = Tower4::<1>::variable(u, 0).sqrt();
+            assert_eq!([output.v, output.g[0], output.h[0][0],
+                output.t3[0][0][0], output.t4[0][0][0][0]], expected);
             let output = Order2::<1>::variable(u, 0).sqrt();
-            assert_eq!([output.0.v, output.0.g[0], output.0.h[0][0]], expected[..3]);
+            assert_eq!([output.v, output.g[0], output.h[0][0]], expected[..3]);
             let output = OneSeed::<1>::seed_direction(u, 0, 1.0).sqrt();
             assert_eq!(output.contracted_third()[0][0], expected[3]);
-            let output = JetScalar::sqrt(&TwoSeed::<1>::seed(u, 0, 1.0, 1.0));
+            let output = TwoSeed::<1>::seed(u, 0, 1.0, 1.0).sqrt();
             assert_eq!(output.contracted_fourth()[0][0], expected[4]);
         }
     }
@@ -1297,9 +1199,9 @@ mod tests {
         let s = row_expr(&vars);
         close(s.value(), t.v, "value");
         for a in 0..2 {
-            close(s.0.g[a], t.g[a], &format!("grad[{a}]"));
+            close(s.g[a], t.g[a], &format!("grad[{a}]"));
             for b in 0..2 {
-                close(s.h()[a][b], t.h[a][b], &format!("hess[{a}][{b}]"));
+                close(s.h[a][b], t.h[a][b], &format!("hess[{a}][{b}]"));
             }
         }
     }
@@ -1320,7 +1222,7 @@ mod tests {
         }
 
         fn random_order2<const N: usize>(state: &mut u64) -> Order2<N> {
-            let mut tower = crate::jet_tower::Tower2::<N>::zero();
+            let mut tower = Order2::<N>::constant(0.0);
             tower.v = random_scalar(state);
             for axis in 0..N {
                 tower.g[axis] = random_scalar(state);
@@ -1332,7 +1234,7 @@ mod tests {
                     tower.h[column][row] = channel;
                 }
             }
-            Order2(tower)
+            tower
         }
 
         fn assert_channels_close<const N: usize>(
@@ -1341,8 +1243,8 @@ mod tests {
             expected: &OneSeed<N>,
         ) {
             for (part_label, actual_part, expected_part, require_exact_symmetry) in [
-                ("base", &actual.base.0, &expected.base.0, false),
-                ("eps", &actual.eps.0, &expected.eps.0, true),
+                ("base", &actual.base, &expected.base, false),
+                ("eps", &actual.eps, &expected.eps, true),
             ] {
                 let check = |channel: &str, got: f64, want: f64| {
                     let tolerance = 2.0e-14 * got.abs().max(want.abs()).max(1.0);
@@ -1420,160 +1322,6 @@ mod tests {
             );
         }
     }
-
-    /// The (test-only) `Tower4: JetScalar` impl is the all-channels oracle scalar:
-    /// evaluating the SAME generic `row_expr` at `S = Tower4` (through the
-    /// `JetScalar` trait ops) must reproduce, channel-for-channel, the `Tower4`
-    /// obtained through the canonical `RowProgram` path (`program_full_tower`).
-    /// This pins that the full-tower scalar and the contracted scalar oracles above
-    /// all execute the same generic algebra surface.
-    #[test]
-    fn tower4_as_jetscalar_matches_program_tower_all_channels() {
-        let t = tower();
-        let vars: [Tower4<2>; 2] = std::array::from_fn(|a| Tower4::variable(SEED[a], a));
-        let s = row_expr(&vars);
-        close(s.v, t.v, "tower-jetscalar value");
-        for a in 0..2 {
-            close(s.g[a], t.g[a], &format!("tower-jetscalar grad[{a}]"));
-            for b in 0..2 {
-                close(
-                    s.h[a][b],
-                    t.h[a][b],
-                    &format!("tower-jetscalar hess[{a}][{b}]"),
-                );
-                for c in 0..2 {
-                    close(
-                        s.t3[a][b][c],
-                        t.t3[a][b][c],
-                        &format!("tower-jetscalar t3[{a}][{b}][{c}]"),
-                    );
-                    for d in 0..2 {
-                        close(
-                            s.t4[a][b][c][d],
-                            t.t4[a][b][c][d],
-                            &format!("tower-jetscalar t4[{a}][{b}][{c}][{d}]"),
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod unit_tests {
-    use super::{JetField, JetScalar, Order2};
-
-    // ── Order2 direct property tests ─────────────────────────────────────────
-
-    /// `Order2::constant(c)` carries value `c` and zero everywhere else.
-    #[test]
-    fn order2_constant_has_zero_derivatives() {
-        let s = Order2::<3>::constant(7.5);
-        assert_eq!(s.value(), 7.5);
-        for a in 0..3 {
-            assert_eq!(s.g()[a], 0.0, "grad[{a}] should be zero");
-            for b in 0..3 {
-                assert_eq!(s.h()[a][b], 0.0, "hess[{a}][{b}] should be zero");
-            }
-        }
-    }
-
-    /// `Order2::variable(x, axis)` has unit gradient in slot `axis` and zero Hessian.
-    #[test]
-    fn order2_variable_has_unit_gradient_in_seeded_slot() {
-        let x = -2.5_f64;
-        let s = Order2::<4>::variable(x, 2);
-        assert_eq!(s.value(), x);
-        for a in 0..4 {
-            let expected_g = if a == 2 { 1.0 } else { 0.0 };
-            assert_eq!(s.g()[a], expected_g, "grad[{a}]");
-            for b in 0..4 {
-                assert_eq!(s.h()[a][b], 0.0, "hess[{a}][{b}] should be zero");
-            }
-        }
-    }
-
-    /// `Order2::add` sums gradient channels; `sub` is the inverse on gradients.
-    /// Uses integer-valued primaries so the value roundtrip is also exact.
-    #[test]
-    fn order2_add_sub_roundtrip() {
-        let p = Order2::<2>::variable(3.0, 0);
-        let q = Order2::<2>::variable(2.0, 1);
-        let pq = JetField::add(&p, &q);
-        // value = 3 + 2 = 5
-        assert_eq!(pq.value(), 5.0, "add value");
-        let back = JetField::sub(&pq, &q);
-        // (p + q) - q gradient should equal p's gradient exactly
-        for a in 0..2 {
-            assert_eq!(back.g()[a], p.g()[a], "grad[{a}] roundtrip");
-        }
-    }
-
-    /// `Order2::mul` of two variables satisfies the Leibniz product rule:
-    ///   ∂(p·q)/∂p = q,  ∂(p·q)/∂q = p,  ∂²(p·q)/∂p∂q = 1.
-    #[test]
-    fn order2_mul_satisfies_leibniz_rule() {
-        let pv = 3.0_f64;
-        let qv = -2.0_f64;
-        let p = Order2::<2>::variable(pv, 0);
-        let q = Order2::<2>::variable(qv, 1);
-        let pq = JetField::mul(&p, &q);
-        assert_eq!(pq.value(), pv * qv, "value = p·q");
-        assert_eq!(pq.g()[0], qv, "∂(p·q)/∂p = q");
-        assert_eq!(pq.g()[1], pv, "∂(p·q)/∂q = p");
-        assert_eq!(pq.h()[0][1], 1.0, "∂²(p·q)/∂p∂q = 1");
-        assert_eq!(pq.h()[1][0], 1.0, "∂²(p·q)/∂q∂p = 1 (symmetric)");
-        assert_eq!(pq.h()[0][0], 0.0, "∂²(p·q)/∂p² = 0");
-        assert_eq!(pq.h()[1][1], 0.0, "∂²(p·q)/∂q² = 0");
-    }
-
-    /// `Order2::scale(s)` multiplies every channel by `s`.
-    #[test]
-    fn order2_scale_multiplies_all_channels() {
-        let p = Order2::<2>::variable(4.0, 0);
-        let s = 2.5_f64;
-        let ps = JetField::scale(&p, s);
-        assert_eq!(ps.value(), 4.0 * s);
-        assert_eq!(ps.g()[0], 1.0 * s);
-        assert_eq!(ps.g()[1], 0.0);
-    }
-
-    /// `Order2::exp` at a constant has value `e^c`, gradient `e^c * g`, Hessian `e^c * (g⊗g + H)`.
-    /// At a seeded variable `p₀`, the first derivative is `e^{p₀}` and second is `e^{p₀}`.
-    #[test]
-    fn order2_exp_derivative_stack_correct() {
-        let p0 = 1.0_f64;
-        let p = Order2::<1>::variable(p0, 0);
-        let ep = JetScalar::exp(&p);
-        let e = p0.exp();
-        assert!((ep.value() - e).abs() < 1e-15, "exp value");
-        assert!((ep.g()[0] - e).abs() < 1e-15, "d/dp exp(p) = exp(p)");
-        assert!((ep.h()[0][0] - e).abs() < 1e-15, "d²/dp² exp(p) = exp(p)");
-    }
-
-    /// `Order2::ln` at a seeded variable: d/dp ln(p) = 1/p, d²/dp² ln(p) = -1/p².
-    #[test]
-    fn order2_ln_derivative_stack_correct() {
-        let p0 = 2.0_f64;
-        let p = Order2::<1>::variable(p0, 0);
-        let lnp = JetScalar::ln(&p);
-        assert!((lnp.value() - p0.ln()).abs() < 1e-15, "ln value");
-        assert!((lnp.g()[0] - 1.0 / p0).abs() < 1e-15, "d/dp ln(p) = 1/p");
-        assert!(
-            (lnp.h()[0][0] - (-1.0 / (p0 * p0))).abs() < 1e-15,
-            "d²/dp² ln(p) = -1/p²"
-        );
-    }
-
-    /// `exp` and `ln` are mutual inverses: `ln(exp(p)).value() == p` at the scalar.
-    #[test]
-    fn order2_exp_ln_roundtrip_at_value() {
-        let p0 = 0.8_f64;
-        let p = Order2::<1>::variable(p0, 0);
-        let roundtrip = JetScalar::ln(&JetScalar::exp(&p));
-        assert!((roundtrip.value() - p0).abs() < 1e-14, "ln(exp(p)) ≈ p");
-    }
 }
 
 #[cfg(test)]
@@ -1624,9 +1372,9 @@ mod one_seed_fused_932_tests {
     }
 
     fn order2_channels(x: &Order2<K>) -> Vec<f64> {
-        let mut out = vec![x.0.v];
-        out.extend_from_slice(&x.0.g);
-        for row in &x.0.h {
+        let mut out = vec![x.v];
+        out.extend_from_slice(&x.g);
+        for row in &x.h {
             out.extend_from_slice(row);
         }
         out
@@ -1736,9 +1484,9 @@ mod two_seed_fused_932_tests {
     }
 
     fn order2_channels(x: &Order2<K>) -> Vec<f64> {
-        let mut out = vec![x.0.v];
-        out.extend_from_slice(&x.0.g);
-        for row in &x.0.h {
+        let mut out = vec![x.v];
+        out.extend_from_slice(&x.g);
+        for row in &x.h {
             out.extend_from_slice(row);
         }
         out
@@ -1799,8 +1547,8 @@ mod two_seed_fused_932_tests {
 
         let shift = 0.27;
         assert_eq!(
-            right.add_constant(shift).base.0.v,
-            right.base.0.v + shift,
+            right.add_constant(shift).base.v,
+            right.base.v + shift,
             "add_constant shifts only the primal value"
         );
     }

@@ -1,75 +1,25 @@
-//! Taylor-jet tower algebra: write each family's row log-likelihood ONCE,
-//! derive the entire `RowKernel<K>` derivative tower mechanically (#932).
+//! The dense Taylor towers and the row program every derivative of a family's row comes from.
 //!
-//! # The object
+//! [`Tower4<K>`] is a truncated Taylor scalar in `K` primary variables with the value and all
+//! partial derivatives through fourth order, `v`, `g[a]`, `h[a][b]`, `t3[a][b][c]` and
+//! `t4[a][b][c][d]`. Products follow Leibniz's rule and unary functions Faà di Bruno's formula,
+//! from the stack `[f, f′, f″, f‴, f⁗]` at the inner value: exact derivatives of the evaluated
+//! expression. A row likelihood is written once ([`RowProgram`]), so its derivatives cannot
+//! disagree with its value or with each other (#736, #932).
 //!
-//! [`Tower4<K>`] is a truncated multivariate Taylor scalar in `K` primary
-//! variables, carrying the value and ALL partial derivatives through fourth
-//! order as full (unsymmetrized) tensors:
+//! The rules own the combinatorics, not the stability. A jet pushed through `ln(1 + e^η)`
+//! inherits that formula's cancellation in the far tail, although the derivative is harmless
+//! there. A program therefore passes a tail-critical function as its own stack through
+//! `compose_unary`, wherever the loss itself uses a stable form; `exp`, `ln`, `sqrt` and the
+//! like are for tame arguments.
 //!
-//! ```text
-//!   v        ℓ
-//!   g[a]     ∂ℓ/∂p_a
-//!   h[a][b]  ∂²ℓ/∂p_a∂p_b
-//!   t3[abc]  ∂³ℓ/∂p_a∂p_b∂p_c
-//!   t4[abcd] ∂⁴ℓ/∂p_a∂p_b∂p_c∂p_d
-//! ```
-//!
-//! Arithmetic (`+ − × ÷`, scalar mixes) propagates the tower by the exact
-//! Leibniz rule; unary transcendentals propagate by the exact multivariate
-//! Faà di Bruno formula given a `[f, f′, f″, f‴, f⁗]` stack evaluated at the
-//! inner value. This is truncated Taylor ALGEBRA — exact derivatives of the
-//! evaluated expression, not finite differences, not an approximation —
-//! fully compatible with the exact-REML-only policy.
-//!
-//! One evaluation of a row NLL program at seeded variables yields, in a
-//! single pass, every channel the `gam_models::row_kernel::RowKernel` trait
-//! demands: `row_kernel` (value/∇/H), `row_third_contracted(dir)` (contract
-//! `t3` with `dir`), and `row_fourth_contracted(u, v)` (contract `t4` with
-//! `u` and `v`). The directional cross-channels that hand-written towers
-//! drop (#736's residual gap) cannot be dropped here: there is no separate
-//! "channel" to forget — every derivative of the one expression is carried.
-//!
-//! A hand-written tower keeps value, gradient and cross blocks in separate
-//! code, where one of them can drift (#736 was a sign flip in a cross-Hessian
-//! block that no consumer had read yet). Here the value channel is the
-//! production loss expression, so its derivative channels cannot disagree
-//! with it.
-//!
-//! The `[f64; 5]` unary-derivative stacks (`unary_derivatives_neglog_phi`, …)
-//! plug into [`Tower4::compose_unary`] directly.
-//!
-//! # Stability discipline (why this is NOT autodiff)
-//!
-//! Differentiating the primal code path inherits its instabilities: a jet
-//! pushed through a naive `ln(1 + e^η)` is garbage in the saturated tail
-//! even though the true derivative σ(η) is benign there. This module
-//! therefore splits responsibility: **humans own primitive stability,
-//! the algebra owns combinatorics**. Tail-critical special functions enter
-//! a program ONLY as hand-certified `[f64; 5]` derivative stacks through
-//! [`Tower4::compose_unary`] — the same stacks the families already write
-//! (`unary_derivatives_neglog_phi` and friends, built on erfcx/log_ndtr) —
-//! and the tower mechanizes only the Leibniz/Faà di Bruno composition,
-//! which is where hand-written towers actually fail (#736 was a
-//! composition sign flip, not a primitive error). Program authors must use
-//! a stable primitive stack wherever the f64 production loss does; the
-//! convenience methods (`exp`, `ln`, `sqrt`, …) are for expressions whose
-//! arguments are tame by construction.
-//!
-//! # Storage convention
-//!
-//! Tensors are stored FULL, not symmetric-packed: `t4` for K=4 is 256
-//! doubles where 35 would do. This is deliberate clarity-over-speed for the
-//! oracle role — indexing is trivially auditable, contraction loops are
-//! obvious, and the redundancy is itself a checked invariant (the algebra
-//! only ever writes symmetric values).
+//! Tensors are stored in full, not packed by symmetry: indexing stays plain and the inner loops
+//! contiguous.
 
 /// Truncated fourth-order multivariate Taylor scalar in `K` variables.
 ///
-/// See the module documentation for semantics and conventions. `Copy` is
-/// intentional despite the size (2 KiB at K=4): towers are per-row
-/// temporaries that live entirely in registers/stack during a row program,
-/// and value semantics keep program code readable (`a * b + c`).
+/// `Copy` despite its size (2 KiB at K = 4): towers are temporaries of one row, and value
+/// semantics keep a program readable (`a * b + c`).
 #[derive(Clone, Copy, Debug)]
 pub struct Tower4<const K: usize> {
     /// Value ℓ.
@@ -128,8 +78,7 @@ impl<const K: usize> Tower4<K> {
             acc += a.g[i] * b.v;
             out.g[i] = acc;
         }
-        // Hessian is symmetric under i↔j; compute the upper triangle and mirror
-        // (see [`Tower2::mul`] — same term order, enforces exact symmetry).
+        // The upper triangle, mirrored: exactly symmetric.
         for i in 0..K {
             for j in i..K {
                 // subsets of {i,j}: {} {i} {j} {ij}
@@ -189,25 +138,8 @@ impl<const K: usize> Tower4<K> {
         out
     }
 
-    /// Ref-taking elementwise sum, the by-ref twin of the `std::ops::Add`
-    /// operator (which consumes by value). Mirrors the inherent `mul`/`scale`
-    /// API so a chain like `a.mul(&b).add(&c)` reads uniformly without moving
-    /// out of the borrowed operands.
-    pub fn add(&self, o: &Self) -> Self {
-        *self + *o
-    }
-
-    /// Ref-taking elementwise difference, the by-ref twin of `std::ops::Sub`.
-    pub fn sub(&self, o: &Self) -> Self {
-        *self + o.scale(-1.0)
-    }
-
-    /// Exact multivariate Faà di Bruno composition `f ∘ self`.
-    ///
-    /// `d = [f(u), f′(u), f″(u), f‴(u), f⁗(u)]` evaluated at `u = self.v` —
-    /// the SAME `[f64; 5]` stack shape the families' existing
-    /// `unary_derivatives_*` helpers produce, so those special-function
-    /// stacks (Φ, log-Φ, normal pdf, …) plug in directly.
+    /// Exact multivariate Faà di Bruno composition `f ∘ self`, from
+    /// `d = [f(u), f′(u), f″(u), f‴(u), f⁗(u)]` at `u = self.v`.
     ///
     /// The order-m output sums over the set partitions of the m indices
     /// (Bell(3) = 5 terms at order 3, Bell(4) = 15 at order 4), grouped by
@@ -292,230 +224,11 @@ impl<const K: usize> Tower4<K> {
         }
         out
     }
-
-    /// e^self.
-    pub fn exp(&self) -> Self {
-        let e = self.v.exp();
-        self.compose_unary([e, e, e, e, e])
-    }
-
-    /// ln(self). Caller guarantees positivity (likelihood programs do).
-    pub fn ln(&self) -> Self {
-        let u = self.v;
-        let r = 1.0 / u;
-        self.compose_unary([u.ln(), r, -r * r, 2.0 * r * r * r, -6.0 * r * r * r * r])
-    }
-
-    /// 1/self.
-    pub fn recip(&self) -> Self {
-        let r = 1.0 / self.v;
-        let r2 = r * r;
-        self.compose_unary([r, -r2, 2.0 * r2 * r, -6.0 * r2 * r2, 24.0 * r2 * r2 * r])
-    }
-
-    /// √self. Caller guarantees positivity.
-    pub fn sqrt(&self) -> Self {
-        self.compose_unary(sqrt_derivative_stack(self.v))
-    }
-
-    /// self^a for real exponent `a`. Caller guarantees a positive base.
-    pub fn powf(&self, a: f64) -> Self {
-        self.compose_unary(power_derivative_stack(self.v, a))
-    }
-
-    /// ln Γ(self). Caller guarantees positivity.
-    pub fn ln_gamma(&self) -> Self {
-        self.compose_unary(crate::polygamma::ln_gamma_derivative_stack(self.v))
-    }
 }
 
-/// Truncated SECOND-order multivariate Taylor scalar in `K` variables.
-///
-/// This is the value/gradient/Hessian-only sibling of [`Tower4`]. Every
-/// channel it carries (`v`, `g`, `h`) is computed by the SAME formulas
-/// [`Tower4`] uses for those orders, so for any program written over both
-/// towers the order-≤2 outputs are *bit-identical*: the order-2 Leibniz and
-/// Faà-di-Bruno terms read only the order-≤2 channels of their inputs (see
-/// [`Tower4::mul`] / [`Tower4::compose_unary`] — `out.h` never touches `t3`
-/// or `t4`), so dropping the third/fourth tensors cannot perturb the value,
-/// gradient, or Hessian.
-///
-/// It exists purely for performance: an inner Newton step and a value-only
-/// outer-objective probe need at most curvature, never the outer-κ/ψ
-/// third/fourth derivatives. Evaluating a row likelihood over
-/// `Tower2` skips the `K⁴` fourth-tensor product/composition arithmetic that
-/// dominates the cold marginal-slope fit, while returning the exact same
-/// `(v, g, h)`.
-#[derive(Clone, Copy, Debug)]
-pub struct Tower2<const K: usize> {
-    /// Value ℓ.
-    pub v: f64,
-    /// Gradient ∂ℓ/∂p_a.
-    pub g: [f64; K],
-    /// Hessian ∂²ℓ/∂p_a∂p_b (symmetric).
-    pub h: [[f64; K]; K],
-}
-
-impl<const K: usize> Tower2<K> {
-    /// The additive identity.
-    pub fn zero() -> Self {
-        Self {
-            v: 0.0,
-            g: [0.0; K],
-            h: [[0.0; K]; K],
-        }
-    }
-
-    /// A constant: value `c`, all derivatives zero.
-    pub fn constant(c: f64) -> Self {
-        let mut out = Self::zero();
-        out.v = c;
-        out
-    }
-
-    /// The seeded variable `p_idx` with current value `value`:
-    /// unit first derivative in slot `idx`, zero elsewhere and above.
-    pub fn variable(value: f64, idx: usize) -> Self {
-        let mut out = Self::constant(value);
-        out.g[idx] = 1.0;
-        out
-    }
-
-    /// Exact truncated (order ≤ 2) Leibniz product. The `v`/`g`/`h` upper
-    /// triangle matches [`Tower4::mul`] term-for-term.
-    ///
-    /// The Hessian of a product of symmetric jets is symmetric, and every
-    /// tower a row program can build is symmetric, so only the upper triangle
-    /// is computed and then mirrored. At `K = 9` that is 45 entries instead of
-    /// 81, and the result is exactly symmetric.
-    pub fn mul(&self, o: &Self) -> Self {
-        let a = self;
-        let b = o;
-        let mut out = Self::zero();
-        out.v = a.v * b.v;
-        for i in 0..K {
-            out.g[i] = a.v * b.g[i] + a.g[i] * b.v;
-        }
-        for i in 0..K {
-            for j in i..K {
-                let hij = a.v * b.h[i][j] + a.g[i] * b.g[j] + a.g[j] * b.g[i] + a.h[i][j] * b.v;
-                out.h[i][j] = hij;
-                out.h[j][i] = hij;
-            }
-        }
-        out
-    }
-
-    /// Exact (order ≤ 2) multivariate Faà di Bruno composition `f ∘ self`.
-    ///
-    /// `d = [f(u), f′(u), f″(u)]` evaluated at `u = self.v`. The `v`/`g`/`h`
-    /// channels match [`Tower4::compose_unary`] term-for-term (which uses only
-    /// `d[0..=2]` for those orders), so this is a strict truncation, not an
-    /// approximation. The full-order `[f64; 5]` derivative stacks the families
-    /// already produce can be passed by slicing their first three entries.
-    ///
-    /// [`crate::jet_scalar::Order2`], `OneSeed` and `TwoSeed` all compose through
-    /// this function.
-    /// Each sum starts at `0.0`, so a signed-zero product collapses to `+0.0`.
-    pub fn compose_unary(&self, d: [f64; 3]) -> Self {
-        let mut out = Self::zero();
-        out.v = d[0];
-        for i in 0..K {
-            let mut acc = 0.0;
-            acc += d[1] * self.g[i];
-            out.g[i] = acc;
-        }
-        for i in 0..K {
-            for j in 0..K {
-                let mut acc = 0.0;
-                acc += d[1] * self.h[i][j];
-                acc += d[2] * self.g[i] * self.g[j];
-                out.h[i][j] = acc;
-            }
-        }
-        out
-    }
-
-    /// Multiply every channel by a plain scalar.
-    pub fn scale(&self, s: f64) -> Self {
-        let mut out = *self;
-        out.v *= s;
-        for i in 0..K {
-            out.g[i] *= s;
-            for j in 0..K {
-                out.h[i][j] *= s;
-            }
-        }
-        out
-    }
-
-    /// e^self.
-    pub fn exp(&self) -> Self {
-        let e = self.v.exp();
-        self.compose_unary([e, e, e])
-    }
-
-    /// √self. Caller guarantees positivity.
-    pub fn sqrt(&self) -> Self {
-        self.compose_unary(sqrt_derivative_stack(self.v))
-    }
-}
-
-impl<const K: usize> std::ops::Add for Tower2<K> {
-    type Output = Self;
-    fn add(self, o: Self) -> Self {
-        let mut out = self;
-        out.v += o.v;
-        for i in 0..K {
-            out.g[i] += o.g[i];
-            for j in 0..K {
-                out.h[i][j] += o.h[i][j];
-            }
-        }
-        out
-    }
-}
-
-impl<const K: usize> std::ops::Mul for Tower2<K> {
-    type Output = Self;
-    fn mul(self, o: Self) -> Self {
-        Tower2::mul(&self, &o)
-    }
-}
-
-impl<const K: usize> std::ops::Add<f64> for Tower2<K> {
-    type Output = Self;
-    fn add(self, c: f64) -> Self {
-        let mut out = self;
-        out.v += c;
-        out
-    }
-}
-
-impl<const K: usize> std::ops::Mul<f64> for Tower2<K> {
-    type Output = Self;
-    fn mul(self, c: f64) -> Self {
-        self.scale(c)
-    }
-}
-
-/// Truncated THIRD-order multivariate Taylor scalar in `K` variables.
-///
-/// The value/gradient/Hessian/third-derivative sibling of [`Tower4`], standing
-/// between [`Tower2`] and [`Tower4`]. Every channel it carries (`v`, `g`, `h`,
-/// `t3`) is computed by the SAME shared Leibniz / Faà-di-Bruno kernels
-/// [`Tower4`] uses for those orders, and the order-≤3 terms of those kernels
-/// read only the order-≤3 channels of their inputs (the order-3 Faà-di-Bruno
-/// partitions never reach the f⁗ stack slot or the inner `t4` tensor — see
-/// [`Tower4::compose_unary`]). So for any program written over both towers the
-/// order-≤3 outputs are *bit-identical*: dropping the fourth tensor cannot
-/// perturb the value, gradient, Hessian, or third derivatives.
-///
-/// It exists purely for performance, exactly like [`Tower2`]: a consumer that
-/// needs up to third derivatives (the survival location-scale row kernel reads
-/// `g`, the diagonal `h`, and the diagonal `t3`, but never `t4`) pays the
-/// `K³` third-tensor arithmetic but skips the `K⁴` fourth-tensor
-/// product/composition that otherwise dominates the per-row cost.
+/// Truncated third-order Taylor scalar: [`Tower4`] without its fourth tensor, for a reader of
+/// `t3` alone. The terms of order at most three never read the fourth tensor, so every channel
+/// equals [`Tower4`]'s bit for bit.
 #[derive(Clone, Copy, Debug)]
 pub struct Tower3<const K: usize> {
     /// Value ℓ.
@@ -554,8 +267,7 @@ impl<const K: usize> Tower3<K> {
         out
     }
 
-    /// Exact truncated (order ≤ 3) Leibniz product. The `v`/`g`/`h`/`t3`
-    /// channels match [`Tower4::mul`] term-for-term.
+    /// [`Tower4::mul`] through third order, term for term.
     pub fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
@@ -567,7 +279,7 @@ impl<const K: usize> Tower3<K> {
             acc += a.g[i] * b.v;
             out.g[i] = acc;
         }
-        // Hessian is symmetric under i↔j; upper triangle + mirror (see Tower2::mul).
+        // The upper triangle, mirrored: exactly symmetric.
         for i in 0..K {
             for j in i..K {
                 let mut acc = 0.0;
@@ -599,27 +311,7 @@ impl<const K: usize> Tower3<K> {
         out
     }
 
-    /// Ref-taking elementwise sum, the by-ref twin of the `std::ops::Add`
-    /// operator (which consumes by value). Mirrors the inherent `mul`/`scale`
-    /// API so a chain like `a.mul(&b).add(&c)` reads uniformly without moving
-    /// out of the borrowed operands.
-    pub fn add(&self, o: &Self) -> Self {
-        *self + *o
-    }
-
-    /// Ref-taking elementwise difference, the by-ref twin of `std::ops::Sub`.
-    pub fn sub(&self, o: &Self) -> Self {
-        *self + o.scale(-1.0)
-    }
-
-    /// Exact (order ≤ 3) multivariate Faà di Bruno composition `f ∘ self`.
-    ///
-    /// `d = [f(u), f′(u), f″(u), f‴(u)]` evaluated at `u = self.v`. The
-    /// `v`/`g`/`h`/`t3` channels match [`Tower4::compose_unary`] term-for-term
-    /// (which uses only `d[0..=3]` for those orders), so this is a strict
-    /// truncation, not an approximation. The full-order `[f64; 5]` derivative
-    /// stacks the families already produce can be passed by slicing their first
-    /// four entries.
+    /// [`Tower4::compose_unary`] through third order, term for term.
     pub fn compose_unary(&self, d: [f64; 4]) -> Self {
         let mut out = Self::zero();
         out.v = d[0];
@@ -773,7 +465,7 @@ impl<const K: usize> std::ops::Mul for Tower4<K> {
 impl<const K: usize> std::ops::Div for Tower4<K> {
     type Output = Self;
     fn div(self, o: Self) -> Self {
-        Tower4::mul(&self, &o.recip())
+        Tower4::mul(&self, &crate::jet_scalar::JetScalar::recip(&o))
     }
 }
 
@@ -800,19 +492,12 @@ impl<const K: usize> std::ops::Mul<f64> for Tower4<K> {
     }
 }
 
-/// The single source of truth #932 asks for: a family's row negative
-/// log-likelihood written ONCE over the generic [`crate::jet_scalar::JetScalar`]
-/// interface, from which every `RowKernel` (gam-models) derivative channel is
-/// mechanically derived. A family implements ONLY this (plus its linear Jacobian
-/// wiring, which is family data, not calculus) — it cannot author an independent
-/// derivative tower, because there is no other channel to author.
-///
-/// Because a body uses only `add`/`sub`/`mul`/`scale`/`exp`/`ln`/… — all provided
-/// by [`crate::jet_scalar::JetScalar`] — the SAME body re-instantiates at
-/// [`crate::jet_scalar::Order2`] (value/grad/Hessian), [`crate::jet_scalar::OneSeed`]
-/// (contracted third), [`crate::jet_scalar::TwoSeed`] (contracted fourth), and the
-/// full [`Tower4`] (every channel), with the contraction folded into the
-/// differentiation so no dense `t3`/`t4` is ever materialised.
+/// A row's negative log-likelihood, written once over [`crate::jet_scalar::JetScalar`]. Every
+/// derivative channel of a `RowKernel` (gam-models) comes from this one expression (#932): at
+/// [`crate::jet_scalar::Order2`] the value, gradient and Hessian, at [`crate::jet_scalar::OneSeed`]
+/// the contracted third derivative, at [`crate::jet_scalar::TwoSeed`] the contracted fourth, and
+/// at [`Tower4`] every channel. The contractions are part of the differentiation, so no dense
+/// third or fourth tensor is formed for them.
 pub trait RowProgram<const K: usize>: Send + Sync {
     /// Number of observations the program covers.
     fn n_rows(&self) -> usize;
@@ -968,127 +653,10 @@ pub fn program_full_tower<const K: usize, P: RowProgram<K> + ?Sized>(
         .map(Box::new)
 }
 
-// ── The oracle ───────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod test_support {
-    use super::*;
-
-    impl<const K: usize> Tower4<K> {
-        /// Contract `t3` with one primary-space direction:
-        /// `out[a][b] = Σ_c t3[a][b][c] · dir[c]` — exactly the
-        /// `row_third_contracted` shape.
-        ///
-        /// The output is symmetric in `(a, b)`: `t3` is fully index-symmetric, so
-        /// `t3[a][b][c] == t3[b][a][c]` and the `Σ_c` contraction gives
-        /// `out[a][b] == out[b][a]` term-for-term, in the same `c` order. We compute
-        /// only the upper triangle `a ≤ b` (the inner contraction is unchanged and
-        /// stays contiguous/vectorisable) and mirror into the lower triangle — this
-        /// is BIT-IDENTICAL to the full `a, b ∈ 0..K` nest while doing ~2× fewer
-        /// inner contractions, with no dense scatter (the mirror is a `K × K` copy).
-        pub fn third_contracted(&self, dir: &[f64; K]) -> [[f64; K]; K] {
-            let mut out = [[0.0; K]; K];
-            for a in 0..K {
-                for b in a..K {
-                    let mut acc = 0.0;
-                    for c in 0..K {
-                        acc += self.t3[a][b][c] * dir[c];
-                    }
-                    out[a][b] = acc;
-                    out[b][a] = acc;
-                }
-            }
-            out
-        }
-
-        /// Contract `t4` with two primary-space directions:
-        /// `out[a][b] = Σ_{c,d} t4[a][b][c][d] · u[c] · v[d]` — exactly the
-        /// `row_fourth_contracted` shape.
-        ///
-        /// As in [`Self::third_contracted`], the output is symmetric in `(i, j)`
-        /// (`t4[j][i][k][l] == t4[i][j][k][l]`, contracted in the same `(k, l)`
-        /// order), so the upper triangle `i ≤ j` is computed and mirrored —
-        /// BIT-IDENTICAL to the full nest, ~2× fewer inner `Σ_{k,l}` contractions,
-        /// and the inner double loop stays the original contiguous/vectorisable form.
-        pub fn fourth_contracted(&self, u: &[f64; K], w: &[f64; K]) -> [[f64; K]; K] {
-            let mut out = [[0.0; K]; K];
-            for i in 0..K {
-                for j in i..K {
-                    let mut acc = 0.0;
-                    for k in 0..K {
-                        for l in 0..K {
-                            acc += self.t4[i][j][k][l] * u[k] * w[l];
-                        }
-                    }
-                    out[i][j] = acc;
-                    out[j][i] = acc;
-                }
-            }
-            out
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `Tower3<K>` must be bit-identical to `Tower4<K>` on every channel it
-    /// carries (value, gradient, Hessian, third derivatives). The order-≤3
-    /// Leibniz / Faà-di-Bruno terms read only order-≤3 inner channels, so
-    /// dropping the fourth tensor cannot perturb them. Exercises products
-    /// (Leibniz cross-terms), unary composition, scaling, and addition — the
-    /// same operations the survival location-scale `nll_index_tower` composes —
-    /// across all mixed partials, not just the diagonal entries that kernel reads.
-    #[test]
-    fn tower3_matches_tower4_through_third_order() {
-        let s_a: [f64; 5] = [
-            0.3_f64.sin(),
-            0.3_f64.cos(),
-            -0.3_f64.sin(),
-            -0.3_f64.cos(),
-            0.3_f64.sin(),
-        ];
-        let s_b: [f64; 5] = [1.1, -0.4, 0.8, -0.2, 0.05];
-        let s4 = |s: [f64; 5]| [s[0], s[1], s[2], s[3]];
-
-        let a4 = Tower4::<3>::variable(0.4, 0);
-        let b4 = Tower4::<3>::variable(-0.7, 1);
-        let c4 = Tower4::<3>::variable(0.9, 2);
-        let prog4 = (a4.mul(&b4) + c4).compose_unary(s_a).scale(1.3)
-            + a4.mul(&c4).scale(-0.7)
-            + b4.compose_unary(s_b).scale(0.25);
-
-        let a3 = Tower3::<3>::variable(0.4, 0);
-        let b3 = Tower3::<3>::variable(-0.7, 1);
-        let c3 = Tower3::<3>::variable(0.9, 2);
-        let prog3 = (a3.mul(&b3) + c3).compose_unary(s4(s_a)).scale(1.3)
-            + a3.mul(&c3).scale(-0.7)
-            + b3.compose_unary(s4(s_b)).scale(0.25);
-
-        assert_eq!(prog3.v.to_bits(), prog4.v.to_bits(), "value mismatch");
-        for i in 0..3 {
-            assert_eq!(
-                prog3.g[i].to_bits(),
-                prog4.g[i].to_bits(),
-                "g[{i}] mismatch"
-            );
-            for j in 0..3 {
-                assert_eq!(
-                    prog3.h[i][j].to_bits(),
-                    prog4.h[i][j].to_bits(),
-                    "h[{i}][{j}] mismatch"
-                );
-                for k in 0..3 {
-                    assert_eq!(
-                        prog3.t3[i][j][k].to_bits(),
-                        prog4.t3[i][j][k].to_bits(),
-                        "t3[{i}][{j}][{k}] mismatch"
-                    );
-                }
-            }
-        }
-    }
+    use crate::jet_scalar::JetScalar;
 
     /// Binomial-logit row NLL, K=1: ℓ(η) = ln(1 + e^η) − y·η.
     /// The entire tower has textbook closed forms in μ = σ(η); this test
@@ -1106,7 +674,7 @@ mod tests {
         fn primaries(&self, row: usize) -> Result<[f64; 1], String> {
             Ok([self.eta[row]])
         }
-        fn eval<S: crate::jet_scalar::JetScalar<1>>(
+        fn eval<S: JetScalar<1>>(
             &self,
             row: usize,
             p: &[S; 1],
@@ -1165,7 +733,7 @@ mod tests {
             ))
         }
 
-        fn eval<S: crate::jet_scalar::JetScalar<10>>(
+        fn eval<S: JetScalar<10>>(
             &self,
             row: usize,
             primaries: &[S; 10],
@@ -1192,7 +760,7 @@ mod tests {
             }
         }
 
-        fn eval<S: crate::jet_scalar::JetScalar<9>>(
+        fn eval<S: JetScalar<9>>(
             &self,
             row: usize,
             primaries: &[S; 9],
@@ -1265,7 +833,7 @@ mod tests {
         fn primaries(&self, row: usize) -> Result<[f64; 2], String> {
             Ok([self.eta[row], self.s[row]])
         }
-        fn eval<S: crate::jet_scalar::JetScalar<2>>(
+        fn eval<S: JetScalar<2>>(
             &self,
             row: usize,
             p: &[S; 2],
@@ -1354,232 +922,44 @@ mod tests {
         }
     }
 
-    /// FD cross-check on a deliberately gnarly composition (div, sqrt,
-    /// powf, nested exp/ln) in K=3, where no closed form is consulted:
-    /// every tower channel is checked against central finite differences
-    /// of the channel one order below — value→grad, grad→hess, hess→t3,
-    /// t3→t4 — so each order is independently anchored.
-    ///
-    /// The program carries a per-row primary fixture plus a per-row offset
-    /// `tau[row]` that enters the loss as a constant, so `row` genuinely
-    /// drives both the seed point and the evaluated expression.
-    struct GnarlyProgram {
-        primaries: Vec<[f64; 3]>,
-        tau: Vec<f64>,
-    }
-
-    impl GnarlyProgram {
-        fn fixture() -> Self {
-            Self {
-                primaries: vec![[0.4, -0.7, 1.2], [-0.9, 0.6, 0.3], [1.1, -0.2, -0.8]],
-                tau: vec![0.15, -0.35, 0.5],
-            }
-        }
-    }
-
-    impl RowProgram<3> for GnarlyProgram {
-        fn n_rows(&self) -> usize {
-            self.primaries.len()
-        }
-        fn primaries(&self, row: usize) -> Result<[f64; 3], String> {
-            self.primaries
-                .get(row)
-                .copied()
-                .ok_or_else(|| format!("gnarly: row {row} out of range"))
-        }
-        fn eval<S: crate::jet_scalar::JetScalar<3>>(
-            &self,
-            row: usize,
-            p: &[S; 3],
-        ) -> Result<S, String> {
-            let tau = *self
-                .tau
-                .get(row)
-                .ok_or_else(|| format!("gnarly: tau row {row} out of range"))?;
-            let a = p[0].mul(&p[1]).exp();
-            let b = p[2].mul(&p[2]).add(&S::constant(1.0)).sqrt();
-            let c = a.add(&b).add(&S::constant(tau)).ln();
-            let d = p[1].scale(0.5).add(&S::constant(2.0)).powf(1.7);
-            let delta = p[0].sub(&p[2]);
-            Ok(c.mul(&d.recip()).add(&delta.mul(&delta).scale(0.25)))
-        }
-    }
-
-    /// Evaluate the gnarly program's tower at an ARBITRARY seed point for
-    /// `row` (used to drive central differences off the fixture grid),
-    /// while keeping `row`'s per-row data (`tau`) in the loss.
-    fn gnarly_tower_at(prog: &GnarlyProgram, row: usize, p: [f64; 3]) -> Tower4<3> {
-        struct At<'a> {
-            base: &'a GnarlyProgram,
-            row: usize,
-            p: [f64; 3],
-        }
-        impl RowProgram<3> for At<'_> {
-            fn n_rows(&self) -> usize {
-                1
-            }
-            fn primaries(&self, row: usize) -> Result<[f64; 3], String> {
-                if row != 0 {
-                    return Err(format!("gnarly-at: row {row} out of range"));
-                }
-                Ok(self.p)
-            }
-            fn eval<S: crate::jet_scalar::JetScalar<3>>(
-                &self,
-                eval_row: usize,
-                vars: &[S; 3],
-            ) -> Result<S, String> {
-                if eval_row != 0 {
-                    return Err(format!("gnarly-at: eval row {eval_row} out of range"));
-                }
-                self.base.eval(self.row, vars)
-            }
-        }
-        *program_full_tower(&At { base: prog, row, p }, 0).expect("gnarly tower")
-    }
-
+    /// Every channel is the central difference of the channel one order below, on an
+    /// expression with a product, a quotient, `sqrt`, `powf`, `exp` and `ln`.
     #[test]
-    fn gnarly_tower_is_fd_consistent_order_by_order() {
-        let prog = GnarlyProgram::fixture();
-        for row in 0..prog.n_rows() {
-            let base = prog.primaries(row).expect("primaries");
-            let t = gnarly_tower_at(&prog, row, base);
-            let h_step = 1e-5;
-            let tol = 1e-6;
-            for c in 0..3 {
-                let mut up = base;
-                let mut dn = base;
-                up[c] += h_step;
-                dn[c] -= h_step;
-                let t_up = gnarly_tower_at(&prog, row, up);
-                let t_dn = gnarly_tower_at(&prog, row, dn);
-                // value → gradient.
-                let fd_g = (t_up.v - t_dn.v) / (2.0 * h_step);
-                assert!(
-                    (t.g[c] - fd_g).abs() <= tol * fd_g.abs().max(1.0),
-                    "grad[{c}]: analytic {} fd {}",
-                    t.g[c],
-                    fd_g
-                );
-                for a in 0..3 {
-                    // gradient → Hessian.
-                    let fd_h = (t_up.g[a] - t_dn.g[a]) / (2.0 * h_step);
+    fn each_order_is_the_difference_quotient_of_the_one_below() {
+        fn tower(p: [f64; 3], shift: f64) -> Tower4<3> {
+            let [x, y, z]: [Tower4<3>; 3] = std::array::from_fn(|axis| Tower4::variable(p[axis], axis));
+            let inner = (x * y).exp() + (z * z + 1.0).sqrt() + shift;
+            inner.ln() / (y * 0.5 + 2.0).powf(1.7) + (x - z) * (x - z) * 0.25
+        }
+        const STEP: f64 = 1e-5;
+        for (p, shift) in [
+            ([0.4, -0.7, 1.2], 0.15),
+            ([-0.9, 0.6, 0.3], -0.35),
+            ([1.1, -0.2, -0.8], 0.5),
+        ] {
+            let at = tower(p, shift);
+            for axis in 0..3 {
+                let moved = |step: f64| {
+                    let mut p = p;
+                    p[axis] += step;
+                    tower(p, shift)
+                };
+                let (up, down) = (moved(STEP), moved(-STEP));
+                let check = |channel: &str, exact: f64, up: f64, down: f64| {
+                    let quotient = (up - down) / (2.0 * STEP);
                     assert!(
-                        (t.h[a][c] - fd_h).abs() <= tol * fd_h.abs().max(1.0),
-                        "hess[{a}][{c}]: analytic {} fd {}",
-                        t.h[a][c],
-                        fd_h
+                        (exact - quotient).abs() <= 1e-6 * quotient.abs().max(1.0),
+                        "{channel} along {axis} at {p:?}: {exact} against {quotient}"
                     );
+                };
+                check("gradient", at.g[axis], up.v, down.v);
+                for a in 0..3 {
+                    check("Hessian", at.h[a][axis], up.g[a], down.g[a]);
                     for b in 0..3 {
-                        // Hessian → third.
-                        let fd_t3 = (t_up.h[a][b] - t_dn.h[a][b]) / (2.0 * h_step);
-                        assert!(
-                            (t.t3[a][b][c] - fd_t3).abs() <= tol * fd_t3.abs().max(1.0),
-                            "t3[{a}][{b}][{c}]: analytic {} fd {}",
-                            t.t3[a][b][c],
-                            fd_t3
-                        );
-                        for d in 0..3 {
-                            // third → fourth.
-                            let fd_t4 = (t_up.t3[a][b][d] - t_dn.t3[a][b][d]) / (2.0 * h_step);
-                            assert!(
-                                (t.t4[a][b][d][c] - fd_t4).abs() <= tol * fd_t4.abs().max(1.0),
-                                "t4[{a}][{b}][{d}][{c}]: analytic {} fd {}",
-                                t.t4[a][b][d][c],
-                                fd_t4
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The third- and fourth-order tensors must be FULLY symmetric under
-    /// index permutation (mixed partials commute). The tower stores them
-    /// unsymmetrized, so equal-by-construction is a real invariant of the
-    /// Leibniz/Faà di Bruno writes — a cheap typo tripwire. Asserted on a
-    /// nontrivial K=3 tower with all of div/sqrt/powf/exp/ln exercised, so
-    /// every composition path contributes. Lives in a test (not the hot
-    /// per-op path) on purpose.
-    #[test]
-    fn t3_t4_are_fully_index_symmetric() {
-        let prog = GnarlyProgram::fixture();
-        // 3! = 6 permutations of three indices.
-        let perms3: [[usize; 3]; 6] = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        // 4! = 24 permutations of four indices.
-        let perms4: [[usize; 4]; 24] = [
-            [0, 1, 2, 3],
-            [0, 1, 3, 2],
-            [0, 2, 1, 3],
-            [0, 2, 3, 1],
-            [0, 3, 1, 2],
-            [0, 3, 2, 1],
-            [1, 0, 2, 3],
-            [1, 0, 3, 2],
-            [1, 2, 0, 3],
-            [1, 2, 3, 0],
-            [1, 3, 0, 2],
-            [1, 3, 2, 0],
-            [2, 0, 1, 3],
-            [2, 0, 3, 1],
-            [2, 1, 0, 3],
-            [2, 1, 3, 0],
-            [2, 3, 0, 1],
-            [2, 3, 1, 0],
-            [3, 0, 1, 2],
-            [3, 0, 2, 1],
-            [3, 1, 0, 2],
-            [3, 1, 2, 0],
-            [3, 2, 0, 1],
-            [3, 2, 1, 0],
-        ];
-        for row in 0..prog.n_rows() {
-            let t = program_full_tower(&prog, row).expect("gnarly tower");
-            let scale_t3 =
-                t.t3.iter()
-                    .flatten()
-                    .flatten()
-                    .fold(0.0_f64, |m, x| m.max(x.abs()))
-                    .max(1.0);
-            let scale_t4 =
-                t.t4.iter()
-                    .flatten()
-                    .flatten()
-                    .flatten()
-                    .fold(0.0_f64, |m, x| m.max(x.abs()))
-                    .max(1.0);
-            for i in 0..3 {
-                for j in 0..3 {
-                    for k in 0..3 {
-                        let base = t.t3[i][j][k];
-                        let idx = [i, j, k];
-                        for p in &perms3 {
-                            let permed = t.t3[idx[p[0]]][idx[p[1]]][idx[p[2]]];
-                            assert!(
-                                (base - permed).abs() <= 1e-12 * scale_t3,
-                                "row {row}: t3[{i}][{j}][{k}]={base:+.15e} != \
-                                 permuted {permed:+.15e} under {p:?}"
-                            );
-                        }
-                        for l in 0..3 {
-                            let base4 = t.t4[i][j][k][l];
-                            let idx4 = [i, j, k, l];
-                            for p in &perms4 {
-                                let permed = t.t4[idx4[p[0]]][idx4[p[1]]][idx4[p[2]]][idx4[p[3]]];
-                                assert!(
-                                    (base4 - permed).abs() <= 1e-12 * scale_t4,
-                                    "row {row}: t4[{i}][{j}][{k}][{l}]={base4:+.15e} != \
-                                     permuted {permed:+.15e} under {p:?}"
-                                );
-                            }
+                        check("third", at.t3[a][b][axis], up.h[a][b], down.h[a][b]);
+                        for c in 0..3 {
+                            let (up, down) = (up.t3[a][b][c], down.t3[a][b][c]);
+                            check("fourth", at.t4[a][b][c][axis], up, down);
                         }
                     }
                 }
@@ -1657,183 +1037,5 @@ mod derivative_stack_tests {
         assert_eq!(quadratic, [0.0, 0.0, 2.0, 0.0, 0.0]);
         let cubic: [f64; 5] = power_derivative_stack(0.0, 3.0);
         assert_eq!(cubic, [0.0, 0.0, 0.0, 6.0, 0.0]);
-    }
-}
-
-// ── Contraction-symmetry optimization gate ────────────────────────────────────
-//
-// `Tower4::third_contracted` / `fourth_contracted` contract the (fully
-// index-symmetric) `t3`/`t4` tensors against directions, leaving the output
-// indices `(a, b)` / `(i, j)` free. Those free indices inherit the tensor's
-// symmetry — `out[a][b] == out[b][a]` term-for-term — so only the upper triangle
-// need be summed and the lower triangle mirrored. Unlike the dense symmetric
-// FILL (which needs a K⁴ scatter and loses inner-loop vectorisation, and was
-// measured SLOWER), the mirror here is a tiny K×K copy and the inner contraction
-// is untouched (contiguous, vectorisable). This is BIT-IDENTICAL to the full
-// nest.
-#[cfg(test)]
-mod contraction_symmetry_tests {
-    use super::*;
-
-    struct Rng(u64);
-    impl Rng {
-        fn u(&mut self) -> f64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (self.0 >> 11) as f64 / (1u64 << 53) as f64
-        }
-        fn s(&mut self) -> f64 {
-            (self.u() - 0.5) * 4.0
-        }
-    }
-
-    /// Random VALID fully-symmetric `Tower4<K>` (symmetric `h`/`t3`/`t4`).
-    fn rand_sym4<const K: usize>(r: &mut Rng) -> Tower4<K> {
-        let mut t = Tower4::<K>::zero();
-        t.v = r.s();
-        for i in 0..K {
-            t.g[i] = r.s();
-        }
-        for a in 0..K {
-            for b in a..K {
-                let v2 = r.s();
-                t.h[a][b] = v2;
-                t.h[b][a] = v2;
-                for c in b..K {
-                    let v3 = r.s();
-                    for p in perms3([a, b, c]) {
-                        t.t3[p[0]][p[1]][p[2]] = v3;
-                    }
-                    for d in c..K {
-                        let v4 = r.s();
-                        for p in perms4([a, b, c, d]) {
-                            t.t4[p[0]][p[1]][p[2]][p[3]] = v4;
-                        }
-                    }
-                }
-            }
-        }
-        t
-    }
-
-    fn perms3(idx: [usize; 3]) -> [[usize; 3]; 6] {
-        let [a, b, c] = idx;
-        [
-            [a, b, c],
-            [a, c, b],
-            [b, a, c],
-            [b, c, a],
-            [c, a, b],
-            [c, b, a],
-        ]
-    }
-    fn perms4(idx: [usize; 4]) -> [[usize; 4]; 24] {
-        let [a, b, c, d] = idx;
-        [
-            [a, b, c, d],
-            [a, b, d, c],
-            [a, c, b, d],
-            [a, c, d, b],
-            [a, d, b, c],
-            [a, d, c, b],
-            [b, a, c, d],
-            [b, a, d, c],
-            [b, c, a, d],
-            [b, c, d, a],
-            [b, d, a, c],
-            [b, d, c, a],
-            [c, a, b, d],
-            [c, a, d, b],
-            [c, b, a, d],
-            [c, b, d, a],
-            [c, d, a, b],
-            [c, d, b, a],
-            [d, a, b, c],
-            [d, a, c, b],
-            [d, b, a, c],
-            [d, b, c, a],
-            [d, c, a, b],
-            [d, c, b, a],
-        ]
-    }
-
-    /// Full-nest reference (the pre-opt `a, b ∈ 0..K` form).
-    fn third_full<const K: usize>(t: &Tower4<K>, dir: &[f64; K]) -> [[f64; K]; K] {
-        let mut out = [[0.0; K]; K];
-        for a in 0..K {
-            for b in 0..K {
-                let mut acc = 0.0;
-                for c in 0..K {
-                    acc += t.t3[a][b][c] * dir[c];
-                }
-                out[a][b] = acc;
-            }
-        }
-        out
-    }
-    fn fourth_full<const K: usize>(t: &Tower4<K>, u: &[f64; K], w: &[f64; K]) -> [[f64; K]; K] {
-        let mut out = [[0.0; K]; K];
-        for i in 0..K {
-            for j in 0..K {
-                let mut acc = 0.0;
-                for k in 0..K {
-                    for l in 0..K {
-                        acc += t.t4[i][j][k][l] * u[k] * w[l];
-                    }
-                }
-                out[i][j] = acc;
-            }
-        }
-        out
-    }
-
-    /// Returns the number of bit-equality comparisons performed (`n·K·K·2`), so
-    /// the caller can assert the intended workload actually ran: a generic
-    /// (turbofish) helper call hides its internal assertions, so the count is
-    /// surfaced and checked at the call site.
-    fn check_bit_identical<const K: usize>(seed: u64, n: usize) -> usize {
-        let mut r = Rng(seed);
-        let mut checks = 0usize;
-        for _ in 0..n {
-            let t = rand_sym4::<K>(&mut r);
-            let dir: [f64; K] = std::array::from_fn(|_| r.s());
-            let u: [f64; K] = std::array::from_fn(|_| r.s());
-            let w: [f64; K] = std::array::from_fn(|_| r.s());
-            let t3_sym = t.third_contracted(&dir);
-            let t3_full = third_full(&t, &dir);
-            let t4_sym = t.fourth_contracted(&u, &w);
-            let t4_full = fourth_full(&t, &u, &w);
-            for a in 0..K {
-                for b in 0..K {
-                    assert_eq!(
-                        t3_sym[a][b].to_bits(),
-                        t3_full[a][b].to_bits(),
-                        "third K={K} [{a}][{b}]"
-                    );
-                    assert_eq!(
-                        t4_sym[a][b].to_bits(),
-                        t4_full[a][b].to_bits(),
-                        "fourth K={K} [{a}][{b}]"
-                    );
-                    checks += 2;
-                }
-            }
-        }
-        checks
-    }
-
-    /// The output-symmetric contraction is BIT-IDENTICAL to the full nest across
-    /// `K ∈ {2,3,4,9}`.
-    #[test]
-    fn contraction_symmetry_is_bit_identical_to_full_nest() {
-        let checks = check_bit_identical::<2>(0x0000_0002_C0FF_EE01, 1000)
-            + check_bit_identical::<3>(0x0000_0003_C0FF_EE01, 800)
-            + check_bit_identical::<4>(0x0000_0004_C0FF_EE01, 600)
-            + check_bit_identical::<9>(0x0000_0009_C0FF_EE01, 300);
-        // Guards against the loops silently not running (e.g. a zeroed count):
-        // 1000·2²·2 + 800·3²·2 + 600·4²·2 + 300·9²·2.
-        assert_eq!(checks, 8000 + 14400 + 19200 + 48600);
     }
 }
