@@ -1,8 +1,12 @@
 //! Scores of predictions against what was observed.
 
-use crate::errors::py_value_error;
-use ndarray::Array1;
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray2};
+use crate::errors::{DataError, py_value_error};
+use gam::families::survival::predict::{
+    KaplanMeier, harrell_concordance, survival_prediction_scores, survival_score_grid,
+};
+use gam::families::survival::{SurvivalSurface, SurvivalSurfaceKind};
+use ndarray::{Array2, aview1};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
@@ -10,9 +14,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(diagnostics_from_predictions, module)?)?;
     module.add_function(wrap_pyfunction!(classification_metrics, module)?)?;
     module.add_function(wrap_pyfunction!(survival_concordance, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_score_grid_from_times, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_null_curve_from_train, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_lifted_metrics_from_predictions, module)?)?;
+    module.add_function(wrap_pyfunction!(survival_metrics, module)?)?;
     Ok(())
 }
 
@@ -67,6 +69,31 @@ fn classification_metrics(
     Ok(out.unbind())
 }
 
+/// An error unless each of `rows` has a time that a fit would take, and an event or none.
+fn require_outcomes(event_times: &[f64], events: &[f64], rows: usize) -> PyResult<()> {
+    if (event_times.len(), events.len()) != (rows, rows) {
+        return Err(DataError::new_err(format!(
+            "{rows} rows are predicted, but event_times has {} values and events {}",
+            event_times.len(),
+            events.len()
+        )));
+    }
+    if let Some(row) = event_times.iter().position(|time| !(time.is_finite() && *time > 0.0)) {
+        return Err(DataError::new_err(format!(
+            "event_times must be finite and positive, but row {row} has {}",
+            event_times[row]
+        )));
+    }
+    if let Some(row) = events.iter().position(|&event| event != 0.0 && event != 1.0) {
+        return Err(DataError::new_err(format!(
+            "events must be 1 where the event happened and 0 where follow-up ended without it, \
+             but row {row} has {}",
+            events[row]
+        )));
+    }
+    Ok(())
+}
+
 /// Harrell's C-index, NaN when no pair of rows can be compared.
 #[pyfunction]
 fn survival_concordance(
@@ -74,73 +101,42 @@ fn survival_concordance(
     risk_score: Vec<f64>,
     events: Vec<f64>,
 ) -> PyResult<f64> {
-    if event_times.len() != risk_score.len() || event_times.len() != events.len() {
-        return Err(py_value_error(format!(
-            "survival_concordance length mismatch: times={} risk={} events={}",
-            event_times.len(),
-            risk_score.len(),
-            events.len()
-        )));
-    }
-    Ok(gam::families::survival::predict::harrell_concordance(&event_times, &events, &risk_score)
-        .unwrap_or(f64::NAN))
+    require_outcomes(&event_times, &events, risk_score.len())?;
+    Ok(harrell_concordance(&event_times, &events, &risk_score).unwrap_or(f64::NAN))
 }
 
+/// The scores of the survival curves `curves` at `times` that need no other prediction, with the
+/// Kaplan-Meier curve of the same rows as the reference. A score without a value is NaN.
 #[pyfunction]
-fn survival_score_grid_from_times<'py>(
+fn survival_metrics<'py>(
     py: Python<'py>,
-    train_times: Vec<f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let grid = gam::families::survival::predict::survival_score_grid(&train_times);
-    Ok(Array1::from_vec(grid).into_pyarray(py).unbind())
-}
-
-/// The marginal (covariate-free) Kaplan-Meier survival curve fit on the
-/// training sample, evaluated at `grid`. This is the "null model" baseline
-/// [`survival_lifted_metrics_from_predictions`] scores a model's calibrated
-/// survival matrix against.
-#[pyfunction]
-fn survival_null_curve_from_train<'py>(
-    py: Python<'py>,
-    train_times: Vec<f64>,
-    train_events: Vec<f64>,
-    grid: Vec<f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    if train_times.len() != train_events.len() {
-        return Err(py_value_error(format!(
-            "survival_null_curve_from_train length mismatch: times={} events={}",
-            train_times.len(),
-            train_events.len()
-        )));
-    }
-    let curve = gam::families::survival::predict::KaplanMeier::fit(&train_times, &train_events)
-        .on_grid(&grid);
-    Ok(Array1::from_vec(curve).into_pyarray(py).unbind())
-}
-
-#[pyfunction(signature = (event_times, events, grid, survival_matrix, null_survival_matrix = None))]
-fn survival_lifted_metrics_from_predictions<'py>(
-    py: Python<'py>,
+    times: PyReadonlyArray1<'py, f64>,
+    curves: PyReadonlyArray2<'py, f64>,
     event_times: Vec<f64>,
     events: Vec<f64>,
-    grid: Vec<f64>,
-    survival_matrix: PyReadonlyArray2<'py, f64>,
-    null_survival_matrix: Option<PyReadonlyArray2<'py, f64>>,
 ) -> PyResult<Py<PyDict>> {
-    let scores = gam::families::survival::predict::survival_prediction_scores(
+    let (times, curves) = (times.as_array(), curves.as_array());
+    require_outcomes(&event_times, &events, curves.nrows())?;
+    let grid = survival_score_grid(&event_times);
+    let curves = SurvivalSurface::new(SurvivalSurfaceKind::Survival, times, curves)
+        .and_then(|surface| surface.interpolate(aview1(&grid)))
+        .map_err(py_value_error)?;
+    let reference = KaplanMeier::fit(&event_times, &events).on_grid(&grid);
+    let reference = Array2::from_shape_fn(curves.raw_dim(), |(_, time)| reference[time]);
+    let scores = survival_prediction_scores(
         &event_times,
         &events,
         &grid,
-        survival_matrix.as_array(),
-        null_survival_matrix.as_ref().map(|matrix| matrix.as_array()),
+        curves.view(),
+        Some(reference.view()),
     );
     let out = PyDict::new(py);
-    out.set_item("brier", scores.brier)?;
-    out.set_item("hazard_quadratic_score", scores.hazard_quadratic_score)?;
-    out.set_item("logloss", scores.logloss)?;
-    out.set_item("lifted_brier", scores.lifted_brier)?;
-    out.set_item("lifted_hazard_quadratic_score", scores.lifted_hazard_quadratic_score)?;
-    out.set_item("lifted_logloss", scores.lifted_logloss)?;
-    out.set_item("nagelkerke_r2", scores.nagelkerke_r2)?;
+    for (name, score) in [
+        ("brier", scores.brier),
+        ("brier_skill", scores.lifted_brier),
+        ("logloss", scores.logloss),
+    ] {
+        out.set_item(name, score.unwrap_or(f64::NAN))?;
+    }
     Ok(out.unbind())
 }

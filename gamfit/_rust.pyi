@@ -76,9 +76,7 @@ __all__ = [
     "sphere_frechet_mean",
     "survival_concordance",
     "survival_curve_at",
-    "survival_lifted_metrics_from_predictions",
-    "survival_null_curve_from_train",
-    "survival_score_grid_from_times",
+    "survival_metrics",
     "sync_log_level_from_python",
     "table_issues",
     "term_blocks_for_model",
@@ -366,11 +364,7 @@ def survival_concordance(event_times: Sequence[float], risk_score: Sequence[floa
 
 def survival_curve_at(kind: str, grid: NDArray[np.float64], curve: NDArray[np.float64], times: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
-def survival_lifted_metrics_from_predictions(event_times: Sequence[float], events: Sequence[float], grid: Sequence[float], survival_matrix: NDArray[np.float64], null_survival_matrix: NDArray[np.float64] | None = ...) -> dict[Any, Any]: ...
-
-def survival_null_curve_from_train(train_times: Sequence[float], train_events: Sequence[float], grid: Sequence[float]) -> NDArray[np.float64]: ...
-
-def survival_score_grid_from_times(train_times: Sequence[float]) -> NDArray[np.float64]: ...
+def survival_metrics(times: NDArray[np.float64], curves: NDArray[np.float64], event_times: Sequence[float], events: Sequence[float]) -> dict[Any, Any]: ...
 
 def sync_log_level_from_python(effective_level: int) -> None: ...
 
