@@ -17,12 +17,8 @@ use super::zero_smoothing_face::{
     ZeroSmoothingFaceOutcome, ZeroSmoothingProof, certify_zero_smoothing_face,
 };
 
-/// Inner coefficient state bound to one exact outer seed.
-///
-/// A cached coefficient vector is only a valid initialization for the outer
-/// coordinate that produced it.  Keeping the coordinate beside the vector
-/// prevents a multi-start run from silently reusing one basin's coefficients
-/// at a different seed.
+/// Inner coefficients and the one outer point they belong to, so that no seed of a multistart
+/// starts from another basin's coefficients.
 #[derive(Clone, Debug)]
 pub(crate) struct BoundInnerSeed {
     pub(crate) theta: Array1<f64>,
@@ -42,10 +38,9 @@ pub(crate) const RESUME_DECLINED: &str = "the parent's certified point is not ce
      evidence fit or an alternation round, or a criterion this version computes differently), \
      so this search ran as it runs cold";
 
-/// `config` as the resume attempt for a warm start on the parent's own inputs
-/// (gam#3002): the parent's point as the one seed, its inner mode installed
-/// there, and its recorded criterion value, so the search accepts the point
-/// where it stands or declines (`resume_prior_certificate`).
+/// `config` as the resume attempt for a warm start on the parent's own inputs (gam#3002): the
+/// parent's point as the one seed, with its inner mode and its recorded value. The search accepts
+/// the point where it stands or declines (`resume_prior_certificate`).
 pub(crate) fn resume_config(
     config: &OuterConfig,
     warm_start: &gam_problem::custom_family::WarmStart,
@@ -61,11 +56,8 @@ pub(crate) fn resume_config(
     resume
 }
 
-/// Install cached inner state only at the exact outer coordinate that owns it.
-///
-/// This function is called after a seed-attempt reset and immediately before
-/// the literal seed can be evaluated. Generated multistart candidates never
-/// inherit coefficients from another outer point.
+/// Install the cached inner state, at no other outer point than its own: after the reset of a
+/// seed's attempt and before the seed is evaluated.
 pub(crate) fn install_matching_initial_inner_seed(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -103,66 +95,39 @@ pub(crate) fn install_matching_initial_inner_seed(
     Ok(())
 }
 
-/// Declared size of the problem behind an outer objective: the number of
-/// observation rows and inner coefficients, and the criterion's information
-/// count. The decrement-band certificate charges its floating-point formation
-/// error against the row and coefficient counts (`outer_decrement_bands`), and
-/// a route that declares no size takes no band verdict. The statistical
-/// resolution reads the information count
-/// ([`OuterProblemSize::statistical_resolution`]).
+/// The size of the problem behind an outer objective, as its route declares it. The certificate's
+/// rounding bands read the rows and coefficients (`outer_decrement_bands`; without them there is no
+/// band verdict), its statistical resolution the information count.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct OuterProblemSize {
-    /// Observation rows: the count the criterion's sums run over, and so the
-    /// count its rounding grows with (`accumulation_growth(n + p²)`).
+    /// The rows the criterion's sums run over, with which its rounding grows
+    /// (`accumulation_growth(n + p²)`).
     pub(crate) n_obs: Option<usize>,
     pub(crate) p_coefficients: Option<usize>,
-    /// The Fisher-information count `n_eff` the criterion is summed over, when
-    /// it is not the row count: `Σ wᵢ` for a likelihood whose prior weights
-    /// are replication weights ([`OuterProblem::with_information_count`];
-    /// #3192). `None` means the information count is the row count `n_obs`.
+    /// The information count `n_eff`, where it is not the row count: `Σ wᵢ` for a likelihood whose
+    /// prior weights replicate rows ([`OuterProblem::with_information_count`]; #3192).
     pub(crate) information_count: Option<f64>,
 }
 
 impl OuterProblemSize {
-    /// The criterion's statistical resolution `τ_stat = η²/2 = 1/(2·n_eff)`,
-    /// in the criterion's own absolute units, over the declared information
-    /// count `n_eff`: `information_count`, or the `n_obs` rows where the route
-    /// declares none.
+    /// The criterion's statistical resolution `τ_stat = 1/(2·n_eff)`, in its own absolute units.
     ///
-    /// A point whose remaining decrease `G` to the exact optimum satisfies
-    /// `½(θ − θ̂)ᵀH(θ − θ̂) ≤ G` has every linear functional `Lᵀθ` within
-    /// `√(2G)·se(Lᵀθ̂)` of its value at the optimum (Cauchy–Schwarz in the
-    /// `H` inner product), and by the delta method so does every smooth
-    /// functional of the hyperparameters: edf, fitted values, AIC. The
-    /// criterion is itself a first-order object — LAML is a Laplace
-    /// approximation with `O(1/n)` absolute error at fixed dimension (Tierney &
-    /// Kadane 1986), and Wald/edf inference built on `λ̂` carries `O(n^{-1/2})`
-    /// error — so resolving the optimum to `η = n^{-1/2}` sampling SDs puts the
-    /// optimization error below the intrinsic error of the inference built on
-    /// it. A decrease below `τ_stat` changes no reported quantity by more than
-    /// that. It is invariant to the units of `y` and to any additive constant
-    /// in `V` (a Poisson `Σ log y!`), which `rel·(1 + |V|)` was not.
+    /// With a decrease of at most `G` left, every linear functional of the hyperparameters is
+    /// within `√(2G)` standard errors of its value at the optimum (Cauchy–Schwarz in the inner
+    /// product of `H`), and by the delta method so is every smooth one: edf, fitted values, AIC.
+    /// `τ_stat` makes that `n_eff^{-1/2}` standard errors, which is below the `O(n^{-1/2})` error
+    /// of inference built on `λ̂`, as `τ_stat` itself is of the order of the Laplace
+    /// approximation's `O(1/n)` (Tierney & Kadane 1986). It sees neither the units of `y` nor a
+    /// constant in `V`. Gaussian REML has no Laplace error, and `1/edf` or `1/(n − p)` could be
+    /// argued there; that is a constant factor (#3192).
     ///
-    /// `η² = 1/n_eff` is the first-order choice. For Gaussian REML, whose
-    /// criterion carries no Laplace error, `1/edf` or `1/(n − p)` could be
-    /// argued instead. That choice moves `τ_stat` by a constant factor only
-    /// (#3192).
+    /// The count is one of information. A row of replication weight `c` is `c` rows, with the same
+    /// `V`, so `n_eff = Σ wᵢ`: by the row count a binomial fit with trials as weights was certified
+    /// `mean(w)` times looser than the same data in Bernoulli rows. Where a profiled scale absorbs
+    /// the weights, `V` does not see `w → c·w` and the count is the rows.
     ///
-    /// `n` is the count of *information*, not of rows, because the criterion
-    /// fixes it. For a likelihood whose prior weights are replication weights,
-    /// a row of weight `c` is exactly `c` rows of weight one, and `V` is
-    /// identical under both encodings. The resolution must then be identical
-    /// too, which forces `n_eff = Σ wᵢ`. That covers every family whose
-    /// weighted log-likelihood `Σ wᵢ ℓᵢ` has no scale absorbing `w`. Under
-    /// the row count, a binomial fit with trials as weights certified at a
-    /// `τ_stat` `mean(w)` times looser than the same data in Bernoulli rows.
-    /// Where a profiled scale absorbs the weights (Gaussian REML: `φ̂ =
-    /// D_p/(n − M_p)` makes `V` invariant under `w → c·w` up to a constant),
-    /// the resolution must be invariant under that rescale, and `Σ wᵢ` is
-    /// not, so the count is the rows there.
-    ///
-    /// `None` when the route declares no observation count, or declares an
-    /// information count that is not finite and positive.
+    /// `None` without an observation count, or with an information count that is not finite and
+    /// positive.
     pub(crate) fn statistical_resolution(&self) -> Option<f64> {
         match self.information_count {
             Some(n_eff) => statistical_resolution_over(n_eff),
@@ -171,24 +136,14 @@ impl OuterProblemSize {
     }
 }
 
-/// `τ_stat = 1/(2n)` over `n_obs` observations, the criterion resolution
-/// `OuterProblemSize::statistical_resolution` documents, for callers outside
-/// this crate that judge a criterion the outer engine certified at it (the
-/// κ-profile inference endpoints, #3245). It is public so such a consumer
-/// re-examines an outer-certified point against the SAME resolution the
-/// certificate used, rather than raising a second, independent bar of its own
-/// (#3453). `None` when `n_obs` is zero.
+/// `τ_stat = 1/(2n)` over `n_obs` observations (`OuterProblemSize::statistical_resolution`), for a
+/// caller that examines a certified point again and has to hold it to the certificate's own
+/// resolution: the endpoints of the κ profile (#3245, #3453). `None` at zero.
 pub fn criterion_statistical_resolution(n_obs: usize) -> Option<f64> {
     statistical_resolution_over(n_obs as f64)
 }
 
-/// `τ_stat = 1/(2·n_eff)` over an information count, the ONE place the
-/// criterion's resolution is formed. The row-count entry
-/// [`criterion_statistical_resolution`] and the declared-count entry
-/// `OuterProblemSize::statistical_resolution` both reduce to it, so a route
-/// that declares `Σ wᵢ` and one that declares `n` rows are resolved by the same
-/// rule. `None` for a count that is not finite and positive, which resolves
-/// nothing.
+/// The one place the resolution is formed. `None` for a count that is not finite and positive.
 fn statistical_resolution_over(n_eff: f64) -> Option<f64> {
     (n_eff.is_finite() && n_eff > 0.0).then(|| 0.5 / n_eff)
 }
@@ -216,133 +171,81 @@ pub(crate) enum TailWalk {
 pub(crate) struct OuterConfig {
     pub(crate) tolerance: f64,
     pub(crate) max_iter: usize,
-    /// The model's canonical feasible outer domain. Every stationarity
-    /// certificate and rail report reasons against this box.
+    /// The model's feasible outer domain, which every certificate and rail report reads.
     pub(crate) model_domain_bounds: Option<(Array1<f64>, Array1<f64>)>,
-    /// Which faces of `model_domain_bounds` are the route's derived limit model,
-    /// per coordinate, lower then upper (#2954, #2627). A face is one when the
-    /// route derived it from the term's own limit (a #2812 resolvability edge,
-    /// past which the term is at its null-space or unpenalized fit to the
-    /// gradient's resolution); every other face is a representability literal,
-    /// and box-KKT certifies nothing about the data there. `None`: the route
+    /// Which faces of `model_domain_bounds` are a limit of the model, per coordinate, lower then
+    /// upper (#2954, #2627): past a resolvability edge (#2812) the term is its null-space or
+    /// unpenalized fit to the gradient's resolution. Any other face only keeps numbers
+    /// representable, and stationarity against it says nothing about the data. `None`: the route
     /// declared none.
     pub(crate) model_domain_limit_faces: Option<(Vec<bool>, Vec<bool>)>,
-    /// A temporary algorithmic subspace used only by an active-set polish.
-    /// It may narrow the model domain but never changes the feasible cone that
-    /// screening or mint is allowed to certify.
+    /// The narrower box of an active-set polish. No certificate reads it.
     pub(crate) search_bounds_override: Option<(Array1<f64>, Array1<f64>)>,
-    /// Model-derived log-smoothing-parameter start (one entry per outer
-    /// coordinate). Used as the single outer start when `initial_rho` is
-    /// absent; see [`crate::rho_optimizer::run_plan::outer_start_point`].
+    /// The start derived from the model, one entry per outer coordinate, taken without an
+    /// `initial_rho` ([`crate::rho_optimizer::run_plan::outer_start_point`]).
     pub(crate) heuristic_log_lambdas: Option<Vec<f64>>,
     pub(crate) initial_rho: Option<Array1<f64>>,
-    /// The lowest state an earlier search of this criterion evaluated: its resume checkpoint
-    /// (#2953).
+    /// The lowest state an earlier search of this criterion evaluated: its resume checkpoint, with
+    /// an iteration count of zero, because that work has been counted (#2953).
     ///
-    /// The plan loop hands its best checkpoint to the next attempt with its iteration count
-    /// zeroed (the loop has already counted that work), and starts its own best checkpoint from
-    /// the one its caller carries. The plan runner starts from it as its own lowest evaluated
-    /// state, so a candidate the search certifies is judged against it before it publishes
-    /// (#2596, #2627), exactly as a state of its own search would be. With a single start per
-    /// search, a carried state is the only other state a certified candidate can be judged
-    /// against. It is in native order on entry to [`run_outer`], which permutes it with the rest
-    /// of the configuration into the canonical frame the plan loop runs in.
+    /// A search starts with it as its own lowest state, so a candidate it certifies is judged
+    /// against it before it is published (#2596, #2627). With one start per search it is the only
+    /// other state there is. It is in native order on entry to [`run_outer`], which permutes it
+    /// with the rest of the configuration.
     pub(crate) carried_checkpoint: Option<OuterResult>,
     pub(crate) initial_inner_seed: Option<BoundInnerSeed>,
     pub(crate) fallback_policy: FallbackPolicy,
-    /// `initial_rho` came from a PRIOR FIT'S TERMINAL CERTIFICATE, not from a
-    /// heuristic, a mid-run checkpoint, or a caller's guess.
-    ///
-    /// The distinction is not where the number was stored, it is what is known
-    /// about it: a terminal certificate is a rho a previous outer run already
-    /// certified as stationary, so re-deriving it can only move it.
+    /// `initial_rho` is a point that an earlier outer run certified as stationary, so that
+    /// searching from it could only move it. A heuristic, a checkpoint of an unfinished run or a
+    /// caller's guess is not.
     pub(crate) initial_rho_is_prior_terminal_certificate: bool,
-    /// A resume attempt (gam#3002): the criterion value a prior fit certified at
-    /// `initial_rho`. The search then accepts `initial_rho` where it stands when
-    /// it is certified for THIS search's criterion (its value agrees within the
-    /// rounding envelope and its projected gradient is inside the band), and
-    /// otherwise declines with an error. It never searches
-    /// (`resume_prior_certificate`).
+    /// A resume attempt (gam#3002), with the value a prior fit certified at `initial_rho`. It
+    /// accepts that point where it stands if the value agrees within the rounding envelope and the
+    /// projected gradient is inside the band, and declines with an error otherwise. It never
+    /// searches (`resume_prior_certificate`).
     pub(crate) resume_value: Option<f64>,
-    /// Inner-PIRLS progress channel ([`InnerProgressFeedback`]). When set,
-    /// the bridges read the last inner solve's convergence flag so the outer
-    /// certificate refuses a stationarity claim taken at a non-converged
-    /// inner mode, and the terminal certificate re-solves from a clean
-    /// objective state. It never limits the inner iteration budget (#3536).
+    /// What the last inner solve reported ([`InnerProgressFeedback`]). A certificate refuses
+    /// stationarity at an inner mode that has not converged, and the terminal one solves again from
+    /// a clean state. It never limits the inner iterations (#3536).
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
     pub(crate) problem_size: OuterProblemSize,
-    /// Per-ρ-coordinate structural keys, in the objective's NATIVE (formula)
-    /// coordinate order, used to make the outer smoothing-parameter search
-    /// invariant to the order the user wrote the smooth terms / tensor margins
-    /// (#1538/#1539).
-    ///
-    /// When `Some` and the keys induce a non-identity canonical permutation,
-    /// [`run_outer`] reorders the coordinate layout the optimizer sees into a
-    /// stable canonical order (derived purely from the keys, never from the
-    /// native position) before seeding/optimizing, and inverts the permutation
-    /// on the returned ρ / gradient / Hessian so the caller still receives the
-    /// native layout. Seeding, multistart and tie-breaking then all operate on
-    /// the identical canonical layout for every term order, so both orders
-    /// reach the same λ̂ and the same fitted surface. `None` (or an identity
-    /// permutation) leaves the legacy native-order path byte-for-byte unchanged.
+    /// One structural key per ρ coordinate, in the native order of the formula. The search runs in
+    /// the order the keys sort to, and [`run_outer`] turns `ρ`, gradient and Hessian back at the
+    /// end. So the order in which terms and tensor margins were written changes neither the starts
+    /// nor a tie, and not the fitted surface (#1538, #1539). `None` keeps the native order.
     pub(crate) rho_canonical_keys: Option<Vec<u64>>,
-    /// The canonical run's coordinate map, `order[c]` = the native coordinate at
-    /// canonical slot `c` (#2817). Set only by `canonicalize_outer_config`, on the
-    /// config of the recursive canonical run, and read only through
-    /// [`native_coordinate`](super::objective::native_coordinate): every
-    /// coordinate a refusal or log line names inside that run is rendered in the
-    /// caller's native order when the text is written, rather than patched after
-    /// the run returns.
+    /// `order[c]` is the native coordinate at canonical slot `c` (#2817). Only
+    /// `canonicalize_outer_config` sets it, for the canonical run, and only
+    /// [`native_coordinate`](super::objective::native_coordinate) reads it: a refusal or a log line
+    /// names a coordinate as the caller knows it.
     pub(crate) native_coordinate_order: Option<Vec<usize>>,
-    /// Require the terminal mint to carry a measured, raw PSD Hessian.
-    ///
-    /// The general certificate may admit a tiny assembled negative direction
-    /// when the gradient-residue floor proves it unresolved. Profiled
-    /// nonconvex coefficient families cannot use that weaker answer: their
-    /// selected branch is a local minimum only when the analytic outer Hessian
-    /// itself is measured PSD. Declaring that requirement here lets the outer
-    /// recovery loop escape/re-optimize instead of contradicting the certificate
-    /// later during fit assembly.
+    /// The terminal certificate needs a Hessian measured as positive semidefinite. In general it
+    /// may pass a tiny negative direction that the gradient's own rounding explains; a family with
+    /// a profiled nonconvex coefficient selects its branch as a local minimum, and that would not
+    /// do. Known here, the search can escape and go on, instead of failing at the fit's assembly.
     pub(crate) require_measured_psd: bool,
     /// See [`OuterProblem::with_preliminary`].
     pub(crate) preliminary: bool,
     pub(crate) tails: TailWalk,
-    /// A strict saddle was CERTIFIED earlier in this solve, so every later run
-    /// searches on the declared analytic Hessian (#2939).
+    /// A strict saddle was certified earlier in this solve, so every later run searches on the
+    /// analytic Hessian (#2939).
     ///
-    /// A gradient-only preference (`OuterCapability::prefer_gradient_only`)
-    /// keeps the order-four Hessian out of the search and prices it once at the
-    /// mint, which is the right trade while the search is descending. Once the
-    /// mint has measured an interior strict saddle and published its escape it
-    /// is not. Along the escape ray the gradient grows only as `α·|λ_min|`, so
-    /// the escape point still sits inside the solver's gradient band, and a
-    /// positive-definite secant restart stops at iteration 0. The next mint
-    /// finds the saddle again, and every round pays a whole certification. On
-    /// #2939's survival marginal-slope fit the retry stopped at `|g| = 1.881`
-    /// against a band of `1.958` after an escape at `λ_min = −4.185e−2`, and two
-    /// rounds cost 5 m 10 s and 4 m 39 s. ARC stops only on a PSD free Hessian,
-    /// so a curvature search from the escape point keeps following the negative
-    /// curvature.
+    /// `OuterCapability::prefer_gradient_only` prices the Hessian once, at the certificate, which
+    /// pays while the search descends. From a saddle's escape point it does not: along the ray the
+    /// gradient grows only as `α·|λ_min|` and is still inside the band, a secant search stops at
+    /// iteration 0, and the next certificate finds the same saddle, a whole certification per
+    /// round. ARC stops on a positive semidefinite free Hessian only and follows the negative
+    /// curvature on.
     ///
-    /// Set only by the certify-last reseed loop and never cleared inside the
-    /// solve, so the search route does not flip back to BFGS once a saddle is on
-    /// record.
+    /// The reseed loop sets it and nothing clears it within the solve.
     pub(crate) curvature_search_latched: bool,
 }
 
-/// The outer search's iteration count when a caller declares none: no count.
-///
-/// Every outer route now ends a stalled search on a progress certificate rather
-/// than a count (#2817):
-/// - The ARC bridge and the host BFGS stuck-stall escapes license another filled
-///   cost-stall window only after resolved descent or a smaller incumbent
-///   residual (`opt::StallMonitor::license_continuation`).
-/// - The device BFGS walk carries opt's native cost stall.
-///
-/// A stationary point stops on the certificate's own rungs. The 200-iteration
-/// default this replaces decided when a search that had not converged was
-/// refused, which is the grind #2817 is about. A caller with an explicit
-/// option-driven budget still passes it through `OuterProblem::with_max_iter`.
+/// No count of outer iterations, unless a caller declares one. A search that stalls ends on a
+/// certificate of its progress (#2817): the ARC bridge and BFGS open another window of the cost
+/// stall only after a resolved descent or a smaller residual
+/// (`opt::StallMonitor::license_continuation`). A fixed count decided when a search that had not
+/// converged was refused.
 pub(crate) const UNBOUNDED_OUTER_ITERATIONS: usize = usize::MAX;
 
 impl Default for OuterConfig {
@@ -372,17 +275,9 @@ impl Default for OuterConfig {
     }
 }
 
-// ─── OuterProblem builder ─────────────────────────────────────────────
-//
-// Declarative builder for outer optimization problems.  Derives
-// OuterCapability flags from high-level inputs (gradient/hessian
-// availability, psi dimension) so call sites never
-// hand-copy capability flags.
 
-/// Declarative outer-problem builder.  Produces both the
-/// [`OuterCapability`] (what the objective can provide) and the
-/// `OuterConfig` (how the runner should behave) from a small set
-/// of high-level declarations.
+/// An outer problem as its route declares it. The [`OuterCapability`] and the `OuterConfig` of a
+/// run are derived from it, so that no call site copies flags by hand.
 #[derive(Clone)]
 pub struct OuterProblem {
     n_params: usize,
@@ -404,18 +299,15 @@ pub struct OuterProblem {
     inner_progress: Option<InnerProgressFeedback>,
     problem_size: OuterProblemSize,
     rho_canonical_keys: Option<Vec<u64>>,
-    /// The inner mode at one joined multistart seed: installed only at that
-    /// exact point (`install_matching_initial_inner_seed`).
+    /// The inner mode at one seed of a multistart (`install_matching_initial_inner_seed`).
     warm_start: Option<BoundInnerSeed>,
     /// A prior fit's certified point (`with_warm_start`, gam#3002).
     warm_start_source: Option<gam_problem::custom_family::WarmStart>,
-    /// This problem is a multistart's resume attempt: a declined prior
-    /// certificate is returned as the error, and the multistart runs the cold
-    /// seeds itself.
+    /// A multistart's resume attempt: a declined certificate is returned as the error, and the
+    /// multistart runs the cold seeds itself.
     resume_only: bool,
-    /// This problem is one seed of a parallel multistart, released once a
-    /// certified quorum of other seeds confirms the optimum keep-best would
-    /// publish and this seed's own evidence cannot beat it (#3325).
+    /// One seed of a parallel multistart, released once a certified quorum of the others confirms
+    /// the optimum that would be published and this seed's own evidence cannot beat it (#3325).
     seed_release: Option<multistart::SeedReleaseHandle>,
 }
 
@@ -425,10 +317,8 @@ impl OuterProblem {
             n_params,
             gradient: Derivative::Unavailable,
             hessian: Derivative::Unavailable,
-            // Closed-form/test objectives preserve explicit ARC availability;
-            // production family-ladder entry points opt into #2359's
-            // optimize-3/certify-4 protocol with
-            // `with_prefer_gradient_only(true)`.
+            // The families' routes turn it on: their outer Hessian takes fourth derivatives of the
+            // likelihood, which only the certificate pays for (#2359).
             prefer_gradient_only: false,
             psi_dim: 0,
             tolerance: 1e-5,
@@ -451,10 +341,7 @@ impl OuterProblem {
         }
     }
 
-    /// Supply per-ρ-coordinate structural keys (native/formula order) so the
-    /// outer search is canonicalized to be invariant to the order the smooth
-    /// terms / tensor margins were written (#1538/#1539). See
-    /// `OuterConfig::rho_canonical_keys`.
+    /// See `OuterConfig::rho_canonical_keys`.
     pub(crate) fn with_rho_canonical_keys(mut self, keys: Option<Vec<u64>>) -> Self {
         self.rho_canonical_keys = keys;
         self
@@ -499,8 +386,7 @@ impl OuterProblem {
         self.bounds = Some((lo, hi));
         self
     }
-    /// Declare which faces of the bounds are derived limit models (#2954), lower
-    /// then upper, one flag per coordinate.
+    /// See `OuterConfig::model_domain_limit_faces`.
     pub fn with_limit_faces(mut self, lower: Vec<bool>, upper: Vec<bool>) -> Self {
         self.limit_faces = Some((lower, upper));
         self
@@ -513,20 +399,15 @@ impl OuterProblem {
         self.initial_rho = Some(rho);
         self
     }
-    /// Offer this search a prior fit's certified outer point (gam#3002). Every
-    /// warm-start source reaches every outer search through this one rule, and
-    /// [`Self::run`] and [`Self::run_certified_multistart`] derive from it what
-    /// the point may do without changing the point the search reports for its
-    /// own criterion (see [`gam_problem::custom_family::WarmStart`]):
-    /// - on the parent's own inputs the point is offered as a prior certificate
-    ///   first. The search accepts it with no outer iteration where it is
-    ///   certified for this search's criterion (`resume_prior_certificate`), and
-    ///   otherwise runs exactly as it runs cold, from a reset objective;
-    /// - on other inputs the independent multistart adds it as one more seed, so
-    ///   its argmin is taken over a superset of the cold seeds; a single search,
-    ///   which certifies from its one derived start, runs cold and records why.
-    /// A point of another outer dimension belongs to another search: this one
-    /// runs cold.
+    /// Offer this search a prior fit's certified outer point (gam#3002). It never changes the point
+    /// the search reports for its own criterion (see [`gam_problem::custom_family::WarmStart`]):
+    /// - on the parent's own inputs the point is offered as a certificate first. Where it holds for
+    ///   this criterion the search takes it without an iteration (`resume_prior_certificate`), and
+    ///   otherwise runs as it runs cold, from a reset objective;
+    /// - on other inputs an independent multistart adds it as one more seed, so that its minimum is
+    ///   over more than the cold seeds. A single search certifies from its one derived start: it
+    ///   runs cold and records why. A point of another outer dimension belongs to another search,
+    ///   and this one runs cold.
     pub fn with_warm_start(mut self, warm_start: &gam_problem::custom_family::WarmStart) -> Self {
         self.warm_start_source = Some(warm_start.clone());
         self
@@ -551,26 +432,18 @@ impl OuterProblem {
         }
         Some(warm_start)
     }
-    /// Wire the inner-PIRLS progress channel.
-    ///
-    /// The inner solver writes `feedback.last_iters` /
-    /// `feedback.last_converged` after each inner solve; the bridges read the
-    /// convergence flag so a stationarity certificate is never issued at a
-    /// non-converged inner mode. Typical caller passes the
-    /// `RemlObjectiveState` atomics (`last_inner_iters`,
-    /// `last_inner_converged`) so the inner and outer observe the same state.
+    /// Give the bridges what the inner solver reports after each solve, so that no stationarity is
+    /// certified at an inner mode that has not converged. The caller passes the atomics of its
+    /// `RemlObjectiveState`.
     pub(crate) fn with_inner_progress_feedback(mut self, feedback: InnerProgressFeedback) -> Self {
         self.inner_progress = Some(feedback);
         self
     }
 
-    /// Count the accepted outer steps in `accepted_steps`, which the optimizer's accept observer
-    /// advances once per step. The caller reads it in its objective, so that only an accepted
-    /// iterate seeds its inner solve. A rejected trial that seeded the next one with its own
-    /// inner mode made the objective depend on the search's history (#2668).
-    ///
-    /// The count rides the inner-progress channel. No inner solve reports there, so
-    /// `inner_solve_converged` reads the default of an objective without the channel.
+    /// Count the accepted outer steps in `accepted_steps`. The caller reads it in its objective, so
+    /// that only an accepted iterate seeds its inner solve: a rejected trial that seeded the next
+    /// one made the objective depend on the search's history (#2668). No inner solve reports in
+    /// this channel, which then reads as converged.
     pub fn with_accepted_step_counter(self, accepted_steps: Arc<AtomicUsize>) -> Self {
         self.with_inner_progress_feedback(InnerProgressFeedback {
             accepted_iter: accepted_steps,
@@ -585,12 +458,8 @@ impl OuterProblem {
         self
     }
 
-    /// Declare the criterion's Fisher-information count `n_eff` where it is
-    /// not the row count `with_problem_size` declares. For a likelihood whose
-    /// prior weights are replication weights it is `Σ wᵢ`. The statistical
-    /// resolution `τ_stat = 1/(2·n_eff)` reads it
-    /// (`OuterProblemSize::statistical_resolution`; #3192), and the rounding
-    /// bands keep charging the rows the sums run over.
+    /// Declare the information count where it is not the row count
+    /// (`OuterProblemSize::statistical_resolution`; #3192). The rounding bands keep to the rows.
     pub fn with_information_count(mut self, information_count: f64) -> Self {
         self.problem_size.information_count = Some(information_count);
         self
@@ -607,11 +476,7 @@ impl OuterProblem {
         self
     }
 
-    /// Demand a measured PSD analytic Hessian at the terminal mint.
-    ///
-    /// Use this when a downstream coefficient-mode selection is only defined
-    /// for a certified local minimum, rather than for a merely stationary point
-    /// whose tiny negative curvature was cleared by the gradient-residue floor.
+    /// See `OuterConfig::require_measured_psd`.
     pub fn with_require_measured_psd(mut self, required: bool) -> Self {
         self.require_measured_psd = required;
         self
@@ -653,9 +518,8 @@ impl OuterProblem {
             carried_checkpoint: None,
             initial_inner_seed: self.warm_start.clone(),
             fallback_policy: self.fallback_policy,
-            // Only a prior fit's certified point can establish these: the resume
-            // attempt `Self::run` derives from a warm start, and the cache's final
-            // hit, which says so where it sets `initial_rho`.
+            // Only the resume attempt of a warm start and the cache's final hit know such a point,
+            // and they say so themselves.
             initial_rho_is_prior_terminal_certificate: false,
             resume_value: None,
             inner_progress: self.inner_progress.clone(),
@@ -699,10 +563,7 @@ impl OuterProblem {
         }
     }
 
-    /// Construct a [`ClosureObjective`] with an order-aware evaluation hook.
-    ///
-    /// This lets the runner request first-order vs second-order work based on
-    /// the active outer plan while preserving the legacy eager `eval_fn`.
+    /// A [`ClosureObjective`] that is told which derivatives an evaluation has to carry.
     pub fn build_objective_with_eval_order<S, Fc, Fe, Feo, Fr>(
         &self,
         state: S,
@@ -734,11 +595,8 @@ impl OuterProblem {
         }
     }
 
-    /// Run the outer optimization with a given objective.
-    ///
-    /// A multistart seed runs its objective behind its release guard, so the
-    /// search ends at its next evaluation once a certified quorum has made it
-    /// redundant (#3325).
+    /// Run the search. A multistart's seed runs its objective behind its release guard, so that it
+    /// ends at its next evaluation once a certified quorum has made it redundant (#3325).
     pub fn run(
         &self,
         obj: &mut dyn OuterObjective,
@@ -761,10 +619,7 @@ impl OuterProblem {
         config: OuterConfig,
         context: &str,
     ) -> Result<OuterResult, EstimationError> {
-        // A warm start (`with_warm_start`): on the parent's inputs the point is
-        // offered as a prior certificate, and a decline leaves this search to run
-        // exactly as it runs cold; on other inputs this search, which certifies
-        // from its one derived start, runs cold.
+        // `with_warm_start` states what a warm start may do.
         if let Some(warm_start) = self.warm_start_for_this_search() {
             if warm_start.same_inputs {
                 match run_outer(obj, &resume_config(&config, warm_start), context) {
@@ -794,11 +649,8 @@ impl OuterProblem {
         run_outer(obj, &config, context)
     }
 
-    /// Run the outer optimization and return an unforgeable certified-result
-    /// carrier.  Callers that only need checkpoints or diagnostics should use
-    /// [`Self::run`]; fit assembly after an optimized outer coordinate must use
-    /// this boundary so a caller-constructed [`OuterResult`] cannot mint
-    /// convergence provenance.
+    /// [`Self::run`] for a fit: only this gives a [`CertifiedOuterResult`], which no caller can
+    /// construct from a result of its own making.
     pub fn run_certified(
         &self,
         obj: &mut dyn OuterObjective,
@@ -813,11 +665,8 @@ impl OuterProblem {
     }
 }
 
-/// Internal outcome of one planned solver/multistart attempt.
-///
-/// Exhausted checkpoints carry resumable work only. They never pass through
-/// finalization, cache promotion, or fitted-model
-/// construction.
+/// How one attempt of a plan ended. An exhausted one carries a checkpoint to resume from, which
+/// never becomes a fit.
 pub(crate) enum PlanRunOutcome {
     Converged(OuterResult),
     Exhausted(OuterResult),
@@ -826,26 +675,21 @@ pub(crate) enum PlanRunOutcome {
     DominatedPlateau(DominatedPlateau),
 }
 
-/// A certified candidate that an evaluated but uncertified state of the same
-/// attempt beats by more than the dominance band (#2596, #2627, #4024).
-///
-/// A certificate says the candidate is stationary, not that it is the best point
-/// the search measured. On a face of the declared domain the criterion is flat
-/// and `|Pg|` is negligible whatever it scores, so a face seed certifies in zero
-/// iterations while the interior searches that reached far lower values fail to
-/// certify. Such a candidate is not published. The incumbent is the resume
-/// checkpoint, so the search continues from it.
+/// A certified candidate that an evaluated but uncertified state of the same attempt beats by more
+/// than the dominance band (#2596, #2627, #4024). A certificate says that a point is stationary,
+/// not that it is the best one measured: on a face of the domain the criterion is flat and a seed
+/// there certifies in no iterations, whatever its value, while a search in the interior that got
+/// far lower may fail to certify. The candidate is not published, and the search goes on from the
+/// lower state.
 pub(crate) struct DominatedPlateau {
     /// The certified candidate the attempt declined to publish.
     pub(crate) plateau: OuterResult,
-    /// The lowest evaluated state of the attempt, re-evaluated at its own ρ, or at
-    /// its stored value when the objective refused that re-evaluation (#2953). A
-    /// continuation that ends lower moves it there.
+    /// The lowest state of the attempt, evaluated again, or with its stored value where the
+    /// objective refused that (#2953). A continuation that ends lower moves it there.
     pub(crate) incumbent: OuterResult,
-    /// The plateau's value minus the incumbent's value, at the decline.
+    /// The plateau's value less the incumbent's, at the decline.
     pub(crate) gap: f64,
-    /// `outer_dominance_band(config, plateau, incumbent)`, the resolution the gap
-    /// was judged against (#4024).
+    /// The band the gap was judged against (`outer_dominance_band`; #4024).
     pub(crate) band: f64,
     /// How the search from the incumbent ended (#2953).
     pub(crate) continuation: DominanceContinuationStop,
@@ -860,8 +704,7 @@ pub enum DominanceContinuationStop {
     Exhausted { final_value: f64 },
     /// The continuation declined another certified optimum.
     DominatedAgain { plateau_value: f64 },
-    /// The continuation certified under the screening certificate, which the terminal
-    /// certificate then refused.
+    /// The continuation certified for the screening, and the terminal certificate refused.
     Certified { final_value: f64 },
     /// The continuation could not run.
     Failed { error: String },
@@ -888,8 +731,7 @@ impl std::fmt::Display for DominanceContinuationStop {
     }
 }
 
-/// A certified optimum a plan attempt declined because an evaluated state beat it,
-/// carried on the result the plan loop returns so a terminal refusal can report it
+/// A [`DominatedPlateau`] as the result carries it, so that a terminal refusal can report it
 /// (#2953).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DominatedPlateauRecord {
@@ -897,18 +739,16 @@ pub struct DominatedPlateauRecord {
     pub plateau_rho: Array1<f64>,
     /// The declined optimum's value.
     pub plateau_value: f64,
-    /// `plateau_value` minus the value of the state that beat it: re-evaluated, or
-    /// stored when the objective refused the re-evaluation.
+    /// `plateau_value` less the value of the state that beat it.
     pub gap: f64,
-    /// The dominance band the gap was judged against: the criterion's statistical
-    /// resolution plus its rounding envelope ([`outer_dominance_band`], #4024).
+    /// The criterion's statistical resolution and its rounding envelope ([`outer_dominance_band`],
+    /// #4024).
     pub band: f64,
     /// How the search from that state ended.
     pub continuation: DominanceContinuationStop,
 }
 
-/// A checkpoint as a later search carries it: the same state, with its iteration count
-/// zeroed because the search that produced it has already counted that work (#2953).
+/// A checkpoint as a later search carries it ([`OuterConfig::carried_checkpoint`]).
 pub(crate) fn carried_checkpoint_of(checkpoint: &OuterResult) -> OuterResult {
     let mut carried = checkpoint.clone();
     carried.iterations = 0;
@@ -929,43 +769,28 @@ pub(crate) fn lowest_dominated_plateau(
     }
 }
 
-/// Which certificate concluded a CONVERGED outer run (#2235/#2241).
-///
-/// `OuterResult.converged == true` bundles genuinely different endings, each
-/// with its own certificate. Distinguishing them is pure evidence for the
-/// caller's termination report — every variant is a converged fit. There is
-/// deliberately no "budget/freeze" variant: exhaustion is a typed error
-/// carrying the resume checkpoint, never a minted fit (SPEC 20; the #2235
-/// forcing-function redesign deleted the freeze lanes).
+/// Which certificate ended a converged run (#2235, #2241). Each is a fit. A search that ran out has
+/// none: it is an error that carries its checkpoint (SPEC 20).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OuterConvergedVia {
-    /// The bound-projected analytic gradient at the returned point cleared the
-    /// solver's absolute/score-scaled stationarity tolerance.
+    /// The projected analytic gradient is within the solver's absolute or score-scaled tolerance.
     GradientStationary,
-    /// Criterion-flat certificate (#2241/#2253): the criterion stalled over the
-    /// cost-stall window and the residual projected gradient sits inside the
-    /// flat certificate band — the point-anchored band and/or the
-    /// curvature-scaled Newton-decrement bound (`newton_predicted_decrease`),
-    /// under which a residual above the gradient-magnitude bands is still
-    /// stationary when the second-order-predicted improvement `½·gᵀH⁻¹g` is below
-    /// the outer objective tolerance. `certificate_bound` is the operative
-    /// (widened) bound the residual actually cleared.
+    /// The criterion stalled over its window, and the projected gradient is within
+    /// `certificate_bound` (#2241, #2253): the band anchored at the point, or the slope at which
+    /// the Newton step's predicted decrease `½·gᵀH⁻¹g` falls below the objective's tolerance
+    /// (`newton_predicted_decrease`).
     CriterionFlat {
         residual_grad_norm: f64,
         certificate_bound: f64,
     },
-    /// Stationary-at-asymptote (#2348 Inc 1 / #2299 layer 3): the interior
-    /// (non-railed) coordinates are gradient-stationary, and every coordinate
-    /// railed at the infinite-/zero-smoothing box bound is certified on a
-    /// confirmed exponential tail (Thm 2.1) whose fitted model has reached the
-    /// rail limit to within the estimand tolerance. The typed rail supersedes
-    /// the generic gradient/criterion-flat verdict for a railed optimum.
+    /// The coordinates off the box are stationary, and each one at an end of its range is on a
+    /// confirmed exponential tail (Thm 2.1) whose limit has been reached to within the estimand's
+    /// tolerance (#2299, #2348).
     AsymptoteStationary { rails: usize },
 }
 
 impl OuterConvergedVia {
-    /// Stable wire name for termination reports; the enum owns the vocabulary
-    /// so bindings marshal instead of mapping.
+    /// The name in termination reports and bindings.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::GradientStationary => "converged_stationary",
@@ -975,19 +800,15 @@ impl OuterConvergedVia {
     }
 }
 
-/// Typed lifecycle of an outer optimization result.
-///
-/// A solver claim and an analytic certificate are different stages, but they
-/// belong to one state machine. Encoding them in one enum makes it impossible
-/// to retain a certified success verdict after a later certificate refusal.
+/// Where a result stands. The solver's claim and the certificate are stages of one state, so that
+/// no certified verdict outlives a later refusal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum OuterTermination {
     /// The solver exhausted or refused without claiming convergence.
     Exhausted,
-    /// The solver claimed convergence, but no terminal analytic certificate
-    /// currently authorizes the point.
+    /// The solver claimed convergence, and no certificate stands.
     SolverClaimed,
-    /// A terminal analytic certificate authorizes the point and records why.
+    /// A terminal certificate stands, for this reason.
     Certified(OuterConvergedVia),
 }
 
@@ -1015,8 +836,7 @@ impl OuterTermination {
         }
     }
 
-    /// Revoke any earlier screening certificate before measuring a new
-    /// screening/mint verdict: every verdict must be earned again.
+    /// Every verdict is earned again: an earlier certificate ends here.
     fn begin_certification(&mut self) {
         if !matches!(*self, Self::Exhausted) {
             *self = Self::SolverClaimed;
@@ -1027,8 +847,7 @@ impl OuterTermination {
         *self = Self::Certified(via);
     }
 
-    /// A refused analytic pass may retain the factual solver claim for resume
-    /// policy, but never a certified success verdict.
+    /// The solver's claim stays, for a resume to read; the certificate does not.
     fn refuse_certificate(&mut self) {
         if !matches!(*self, Self::Exhausted) {
             *self = Self::SolverClaimed;
@@ -1036,51 +855,33 @@ impl OuterTermination {
     }
 }
 
-/// Which lane actually produced an [`OuterResult`].
-///
-/// `OuterResult::solver_termination` is `None` whenever no `opt` solver
-/// produced the result, and its own doc names two ways that happens — a
-/// cache short-circuit, a synthesized checkpoint — without recording WHICH.
-/// A refusal then reads
-/// `termination=<no opt solver produced this result>` and the reader is left to
-/// infer the lane from iteration counts, which is the #2465 shape: the decision
-/// is made, and the basis for it is dropped by the emitter that holds it. On
-/// the #1575 binomial fixture that absence is the whole question — a result at
-/// `|Pg| = 5.991e-1` after 13 of 300 permitted outer iterations, PSD Hessian,
-/// nothing railed, is a search that stopped with descent still available, and
-/// "which lane stopped it" is the first thing anyone needs.
-///
-/// [`OuterResult::new`] defaults to [`Self::Solver`]; the gam-side lanes that
-/// synthesize a result overwrite it at their construction site.
+/// What produced an [`OuterResult`]. Where no `opt` solver did, `OuterResult::solver_termination`
+/// is `None` and a refusal could not say what had stopped the search (#2465).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OuterResultOrigin {
     /// An `opt` solver ran and its solution was translated into this result.
     Solver,
     /// A seed was accepted as its own optimum with zero outer iterations.
     SeedAcceptedWithoutIteration,
-    /// ARC exhausted its budget on a last iterate WORSE than the best feasible
-    /// iterate it had seen, so the best iterate was substituted (#1371/#1476).
+    /// ARC ran out at an iterate above the best feasible one it had seen, which stands in its place
+    /// (#1371, #1476).
     ArcBestIterateSubstitution,
-    /// ARC hit a run of infeasible probes with no synchronized Hessian, so a
-    /// checkpoint was rebuilt from the stored best iterate.
+    /// ARC met a run of infeasible probes without a Hessian of its point; the checkpoint is its
+    /// best iterate.
     ArcInfeasibleStallCheckpoint,
-    /// A filled cost-stall window on the ARC route carried no progress since the
-    /// previous one: no resolved descent and no contraction of the incumbent's
-    /// projected gradient. The search was stopped at its best feasible iterate
-    /// (#2817).
+    /// A full window of ARC's cost stall brought neither a resolved descent nor a smaller projected
+    /// gradient at the best iterate, where the search was stopped (#2817).
     ArcUnprogressingStallCheckpoint,
-    /// ARC was stopped at a point its own terminal certificate accepts: the
-    /// Newton decrement ½gᵀH⁻¹g of the rail-projected gradient sat at or below
-    /// the criterion's resolution under a PSD reduced Hessian (#2817), or a
-    /// strict-saddle incumbent inside the solver band carried negative curvature
-    /// the criterion contradicted (#1082).
+    /// ARC was stopped where its terminal certificate accepts: the decrement `½gᵀH⁻¹g` of the
+    /// projected gradient is within the criterion's resolution under a positive semidefinite
+    /// reduced Hessian (#2817), or the criterion contradicted the negative curvature of a saddle
+    /// inside the band (#1082).
     ArcCurvatureStationaryStop,
-    /// The BFGS cost-stall guard halted the search and published its best
-    /// iterate, which was rebuilt into this result.
+    /// The cost-stall guard of BFGS halted the search at its best iterate.
     BfgsCostStallExit,
     /// The parameter space is empty; there was nothing to optimize.
     EmptyParameterSpace,
-    /// A caller-supplied point audited without running any optimizer.
+    /// A caller's point, audited without a search.
     StationaryPointAudit,
 }
 
@@ -1095,123 +896,64 @@ pub struct OuterResult {
     pub iterations: usize,
     /// Final gradient norm, when the solver computed an actual gradient.
     pub final_grad_norm: Option<f64>,
-    /// Final value and gradient when the solver is gradient-based, with the ρ
-    /// they were measured at.
+    /// Final value and gradient, with the ρ they were measured at.
     pub final_measurement: Option<OuterFirstOrderMeasurement>,
     /// Final Hessian when the solver tracks one.
     pub final_hessian: Option<Array2<f64>>,
     /// What each smoothing parameter's slope at `rho` was summed from, as the certificate's
     /// evaluation published it. Empty where it published none.
     pub(crate) final_parts: Vec<crate::estimate::outer_eval_capture::RhoGradientParts>,
-    /// Single authoritative termination lifecycle. Private so downstream
-    /// callers cannot manufacture convergence without the optimizer transition.
+    /// Private, so that no caller makes a converged result.
     termination: OuterTermination,
-    /// Which plan was actually used (may differ from initial if fallback fired).
+    /// The plan that was used, which is not the first one if that failed.
     pub plan_used: OuterPlan,
-    /// Which test the underlying `opt` solver stopped on, and the
-    /// quantity it was decided against.
-    ///
-    /// Distinct from `OuterTermination`, which is gam's *certification*
-    /// state machine (did a terminal analytic certificate authorize this
-    /// point). This is the solver's own account of why it stopped
-    /// searching, and the two answer different questions: a run can stop
-    /// on a satisfied gradient test and still fail certification, or
-    /// exhaust its budget and be certified by a later re-measurement.
-    ///
-    /// Carried from the solver rather than reconstructed here (#2547).
-    ///
-    /// `None` here means no `opt` solver produced this result at all (a
-    /// cache short-circuit, a synthesized checkpoint) — an honest absence, not
-    /// a dropped verdict.
+    /// The test the `opt` solver stopped on and the quantity it read (#2547): its own account of
+    /// why it stopped searching, which the certificate need not share. `None` where no `opt` solver
+    /// produced the result.
     pub solver_termination: Option<TerminationReason>,
-    /// First-order optimality self-audit at the returned point (#934).
-    ///
-    /// `None` when no analytic gradient was measured at termination
-    /// (gradient-free solvers, cache-hit short-circuits) or
-    /// when an audit probe failed to evaluate. Populated once by
-    /// `run_outer` after the solver ladder returns, outside all hot loops.
+    /// The audit of the returned point (#934), made once after the search. `None` where no analytic
+    /// gradient was measured or a probe failed to evaluate.
     pub criterion_certificate: Option<OuterCriterionCertificate>,
-    /// Probe-noise-floor gradient bound measured by the cost-stall guard at a
-    /// halted stall (#2241): σ̂/Δ, the criterion's evaluation-noise floor over
-    /// the stall window divided by the radius the accepted steps actually
-    /// probed. Present only on results rebuilt from a cost-stall exit;
-    /// `certify_outer_optimality` folds it into the stationarity bound so the
-    /// final re-measured gradient is judged against the same flat certificate
-    /// the guard granted.
-    /// Why the solver's line search gave up, when it did (#2465).
-    ///
-    /// `opt` reports `LineSearchFailureReason` plus the attempt count on
-    /// `BfgsError::LineSearchFailed`, and the two variants have opposite
-    /// causes: `StepSizeTooSmall` means the direction WAS a descent direction
-    /// and no usable step decreased the objective — an objective/gradient
-    /// inconsistency or evaluation noise — while `MaxAttempts` means the
-    /// bracketing never closed, a pathological landscape. The bridge used to
-    /// drop both on the floor: a line-search failure whose last iterate is
-    /// finite is returned as `Ok(non-converged)`, so the caller never sees the
-    /// `Err` that carries them, and the certificate could say only
-    /// `termination=line_search_failed(|g|=…)` — the verdict without the
-    /// quantity it was decided against.
-    ///
-    /// `None` means no line search failed (or no `opt` solver produced this
-    /// result at all).
+    /// Why the solver's line search gave up and after how many attempts, where it did (#2465).
+    /// `StepSizeTooSmall` had a descent direction and no step that descends: value and gradient
+    /// disagree, or evaluations are noisy. With `MaxAttempts` the bracket never closed, which is
+    /// the landscape's.
     pub line_search_failure: Option<(LineSearchFailureReason, usize)>,
-    /// Saddle-escape reseed point minted by a refused certification whose
-    /// interior reduced Hessian is a certified strict saddle — small projected
-    /// gradient, `hessian_psd = Some(false)`, no railed coordinate (#2357). A
-    /// gradient-only convergence gate (ARC's, or the cost-stall guard's) can
-    /// ARRIVE at such a saddle with its gradient already below tolerance and
-    /// stop, even though the certified negative-curvature eigendirection is a
-    /// strict descent direction the optimizer never took. This point is
-    /// `ρ + α·v` for the most-negative-curvature eigenvector `v`, stepped off
-    /// the saddle ridge to a strictly-lower objective; the plan runner reseeds
-    /// the outer search ONCE from it (reseed gate closed so it cannot recurse),
-    /// which lets the optimizer descend to the true PSD minimum exactly as an
-    /// identical warm-started resume does by hand.
+    /// Where to start again from a certified strict saddle (#2357): a small projected gradient,
+    /// `hessian_psd = Some(false)` and nothing railed. A search that stops on the gradient can
+    /// arrive there and leave a direction of descent untaken. The point is `ρ + α·v` along the
+    /// eigenvector of the most negative curvature, at a lower value; the plan runner starts from it
+    /// once.
     pub saddle_escape_reseed: Option<Array1<f64>>,
     /// Where to start again when the criterion falls along a tail from the point
     /// (`flat_tail::walk_tails`): the lowest state of that walk. Set by a refused
     /// certificate whose railed coordinates went to the wrong bound (#2392).
     pub wrong_rail_reseed: Option<Array1<f64>>,
-    /// Active-set reduction reseed minted by a refused certification whose
-    /// INTERIOR is not stationary while a coordinate is railed at the ρ box with
-    /// a deep-λ noise-floor gradient (#2392). The railed coordinate's
-    /// ill-conditioned Hessian row poisons the joint Newton/ARC steps, so the
-    /// interior cannot polish; freezing that coordinate at its bound and
-    /// re-running lets the optimizer converge the interior in the well-conditioned
-    /// REDUCED space. The reseed carries the frozen box (`bounds`, with
-    /// `lower[k]==upper[k]==rail` for each frozen coordinate); the plan runner's
-    /// re-certification under the ORIGINAL bounds then judges every pinned
-    /// coordinate's KKT sign at the reduced optimum (an inward-feasible-descent
-    /// gradient unfreezes it — no silent clamping of a coordinate that stops
-    /// wanting the rail).
+    /// Where to start again when the interior is not stationary and a coordinate sits on the box
+    /// with a gradient of rounding only (#2392). That coordinate's ill-conditioned row spoils the
+    /// joint step, so it is frozen at its bound and the interior converges without it. The
+    /// certificate is then taken under the original bounds, and a frozen coordinate that no longer
+    /// wants its bound is released.
     pub active_set_reseed: Option<ActiveSetReseed>,
-    /// `(noise_floor σ̂, probe_radius Δ)` the cost-stall guard measured over its
-    /// stall window, when a stall produced this result. Reported as evidence and
-    /// licensing no bound (#2817): σ̂ is the per-step objective change the
-    /// no-improvement window judged and Δ is the radius the accepted steps moved,
-    /// and a window that filled because the search took microscopic steps is told
-    /// from one that filled because the surface is flat by Δ.
+    /// `(σ̂, Δ)` over the window of a cost stall: the objective's change per step, and the radius
+    /// the accepted steps moved. `Δ` tells a flat surface from a search that took microscopic
+    /// steps. Reported only; no bound reads it (#2817).
     pub cost_stall_probe_scale: Option<(f64, f64)>,
-    /// Set when the search halted where its kept rank ends (#2939). See
-    /// `RankBoundaryStall`. Reported, and never a converged claim.
+    /// The search halted where its kept rank ends (#2939). Reported, never a claim of convergence.
     pub rank_boundary_stall: Option<RankBoundaryStall>,
-    /// Refused trials the cost-stall guard saw proposed from this result's point
-    /// whose step's model promised at most the point's resolution (#3400). Each
-    /// proves the criterion's domain ends within an unresolvable step along that
-    /// trial's direction, so the point is pinned at a domain wall, such as the
-    /// inner-mode fold (#2765) or a non-finite region. Zero when no guard ran or
-    /// none was refused. The plan ladder does not resume a later plan from a point
-    /// that carries it (#3306).
+    /// How many trials from this point the objective refused although the step's model promised at
+    /// most the point's resolution (#3400). Each shows that the criterion ends within an
+    /// unresolvable step in that direction: at a fold of the inner mode (#2765) or where it is not
+    /// finite. No later plan resumes from such a point (#3306).
     pub domain_wall_refusals: usize,
     /// The trials the objective refused a trust-region search after its last accepted step.
     /// Reported when the point is refused; no decision reads it.
     pub refused_trials: Option<RefusedTrials>,
-    /// Which lane produced this result. See [`OuterResultOrigin`].
+    /// What produced this result.
     pub origin: OuterResultOrigin,
-    /// The lowest certified optimum a plan attempt of this search declined because an
-    /// evaluated state beat it (#2596, #2627), or `None`. When the terminal certificate
-    /// refuses this result and nothing continues it to a certified point, the refusal is
-    /// [`EstimationError::DominatedCertifiedPlateau`], which reports it (#2953).
+    /// The lowest certified optimum that this search declined because an evaluated state beat it
+    /// (#2596, #2627). If the terminal certificate then refuses this result and nothing continues
+    /// it, the refusal is [`EstimationError::DominatedCertifiedPlateau`] (#2953).
     pub dominated_plateau: Option<DominatedPlateauRecord>,
 }
 
@@ -1224,32 +966,26 @@ pub struct RefusedTrials {
     pub last_reason: String,
 }
 
-/// What a first-order search publishes when it halts where its kept rank ends (#2939): a
-/// cost-stall window or exhausted line search whose final refusal streak kept a different
-/// rank than the one the search started on (#2765). The incumbent it halted at is published
-/// non-converged, and the terminal certificate judges it.
+/// A first-order search that halts where its kept rank ends (#2939): its last trials were all
+/// refused for a rank other than the one it started on (#2765). The point it halted at is published
+/// as not converged, and the terminal certificate judges it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RankBoundaryStall {
-    /// Kept rank of the criterion this search searched: one component for a face
-    /// log-determinant, one per rank decision for a criterion with several (#3436).
+    /// The kept rank of the criterion: one component for a face's log-determinant, one per rank
+    /// decision for a criterion with several (#3436).
     pub kept_rank: CriterionRank,
-    /// Consecutive trials the terminal refusal streak rejected for leaving that rank.
+    /// The last trials in a row that were refused for leaving that rank.
     pub refused_trials: usize,
-    /// The certificate's stationarity band at the incumbent's value, which the incumbent's
-    /// projected gradient exceeded.
+    /// The stationarity band at the point, which its projected gradient exceeded.
     pub band: f64,
 }
 
-/// An active-set reduction reseed (#2392): re-run the outer search with a set of
-/// railed coordinates FROZEN at their box bounds so the optimizer polishes the
-/// interior in the reduced space.
+/// See [`OuterResult::active_set_reseed`].
 #[derive(Clone, Debug)]
 pub struct ActiveSetReseed {
-    /// The reseed point: the refused checkpoint with the frozen coordinates
-    /// pinned at their bounds (`rho[k] == bounds.0[k] == bounds.1[k]`).
+    /// The refused checkpoint with the frozen coordinates at their bounds.
     pub rho: Array1<f64>,
-    /// The reduced-space box: `lower[k] == upper[k] == rail` for every frozen
-    /// coordinate `k`, the original bounds elsewhere.
+    /// The original box, with `lower[k] == upper[k]` for each frozen coordinate.
     pub bounds: (Array1<f64>, Array1<f64>),
 }
 
@@ -1286,25 +1022,22 @@ impl OuterResult {
         }
     }
 
-    /// Whether this result owns a terminal analytic convergence certificate.
+    /// Whether a terminal certificate stands.
     pub fn converged(&self) -> bool {
         self.termination.is_certified()
     }
 
-    /// Which analytic certificate concluded this run.
+    /// Which certificate ended this run.
     pub fn converged_via(&self) -> Option<OuterConvergedVia> {
         self.termination.certified_via()
     }
 
-    /// Whether the underlying solver claimed convergence before analytic
-    /// certification. Certified results necessarily originated from a claim or
-    /// an explicit stationary-point audit.
+    /// Whether the solver claimed convergence, with or without a certificate since.
     pub(crate) fn solver_claimed_convergence(&self) -> bool {
         self.termination.solver_claimed_convergence()
     }
 
-    /// Human-readable rendering of `final_grad_norm` for diagnostics. Returns
-    /// `"n/a"` when no gradient was measured (gradient-free / cache-hit paths).
+    /// `final_grad_norm` for a message; `"n/a"` where none was measured.
     pub fn final_grad_norm_report(&self) -> String {
         match self.final_grad_norm {
             Some(g) => format!("{g:.3e}"),
@@ -1313,23 +1046,16 @@ impl OuterResult {
     }
 }
 
-/// Validated evidence that an outer optimization terminated at a finite,
-/// analytically certified optimum.
-///
-/// The inner [`OuterResult`] is private so downstream fit assembly cannot turn
-/// a status boolean into convergence provenance. Construction consumes the
-/// optimizer result and revalidates the certificate at the ownership boundary.
+/// An outer result at a finite point that its certificate certifies. The [`OuterResult`] in it is
+/// private, so that no fit is assembled from a status flag.
 #[derive(Clone, Debug)]
 pub struct CertifiedOuterResult {
     result: OuterResult,
 }
 
 impl CertifiedOuterResult {
-    /// The sole constructor is reached from [`OuterProblem::run_certified`]
-    /// after the optimizer has produced the result.  Keeping this private is
-    /// load-bearing: `OuterResult` is also a public diagnostic/checkpoint
-    /// payload, so a public conversion would let downstream code fabricate a
-    /// certificate-shaped result without ever running an objective.
+    /// Private, and called by [`OuterProblem::run_certified`] only: a public conversion would let a
+    /// caller certify a result that no objective was run for.
     fn from_optimizer_result(result: OuterResult) -> Result<Self, String> {
         if !result.converged() {
             return Err(format!(
@@ -1368,7 +1094,7 @@ impl CertifiedOuterResult {
         Ok(Self { result })
     }
 
-    /// Exact optimizer-owned hyperparameter vector covered by the certificate.
+    /// The point the certificate covers.
     pub fn rho(&self) -> &Array1<f64> {
         &self.result.rho
     }
@@ -1385,9 +1111,8 @@ impl CertifiedOuterResult {
         self.result.final_grad_norm
     }
 
-    /// Exact analytic gradient re-measured by the optimizer-owned terminal
-    /// certificate. Downstream selected-profile finalizers use this to prove
-    /// that a retained objective payload is the one certified at `rho()`.
+    /// The gradient the certificate measured, by which a caller recognizes the payload evaluated at
+    /// `rho()`.
     pub fn final_gradient(&self) -> Option<&Array1<f64>> {
         self.result.final_gradient()
     }
@@ -1399,10 +1124,8 @@ impl CertifiedOuterResult {
             .expect("CertifiedOuterResult always owns a validated certificate")
     }
 
-    /// The analytic outer ρ-Hessian measured at the certified point, when the
-    /// certification retained one. This is the curvature evidence behind the
-    /// certificate's PSD verdict — and the `V_ρ = H_ρ⁻¹` input to first-order
-    /// smoothing-correction inflation (#2346).
+    /// The Hessian behind the certificate's curvature verdict, where it was kept. Its inverse is
+    /// the `V_ρ` of the smoothing correction (#2346).
     pub fn final_hessian(&self) -> Option<&Array2<f64>> {
         self.result.final_hessian.as_ref()
     }
@@ -1424,9 +1147,8 @@ pub use multistart::MultistartOutcome;
 pub(crate) use multistart::certified_optimum;
 pub use multistart::probe_face_for_a_lower_basin;
 
-/// Typed refusal from [`audit_stationary_point`]. The rejected point and every
-/// analytic certificate field measured before refusal remain available to the
-/// caller; `source` records why those measurements did not certify.
+/// A refusal of [`audit_stationary_point`]: the point with everything measured there, and why that
+/// does not certify it.
 #[derive(Debug)]
 pub struct OuterStationaryPointRejection {
     pub result: OuterResult,
@@ -1445,19 +1167,12 @@ impl std::error::Error for OuterStationaryPointRejection {
     }
 }
 
-/// Apply the shared analytic outer-optimality authority to one caller-supplied
-/// point without running an optimizer or taking a step.
+/// Certify a caller's point without a search and without a step.
 ///
-/// The objective controls whether evaluating that point mutates its profiled
-/// state. Callers auditing an already-installed inner state must put their
-/// objective in a frozen evaluation mode before calling this function.
-/// `iterations == 0` in the returned result is structural: no optimization loop
-/// exists on this path.
-///
-/// `n_obs` and `p_coefficients` are the problem size the criterion is summed
-/// over, exactly as [`OuterProblem::with_problem_size`] declares them for a
-/// search: the point is judged against the same statistical resolution
-/// `τ_stat = 1/(2n)` a search of that criterion would stop at.
+/// Evaluating the point may change the objective's profiled state; a caller that audits an
+/// installed inner state freezes its objective first. The problem size is the one
+/// [`OuterProblem::with_problem_size`] declares, so the point is held to the resolution a search
+/// would stop at.
 pub fn audit_stationary_point(
     obj: &mut dyn OuterObjective,
     rho: Array1<f64>,
@@ -1476,9 +1191,8 @@ pub fn audit_stationary_point(
     audit_stationary_point_in(obj, config, rho, context)
 }
 
-/// [`audit_stationary_point`] under a caller's configuration. The point is judged
-/// against the model domain [`OuterProblem::run`] would search from that
-/// configuration.
+/// [`audit_stationary_point`] under a caller's configuration, against the domain
+/// [`OuterProblem::run`] would search.
 pub(crate) fn audit_stationary_point_in(
     obj: &mut dyn OuterObjective,
     config: OuterConfig,
@@ -1487,9 +1201,7 @@ pub(crate) fn audit_stationary_point_in(
 ) -> Result<OuterResult, OuterStationaryPointRejection> {
     let capability = obj.capability();
     let selected_plan = plan(&capability);
-    // There is intentionally no independent value-only probe. The analytic
-    // sample is the authority being audited, and infinity records that no
-    // optimizer-produced terminal value exists to compare against it.
+    // Infinity: no search produced a value that the certificate's own could be compared with.
     let mut result = OuterResult::new(rho, f64::INFINITY, 0, false, selected_plan);
     result.origin = OuterResultOrigin::StationaryPointAudit;
     match certify_outer_optimality(obj, &config, context, &mut result) {
@@ -1501,70 +1213,36 @@ pub(crate) fn audit_stationary_point_in(
     }
 }
 
-// ─── First-order optimality certificate (#934) ────────────────────────
-//
-// The objective↔gradient desync bug genus (#748, #752, #808, #901, …) has a
-// universal signature: at the returned "optimum" the optimizer claims
-// convergence while the criterion is not actually stationary there (or the
-// optimizer stalls and rails λ). The certificate makes the engine check
-// itself, once, at θ̂, on every generic outer fit — purely from the ANALYTIC
-// objective, per SPEC rule 2 (finite differences never run outside tests): the
-// KKT-projected analytic gradient norm against the same score-relative
-// stationarity bound the outer loop already uses to accept flat-valley
-// stalls (#1690), a scaled PSD probe of the tracked outer Hessian, and the
-// λ-rail facts every desync postmortem asks for. It is the runtime
-// enforcement layer for the criterion-atom architecture (#931).
-//
-// A failed certificate REJECTS the fit as typed non-convergence — never a
-// warn-and-continue diagnostic — so a nonstationary point can never be
-// minted into a fit (SPEC rule 20).
 
-// The certificate's definiteness verdict, the one owner of the shift it is taken at, and the
-// Newton decrement that travels with it are opt's bound-constrained second-order helpers (SPEC
-// rule 24, #2900 row 24.2). The shift is the larger of a MEASURED curvature resolution (#2748:
-// an outer Hessian is a derivative through an inner solve, a log-determinant and a trace
-// contraction, so its error is not bounded by `√ε·‖H‖`) and the arithmetic
-// `√ε·max(max|H_ii|, 1)`; `0.0` is the arithmetic shift. A verdict and the shift it was taken at
-// travel together, so the smoothing correction re-judges a direction at the certificate's shift
-// rather than at its own eigensolver's backward error.
+// The certificate (#934): where value and gradient disagree, a search claims convergence at a point
+// that is not stationary, or stalls with a strength on its rail (#748, #752, #808, #901). So every
+// outer fit is checked once at its end, from analytic derivatives only: the projected gradient
+// against the band the search accepts a stall with (#1690), the curvature, and the rails. What
+// fails is no fit (SPEC 2 and 20).
+//
+// The definiteness verdict, its shift and the Newton decrement are those of `opt` (SPEC 24, #2900).
+// The shift is the larger of a measured curvature resolution and `√ε·max(max|H_ii|, 1)`: an outer
+// Hessian is a derivative through an inner solve, a log-determinant and a trace, and its error is
+// not bounded by `√ε·‖H‖` (#2748). Whoever judges a direction again takes the certificate's shift.
 pub(crate) use opt::{
     certificate_curvature_shift,
     hessian_is_psd_at_resolution as certificate_hessian_is_psd_at_resolution,
     newton_predicted_decrease, newton_predicted_decrease_at_resolution,
 };
 
-/// PSD verdict of the outer Hessian restricted to its UN-RAILED coordinates
-/// (#2299 box-KKT reduced-Hessian / critical-cone gate).
+/// Whether the outer Hessian is positive semidefinite off its railed coordinates, the
+/// reduced-Hessian condition of the box (#2299).
 ///
-/// A coordinate railed on its domain face with an outward gradient is at the box-KKT
-/// constrained optimum: its curvature direction is the flat/indefinite
-/// infinite-smoothing plateau of a fully-saturated penalty (λ ~ 1e13), carrying
-/// no feasible descent. Including it makes the FULL Hessian indefinite and used to
-/// disable the very flatness certificate that exists to handle rails, so an
-/// honest railed optimum ground to `max_iter` and refused. Judging PSD on the
-/// INTERIOR (un-railed) sub-block is the standard reduced-Hessian condition: a
-/// genuinely indefinite *interior* direction still keeps the sub-block non-PSD,
-/// so this can never over-certify a real saddle. When every coordinate is railed
-/// the interior is empty — there is no feasible curvature to certify and the rail
-/// KKT signs are the whole certificate — so the empty sub-block is trivially PSD.
-/// With no railed coordinate and no declared invariance it is exactly
-/// [`certificate_hessian_is_psd_at_resolution`] at zero measured resolution.
+/// A coordinate on a face of the domain with an outward gradient is at its constrained optimum. Its
+/// row is the flat or indefinite plateau of a saturated penalty and offers no descent, but it makes
+/// the whole Hessian indefinite. An indefinite direction inside keeps its verdict. With every
+/// coordinate railed there is no curvature to judge, and the signs of the slopes are the
+/// certificate.
 ///
-/// # The invariance argument (#2676)
-///
-/// `invariance` carries the directions along which the criterion is EXACTLY
-/// constant by construction of its penalty map (see
-/// [`crate::penalty_invariance`]). They are removed from the judged subspace
-/// alongside the railed coordinates, for the same reason: a coordinate railed
-/// at its bound and a direction the criterion does not vary along are both
-/// places where "is the curvature positive?" has no answer that is about the
-/// fit. On such a direction `t' H_rho t = sum_k g_k t_k^2` identically, so its
-/// sign is the sign of the disagreement between the gradient code and the
-/// Hessian code — measured at `|sigma|/floor = 0.99925` on `geo_disease_matern`.
-///
-/// `None` reproduces the pre-#2676 sub-block extraction bit for bit; that is
-/// what every objective declaring no invariance gets, which is nearly all of
-/// them.
+/// The directions of `invariance` leave the criterion exactly constant
+/// ([`crate::penalty_invariance`]) and are taken out as well (#2676). Along such a `t`,
+/// `tᵀHt = Σ_k g_k t_k²`, so its sign is only that of the disagreement between the gradient's code
+/// and the Hessian's.
 pub(crate) fn certificate_hessian_is_psd_off_railed(
     hessian: &Array2<f64>,
     railed: &[usize],
@@ -1573,8 +1251,7 @@ pub(crate) fn certificate_hessian_is_psd_off_railed(
     certificate_hessian_is_psd_off_railed_at_resolution(hessian, railed, invariance, 0.0)
 }
 
-/// [`certificate_hessian_is_psd_off_railed`] carrying a **measured** curvature
-/// resolution down to the definiteness test (#2748).
+/// [`certificate_hessian_is_psd_off_railed`] at a measured curvature resolution (#2748).
 pub(crate) fn certificate_hessian_is_psd_off_railed_at_resolution(
     hessian: &Array2<f64>,
     railed: &[usize],
@@ -1588,15 +1265,11 @@ pub(crate) fn certificate_hessian_is_psd_off_railed_at_resolution(
     }
     let judged = crate::penalty_invariance::judged_subspace_basis(n, railed, deflate);
     let Some(judged) = judged else {
-        // Nothing left to judge: every coordinate is railed, or the criterion is
-        // flat in every direction. There is no feasible curvature to certify and
-        // the rail KKT signs are the whole certificate.
+        // Every coordinate is railed, or the criterion is flat in every direction.
         return Some(true);
     };
     if deflate.is_none() {
-        // Exactly the historical sub-block extraction: `judged` is the interior
-        // indicator basis, so build the sub-block directly rather than through a
-        // matrix product, keeping this path bit-identical.
+        // `judged` holds coordinate axes here, so the block is cut out rather than multiplied out.
         let railed_set: std::collections::BTreeSet<usize> = railed.iter().copied().collect();
         let interior: Vec<usize> = (0..n).filter(|k| !railed_set.contains(k)).collect();
         let mut sub = Array2::<f64>::zeros((interior.len(), interior.len()));
@@ -1611,24 +1284,14 @@ pub(crate) fn certificate_hessian_is_psd_off_railed_at_resolution(
     certificate_hessian_is_psd_at_resolution(&compressed, measured_resolution)
 }
 
-/// The curvature resolution this site is entitled to: `‖δH‖₂` MEASURED from the
-/// identities that are exactly zero in exact arithmetic (#2748), never assumed.
+/// How far the outer Hessian is known to be off, `‖δH‖₂` from below, by the larger of two
+/// quantities that would be zero in exact arithmetic (#2748):
+/// - `‖(H − Hᵀ)/2‖₂`: `H[i,j]` and `H[j,i]` are two accumulations of one mixed partial;
+/// - `‖Tᵀ(H − diag(g))T‖₂` along the directions the certificate takes out, on which
+///   `tᵀHt = Σ_k g_k t_k²`.
 ///
-/// Two are available here and both are free:
-///
-/// * the **symmetrization defect** `‖(H − Hᵀ)/2‖₂`. A Hessian is symmetric for
-///   any twice-continuously-differentiable criterion, and `H[i,j]` and `H[j,i]`
-///   are separate accumulations of the same mixed partial, so whatever survives
-///   is the assembly's error;
-/// * the **penalty-map invariance residual** `‖T'(H − diag(g))T‖₂` on the
-///   directions this certificate deflates. Along them the criterion is exactly
-///   constant in λ, so `t'H t = Σ_k g_k t_k²` identically and the residual is
-///   error and only error — in exactly the currency a `H + diag(|g|)` gate
-///   spends.
-///
-/// Both are certified LOWER bounds on `‖δH‖₂`, so their maximum is the strongest
-/// available fact. `None` when a measurement fails, and then the curvature has no
-/// verdict: a zero in its place would say that the assembly is exact.
+/// `None` when a measurement fails. The curvature then has no verdict; a zero would say that the
+/// assembly is exact.
 pub(crate) fn measured_outer_curvature_resolution(
     hessian: &Array2<f64>,
     railed: &[usize],
@@ -1650,57 +1313,7 @@ pub(crate) fn measured_outer_curvature_resolution(
     Some(symmetrization.max(along_flat))
 }
 
-/// Interior-PSD verdict judged ABOVE the per-coordinate gradient-residue noise
-/// floor (#2349): PSD of `H + diag(|g|)` restricted to the un-excluded
-/// coordinates.
-///
-/// The assembled ρ-Hessian's tail entries carry the #2298 trace-pair
-/// cancellation residue: when the `λ²V_λλ` pair cancels to roundoff, the
-/// surviving diagonal entry is `λV_λ = g_k` — gradient magnitude, corrupted
-/// sign.
-/// Measured on the #2349 multinomial checkpoint: the sole interior coordinate
-/// had `g₁ = −1.0228e-3`, `H₁₁ = −1.0216e-3` (ratio 0.999), and that single
-/// sub-resolution entry was the entire `interior Hessian sub-block not PSD`
-/// refusal — the full 6×6 spectrum was `[−1.02e-3, 0.135, …, 0.904]`.
-///
-/// # Why the floor is safe — instrument resolution, not step economics
-///
-/// The residue is `O(|g_k|)`, and the sub-block is extracted AFTER flooring, so
-/// only the *judged* (un-excluded) coordinates' gradients ever enter: a railed
-/// coordinate's large `|g|` (measured 1.40 on the #2349 checkpoint) cannot
-/// inflate the floor. Weyl bounds what remains exactly:
-///
-/// ```text
-///     λ_min(H) + min|g| ≤ λ_min(H + diag|g|) ≤ λ_min(H) + max|g|
-/// ```
-///
-/// so the floor absorbs **at most `max_k |g_k|` over the judged coordinates**.
-/// Where this verdict can mint, those coordinates have passed gradient
-/// stationarity, so that is at most the stationarity bound. A negative
-/// eigenvalue smaller than that is not distinguishable from zero *by the
-/// instrument that produced it* — the assembled tail entry IS `λV_λ = g`
-/// (ratio 0.999 as measured) — while a genuine saddle survives untouched: the
-/// #2357 trace's `λ_min ≈ −0.5` against `|g| ≈ 1e-3` floors to `−0.4973`, and a
-/// `−1.50e-2` direction still refuses at a `1e-2` bound.
-///
-/// ## Do not widen this floor beyond `diag(|g|)`
-///
-/// Earlier revisions of this argument (and #2349 rounds 6/7) justified the
-/// floor by an "exploitable improvement `≲ g²/2|H| ≈ 5e-7`". Both halves are
-/// wrong and the pair is misleading in the permissive direction:
-///
-/// * the quoted number is `g²/2 = 5.23e-7`; the quoted formula evaluates to
-///   `g²/(2|H|) = 5.12e-4` on the same measured `g = 1.0228e-3`,
-///   `|H| = 1.0216e-3` — a 979× discrepancy. Since `|H| ≈ g` at exactly the
-///   point this floor serves, that formula collapses to `≈ g/2`;
-/// * and `g²/2|H|` is the Newton decrement, which bounds the improvement along
-///   a direction of POSITIVE curvature. Along curvature `−ε` the model
-///   `−g·t − ½εt²` is unbounded below, so the quantity it purports to bound
-///   does not exist in the regime this floor exists for; the step is limited by
-///   the trust radius, not the curvature.
-///
-/// The Weyl bound above is the correct and checkable statement. Anything that
-/// widens the floor must re-derive against it, not against `g²/2|H|`.
+/// Whether the curvature evidence is enough for a caller that asks for a certified local minimum.
 pub(crate) fn certificate_meets_curvature_requirement(
     certificate: &OuterCriterionCertificate,
     require_measured_psd: bool,
@@ -1709,23 +1322,27 @@ pub(crate) fn certificate_meets_curvature_requirement(
     matches!(fidelity, CertificationFidelity::Screening)
         || !require_measured_psd
         || certificate.hessian_psd() == Some(true)
-        // #2612: a caller asking for a certified local minimum is asking for the
-        // strongest statement the curvature evidence can support. When that
-        // evidence has been CONTRADICTED by the criterion — every feasible step
-        // along its reported negative eigenvector, over the whole range in which
-        // the claim predicts a decrease the criterion can represent, failed to
-        // lower the objective — the strongest supportable statement is that no
-        // descent along it exists. Refusing here instead would refuse for the
-        // ABSENCE of a measurement the route has just shown it cannot make,
-        // which is the failure mode this flag's own doc block at
-        // `with_require_measured_psd` warns about one case earlier. A claim the
-        // criterion cannot resolve at any allowed step (#3036) supports the
-        // same statement: no descent along it is representable.
+        // The criterion contradicted the negative direction: no step along it, over the whole range
+        // where it predicts a decrease that could be resolved, lowered the objective (#2612), or
+        // there is no such range (#3036). That no descent exists along it is the strongest
+        // statement there is.
         || certificate.curvature.withdrawn_by_criterion()
         // No solver can supply the terms a model does not publish.
         || matches!(certificate.curvature, CurvatureEvidence::Incomplete { .. })
 }
 
+/// Whether `H + diag(|g|)` is positive semidefinite off the excluded coordinates (#2349).
+///
+/// Where the trace pair behind a diagonal entry `λ²V_λλ` cancels to rounding, what stays of the
+/// entry is `λV_λ = g_k`: the size of the gradient, with any sign. One such entry of −1.02e-3
+/// beside `g = −1.02e-3` refused a fit whose other five eigenvalues were 0.135 and above.
+///
+/// By Weyl's inequality `λ_min(H) + min|g| ≤ λ_min(H + diag|g|) ≤ λ_min(H) + max|g|` over the
+/// judged coordinates, so the floor takes in at most their largest slope. Where the verdict can
+/// certify, that is within the stationarity bound, and an eigenvalue of −0.5 beside slopes of 1e-3
+/// (#2357) stays negative. An excluded coordinate's large slope does not enter. A wider floor needs
+/// a bound of its own: `g²/2|H|` is none, because along negative curvature a step's gain is limited
+/// by the trust radius and not by the curvature.
 pub(crate) fn certificate_hessian_is_psd_off_railed_above_gradient_floor(
     hessian: &Array2<f64>,
     excluded: &[usize],
@@ -1740,10 +1357,8 @@ pub(crate) fn certificate_hessian_is_psd_off_railed_above_gradient_floor(
     for k in 0..n {
         floored[[k, k]] += gradient[k].abs();
     }
-    // The resolution is measured on the UNFLOORED `H` against the UNFLOORED
-    // gradient: `diag(|g|)` is a deliberate softening of the test, not part of
-    // the assembly, and the identities that measure `‖δH‖₂` are identities
-    // about `(H, g)` as evaluated (#2748).
+    // Measured on `H` and `g` as evaluated, whose identities they are (#2748). `diag(|g|)` is no
+    // part of the assembly.
     let measured_resolution =
         measured_outer_curvature_resolution(hessian, excluded, gradient, invariance)?;
     certificate_hessian_is_psd_off_railed_at_resolution(
@@ -1754,16 +1369,9 @@ pub(crate) fn certificate_hessian_is_psd_off_railed_above_gradient_floor(
     )
 }
 
-/// Measure the gradient-residue floor's clearance on the interior sub-block:
-/// the sub-block's smallest eigenvalue as assembled, the floor it is judged
-/// against (`max_k |g_k|` over exactly those coordinates), and whether
-/// `H + diag(|g|)` is PSD there.
-///
-/// This RECORDS the verdict; it does not replace the raw measurement. See
-/// [`certificate_hessian_is_psd_off_railed_above_gradient_floor`] for why the
-/// Weyl bound makes the floor safe where it can mint, and
-/// [`crate::model_types::CurvatureFloorClearance`] for why the two facts are
-/// kept apart.
+/// What [`certificate_hessian_is_psd_off_railed_above_gradient_floor`] judged, for the record
+/// beside the raw measurement ([`crate::model_types::CurvatureFloorClearance`]): the smallest
+/// eigenvalue as assembled, the floor, and the verdict.
 pub(crate) fn interior_curvature_floor_clearance(
     hessian: &Array2<f64>,
     excluded: &[usize],
@@ -1792,10 +1400,8 @@ pub(crate) fn interior_curvature_floor_clearance(
     if sub.iter().any(|v| !v.is_finite()) {
         return None;
     }
-    // #2676: report the minimum of the block the verdict was actually reached
-    // on. Reporting the raw interior minimum beside a verdict taken on the
-    // deflated complement is what made every historical `[INDEF-HESS]` line
-    // ambiguous: the number named a direction the decision no longer involved.
+    // The smallest eigenvalue of the block the verdict was reached on, not of one with directions
+    // in it that the decision left out (#2676).
     let deflate = invariance.filter(|basis| basis.nrows() == n && basis.ncols() > 0);
     let sub = match deflate
         .and_then(|basis| crate::penalty_invariance::judged_subspace_basis(n, excluded, Some(basis)))
@@ -1815,22 +1421,17 @@ pub(crate) fn interior_curvature_floor_clearance(
     if !interior_min_eigenvalue.is_finite() {
         return None;
     }
-    // The floor is the largest gradient among EXACTLY the judged coordinates —
-    // the excluded ones never enter, so a railed coordinate's large |g| cannot
-    // inflate it.
+    // Of the judged coordinates only, so that the large slope of a railed one cannot raise the
+    // floor.
     let gradient_floor = interior
         .iter()
         .fold(0.0_f64, |acc, &k| acc.max(gradient[k].abs()));
     let cleared = certificate_hessian_is_psd_off_railed_above_gradient_floor(
         hessian, excluded, gradient, invariance,
     ) == Some(true);
-    // The eigenvalue the verdict was ACTUALLY taken on: the same
-    // `H + diag(|g|)`, on the same judged subspace, that
-    // `certificate_hessian_is_psd_off_railed_above_gradient_floor` tests
-    // (#2748). The two fields above are the ends of the Weyl sandwich
-    // `λ_min(H) + min|g| ≤ λ_min(H + diag|g|) ≤ λ_min(H) + max|g|`, and a
-    // reader given only the ends cannot tell why a curvature well inside
-    // `max_k|g_k|` refused.
+    // The smallest eigenvalue of `H + diag(|g|)`, on which the verdict was taken (#2748). The two
+    // values above are only the ends of
+    // `λ_min(H) + min|g| ≤ λ_min(H + diag|g|) ≤ λ_min(H) + max|g|`.
     let mut floored = hessian.clone();
     for k in 0..n {
         floored[[k, k]] += gradient[k].abs();
@@ -1868,85 +1469,58 @@ pub(crate) fn interior_curvature_floor_clearance(
         gradient_floor,
         floored_min_eigenvalue,
         measured_resolution,
-        // The shift the verdict was decided at, from the SAME owner the PSD
-        // test calls and on the SAME block it tested, so the number recorded
-        // and the number applied cannot drift apart (#2748).
+        // The shift of the same test on the same block (#2748).
         decided_at_resolution: certificate_curvature_shift(&floored_block, measured_resolution),
         cleared,
     })
 }
 
-/// What the CRITERION said about a Hessian's reported negative direction
-/// (#2357/#2155/#2612).
-///
-/// The escape has always been able to distinguish "the saddle is real, here is
-/// the descending reseed" from "no descending trial was found", but only the
-/// first was reported to the caller: the second reached the refusal as `None`,
-/// where it was indistinguishable from "the escape was never runnable", and the
-/// curvature refusal proceeded on the matrix's word alone.
-///
-/// Those are three different states and one of them is a MEASUREMENT of the
-/// criterion, so they are three variants.
+/// What the criterion said about a negative direction of its Hessian (#2155, #2357, #2612). "It
+/// descends", "nothing along it descends" and "it could not be tried" are three states, and the
+/// second is a measurement of the criterion.
 #[derive(Debug)]
 pub(crate) enum SaddleAdjudication {
-    /// A strictly-descending feasible point exists along the reported direction:
-    /// the point is not a minimum, and this is the one-shot reseed.
+    /// A feasible point along the direction is lower: the point is no minimum, and the search
+    /// starts again from here, once.
     Descended(Array1<f64>),
-    /// Every feasible step along the reported direction — both signs, from one
-    /// e-fold down to the step at which the quadratic model's own predicted
-    /// decrease reaches the criterion's resolution — failed to lower the
-    /// objective. The claim has been falsified over its whole falsifiable
-    /// range.
+    /// No feasible step along the direction lowered the objective, on either side, from one e-fold
+    /// down to the step whose predicted decrease reaches the criterion's resolution. The claim is
+    /// falsified over the whole range where it can be.
     Contradicted {
-        /// Trials actually evaluated (finite cost, not clamped back onto ρ).
+        /// Trials evaluated: of finite cost and not clamped back onto ρ.
         probed: usize,
         /// Smallest step the ladder reached.
         smallest_step: f64,
-        /// `½|λ_min|·α_min²` — what the claim predicted at that step, against
-        /// which the criterion's resolution was the stopping standard.
+        /// `½|λ_min|·α_min²`, the decrease the claim predicted at that step.
         predicted_at_smallest: f64,
-        /// The criterion's own resolution, i.e. the standard that bounded the
-        /// ladder.
+        /// The criterion's own resolution, which ended the ladder.
         objective_resolution: f64,
         /// Best objective seen, against the baseline it had to beat.
         best_seen_cost: f64,
     },
-    /// The claim's falsifiable range is empty (#3036): even the largest step
-    /// predicts a decrease `½|λ_min|·α_max²` the criterion cannot resolve, so no
-    /// trial could confirm or falsify it and none was evaluated. A curvature the
-    /// criterion cannot resolve cannot refuse the point.
+    /// There is no such range (#3036): even the largest step predicts a decrease the criterion
+    /// cannot resolve, and none was tried. A curvature it cannot resolve refuses no point.
     Unresolvable {
-        /// The eigenvalue in dispute on the judged sub-block.
+        /// The eigenvalue in dispute.
         lambda_min: f64,
         /// `½|λ_min|·α_max²`, the claim's prediction at its largest step.
         predicted_at_largest: f64,
         /// The resolution that prediction does not exceed.
         objective_resolution: f64,
     },
-    /// The adjudication could not be run: no eigen-resolvable negative
-    /// direction, nothing left to search after rails and invariance, an
-    /// eigensolver failure, or trials that could not be evaluated at all.
-    /// Nothing has been established about the point either way.
+    /// Nothing was tried and nothing is known: no negative direction is resolved, nothing is left
+    /// after rails and invariance, the eigensolver failed, or no trial could be evaluated.
     Declined(String),
 }
 
-/// Escape point off a certified strict saddle in the free (un-railed) subspace
-/// (#2357, #2155), and, when no escape exists, the verdict that the criterion has
-/// CONTRADICTED the matrix (#2612).
+/// Tries the most negative direction of the outer Hessian on the criterion (#2155, #2357, #2612):
+/// the way down from a saddle, or the verdict that the matrix was wrong.
 ///
-/// A gradient-only outer convergence gate can arrive at a point that is
-/// first-order stationary yet sits on indefinite curvature in its interior
-/// directions; the certificate then refuses it as a saddle. The adjudication is
-/// `opt::adjudicate_negative_curvature` (SPEC rule 24): the falsifiability ladder
-/// along the most negative eigenvector down to where the claim's predicted
-/// decrease reaches the criterion's resolution, and the doubling of a confirmed
-/// descent out to the box. What is specific to this criterion stays here: the
-/// subspace it searches is the one the certificate judged, the interior
-/// (un-railed) coordinates with the criterion's own invariant directions removed
-/// (`judged_subspace_basis`, #2676), so every rail is held fixed; the largest step
-/// is one e-fold in log-λ ([`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`]); and the
-/// profiled inner state is restored to `rho` afterwards, so the refusal path that
-/// follows measures the checkpoint rather than the last probe.
+/// The trials are those of `opt::adjudicate_negative_curvature` (SPEC 24). What belongs to this
+/// criterion is here: the subspace is the one the certificate judged, so rails stay fixed and
+/// invariant directions stay out (#2676); the largest step is one e-fold
+/// ([`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`]); and the inner state is back at `rho` afterwards,
+/// where a refusal measures it.
 pub(crate) fn adjudicate_negative_curvature(
     obj: &mut dyn OuterObjective,
     rho: &Array1<f64>,
@@ -1986,8 +1560,7 @@ pub(crate) fn adjudicate_negative_curvature(
         );
     };
     let reduced = crate::penalty_invariance::compress_to_judged_subspace(hessian, &judged);
-    // The roundoff margin a negative eigenvalue must clear is measured on the
-    // searched coordinates' diagonal, as the reduced PSD verdict measures it.
+    // The rounding a negative eigenvalue has to clear, on the scale the reduced verdict takes it.
     let diagonal_scale = interior
         .iter()
         .fold(0.0_f64, |acc, &j| acc.max(hessian[[j, j]].abs()));
@@ -2109,72 +1682,44 @@ pub(crate) fn adjudicate_negative_curvature(
     }
 }
 
-/// Which term of the stationarity bound's `max` chain actually set it.
-///
-/// `certify_outer_optimality` does not compute *a* bound; it takes the maximum of
-/// up to five independently-derived quantities, and until #2458 nothing recorded
-/// which one won. That is why a `bound=1.000e0` and a `bound=5.68e-6` came out of
-/// the same message shape and telling them apart required reading this file --
-/// the emitted number is a DERIVATIVE of a construction-site value, computed
-/// later, so grepping the construction sites cannot match an observed bound.
-///
-/// The rungs are not interchangeable calibrations of one quantity. Only
-/// [`Self::CurvatureResolvability`] is derived from what a gradient of that size
-/// does to the criterion: `|Pg|·√(τ/Δpred)` simplifies to `√(2·h·τ)` -- the `|Pg|`
-/// cancels -- i.e. the gradient magnitude below which the criterion cannot resolve
-/// descent at all. The others are gradient-magnitude tests, blind to how curvature
-/// maps a gradient to an objective change, which is exactly what this file's own
-/// comment at the curvature block already says. Recording the rung is the
-/// prerequisite for holding every route to the derived one: it makes "which
-/// machinery did this route happen to have" an observable rather than an
-/// inference.
+/// Which rule set the stationarity bound (#2458). `certify_outer_optimality` takes the bound from
+/// one of several, and they are no calibrations of one quantity: some are derived from what a
+/// gradient does to the criterion, the others are sizes of a gradient. A refusal names the one it
+/// was judged by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StationarityBoundSource {
-    /// The caller's declared absolute band `config.tolerance`, used where the
-    /// judged route published no per-coordinate gradient parts to derive the
-    /// Theorem 9 band from (#2954). A function of the declared problem only: no
-    /// row count, no objective offset.
+    /// The caller's absolute tolerance, where the route published no parts of its gradient to
+    /// derive a band from (#2954). It depends on the declared problem only, on no row count and no
+    /// offset of the objective.
     SolverBand,
-    /// The per-coordinate Theorem 9 band (#2954): coordinate `j` certifies iff
-    /// `|Pĝ_j| ≤ τ_j − ε_j`, with `τ_j = tolerance·(1 + s_j)` the resolution of
-    /// the coordinate's own gradient scale `s_j = ½·rank_j + |½λ_jβ̂ᵀS_jβ̂|` and
-    /// `ε_j` the rounding band of the evaluated gradient parts. Both are
-    /// O(rank), never O(n), so the band is invariant to row count and to any
-    /// additive offset in the criterion. A pass proves `|Pg_j| ≤ τ_j` for the
-    /// exact gradient.
+    /// The band of Theorem 9 (#2954): coordinate `j` certifies where `|Pĝ_j| ≤ τ_j − ε_j`, with the
+    /// resolution `τ_j = tolerance·(1 + s_j)` of its own scale `s_j = ½·rank_j + |½λ_jβ̂ᵀS_jβ̂|`
+    /// and the rounding `ε_j` of its evaluated parts. Then `|Pg_j| ≤ τ_j` for the exact gradient.
+    /// Both are of the order of the rank, so neither the row count nor an offset of the criterion
+    /// enters.
     CoordinateBand,
-    /// The same test on a coordinate whose rounding band exceeds half its
-    /// resolution, `2ε_j > τ_j` (#2954, fp-error-analysis §6.3). No computed
-    /// component can prove `|Pg_j| ≤ τ_j` there, so the band is `ε_j`, the
-    /// narrowest the arithmetic resolves: a pass proves `|Pg_j| ≤ 2ε_j`, the
-    /// attainable resolution, and this label says the requested `τ_j` was out
-    /// of the arithmetic's reach. Not the derived standard.
+    /// The same test where `2ε_j > τ_j` (#2954, fp-error-analysis §6.3). No computed component can
+    /// prove `|Pg_j| ≤ τ_j` there. The band is `ε_j`, a pass proves `|Pg_j| ≤ 2ε_j`, and the label
+    /// says that the resolution asked for is out of the arithmetic's reach.
     ArithmeticLimited,
-    /// `|Pg|·√(τ/Δpred)` = `√(2·h·τ)` (#2253/#2249/#2015/#2091) -- the only rung
-    /// with a derivation from the criterion's own resolution.
+    /// `|Pg|·√(τ/Δpred) = √(2·h·τ)`, below which the criterion cannot resolve a descent (#2015,
+    /// #2091, #2249, #2253).
     CurvatureResolvability,
-    /// `|Pg|·√((tol − band_λ²)/λ̂²)` (#2954): the Newton-decrement verdict,
-    /// rendered as a gradient bound along the measured direction. It certifies
-    /// iff `λ̂² + band_λ² ≤ tol = max(τ_stat − band_f, band_f)` with `τ_stat =
-    /// 1/(2·n_eff)` (C3), so no caller tolerance and no scale anchor enters, and it
-    /// may TIGHTEN every rung above.
+    /// The verdict of the Newton decrement as a bound on the gradient along the measured direction,
+    /// `|Pg|·√((tol − band_λ²)/λ̂²)` (#2954). It certifies where
+    /// `λ̂² + band_λ² ≤ tol = max(τ_stat − band_f, band_f)`, with `τ_stat = 1/(2·n_eff)`. No
+    /// tolerance of the caller and no scale enters, and it may be tighter than every rule above.
     NewtonDecrement,
-    /// The decrement verdict was taken and could not certify anything: its own
-    /// rounding reached the objective band, a flat direction carried gradient,
-    /// or the reduced Hessian did not decompose (#2954). The bound is `0`.
+    /// The decrement could not certify (#2954): its rounding reached the objective's band, a flat
+    /// direction carried a gradient, or the reduced Hessian did not decompose. The bound is `0`.
     NewtonDecrementUndecided,
-    /// A mint whose polish stopped short of a box face its step heads to, where
-    /// that face is a representability literal rather than the term's derived
-    /// limit model (#2954, #2627). Box-KKT certifies nothing about the data
-    /// there, so the point is refused by this type instead of railed. The bound
-    /// is the decrement verdict's.
+    /// The polish stopped short of a face its step heads to, and the face only keeps numbers
+    /// representable (#2627, #2954). Stationarity against it says nothing about the data, so the
+    /// point is refused and not railed. The bound is the decrement's.
     RepresentabilityFace,
-    /// A mint whose polish backtracked along its Newton step, down to where the
-    /// quadratic model's own decrease reaches `band_f`, and found no step that
-    /// lowers the criterion by more than `band_f`, with no limit face lowering it
-    /// either (#3012). The decrement promises a decrease the criterion does not
-    /// deliver along the Newton direction, so the point is refused by this type.
-    /// The bound is the decrement verdict's.
+    /// The polish backtracked along its Newton step to where the model's own decrease reaches
+    /// `band_f`, and neither a step nor a limit face lowered the criterion by more (#3012). The
+    /// promised decrease is not there, and the point is refused. The bound is the decrement's.
     NewtonBacktrackUnresolved,
 }
 
@@ -2192,16 +1737,9 @@ impl StationarityBoundSource {
         }
     }
 
-    /// Whether this rung is the derived resolvability standard rather than a
-    /// gradient-magnitude substitute adopted where that standard was unavailable.
+    /// Whether the rule is derived from what the criterion resolves, and not a size of a gradient
+    /// taken for want of a curvature.
     pub(crate) fn is_derived_standard(self) -> bool {
-        // The standard is the decrement test, and #2458's whole point is that
-        // WHICH derivative machinery produced the curvature must stop deciding
-        // which standard a fit is held to. The answer is that every route
-        // supplies exact curvature or none: there is no second, approximate
-        // curvature rung, because a bound estimated by the code doing the
-        // judging is not the same evidence and pretending otherwise is what
-        // made the tiering invisible in the first place.
         matches!(
             self,
             Self::CurvatureResolvability
@@ -2211,8 +1749,7 @@ impl StationarityBoundSource {
         )
     }
 
-    /// The neutral projection carried on the refusal, so a red states its own
-    /// rung instead of leaving it to be inferred from the numbers.
+    /// The rule as a refusal carries it.
     pub(crate) fn provenance(self) -> StationarityRung {
         StationarityRung {
             label: self.label(),
@@ -2221,23 +1758,9 @@ impl StationarityBoundSource {
     }
 }
 
-/// A stationarity bound bundled with the rung that produced it (#2458).
-///
-/// The bound and its provenance travelled separately before this: the bound was
-/// a bare `f64` argument and the rung stayed a local in the certificate block,
-/// so every refusal outside that block reported a number with no way to say
-/// which standard it came from. Bundling them makes it impossible to pass one
-/// without deciding the other.
-///
-/// The source is NOT optional, and there is no constructor for "a number with
-/// no standard". An earlier revision carried an `unrecorded` escape that 22 of
-/// the 30 refusal paths took; naming those 22 was the first repair, and it was
-/// half right. Twenty of them do not have an unclassified bound — they have NO
-/// bound. They refuse before any stationarity residual exists (a failed
-/// terminal evaluation, a malformed gradient, a non-converged inner state), and
-/// the configured constant they used to report was never weighed against the
-/// point. Those now carry [`StationarityStandard::NoComparison`] and print no
-/// bound at all; only a route that formed a residual constructs one of these.
+/// A stationarity bound and the rule it came from, so that no refusal reports a number without its
+/// standard (#2458). A refusal before there is a gradient to judge has no bound: it carries
+/// [`StationarityStandard::NoComparison`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StationarityBound {
     value: f64,
@@ -2245,7 +1768,6 @@ pub(crate) struct StationarityBound {
 }
 
 impl StationarityBound {
-    /// A bound the rung ladder produced, carrying the rung it came from.
     pub(crate) fn from_ladder(value: f64, source: StationarityBoundSource) -> Self {
         Self { value, source }
     }
@@ -2254,9 +1776,8 @@ impl StationarityBound {
         self.value
     }
 
-    /// Whether this value was derived by mapping the caller's residual through
-    /// the caller's Hessian. Such a value cannot cross into a reduced face:
-    /// the face must mint its own bound from its own Hessian and residual.
+    /// Whether the bound was derived through this problem's Hessian. Such a bound cannot be carried
+    /// over to a reduced face, which derives its own.
     pub(crate) fn requires_face_local_derivation(self) -> bool {
         self.source.is_derived_standard()
     }
@@ -2275,10 +1796,8 @@ impl From<StationarityBound> for StationarityStandard {
     }
 }
 
-/// The certificate's one-line summary with every coordinate named in the caller's
-/// native order (#2817). Inside a canonical run the certificate's railed facts and
-/// rails hold canonical slots; this renders a copy renamed by the same owner
-/// `outer_result_to_native` uses, so a refusal never prints a canonical slot.
+/// The certificate's summary with every coordinate named in the caller's native order (#2817);
+/// within a canonical run it holds canonical slots.
 fn native_certificate_summary(certificate: &OuterCriterionCertificate, config: &OuterConfig) -> String {
     match config.native_coordinate_order.as_deref() {
         Some(order) => {
@@ -2297,32 +1816,16 @@ pub(super) fn outer_nonconvergence_error(
     projected_grad_norm: Option<f64>,
     stationarity_standard: impl Into<StationarityStandard>,
 ) -> EstimationError {
-    // Solver provenance, appended to every outer non-convergence.
-    //
-    // The certificate answers "is this point stationary" — and when it is not,
-    // the next question is always "then why did the search STOP here", which
-    // the message did not answer. A binomial/logit P-spline (#1575/#1561)
-    // refuses with `|Pg|=7.5e-1` against a `1.0e-2` bound, PSD Hessian, nothing
-    // railed, all coordinates 18 e-folds inside the box, "after 7 outer
-    // iteration(s)" — and the 7 is the whole mystery. `converged` distinguishes
-    // a solver that CLAIMED convergence (a tolerance desync, and the only case
-    // the #2273/#2374 resume will retry) from one that ran out of budget;
-    // `solver_termination` separates a trust-region reject floor from a
-    // flat-valley cost stall from an iteration budget.
+    // Why the search stopped here, in every refusal: "7 outer iterations" at 75 times the bound,
+    // with nothing railed, leaves exactly that open (#1561, #1575). `converged` separates a solver
+    // that claimed convergence, which alone is resumed (#2273, #2374), from one that ran out.
     let reason = format!(
         "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}",
-        // #2465 at a fifth site. `termination=<no opt solver produced this
-        // result>` says an `opt` solver did not decide this, and stops there;
-        // `origin` says WHICH lane did. Both are already on the result.
         result.origin,
         result.plan_used,
         result.solver_claimed_convergence(),
-        // #2547: `termination` is the test the solver actually applied plus the
-        // quantity it was judged against, so a reader gets "the L-infinity window
-        // fired at a threshold of 8.9e-1" rather than "it stopped". A stop that
-        // made no stationarity claim at all (an iteration budget, a collapsed
-        // trust region) says so, instead of leaving that to be inferred from a
-        // bare gradient norm nothing compared it to.
+        // The test the solver applied and what it was judged against (#2547), or that it made no
+        // claim of stationarity.
         result
             .solver_termination
             .map(|t| {
@@ -2341,11 +1844,7 @@ pub(super) fn outer_nonconvergence_error(
             .map(|via| format!(", converged_via={via:?}"))
             .unwrap_or_default(),
     );
-    // #2465: the line search's own verdict, when one failed. `StepSizeTooSmall`
-    // and `MaxAttempts` are different defects with different repairs, and
-    // "line_search_failed" alone distinguishes neither.
-    // The stall window's evidence, when a stall produced this result: σ̂ and Δ,
-    // reported and licensing no bound (#2817).
+    // The window of a cost stall: reported, and no bound reads it (#2817).
     let reason = match result.cost_stall_probe_scale {
         Some((noise_floor, probe_radius)) => format!(
             "{reason}, cost_stall_window=[noise_floor={noise_floor:.6e}, \
@@ -2353,8 +1852,8 @@ pub(super) fn outer_nonconvergence_error(
         ),
         None => reason,
     };
-    // A halt where the search's kept rank ends names the rank, the refused trials that
-    // filled the window, and the band the incumbent missed (#2939).
+    // Where the kept rank ended: the rank, the trials refused, and the band that was missed
+    // (#2939).
     let reason = match &result.rank_boundary_stall {
         Some(stall) => format!(
             "{reason}, rank_boundary=[kept_rank={}, refused_trials={}, band={:.6e}: every \
@@ -2390,22 +1889,16 @@ pub(super) fn outer_nonconvergence_error(
     }
 }
 
-/// Roundoff envelope for two independently assembled values of the same outer
-/// criterion at the same point.
-///
-/// Value-only and derivative-bearing evaluation lanes may use different
-/// kernels and reduction trees, so bitwise identity is not a valid contract.
-/// Their relative disagreement must nevertheless stay below the square root of
-/// machine epsilon: beyond that scale the derivative sample is not evidence
-/// about the scalar objective the optimizer's value lane ranks.
+/// How far two values of the criterion at one point may differ, assembled with and without
+/// derivatives. The two may use other kernels and other orders of summation. A difference beyond
+/// the square root of the machine epsilon means that the derivatives are not those of the value the
+/// search ranks.
 pub fn outer_value_agreement_bound(value_only: f64, derivative_sample: f64) -> f64 {
     f64::EPSILON.sqrt() * value_only.abs().max(derivative_sample.abs()).max(1.0)
 }
 
-/// `lane_inner_convergence` is `(value_lane, derivative_lane)`, each captured
-/// IMMEDIATELY after its own evaluation — `inner_solve_converged` reads one
-/// shared snapshot, so a flag sampled after both lanes describes only the
-/// second (#2228).
+/// `lane_inner_convergence` is for the value and for the derivatives, each read right after its own
+/// evaluation: `inner_solve_converged` knows the last one only (#2228).
 fn audit_outer_value_agreement(
     context: &str,
     value_only: f64,
@@ -2420,9 +1913,8 @@ fn audit_outer_value_agreement(
     if disagreement <= bound {
         return Ok(());
     }
-    // Which lane's inner solve converged decides whether this is roundoff
-    // between two reduction trees (the bound's premise) or a warm-start basin
-    // gap the bound was never derived for.
+    // An inner solve that has not converged is another basin rather than rounding, for which the
+    // bound was not derived.
     let lane_note = |converged: bool| if converged { "converged" } else { "NOT-CONVERGED" };
     let inner_evidence = format!(
         ", inner solve: value-lane={}, derivative-lane={}",
@@ -2430,9 +1922,8 @@ fn audit_outer_value_agreement(
         lane_note(lane_inner_convergence.1),
     );
 
-    // The value-only lane is the scalar criterion authority. Preserve it on
-    // the resumable checkpoint rather than the derivative lane's inconsistent
-    // scalar; no certificate may be attached to this mixed evidence.
+    // The search ranks by the value alone, so that is what the checkpoint keeps. No certificate
+    // stands on mixed evidence.
     result.final_value = value_only;
     Err(outer_nonconvergence_error(
         context,
@@ -2447,51 +1938,36 @@ fn audit_outer_value_agreement(
     ))
 }
 
-/// Build the mandatory analytic optimality certificate at the returned point.
-///
-/// The objective is evaluated at the selected point through both its
-/// authoritative value-only lane and its analytic derivative lane. The two
-/// values must agree within their roundoff envelope before the derivative
-/// sample can certify the scalar objective. Missing, malformed, non-finite, or
-/// split-objective evidence is non-convergence: an optimizer status bit cannot
-/// substitute for a stationarity certificate. Exact analytic curvature is
-/// checked when the objective declares it and can materialize it; BFGS
-/// solver geometry is never mistaken for objective curvature.
-/// Which derivative fidelity a certification pass is allowed to spend.
-///
-/// #2359: the generic REML/LAML Hessian consumes the row-family derivative
-/// ladder through order FOUR while its analytic gradient stops at order three,
-/// so order four is a mint-time cost, not a per-candidate one. The outer search
-/// screens every candidate stop it reaches — that screening is a first-order gate
-/// (stationarity, KKT projection, rail facts), and `curvature_admissible()`
-/// reads `hessian_psd != Some(false)`, so a `None` curvature verdict certifies
-/// on stationarity alone. The one order-four evaluation belongs to the winner,
-/// once, and its verdict is the one that mints.
+/// Which derivatives a certification may spend (#2359). The outer Hessian of a family takes fourth
+/// derivatives of its likelihood, the gradient third ones. Every stop of the search is screened on
+/// its gradient, and a missing curvature verdict passes there. The one that ends the search is
+/// measured once in full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CertificationFidelity {
-    /// Per-candidate stop gate. Never spends order four.
+    /// At each candidate stop: no fourth derivatives.
     Screening,
-    /// The single terminal mint audit. Spends order four when the objective
-    /// declares an analytic Hessian.
+    /// At the end, once: with the analytic Hessian, where the objective declares one.
     Mint,
 }
 
-/// Whether the terminal certificate and the final-state installation start
-/// from a reset objective.
+/// Whether the terminal certificate and the final state start from a reset objective.
 ///
-/// Objectives that report inner progress (the REML/mixture objectives) warm
-/// start every inner solve from the search trajectory; objectives that own a
-/// terminal coefficient mode (#2334) install that mode. For both, the terminal
-/// evaluation must be a function of `rho_star` alone, not of the path that
-/// reached it, so the certifying re-evaluation and `finalize_outer_result`
-/// both begin from the same clean baseline and the installed mode's
-/// objective bitwise matches the certified `final_value` even when the inner
-/// solve is bimodal at `rho_star`. Other objectives keep their ordinary
-/// stateful certification semantics.
+/// Objectives with inner progress start every inner solve from the last one, and those that own a
+/// terminal mode install it (#2334). At the end the evaluation must depend on the point alone and
+/// not on the way there. The certificate and `finalize_outer_result` start from the same baseline,
+/// so that the installed mode has the certified value to the last bit, also where the inner solve
+/// has two modes. Other objectives keep their state.
 pub(crate) fn terminal_state_is_reset(obj: &dyn OuterObjective, config: &OuterConfig) -> bool {
     config.inner_progress.is_some() || obj.owns_terminal_coefficient_mode()
 }
 
+/// Certify the point of `result`, or say why it is none to publish.
+///
+/// The point is evaluated once for its value alone and once with derivatives, and the two values
+/// have to agree within their rounding ([`outer_value_agreement_bound`]). Evidence that is missing,
+/// not finite or split is non-convergence, whatever the solver's status says. The curvature is the
+/// objective's own analytic Hessian where it declares one, never the geometry a BFGS search has
+/// built up.
 pub(crate) fn certify_outer_optimality(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -2522,9 +1998,9 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
 }
 
 /// Follow the criterion from a certified point along the coordinates that show no minimum
-/// ([`flat_tail`](super::flat_tail)). `Some` where it falls: the lower state as a reseed, and
-/// the refusal that names it. Otherwise the objective holds the certified point again. The
-/// certified point of a preliminary search is taken as it is, and so is a multistart seed's.
+/// ([`flat_tail`](super::flat_tail)). `Some` where it falls: the lower state to start again from,
+/// and the refusal that names it. Otherwise the objective holds the certified point again. A
+/// preliminary search's point is taken as it is, and so is that of a multistart's seed.
 fn fall_from_certified_point(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -2561,8 +2037,8 @@ fn fall_from_certified_point(
 }
 
 /// Walk from a multistart's certified `winner` ([`TailWalk::From`]), and search from the lower
-/// state the walk finds. The error says that nothing lower was certified, so the winner stands:
-/// it is certified without this run.
+/// state the walk finds. An error says that nothing lower was certified: the winner stands, which
+/// was certified without this run.
 fn search_below_the_winner(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -2603,13 +2079,12 @@ fn search_below_the_winner(
 const NOTHING_LOWER_CERTIFIED: &str = "the criterion is lower at other smoothing parameters than \
      at the published ones, but no lower optimum could be certified";
 
-/// Evaluate the certified point again after probes elsewhere, and record that evaluation as
-/// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
-/// and fit assembly compares it with the certified point bit by bit (#2155). Like the
-/// certificate, it starts from the terminal state's own baseline and not from the last probe.
-/// From a reset baseline it prices the value before the derivatives: these reuse that inner
-/// solution, and a solve for them from the baseline is another one, which can fail where the
-/// certificate's did not.
+/// Evaluate the certified point again after probes elsewhere, and record that as the end: the
+/// evaluator's terminal mode belongs to the last point it evaluated, and the fit's assembly
+/// compares it with the certified point bit by bit (#2155). It starts from the terminal state's
+/// baseline, as the certificate did. From a reset one the value comes first and the derivatives
+/// reuse its inner solution; a solve for them from the baseline is another one and can fail where
+/// the certificate's did not.
 pub(super) fn own_certified_point_again(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -2649,8 +2124,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     result: &mut OuterResult,
     allow_certify_reseed: bool,
     fidelity: CertificationFidelity,
-    // The Newton polish the mint has taken so far, `None` on the first call
-    // (#2954).
+    // The Newton polish taken so far (#2954).
     polish: Option<super::newton_polish::PolishWalk>,
 ) -> Result<OuterCriterionCertificate, EstimationError> {
     let capability = obj.capability();
@@ -2695,12 +2169,11 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 grad_norm: 0.0,
                 projected_grad_norm: 0.0,
                 bound: outer_gradient_tolerance(config).abs,
-                // No smoothing estimand: the empty score is stationary by
-                // construction, not by clearing this band (#2530).
+                // Nothing is estimated: an empty score is stationary, without a band to clear
+                // (#2530).
                 rung: StationarityRung::EMPTY_ESTIMAND.into(),
             },
-            // No estimand, so no curvature exists to be admissible — the
-            // second-order twin of the EMPTY_ESTIMAND rung above (#2561).
+            // Nor is there a curvature (#2561).
             curvature: CurvatureEvidence::NoEstimand,
             lambdas_railed: Vec::new(),
             railed_facts: Vec::new(),
@@ -2729,48 +2202,18 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         ));
     }
 
-    // Sample the scalar authority FIRST and leave the derivative-bearing
-    // evaluator as the terminal state owner. This is one same-rho audit, not a
-    // finite-difference derivative: it catches a split value/gradient
-    // implementation without violating the production no-FD contract.
+    // The value alone first, then the derivatives, at both fidelities (#2583):
+    // - the derivatives come with an inner solve from the installed state, which advances it. A
+    //   value taken afterwards prices another state, or is the one the derivatives just stored,
+    //   compared with itself;
+    // - the last evaluation owns the terminal mode that every later reader takes (#2359), and it
+    //   has to be the one with derivatives;
+    // - the value's inner solution is stored under `rho`, and the derivatives reuse it instead of
+    //   solving again.
     //
-    // The order is load-bearing in two independent ways, and #2583 briefly
-    // inverted it:
-    //
-    //   * Every real outer objective's derivative lane is a warm-started inner
-    //     SOLVE, so evaluating it ADVANCES the inner state. A value sample
-    //     taken afterwards reads the state that solve left behind, not the
-    //     state it priced. The value lane, by contrast, reads the installed
-    //     state without advancing it, so value-then-derivative is the only
-    //     order in which both samples price ONE inner state.
-    //   * The mint's derivative-bearing evaluation must be the LAST evaluation
-    //     of the certification, because it is the terminal coefficient-mode
-    //     owner every downstream consumer reads (#2359). A trailing value-only
-    //     request re-installs a value-only pass as that owner.
-    //
-    // Inverting it also made the audit VACUOUS on the one route it was aimed
-    // at: the REML objective's outer-eval cache serves any `Value` request from
-    // whatever entry the derivative call just wrote, so the audit compared a
-    // number with itself and could not fire. Agreement by cache lookup is not
-    // agreement between two assemblies of the criterion.
-    //
-    // The genuine #2583 hazard — two INNER SOLVES at one ρ, disagreeing at
-    // inner-tolerance scale rather than at the √ε scale this bound is
-    // calibrated for — is addressed where it lives: the value lane's bundle is
-    // stored under the shared ρ key, so the derivative lane that follows reuses
-    // that inner solution instead of re-solving from it.
-    //
-    // BOTH fidelities pay this, deliberately. It is tempting to reserve it for
-    // the mint the way order four is reserved (#2359), but the two are not
-    // alike: order four is evidence the filter does not consume, while the
-    // value-agreement audit is a REFUSAL GATE on the very number the
-    // multistart ranks by. `retain_best_outer_checkpoint` orders candidates on
-    // `final_value`; admitting a candidate whose value lane disagrees with its
-    // derivative lane lets a desynced candidate win the ranking on a number
-    // nothing has validated, and mint then refuses the whole fit instead of a
-    // runner-up carrying it. Pinned by
-    // `analytic_hessian_candidate_screening_requires_only_first_order_evidence_2414`,
-    // which asserts screening's orders are exactly [Value, ValueAndGradient].
+    // A screened candidate pays for this too: the multistart ranks by this value (#2414), and one
+    // that its derivatives contradict could win the ranking and then be refused in place of a sound
+    // runner-up.
     let value_only = obj
         .eval_with_order(&result.rho, OuterEvalOrder::Value)
         .map_err(|err| {
@@ -2783,9 +2226,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             )
         })?
         .cost;
-    // Sampled HERE, while the shared inner-progress snapshot still describes
-    // THIS lane. The guard further down reads it after the analytic lane has
-    // also run, so it can only speak for that one (#2228).
+    // Read here, while the snapshot still describes this evaluation (#2228).
     let value_lane_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
     if !value_only.is_finite() {
         return Err(outer_nonconvergence_error(
@@ -2797,26 +2238,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         ));
     }
 
-    // Order four is reserved for the mint audit (#2359). A screening pass takes
-    // the same first-order evidence the no-analytic-Hessian path already
-    // certifies on, so the multi-start keeps its filter without building the
-    // order-four family tower once per seed.
-    // One boolean drives BOTH the request below and the requirement at the
-    // analytic-Hessian block: a pass that does not ask for curvature must not
-    // then refuse the candidate for not supplying it. Splitting them made every
-    // screened candidate of an analytic-Hessian objective fail certification
-    // with "declared analytic curvature but returned none at the final point" —
-    // a statement about this pass's own eval order, not about the candidate.
-    //
-    // #2596 addendum, and the reason this line is no longer the whole story:
-    // the reservation is sound for the CURVATURE VERDICT (a missing verdict is
-    // permissive) but NOT for the stationarity BOUND, one of whose rungs the
-    // same Hessian owns and where a missing rung is strictly tightening. The
-    // screening pass therefore re-acquires the Hessian, for the bound alone,
-    // when the un-widened band would refuse — see `screening_bound_curvature`
-    // below. That escalation is the reason this boolean can stay
-    // fidelity-gated: it still governs the ORDINARY path, and order four still
-    // costs nothing on any candidate that clears its first-order band.
+    // A screened candidate is not asked for its Hessian (#2359), and so it is not refused for want
+    // of one either: the request and the requirement below are one flag. Where its gradient misses
+    // the band, `screening_bound_curvature` asks for the Hessian after all, for the bound alone
+    // (#2596).
     let wants_analytic_hessian =
         capability.hessian.is_analytic() && matches!(fidelity, CertificationFidelity::Mint);
     let order = if wants_analytic_hessian {
@@ -2824,10 +2249,9 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     } else {
         OuterEvalOrder::ValueAndGradient
     };
-    // #2954: the decrement verdict charges each gradient component on the
-    // magnitudes of the channels it was summed from, which only this
-    // evaluation's own parts carry. The capture is taken before the error is
-    // surfaced, so a failed evaluation leaves it disarmed.
+    // The decrement charges each component of the gradient by the sizes of the terms it was summed
+    // from, which only this evaluation carries (#2954). They are taken before its error is looked
+    // at, so that a failed evaluation leaves no capture armed.
     crate::estimate::outer_eval_capture::begin_certificate_parts_capture();
     let evaluation = obj.eval_with_order(&result.rho, order);
     let terminal_evidence = super::newton_polish::terminal_certificate_evidence(
@@ -2845,11 +2269,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         )
     })?;
     result.final_parts.clone_from(&terminal_evidence.parts);
-    // The criterion's resolution at the certified value (#3286): its statistical
-    // resolution less the value's own band, or on a route that declares no size, that
-    // band itself. Every rung below that compares a decrease with the criterion's
-    // resolution reads this one number, and a comparison of two values charges both
-    // values' bands.
+    // What the criterion resolves at this value (#3286): its statistical resolution less the
+    // value's own band or, where the route declares no size, that band. Every rule below that
+    // compares a decrease with the resolution reads this number, and a comparison of two values
+    // charges both bands.
     let tau_stat = outer_criterion_resolution(config);
     let point_band =
         super::decrement_bands::outer_value_band(config, evaluation.cost, Some(&terminal_evidence));
@@ -2887,37 +2310,22 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     }
 
     let bounds = outer_model_domain_bounds_template(config, layout.n_params);
-    // A penalty creeping toward its domain's infinite-smoothing face never reaches
-    // it EXACTLY — each outer step only shrinks the gap, so it lands strictly inside the
-    // box (the #2299 checkpoint sits at ρ=29.9938, not 30). `certificate_railed_lambdas`
-    // then flags it railed via `CERTIFICATE_RAIL_MARGIN`, but the exact `x >= upper` /
-    // `x <= lower` box-KKT projection treats it as INTERIOR and its outward pull inflates
-    // |Pg| above the (tiny) stationarity bound — the fit refuses a genuine railed optimum.
-    // Project the stationarity residual with the box endpoints relaxed inward by that SAME
-    // rail margin, so "railed" means ONE thing to the detector AND the projector: a
-    // within-tolerance coordinate whose gradient points OUT of the box has its KKT-multiplier
-    // component removed rather than counted as a stationarity residual (#2299). The
-    // projection only zeros the OUTWARD half (`.max(0.0)`/`.min(0.0)`), so a coordinate near
-    // the bound that still has feasible-descent gradient keeps it and is never falsely
-    // certified.
+    // A strength on its way to infinity stops short of the face, at 29.9938 of 30 (#2299). The rail
+    // detector allows for that by its margin, and the projection has to allow for the same one, or
+    // the outward pull of a railed coordinate counts as a residual. Only the outward half is
+    // removed: a slope that leads back inside stays.
     let rail_projection_bounds = rail_relaxed_bounds(&bounds);
     let grad_norm = evaluation.gradient.dot(&evaluation.gradient).sqrt();
-    // KKT-projected gradient VECTOR (not just its norm): the norm feeds the
-    // stationarity certificate below, and the vector feeds the curvature-scaled
-    // flat-valley Newton decrement (#2253/#2249/#2015) once the analytic Hessian
-    // is in hand.
+    // The norm is what stationarity is judged by, the vector is what the decrement is taken from.
     let projected_gradient = project_gradient_vector(
         &result.rho,
         &evaluation.gradient,
         Some(&rail_projection_bounds),
     );
     let projected_grad_norm = projected_gradient.iter().map(|v| v * v).sum::<f64>().sqrt();
-    // #2514: preserve the literal first-order geometry used by this pass without
-    // dumping an O(p) vector for large outer problems. A temporary active-set
-    // search box can differ from the model's feasible box; when that happens,
-    // screening and mint may otherwise print identical rho/raw gradients while
-    // silently projecting against different faces. Record every detector-active
-    // or actually projected coordinate, capped only in the log payload.
+    // Which coordinates were projected, and against which face (#2514): the box of a temporary
+    // active set can differ from the model's, and then two passes print the same point and gradient
+    // and judge different residuals. Only the log is capped.
     if log::log_enabled!(log::Level::Debug) {
         const PROJECTION_RECORD_LIMIT: usize = 32;
         let mut active_or_projected = 0usize;
@@ -2954,24 +2362,15 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             );
         }
     }
-    // #2954: the band is the per-coordinate Theorem 9 band of THIS evaluation's
-    // gradient parts, `|Pĝ_j| ≤ max(ε_j, τ_j − ε_j)`, charged at the coordinate's own
-    // O(rank) scale. The criterion value at the point used to anchor a widening
-    // `τ·(1 + |V|)` here (#2613), which grew with the row count and with any
-    // additive offset in V, neither of which the gradient's resolution depends
-    // on.
-    //
-    // #2688: the band and its rung arrive together.
+    // The band of each coordinate from this evaluation's own parts (#2954), with the rule it came
+    // from (#2688). The value of the criterion is no scale for it: that grows with the row count
+    // and with any offset, and the resolution of the gradient does not (#2613).
     let band_at_point = outer_certificate_band_at(config, &projected_gradient, &terminal_evidence);
     let solver_bound = band_at_point.bound;
     let mut bound_source = band_at_point.source;
-    // Every rung of the ladder below is the configured band, a measurement
-    // (gradient reproducibility) or a derivation (`|Pg|·√(τ/Δpred)`). How the
-    // search stopped selects none of them: the bound is a property of the
-    // criterion at this point, and the same point must meet the same standard
-    // whichever way it was reached (#2458). A stalled window's `σ̂/Δ` is no rung
-    // either: it bounds the gradient only along the directions the window's steps
-    // spanned (#2817).
+    // How the search stopped selects no rule: the bound belongs to the criterion at this point,
+    // whichever way led here (#2458). The `σ̂/Δ` of a stalled window is none either, since it
+    // bounds the gradient only along the steps the window took (#2817).
     let mut stationarity_bound = solver_bound;
     audit_outer_value_agreement(
         context,
@@ -2983,49 +2382,20 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         (value_lane_inner_converged, analytic_lane_inner_converged),
     )?;
 
-    // Install measured first-order evidence before any fallible curvature
-    // processing. If curvature is malformed, the retained resume checkpoint
-    // still carries the exact value/gradient that caused certification to stop.
+    // Recorded before the curvature is looked at, so that a refusal there still leaves the value
+    // and the gradient on the checkpoint.
     result.final_value = evaluation.cost;
     result.final_grad_norm = Some(projected_grad_norm);
     result.record_measurement_at_rho(evaluation.cost, evaluation.gradient);
 
-    // #2596 — a pass that spends LESS evidence must not produce a STRONGER
-    // refusal than the pass that mints.
+    // A screening must not refuse by a stricter standard than the final certificate (#2596). A
+    // missing Hessian passes the curvature verdict, but it also withholds the rule that may widen
+    // the bound. One search reached its interior optimum with `|Pg|` at 1.4 times the plain band;
+    // both interior candidates were refused, and an oversmoothed corner, where the projection
+    // leaves no gradient at all, was published at 26 times the criterion.
     //
-    // The stationarity bound is a LADDER, and one of its rungs — the
-    // curvature-resolvability widening below — is owned by the analytic outer
-    // Hessian. `Screening` deliberately does not spend the order-four ladder
-    // (#2359), and that reservation was argued on the CURVATURE CONJUNCT:
-    // `curvature_admissible()` reads `hessian_psd != Some(false)`, so a `None`
-    // curvature verdict certifies on stationarity alone. True — but the Hessian
-    // ALSO owns a rung of the stationarity BOUND, and there `None` is not
-    // permissive: it silently reverts screening to the un-widened solver band.
-    // Screening therefore applied a strictly tighter standard than the mint, and
-    // a candidate it refused was discarded rather than deferred.
-    //
-    // Measured (#2596, lognormal location-scale AFT with a double-penalty
-    // `s(z, bs="tps", k=10)`): the BFGS converged to the correct interior optimum
-    // ρ = (0.378, −4.975) at cost 4.1926 with |Pg| = 7.29e-5 against a solver
-    // band of 5.19e-5 — refused by a factor of 1.4. Both interior seeds were
-    // refused, the multi-start fell through to the seed lattice's
-    // over-smoothing boundary candidate, and THAT certified vacuously (at a
-    // railed corner the box-KKT projection makes |Pg| identically zero) and was
-    // minted at cost 110.94. The published smoothing parameter's own LAML was
-    // 26× worse than the one the optimizer had already measured, and the fitted
-    // smooth carried none of its signal. Every sibling arm of the same suite
-    // reached the mint and got the rung that would have saved this one
-    // (`curvature-scaled flat-valley bound 1.537e-3 … widened from
-    // gradient-band 2.359e-4`); which side of the band a fit lands on is which
-    // side the last BFGS step stopped on, not a statistical distinction.
-    //
-    // So spend the ladder at screening too — but ONLY when the un-widened bound
-    // would refuse, and ONLY for the bound. The escalated curvature never
-    // reaches the curvature verdict or the rail certificate, so
-    // this can only ever turn a screening refusal into a screening
-    // certification and never the reverse. A fit that clears its first-order
-    // band is byte-identical and pays nothing, so #2359's "order four exactly
-    // once, at the mint" continues to hold for every healthy fit.
+    // So where the plain band would refuse, the Hessian is asked for, for the bound alone. It
+    // reaches neither the curvature verdict nor the rails, and can only turn a refusal into a pass.
     let screening_bound_curvature = if !wants_analytic_hessian
         && capability.hessian.is_analytic()
         && projected_grad_norm > stationarity_bound
@@ -3037,9 +2407,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
              stationarity bound the mint applies (#2596)",
             bound_source.label(),
         );
-        // A failed or malformed escalation is NOT a refusal of the candidate: it
-        // only means this rung is unavailable, which is exactly the state the
-        // pass was already in. Fall through to the un-widened comparison.
+        // Without a usable Hessian the plain band stands, and the candidate is judged by it.
         match obj.eval_with_order(&result.rho, OuterEvalOrder::ValueGradientHessian) {
             Ok(escalated) => match escalated.hessian {
                 Some(hessian)
@@ -3109,90 +2477,27 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         None
     };
 
-    // #2458 — the same escalation, for the routes that cannot take the one
-    // above.
-    //
-    // The block above closes a gap between two FIDELITIES of one route. The
-    // remaining gap is between two ROUTES: a route declaring
-    // `Derivative::Unavailable` has no order-four ladder to spend at
-    // either fidelity, so it can never reach the curvature-resolvability rung
-    // and is held to the raw reproducibility band -- the strictest tier in the
-    // subsystem, awarded to the route that knows the least. Measured across six
-    // tests of one subsystem in one binary: bounds from 5.675e-6 to 4.771e-2, a
-    // factor of 8,406, with one |Pg| = 4.637052e-7 graded against four of them.
-    //
-    // That gap is #2458 and it is real. It is NOT closed here, and the attempt
-    // to close it here (`f2cae93ee`, reverted by `finite_difference_outer_hessian`'s
-    // removal) is the reason this comment exists rather than a code block.
-    // Forward-differencing the route's analytic gradient produces a number that
-    // decides which fits are certified, and SPEC line 2 permits finite
-    // differences only in tests. Production differences nothing: the psi audit
-    // `run_plan.rs` once ran at an armed seed is now an analytic seed probe, and
-    // the test that arms it forms its own difference (#2901).
-    //
-    // The correct fix is upstream and is being applied there: a route with no
-    // analytic Hessian should acquire one, not have one estimated on its behalf
-    // by the code judging it. The named producer -- the constant-curvature outer
-    // problem, a ONE-parameter profiled Gaussian REML -- now derives its single
-    // second derivative in closed form and declares `Derivative::Analytic`
-    // (`gam-models/src/fit_orchestration/drivers/spatial_optimization.rs`), so it
-    // reaches `CurvatureResolvability` by the ordinary path with the family's own
-    // exact curvature. A route that still declares `Unavailable` is held to the
-    // raw band and the run record says so (`derived_standard=false`), which is a
-    // typed inability to certify rather than a silently different standard.
 
-    // Curvature-scaled stationarity (#2253/#2249/#2015/#2091). The re-measured
-    // projected gradient can sit modestly ABOVE the gradient-magnitude bands even
-    // though NO step reduces the objective by more than the outer
-    // tolerance — a weakly-identified small-n fit reaches this by a flat-valley
-    // cost-stall, and an *already-stationary* fit reaches it at iteration 0 when
-    // the plan search exhausts without stepping (a 2-parameter Gaussian-linear
-    // REML lands λ→0 at a genuine interior optimum whose |Pg|≈1e-7 sits just above
-    // an absolute score·1e-9 gradient floor tighter than the REML gradient's
-    // matrix-factorization round-off). Whether that residual is genuine descent is
-    // a second-order question the flat bands above cannot answer: they are
-    // gradient-magnitude tests, blind to how the local curvature maps a gradient
-    // to an objective change. The Newton decrement `½·gᵀH⁻¹g` (see
-    // `newton_predicted_decrease`) IS that map — the exact predicted improvement of
-    // a safeguarded second-order step. When it is below the outer objective
-    // tolerance, the point is stationary at the resolution the criterion can be
-    // optimized ("no further descent possible"), independent of HOW the solver
-    // stopped.
+    // Whether a gradient above its band still promises a descent is a question of curvature (#2015,
+    // #2091, #2249, #2253). The Newton decrement `½gᵀH⁻¹g` answers it: the decrease a second-order
+    // step would gain. At or below what the criterion resolves, the point is stationary however the
+    // search stopped. As the decrement is quadratic in `‖g‖`, the bound along this gradient is
+    // `‖Pg‖·√(resolution/decrement)`. It widens a band and never narrows it; a gradient along a
+    // flat direction has a large decrement and stays refused, and an indefinite Hessian is refused
+    // by the curvature verdict.
     //
-    // Applied whenever a PSD-along-gradient analytic Hessian is in hand (NOT gated
-    // to a specific exit reason: the decrement test is the certificate, the exit
-    // reason is not). It can NEVER wrongly certify a fit with real available
-    // descent: it only widens when `curvature_grad_bound > stationarity_bound`, so
-    // a well-identified fit that already clears `solver_bound` is untouched; a
-    // gradient aligned with a near-flat Hessian direction inflates the decrement
-    // and is rejected; a globally indefinite Hessian is rejected independently by
-    // the `hessian_psd` gate inside `certifies()`. The derived widening is a
-    // genuine, direction-aware curvature-scaled GRADIENT bound — the largest ‖Pg‖
-    // that, in this gradient's direction under this curvature, still predicts a
-    // decrease of exactly `objective_tol` — not a constant bump: because the
-    // decrement scales quadratically with ‖g‖ at fixed direction, that bound is
-    // `‖Pg‖·√(objective_tol/Δpred)`, which clears the actual ‖Pg‖ iff
-    // `Δpred ≤ objective_tol`.
-    // `screening_bound_curvature` is the #2596 escalation: at `Mint` it is
-    // always `None` and this reads `analytic_hessian` exactly as before; at
-    // `Screening` it is `Some` only on the would-refuse path, and it feeds THIS
-    // rung and nothing else.
+    // Where the route declares its size, the decrement on its rounding bands is the standard itself
+    // and may also be tighter than the bands (#2954). A saddle keeps the first-order rules, so that
+    // its negative curvature is still tried below.
     //
-    // #2954: where the route declares its size the decrement on rounding bands IS
-    // the standard, and it may tighten every first-order band above as well as
-    // widen them. A genuine saddle keeps the first-order ladder, so the
-    // negative-curvature adjudication below still runs on it.
+    // A route without an analytic Hessian is held to the plain band, and the record says
+    // `derived_standard=false`. No Hessian is estimated for it here: that would decide by finite
+    // differences which fits are certified (#2458, #2901, SPEC 2).
     //
-    // The coordinates railed on their domain faces (the infinite-smoothing ceiling). Their
-    // saturated curvature direction makes the FULL Hessian indefinite, so the
-    // flatness certificate below — and the final curvature gate — judge PSD on the
-    // interior (un-railed) sub-block instead, or a rail-caused indefiniteness would
-    // disable the very certificate that exists to certify a railed optimum (#2299).
-    // The FACE the certificate reasons on: every θ coordinate against its own
-    // bound, ρ and non-ρ alike. See `certificate_railed_coordinates` for why
-    // the λ-block report cannot be used here.
+    // The railed coordinates, `ρ` and others alike: on a rail the saturated curvature makes the
+    // whole Hessian indefinite, so everything below judges the interior block (#2299).
     let certificate_railed = certificate_railed_coordinates(&result.rho, config);
-    // A Hessian that lacks terms bounds nothing, so the first-order ladder decides there.
+    // A Hessian that lacks terms bounds nothing.
     let bounding_hessian = analytic_hessian
         .as_ref()
         .or(screening_bound_curvature.as_ref())
@@ -3245,11 +2550,9 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         stationarity_bound = *bound;
         bound_source = *source;
     } else if let Some(hessian) = bounding_hessian
-        // At the criterion's curvature resolution, the same standard the ARC
-        // bridge's in-loop stop takes its decrement at (#2817). A negative
-        // eigenvalue below that resolution is withdrawn by the adjudication, not
-        // refused; before the decrement travelled with it, this rung found no
-        // factor there and certified strictly less than the loop had stopped on.
+        // At the curvature resolution the search's own stop takes its decrement at (#2817), or a
+        // slightly negative eigenvalue leaves no factor here and less is certified than the search
+        // had stopped on.
         && let Some(predicted_decrease) = newton_predicted_decrease_at_resolution(
             hessian,
             &projected_gradient,
@@ -3258,17 +2561,11 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         && predicted_decrease.is_finite()
         && predicted_decrease > 0.0
     {
-        // The criterion's resolution, the SAME one the cost-stall guard declares
-        // the criterion stalled at (run_plan.rs), so certification asserts
-        // nothing tighter than the loop already proved about this surface.
+        // The resolution at which the search itself declares a stall.
         let objective_tol = point_resolution;
         let curvature_grad_bound =
             projected_grad_norm * (objective_tol / predicted_decrease).sqrt();
         if curvature_grad_bound.is_finite() && curvature_grad_bound > stationarity_bound {
-            // The bound widens whenever it exceeds the gradient band, but it clears
-            // |Pg| only when the decrement is inside the tolerance. Render the
-            // comparison this point actually satisfies: the historical line always
-            // printed `≤`, including on refusals where the decrement was 360× over.
             let relation = if predicted_decrease <= objective_tol { "≤" } else { ">" };
             log::debug!(
                 "[CERTIFICATE] {context}: curvature-scaled flat-valley bound {curvature_grad_bound:.3e} \
@@ -3280,17 +2577,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         }
     }
 
-    // #2954: a resolvable decrement at the mint is polished, railed at a limit
-    // model, or refused by name (`newton_polish::polish_the_mint`).
-    //
-    // #3228 — with ONE exception, which is why this returns an `Option`. When the
-    // polish backtracks along its Newton step and finds nothing that lowers the
-    // criterion by more than `band_f`, the decrement has promised a decrease the
-    // criterion does not deliver along that direction, so it is not evidence about
-    // this iterate. The polish returns `None` there and the point falls through to
-    // the first-order ladder below, which certifies it on `|Pg|` against the
-    // coordinate band or refuses it on the same, rather than on a number the
-    // criterion has contradicted.
+    // A decrement the criterion resolves is polished away, railed at a limit model, or refused by
+    // name (`newton_polish::polish_the_mint`, #2954). The polish returns `None` where no step along
+    // Newton's direction lowers the criterion by more than `band_f`: the criterion then contradicts
+    // the decrement, which says nothing about this point, and the first-order rules decide (#3228).
     //
     // A certified point takes the Newton steps it still has (`settle_the_mint`), except the
     // parent's own, which a resumed fit keeps bit by bit (#3002), and the end of a preliminary
@@ -3312,7 +2602,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         let inputs = super::newton_polish::MintPolish {
             allow_certify_reseed,
             fidelity,
-            // The walk is read again below when the polish declines to certify (gam#3228).
+            // Read again below where the polish certifies nothing (#3228).
             polish: polish.clone(),
             decision,
             evidence,
@@ -3335,22 +2625,14 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             return Ok(certificate);
         }
         if certified.is_none() {
-            // The criterion contradicts the decrement, so its bound, which lies below `|Pg|`
-            // by construction, goes too: the coordinate band it replaced decides again.
+            // The decrement's bound lies below `|Pg|` by construction and goes with it.
             stationarity_bound = solver_bound;
             bound_source = band_at_point.source;
         }
     }
 
-    // #2458/#2479 -- the bound's own provenance, emitted UNCONDITIONALLY rather
-    // than only when a rung happens to widen. A certificate that does not carry
-    // which of its five terms decided it can only be re-derived from source,
-    // never audited; the same complaint this file's refusal messages make about
-    // the fits they refuse. Fidelity and the exact rho identify whether a
-    // screening verdict and the terminal mint measured the same candidate.
-    // `derived_standard=false` is the actionable bit: it says this verdict rests
-    // on a gradient-magnitude substitute because the resolvability form was
-    // unavailable on this route, not because the problem called for it.
+    // Always logged: which rule set the bound, at which fidelity and at which exact point (#2458,
+    // #2479).
     log::debug!(
         "[CERTIFICATE-BOUND] {context}: fidelity={fidelity:?}, rho={:?}, \
          bound {stationarity_bound:.6e} set by {} (derived_standard={}, \
@@ -3362,34 +2644,9 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         evaluation.cost,
     );
 
-    // Large-step flatness certificate (#2299 fully-saturated smooth). After the
-    // reproducibility floor a coordinate that has collapsed EXACTLY onto its
-    // penalty null space (λ ~ 1e12, edf saturated) can still carry a projected
-    // gradient component that is DETERMINISTIC cancellation bias from the
-    // 1e12-conditioned logdet derivative (≈ ε·κ·scale). Being deterministic it
-    // reproduces run to run, so the spread-keyed reproducibility floor above
-    // cannot see it; and the Newton decrement anti-rescues, because the near-null
-    // Hessian direction inflates gᵀH⁻¹g by design. The decisive question is
-    // second-order-independent: does the criterion actually MOVE along that
-    // coordinate at MACROSCOPIC scale? This block answers it directly — it probes
-    // the objective a full e-fold in λ to either side of a near-null-curvature
-    // coordinate and, for coordinates whose value is provably flat there, removes
-    // their measured gradient component (numerical bias, not slope) from the
-    // projected gradient before the bound test. A coordinate whose large-step
-    // value MOVES is left untouched, so a genuine pseudologdet ramp still refuses.
-    //
-    // Gated as narrowly as possible: it runs only when the certificate would
-    // OTHERWISE refuse on |Pg|, only with an analytic Hessian that is PSD-within-
-    // noise in hand, and only probes coordinates whose curvature row is below the
-    // roundoff floor — so a well-conditioned objective (every scripted mock at its
-    // certification point) probes nothing and pays zero extra evaluations.
-    // #2676: the directions along which THIS criterion is exactly constant by
-    // construction of its penalty map. Read once, at the certified point, and
-    // threaded to every curvature test below, so the certificate and the
-    // smoothing correction judge the same subspace instead of being able to
-    // reach opposite verdicts on one matrix at one point. `None` for every
-    // objective that declares no invariance, which restores the pre-#2676
-    // behaviour bit for bit.
+    // The directions along which the penalty map leaves this criterion exactly constant (#2676).
+    // They are read once and go to every curvature test below, so that the certificate and the
+    // smoothing correction judge one subspace.
     let criterion_invariance = obj.criterion_invariant_directions(&result.rho);
     if let Some(basis) = criterion_invariance.as_ref() {
         log::debug!(
@@ -3401,15 +2658,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             basis.nrows(),
         );
     }
-    // The λ-block REPORT that ships on the certificate. Same predicate,
-    // narrower scan, because `lambdas_railed` indexes smoothing parameters.
+    // The same for the smoothing parameters alone, which `lambdas_railed` counts.
     let railed_lambda_block = certificate_railed_lambdas(&result.rho, layout.rho_dim(), config);
 
-    // #3331: the Newton decrement bounds the decrease left to the minimum; no other rung
-    // bounds the criterion value, so only it records one. It does so at the criterion's own
-    // rounding too, where that exceeds the statistical resolution and the curvature rung
-    // certifies the point. Without the bound a basis there cannot be compared with a larger
-    // one and never grows (#3993).
+    // Only the decrement bounds how far the criterion is above its minimum, so only it records such
+    // a bound (#3331). It does so at the criterion's own rounding too, where that exceeds the
+    // statistical resolution and the curvature rule certifies the point: without the bound, a basis
+    // there cannot be compared with a larger one and never grows (#3993).
     let at_own_resolution = match (&decrement_decided, analytic_hessian.as_ref()) {
         (None, Some(hessian)) => decrement_at_own_resolution(
             config,
@@ -3427,7 +2682,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         .map(|(decision, _)| decision)
         .or(at_own_resolution.as_ref())
         .and_then(|decision| match &decision.verdict {
-            // The curvature rung certifies `½λ̂²`, so there `λ̂²` may be above it.
+            // The curvature rule certifies `½λ̂²`, so `λ̂²` may be above the tolerance there.
             opt::DecrementVerdict::Certified(evidence)
             | opt::DecrementVerdict::DecrementAboveTolerance(evidence) => {
                 Some(CriterionErrorBound {
@@ -3437,21 +2692,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             }
             _ => None,
         });
-    // Typed stationary-at-asymptote rail certificate (#2348 Inc 1, #2299 layer 3,
-    // #2337 Thm 2.1). Before falling through to the generic gradient/criterion-flat
-    // verdict, POSITIVELY certify a railed optimum: the interior (non-railed)
-    // coordinates are gradient-stationary, and each coordinate railed at the
-    // infinite-/zero-smoothing box bound sits on a confirmed exponential tail whose
-    // fitted model has already reached the rail limit to within the estimand
-    // tolerance. This supersedes the untyped `lambdas_railed` flag with a proof that
-    // the criterion improvement and coefficient travel still available by running to
-    // the rail are both below tolerance.
+    // An optimum at infinite or no smoothing (#2299, #2337 Theorem 2.1, #2348): the interior is
+    // stationary, and every railed coordinate sits on an exponential tail that has reached its
+    // limit, so that neither the criterion nor the coefficients would still move by more than the
+    // tolerance.
     //
-    // Computed in its own statement so the borrow of `analytic_hessian` ends before
-    // the mint branch moves it onto the result. Gated to a genuinely railed optimum
-    // with outward pull (`grad_norm` above the stationarity bound) and an analytic
-    // Hessian: a well-conditioned interior fit, or a coordinate merely resting near a
-    // bound with a vanishing gradient, probes nothing and keeps its ordinary verdict.
+    // Only where a railed coordinate pulls outward, and only with a Hessian. A coordinate that
+    // rests near a bound without a slope is an ordinary one.
     let asymptote_objective_tol = point_resolution;
     let rail_outcome = match analytic_hessian.as_ref() {
         Some(hessian) if !certificate_railed.is_empty() && grad_norm > stationarity_bound => {
@@ -3473,9 +2720,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         }
         _ => None,
     };
-    // A refused railed mint carries its typed decline reason into the final
-    // refusal summary, so a railed non-mint names the gate that refused
-    // instead of failing silently.
+    // Why the rails were not certified, for the refusal at the end.
     let mut asymptote_rail_note: Option<String> = None;
     probes_ran |= rail_outcome.is_some();
     if let Some(outcome) = rail_outcome {
@@ -3483,21 +2728,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             Err(reason) => asymptote_rail_note = Some(reason),
             Ok(minted) => {
                 let (interior_projected_grad_norm, effective_interior_bound, rails) = minted;
-                // The tail probes were derivative-bearing evaluations at probe
-                // ρ's, so the EVALUATOR-side terminal-mode carrier now owns the
-                // last probe, not the checkpoint (#2155 regression: every
-                // custom-family at-point mint then failed the bitwise terminal
-                // theta identity at fit assembly). Re-evaluate at the minted
-                // point and ship ITS numbers as the terminal facts: the same
-                // evaluation sets the evaluator carrier, so the optimizer
-                // certificate and the owned mode are bitwise-identical by
-                // construction. The certified stationarity facts (interior
-                // norms, rails) remain the judged ones.
+                // The probes left the evaluator's terminal mode at the last of them, and the fit's
+                // assembly compares it with the certified point bit by bit (#2155). What was
+                // judged, the interior norm and the rails, stays.
                 own_certified_point_again(obj, config, context, result)?;
-                // The decrement bounds what the free coordinates have left, and a rail's gap
-                // what running on to its limit would still gain. A growing basis is compared
-                // with the next larger one by this bound, so without it a basis fitted at a
-                // limit never grew.
+                // What the free coordinates have left, and what each rail would still gain on the
+                // way to its limit. A growing basis is compared with the next one by this bound.
                 let criterion_error = decrement_bound.map(|free| CriterionErrorBound {
                     decrease_left: free.decrease_left
                         + rails.iter().map(|rail| rail.value_gap).sum::<f64>(),
@@ -3506,10 +2742,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 let certificate = OuterCriterionCertificate {
                     stationarity: OuterStationarityCertificate::AsymptoteRail {
                         interior_projected_grad_norm,
-                        // The bound that admitted the interior: the raw stationarity
-                        // bound, or the curvature-scaled flat-valley widening when the
-                        // interior sub-block's Newton decrement is below the loop's
-                        // cost resolution (shared judgment with the Inc 2c mint).
+                        // The bound that admitted the interior: the plain one, or the wider one of
+                        // the interior block's own decrement.
                         bound: effective_interior_bound.value(),
                         rung: effective_interior_bound.rung().into(),
                         rails,
@@ -3518,7 +2752,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     lambdas_railed: railed_lambda_block.clone(),
                     railed_facts: railed_coordinate_facts(
                         &result.rho,
-                        // #2624: theta-wide, see `certificate_railed_coordinates`.
+                        // All of θ (#2624).
                         &certificate_railed,
                         config,
                     ),
@@ -3527,8 +2761,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     criterion_error,
                     value_band: Some(point_band),
                 };
-                // Move the certified curvature onto the result; the mint path returns
-                // immediately, so the fall-through below never observes the move.
                 result.final_hessian = analytic_hessian;
                 result.criterion_certificate = Some(certificate.clone());
                 if !certificate.certifies() {
@@ -3552,9 +2784,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     }
 
     let mut certified_projected_grad_norm = projected_grad_norm;
-    // Whether the large-step flatness certificate below moved coordinates onto
-    // the face. Their decrease left is bounded only across the ±1 probe, not to
-    // the minimum, so the criterion value then carries no error bound (#3331).
+    // Whether the probes below moved coordinates onto the face. What they have left is then bounded
+    // across the probe only and not to the minimum, and the value carries no error bound (#3331).
     let mut flatness_moved_face = false;
     if projected_grad_norm > stationarity_bound
         && let Some(hessian) = analytic_hessian.as_ref()
@@ -3565,23 +2796,19 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         ) == Some(true)
     {
         let n = layout.n_params;
-        // Curvature scale of the analytic outer Hessian: its dominant diagonal,
-        // the same ‖H‖ scale `certificate_hessian_is_psd_at_resolution` and
-        // `newton_predicted_decrease` regularize against. A coordinate's curvature
-        // ROW is indistinguishable from the assembly's roundoff — it has no
-        // curvature the arithmetic can resolve and has collapsed onto the penalty
-        // null space — when its largest entry falls below the SAME √ε·‖H‖ margin
-        // those two probes use to separate a real curvature direction from
-        // O(ε·‖H‖) accumulation noise. This is the derivation of the threshold:
-        // NULL_CURVATURE_REL = √ε (machine epsilon's square root, the assembled
-        // Hessian's relative resolution), scaled by the Hessian's own max-diagonal
-        // magnitude, floored at 1 exactly as the PSD/Newton shift is.
+        // A coordinate that has collapsed onto its penalty's null space (λ about 1e12) can keep a
+        // gradient that is only the cancellation error of the log-determinant's derivative (#2299).
+        // It is the same in every run, and the decrement makes it larger, because the direction is
+        // almost flat. So the criterion is asked itself, one e-fold to either side: where it does
+        // not move, the component is no slope and leaves the residual. Where it moves, the
+        // component stays and the point is refused.
+        //
+        // Asked only of coordinates without a curvature the arithmetic can resolve: the largest
+        // entry of the row is below `√ε·max(max|H_ii|, 1)`, the margin by which the definiteness
+        // test tells curvature from rounding.
         let max_diag = (0..n).fold(0.0_f64, |acc, j| acc.max(hessian[[j, j]].abs()));
         let null_curvature_threshold = f64::EPSILON.sqrt() * max_diag.max(1.0);
-        // The SAME criterion resolution the cost-stall guard and both widenings
-        // above use: certification asserts nothing tighter about this surface's
-        // macroscopic flatness than the loop already proved. Each probe compares two
-        // values, so its tolerance charges both bands (#3286).
+        // A probe compares two values and charges both their bands (#3286).
         let objective_tol = point_resolution;
         let probe_tol = |probe: f64| {
             super::decrement_bands::outer_resolution(
@@ -3589,8 +2816,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 point_band + super::decrement_bands::value_representation_band(probe),
             )
         };
-        // One e-fold in log-λ per coordinate (ρ IS log-λ): the +δ/−δ pair spans e²
-        // in λ, a macroscopic move across which no genuine descent slope can hide.
+        // Together the two probes span a factor of e² in λ, over which no real slope can hide.
         const LARGE_STEP_DELTA: f64 = 1.0;
         let mut saturated_flat: Vec<usize> = Vec::new();
         let mut probe_reports: Vec<String> = Vec::new();
@@ -3598,9 +2824,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         let mut probe_failed = false;
         for k in 0..n {
             let row_inf = (0..n).fold(0.0_f64, |acc, j| acc.max(hessian[[k, j]].abs()));
-            // Only near-null-curvature coordinates the measured gradient actually
-            // loads on can be responsible for |Pg| exceeding the band; skip every
-            // other coordinate, so no probe fires on a well-conditioned surface.
+            // Only a flat coordinate with a gradient can be why `|Pg|` exceeds the band.
             if row_inf > null_curvature_threshold || projected_gradient[k] == 0.0 {
                 continue;
             }
@@ -3611,8 +2835,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             probed_any = true;
             let (Ok(cost_plus), Ok(cost_minus)) = (obj.eval_cost(&plus), obj.eval_cost(&minus))
             else {
-                // A failed probe is not evidence of flatness — refuse to classify
-                // (conservative) and leave |Pg| intact for the bound test.
+                // A failed probe is no evidence of flatness.
                 probe_failed = true;
                 break;
             };
@@ -3632,10 +2855,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         }
         if !probe_failed && !saturated_flat.is_empty() {
             flatness_moved_face = true;
-            // Recompute |Pg| with the provably macroscopically-flat coordinates
-            // removed: their measured gradient is deterministic cancellation bias,
-            // not slope. Coordinates that moved keep their component and still count
-            // against the bound.
             let reduced_sq = (0..n)
                 .filter(|k| !saturated_flat.contains(k))
                 .map(|k| projected_gradient[k] * projected_gradient[k])
@@ -3655,8 +2874,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                  gradient reduced from {projected_grad_norm:.3e} to \
                  {certified_projected_grad_norm:.3e}"
             );
-            // #2954: the saturated-flat coordinates join the face, and the decrement
-            // is taken again on what remains.
+            // The flat coordinates join the face, and the decrement is taken again on the rest
+            // (#2954).
             if decrement_decided.is_some() {
                 let mut face = certificate_railed.clone();
                 let mut reduced = projected_gradient.clone();
@@ -3686,11 +2905,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 }
             }
         }
-        // `eval_cost` warm-starts the inner solve, so the probes moved the objective
-        // off the certified point. Restore it to ρ̂ once iff we actually probed, so
-        // the downstream state sees the fitted point. A failure to re-evaluate the
-        // same ρ that certified moments ago is a genuinely broken objective and
-        // refuses conservatively.
+        // The probes moved the objective off the certified point.
         if probed_any {
             obj.eval_cost(&result.rho).map_err(|err| {
                 outer_nonconvergence_error(
@@ -3714,8 +2929,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             bound: stationarity_bound,
             rung: bound_source.provenance().into(),
         },
-        // The RAW measurement — unchanged, and what every consumer that asks
-        // for a genuine PSD certificate keeps receiving.
+        // As measured, without the floor.
         curvature: match analytic_hessian.as_ref() {
             Some(hessian) => CurvatureEvidence::from_measurement(
                 certificate_hessian_is_psd_off_railed(
@@ -3724,28 +2938,17 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     criterion_invariance.as_ref(),
                 ),
             ),
-            // A screening pass deliberately declines the order-four ladder
-            // (the documented design at `CertificationFidelity`); a Mint pass
-            // reaching here simply has no analytic Hessian to test. Those were
-            // the same `None` before #2561, which is why the design's own
-            // promise — the winner's verdict is the one that mints — could not
-            // be checked by anyone.
+            // A screening asked for no Hessian; at the end there is none to ask for (#2561).
             None if matches!(fidelity, CertificationFidelity::Screening) => {
                 CurvatureEvidence::NotSpent
             }
             None => CurvatureEvidence::NotAvailable,
         },
         lambdas_railed: railed_lambda_block.clone(),
-        // #2624: `lambdas_railed` above is the lambda-scoped REPORT and stays
-        // that way; `railed_facts` is the EVIDENCE for a decision taken on the
-        // theta-wide face (`certificate_railed`, used by the off-railed PSD
-        // test and the curvature floor immediately below), so it must carry the
-        // same coordinates that decision was taken on. On an exact-joint
-        // spatial route the psi coordinate is the only one carrying gradient,
-        // and it was the one coordinate the refusal could not print.
+        // All of θ, on which the curvature was judged: a railed ψ can be the only coordinate that
+        // carries a gradient (#2624).
         railed_facts: railed_coordinate_facts(&result.rho, &certificate_railed, config),
-        // #2954: the Newton steps the mint took before judging, with `λ̂²` at the
-        // judged point.
+        // The Newton steps taken before this verdict, with `λ̂²` at the judged point (#2954).
         newton_polish: polish.map(|walk| walk.record).map(|mut record| {
             if let Some((decision, _)) = decrement_decided.as_ref()
                 && let opt::DecrementVerdict::Certified(evidence) = &decision.verdict
@@ -3754,7 +2957,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             }
             record
         }),
-        // The floor's verdict on that same curvature, recorded beside it.
         curvature_floor: analytic_hessian.as_ref().and_then(|hessian| {
             interior_curvature_floor_clearance(
                 hessian,
@@ -3766,61 +2968,27 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         criterion_error: decrement_bound.filter(|_| !flatness_moved_face),
         value_band: Some(point_band),
     };
-    // Install the measured evidence before deciding its verdict.  A rejected
-    // candidate is retained only as a resumable checkpoint, and that
-    // checkpoint must carry the actual analytic residual/curvature evidence
-    // that caused the rejection rather than the optimizer's stale terminal
-    // status.
+    // A refused candidate stays as a checkpoint and carries what was measured at it.
     result.final_hessian = analytic_hessian;
     result.criterion_certificate = Some(certificate.clone());
-    // Screening deliberately spends no curvature. The caller's strict
-    // second-order requirement belongs exclusively to the terminal mint; applying
-    // it here would reject every first-order candidate as `NotSpent` and turn a
-    // two-basin comparison into seed-budget exhaustion.
+    // A caller's demand for a measured curvature is one on the end of the search, not on a
+    // candidate that was asked for none.
     let mut curvature_requirement_met =
         certificate_meets_curvature_requirement(&certificate, config.require_measured_psd, fidelity);
-    // #2612 — ADJUDICATE a curvature refusal against the criterion, BEFORE
-    // deciding it.
+    // A negative curvature is tried on the criterion before it refuses anything (#2612). The matrix
+    // can be wrong and not only imprecise: one had `λ_min = −1721.5` where the criterion's
+    // curvature along that eigenvector was +121.6 (#2665). A step that descends confirms the saddle
+    // and gives the point to start again from. If none does, over the whole range where the matrix
+    // predicts a decrease that can be resolved, the matrix is contradicted.
     //
-    // This block used to live inside the refusal below, which meant its verdict
-    // could only ever mint a reseed: a run that found no descending trial
-    // returned `None`, indistinguishable from "the escape was never runnable",
-    // and the refusal then proceeded on the matrix's word. But "no feasible step
-    // along the reported negative eigenvector lowers the objective, anywhere in
-    // the range where the claim predicts a decrease the criterion can represent"
-    // is a MEASUREMENT of the criterion, and it contradicts the matrix. Spending
-    // a refusal on evidence the criterion has just falsified is the failure mode
-    // #2665 documented from the other side (an analytic `λ_min = −1721.5` whose
-    // objective curvature along the same eigenvector is `+121.6`), and no
-    // resolution bound can catch it — the matrix is not imprecise there, it is
-    // wrong.
-    //
-    // Moving it here changes nothing about a real saddle: a descending trial
-    // still mints the same one-shot reseed, and the refusal that follows is
-    // still the refusal a genuinely indefinite point earns.
-    // The ADJUDICATION is a measurement and is NOT gated by `allow_certify_reseed`
-    // (#2612). That flag is the one-shot budget for the RESEED — it exists so
-    // the retry pass cannot mint a second escape and recurse. Adjudicating
-    // cannot recurse: it evaluates a bounded, derived ladder of trial points and
-    // its only two outcomes here are "a descent exists" (which still needs the
-    // budget to be spent, and is refused below when there is none) and "the
-    // criterion contradicts the matrix" (which publishes no reseed at all).
-    // Gating the measurement on the reseed budget made the retry pass refuse on
-    // the matrix's word for want of a measurement it could have made for free —
-    // the same "nobody looked" / "it was measured and it is a saddle" collapse
-    // `CurvatureEvidence` was introduced to prevent.
+    // The trial is a measurement and always made. Only starting again is limited to once
+    // (`allow_certify_reseed`).
     let strict_curvature_refused =
         config.require_measured_psd && certificate.hessian_psd() == Some(false);
-    // The gradient-residue floor clears a measured negative direction on the
-    // premise that it is `λV_λ = g` rounding residue, indistinguishable from
-    // zero. Where the raw interior eigenvalue lies below the resolution the
-    // verdict was decided at, that premise is a claim about the criterion, not
-    // a measurement: a genuine `e^{-ρ}` tail also has `H_kk = −g_k` exactly. On
-    // the shared-tangent fixture of #2627 the floor cleared `H₁₁ = −g₁ =
-    // −7.27e-6` against a decided resolution of 1.3e-7, and the fit minted a
-    // point the criterion still descends from. So it is adjudicated like any
-    // refused curvature: a confirmed descent falsifies the floor, and a
-    // contradicted or unresolvable one withdraws the verdict as before.
+    // The floor takes a negative entry for the rounding residue `λV_λ = g`. A genuine `e^{−ρ}` tail
+    // has `H_kk = −g_k` too: one point was published with `H₁₁ = −g₁ = −7.27e-6` at a resolution of
+    // 1.3e-7, and the criterion still fell from there (#2627). So an entry beyond the resolution is
+    // tried like a refused curvature.
     let floor_cleared_resolvable_negative = matches!(
         certificate.curvature,
         CurvatureEvidence::Measured { psd: false }
@@ -3838,13 +3006,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     {
         let saddle_rho = result.rho.clone();
         let baseline_cost = result.final_value;
-        // `curvature_not_refused()` is `false` exactly when the REDUCED
-        // (off-railed) Hessian is indefinite, so a railed coordinate does not
-        // waive the adjudication: rails are passed through and held fixed while
-        // the step searches the free-direction saddle (#2155). They must be held
-        // fixed on the SAME face the reduction was taken on — the certificate's
-        // λ-block report would leave a railed ψ free to be stepped out of its
-        // box.
+        // Rails stay fixed on the face the curvature was judged on (#2155). The list of railed
+        // strengths alone would let a railed ψ step out of its box.
         let adjudication = adjudicate_negative_curvature(
             obj,
             &saddle_rho,
@@ -3857,23 +3020,17 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             &bounds,
             context,
         );
-        // An unresolvable claim is decided without a trial (#3036).
+        // Decided without a trial (#3036).
         probes_ran |= !matches!(adjudication, SaddleAdjudication::Unresolvable { .. });
         match adjudication {
             SaddleAdjudication::Descended(point) => {
                 criterion_descends = true;
-                // A descent the criterion resolves falsifies the floor's premise
-                // that this direction is indistinguishable from zero, so the
-                // floor is withdrawn and the measured negative curvature refuses.
+                // The direction is not indistinguishable from zero after all: the floor goes, and
+                // the negative curvature refuses.
                 if floor_cleared_resolvable_negative {
                     certificate.curvature_floor = None;
                     result.criterion_certificate = Some(certificate.clone());
                 }
-                // The reseed — and only the reseed — is one-shot. On the retry
-                // pass the descent is still a real finding: the criterion agrees
-                // with the matrix, so the refusal that follows is the refusal a
-                // genuine saddle earns, and it is recorded as such rather than
-                // as an escape that was never run.
                 if allow_certify_reseed {
                     result.saddle_escape_reseed = Some(point);
                 } else {
@@ -3901,13 +3058,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                      never fell below the checkpoint. The certificate records \
                      `criterion-contradicted`, NOT a PSD claim (#2612)."
                 );
-                // The verdict is withdrawn, not inverted: nothing here showed
-                // the point IS a minimum. `curvature_floor` goes with it —
-                // every field in it (`interior_min_eigenvalue`, the floor, the
-                // floored eigenvalue) is a statement about the matrix whose
-                // negative direction has just been falsified, and reporting
-                // them beside a withdrawn verdict is exactly the #2550
-                // misdirection.
+                // Withdrawn and not inverted: nothing here shows a minimum. The floor's numbers go
+                // with it, since they describe the matrix that was just contradicted (#2550).
                 certificate.curvature = CurvatureEvidence::CriterionContradicted;
                 certificate.curvature_floor = None;
                 result.criterion_certificate = Some(certificate.clone());
@@ -3929,21 +3081,15 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                      {objective_resolution:.3e} does not resolve. The certificate records \
                      `criterion-unresolvable`, NOT a PSD claim (#3036)."
                 );
-                // Withdrawn exactly as a contradicted verdict is, and for the
-                // same reason: the floor's fields describe a negative direction
-                // the criterion cannot represent at any step it may take.
+                // Withdrawn like a contradicted one.
                 certificate.curvature = CurvatureEvidence::CriterionUnresolvable;
                 certificate.curvature_floor = None;
-                // The withdrawal is itself a bound on the decrease left to the minimum
-                // (#3331, #3993). On the directions the criterion resolves, the Newton
-                // decrease at its curvature resolution bounds it, as the decrement rung
-                // does; along the withdrawn direction the adjudication measured that no
-                // step the box admits predicts more than `predicted_at_largest`. An
-                // indefinite matrix takes no decrement verdict, so without this the point
-                // certified stationary but recorded no criterion error, and every consumer
-                // that compares certified criteria treated it as having none: the default
-                // `s(x)` behind an outlier stopped its knot refinement at a flat,
-                // two-degree-of-freedom fit it could not compare.
+                // The withdrawal bounds the decrease that is left (#3331, #3993): the Newton
+                // decrease along the directions the criterion resolves, and `predicted_at_largest`
+                // along the one it does not. An indefinite matrix has no decrement verdict, and
+                // without this bound the point could be compared with no other: a default `s(x)`
+                // behind an outlier stopped refining its knots at a flat fit with two degrees of
+                // freedom.
                 if certificate.criterion_error.is_none()
                     && let Some(resolved) = newton_predicted_decrease_at_resolution(
                         &hessian,
@@ -3987,35 +3133,14 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         );
     }
     if !certificate.certifies() || !curvature_requirement_met {
-        // Mint the #2392 reseeds fresh for THIS refused point: clear any value a
-        // prior (multistart / pre-polish) certification of a different ρ left on
-        // the result so the resume loop never consumes a stale pull-back/freeze.
+        // Where to start again belongs to this point, not to one that was certified before (#2392).
         result.wrong_rail_reseed = None;
         result.active_set_reseed = None;
-        // Reaching here means the #2612 adjudication above did NOT withdraw the
-        // curvature verdict: either it minted a descending reseed (a real
-        // saddle, and this refusal carries the retry), or it declined, or the
-        // refusal is not about curvature at all.
-        // #2665: the escape below is the remedy for a point that is first-order
-        // stationary yet refused for curvature — exactly the learned-link
-        // failures, where `|Pg|` lands 1-10x BELOW its bound and only the
-        // second-order conjunct refuses, on a MEASURED analytic Hessian with
-        // `lambda_min ~ -1.6e3` against a `~1e-5` gradient floor.
-        //
-        // But the guard is a FIVE-way conjunction, and three of its conjuncts
-        // can be false because something was never populated rather than
-        // because a decision was taken. When that happens the refusal message
-        // says only "indefinite curvature", and the fact that the remedy was
-        // never even attempted leaves no trace at all. Name the blocking
-        // conjunct at the moment of refusal so a saddle refusal can be
-        // attributed instead of guessed.
+        // A stationary point refused for its curvature without a trial: say what was missing for
+        // one, so that the refusal is not read as proof that nothing lower exists (#2665).
         if certificate.is_stationary()
             && (!certificate.curvature_not_refused() || strict_curvature_refused)
         {
-            // `allow_certify_reseed` is no longer a blocker here: the adjudication
-            // runs on every refusal (#2612) and only the RESEED is one-shot, so
-            // the two remaining conjuncts are the only ways the measurement can
-            // fail to happen at all.
             let escape_blocker = if result.final_hessian.is_none() {
                 Some("final_hessian=None (no terminal Hessian retained on this route)")
             } else if result.final_measurement.is_none() {
@@ -4035,32 +3160,15 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 );
             }
         }
-        // #2392 — wrong-rail pull-back and active-set reduction. A coordinate at
-        // the ρ box whose deep-λ terminal gradient is instrument noise leaves the
-        // outer search unable to move it: the trust region's local model is flat
-        // there. Two evidence-gated one-shot reseeds recover the fit (both gated
-        // by `allow_certify_reseed` so the retry pass cannot recurse):
-        //   (1) WRONG-RAIL PULL-BACK: the criterion falls along the tails of the
-        //       railed coordinates (`flat_tail`), so they were driven to the wrong
-        //       bound. Reseed at the lowest state of that walk. A genuine λ→∞/λ→0
-        //       rail rises inward and is never pulled off its bound.
-        //   (2) ACTIVE-SET REDUCTION: no wrong rail, but the INTERIOR is not
-        //       stationary while a rail is present — the railed coordinate's
-        //       ill-conditioned Hessian row poisons the joint step. Freeze the
-        //       KKT-ACTIVE rail(s) at their bound and re-run so the interior
-        //       converges in the reduced space; the plan runner re-certifies the
-        //       polished point under the ORIGINAL box, so the reduction can
-        //       never redefine the feasible set.
+        // Where to start again from a railed point (#2392), once:
+        // - on the wrong rail: the criterion falls along the tails of the railed coordinates
+        //   (`flat_tail`), and the lowest state of that walk is the start. A true rail rises inward
+        //   and stays;
+        // - with the rails frozen: the interior is not stationary, because a railed coordinate's
+        //   ill-conditioned row spoils the joint step. The interior is searched alone, and the
+        //   point it finds is certified in the original box.
         //
-        //       "Active" is decided by the PROJECTOR, at freeze time, not by
-        //       distance to a bound (#2454): a coordinate on its bound whose
-        //       projected gradient survives still has feasible descent and is
-        //       left free. This is where the un-freeze has to happen. Doing it
-        //       after the reduced solve is not available — the retry is one-shot
-        //       (`allow_certify_reseed` is cleared on it, so no second reseed can be
-        //       published) and the only path back off a frozen bound is the
-        //       wrong-rail pull-back, which needs the criterion to fall inward.
-        // (1) takes precedence: a wrong rail must be pulled back, never frozen.
+        // The first comes first: a wrong rail is never frozen.
         if allow_certify_reseed && !certificate_railed.is_empty() {
             let (lower, upper) = &bounds;
             let walk =
@@ -4068,12 +3176,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             if let FlatTail::Falls { rho, .. } = walk {
                 result.wrong_rail_reseed = Some(rho);
             } else if let Some(hessian) = result.final_hessian.as_ref() {
-                // Active-set reduction needs curvature to prove that the free
-                // subspace is genuinely unpolished. Wrong-rail pull-back above
-                // is a first-order tail-sign proof and deliberately does NOT:
-                // gradient-only BFGS objectives can rail incorrectly too, and
-                // withholding a valid pull-back merely because they do not
-                // materialize H would make recovery depend on solver class.
+                // Freezing takes a Hessian, to show that the interior has something left. Leaving a
+                // wrong rail does not, so that a search on gradients alone recovers too.
                 let interior_indices =
                     interior_face_indices(&projected_gradient, &certificate_railed);
                 let interior_not_stationary = !interior_indices.is_empty()
@@ -4094,38 +3198,15 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                         if k >= reseed.len() {
                             continue;
                         }
-                        // Freeze the KKT-ACTIVE set, not the proximity set
-                        // (#2454). `certificate_railed` is a DISTANCE test —
-                        // "within `CERTIFICATE_RAIL_MARGIN` of a bound" — and
-                        // being near a bound says nothing about whether the
-                        // constraint is active. The active set is the one the
-                        // projector already decided: at a bound it keeps only
-                        // the feasible-descent half, so a coordinate whose
-                        // projected component survives is one the search can
-                        // still move INWARD, and `interior_face_indices` (three
-                        // statements up) has already classified it as interior
-                        // for exactly that reason.
+                        // Only a coordinate whose projected gradient is zero is held by its bound
+                        // (#2454). Near the bound with a slope that leads inside, it is interior,
+                        // and freezing it would pin the very descent that is missing: a Matérn ψ
+                        // that started on the edge of its box stayed there for 26 iterations with a
+                        // slope of −4.3, while the rest converged around it.
                         //
-                        // Freezing it anyway pins the coordinate carrying the
-                        // descent that made `interior_not_stationary` true in
-                        // the first place, and the reduced solve then converges
-                        // everything ELSE around it. Measured on #2454's Matérn
-                        // monotone fixture, whose ψ seed sits on its box edge:
-                        // ψ is frozen at −2.4849 with `∂V/∂ψ = −4.3164`
-                        // (FD-confirmed), the three ρ converge to
-                        // `‖g_ρ‖ = 1.03e-4`, the solver reports
-                        // `claimed_converged=true` off that reduced norm, and
-                        // the re-certification under the original box then
-                        // refuses at `|Pg| = 4.316e0` against a `7.06e-4`
-                        // bound — with ψ bit-identical to its seed after 26
-                        // outer iterations, because it was never free to move.
-                        //
-                        // The un-freeze the reduction's contract promises ("a
-                        // frozen coordinate whose gradient turns inward
-                        // re-certifies under the ORIGINAL box") cannot rescue
-                        // this: the gradient had ALREADY turned inward when the
-                        // freeze was taken, so the reduced solve is asked to
-                        // polish a face that was never active.
+                        // It has to be decided here: the search starts again only once, and a
+                        // frozen coordinate comes off its bound afterwards only where the criterion
+                        // falls inward.
                         if projected_gradient
                             .get(k)
                             .is_some_and(|component| *component != 0.0)
@@ -4159,17 +3240,11 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 }
             }
         }
-        // Carry the railed-mint decline evidence into the
-        // refusal so a railed or budget-exhausted crawl explains which
-        // certificate gate refused instead of failing silently.
+        // The refusal says which part of the certificate refused.
         let mut summary = native_certificate_summary(&certificate, config);
-        // `|Pg|` alone does not say which coordinate carries it, so a refusal at a
-        // railed point cannot tell a projection defect (the mass sits on a railed
-        // coordinate) from a search defect (it sits on an interior one). Name the
-        // carriers in decreasing `|Pg_k|`, stopping once the rest of the squared
-        // norm is below the norm's own formation rounding, `p·ε` for a sum of `p`
-        // squares: past that point the remaining coordinates do not account for any
-        // resolved part of `|Pg|` (#3321).
+        // Which coordinates carry `|Pg|`: a railed one points to the projection, an interior one to
+        // the search. Listed by size, until what is left of the squared norm is below its own
+        // rounding, `p·ε` for a sum of `p` squares (#3321).
         {
             let squared_norm: f64 = projected_gradient.iter().map(|g| g * g).sum();
             if squared_norm > 0.0 {
@@ -4198,24 +3273,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             }
         }
         if !curvature_requirement_met {
-            // This gate refuses on two OPPOSITE grounds and used to report both
-            // with one sentence, which reads as an optimizer failure in either
-            // case (#2641):
-            //
-            //   * `hessian_psd=no`  — curvature WAS measured and is indefinite.
-            //     A verdict about the point. Refusing is correct; #2665 is such
-            //     a case (λ_min = -1.6e3 against a 1e-5 floor).
-            //   * `hessian_psd=n/a` — curvature was never measured at all, so
-            //     there is no eigenvalue and no verdict. Nothing about the point
-            //     has been established either way.
-            //
-            // The second splits again, and one branch is a CONFIGURATION
-            // CONTRADICTION rather than anything the optimizer did: a caller can
-            // declare `Derivative::Unavailable` (e.g. a lane that
-            // deliberately avoids realizing an O(n) second-order slab) while the
-            // same outer problem sets `require_measured_psd`. That combination
-            // can never be satisfied by any amount of optimizer work, so say so
-            // at the refusal instead of sending the reader to the solver.
+            // Two opposite grounds (#2641): the curvature was measured and is indefinite, a verdict
+            // about the point, or it was never measured and there is none. The second is a
+            // contradiction in the configuration where the problem demands a measured curvature and
+            // declares no Hessian. No search can satisfy that.
             let detail = match certificate.hessian_psd() {
                 Some(false) => "this objective requires a positive-semidefinite analytic Hessian \
                      at the selected local minimum, and the Hessian measured HERE is indefinite \
@@ -4240,37 +3301,23 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             };
             summary = format!("{summary}; {detail}");
         }
-        // `summary()` prints `lambdas_railed`, which is the λ-block report. When
-        // the face the certificate actually reasoned on is wider — a joint
-        // [ρ, ψ] search with a κ coordinate on its data-derived window — say so,
-        // or the refusal reads as `railed=[]` while the projector has already
-        // discarded that coordinate's outward pull and nothing explains where
-        // `|g|` went (#979).
+        // `railed=[…]` lists strengths only. A railed κ or ψ, whose pull the projection removed, is
+        // named here, or nothing explains where `|g|` went (#979).
         if certificate_railed.len() != railed_lambda_block.len() {
             summary = format!(
                 "{summary}; outer coordinates railed (theta-wide, incl. non-rho blocks): \
                  {certificate_railed:?}"
             );
         }
-        // #2465: `railed=[…]` without its box is unfalsifiable from the run
-        // record. Every value here is live at the emission site.
+        // The box each rail was tested against (#2465).
         if !certificate_railed.is_empty() {
             summary = format!(
                 "{summary}; rail tests: [{}]",
                 rail_test_summary(&result.rho, &certificate_railed, config)
             );
         }
-        // #2465 again, one level up: the `solver provenance` this refusal is
-        // about to append reports the terminating `|g|` of the run that produced
-        // `result`. When that run executed under an active-set reduction, its
-        // box PINNED some coordinates (`lower == upper`) and its `|g|` therefore
-        // ranges over the FREE ones only, while `|Pg|` above ranges over all of
-        // θ under the model domain. The two are then not the same quantity, and
-        // nothing in the string said so: on #2454's Matérn fixture the refusal
-        // read `claimed_converged=true, gradient_tolerance(|g|=1.029235e-4 <
-        // 5.487011e-4)` beside `|Pg|=4.316e0`, a four-order gap that is entirely
-        // the pinned ψ coordinate and looks like a contradiction until the two
-        // coordinate sets are named. Name them.
+        // A search with frozen coordinates reports a `|g|` over the free ones, and `|Pg|` here is
+        // over all of θ (#2454, #2465). Side by side, 1.0e-4 and 4.3 read as a contradiction.
         if let Some((search_lower, search_upper)) = config.search_bounds_override.as_ref() {
             let pinned: Vec<usize> = (0..search_lower.len().min(search_upper.len()))
                 .filter(|&k| search_lower[k] == search_upper[k])
@@ -4301,23 +3348,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         ));
     }
 
-    // #2155 regression, the LAST carrier-stealing path: the rail-mint
-    // attempts probe with derivative-bearing evaluations, and the
-    // ORDINARY certificate can still certify after a declined attempt (e.g. a
-    // KKT-railed projection whose raw gradient norm sits above the bound), so
-    // this success would ship pre-probe terminal numbers while the evaluator's
-    // terminal-mode carrier owns the last probe — refusing the bitwise theta
-    // identity at custom-family fit assembly. Re-own the certified point with
-    // one fresh evaluation and ship ITS numbers; the mint branches re-own for
-    // themselves before their early returns, and the judged stationarity facts
-    // above remain the measured pre-probe ones.
+    // Probes ran, also those of a rail that was then declined, and the evaluator's terminal mode is
+    // at the last of them (#2155). What was judged stays as measured.
     if probes_ran {
         own_certified_point_again(obj, config, context, result)?;
     }
-    // #2235/#2241 — record WHICH certificate concluded this run: the stationarity
-    // band the measured projected gradient actually cleared, the solver's own
-    // tolerance (gradient-stationary) or only the widened flat certificate band
-    // (criterion-flat, #2241).
+    // By which band the point is stationary: the search's own, or only the wider one of a flat
+    // criterion (#2235, #2241).
     let via = if certified_projected_grad_norm <= solver_bound {
         OuterConvergedVia::GradientStationary
     } else {
@@ -4331,60 +3368,39 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     Ok(certificate)
 }
 
-/// Read-only inputs to [`try_certify_asymptote_rail`], bundled so the certify
-/// path passes one borrow rather than a long positional argument list.
+/// What [`try_certify_asymptote_rail`] reads.
 struct AsymptoteRailInputs<'a> {
     rho: &'a Array1<f64>,
     projected_gradient: &'a Array1<f64>,
     railed: &'a [usize],
-    /// Which slots of `rho` carry `log λ`. The active-set half of the
-    /// certificate reads `railed` as-is; the tail law reads it through
-    /// [`tail_law_coordinates`], which is the whole difference.
+    /// Which slots of `rho` carry `log λ`, and so a tail ([`tail_law_coordinates`]).
     layout: OuterThetaLayout,
     hessian: &'a Array2<f64>,
     bounds: &'a (Array1<f64>, Array1<f64>),
-    /// The ladder bound the full problem was judged against, carrying the rung
-    /// that set it. A gradient-magnitude rung is already in the exact projected
-    /// residual currency used on the face. A curvature-derived rung is not:
-    /// the interior judgment must REPLACE it with its own sub-block curvature
-    /// bound, and the replacement's rung is what the resulting certificate —
-    /// or refusal — must report (#2458/#2559).
+    /// The bound the full problem was judged by, with its rule. One that is a size of a gradient
+    /// holds on the face too. One derived from a curvature is replaced by the interior block's own,
+    /// and the certificate or the refusal names that one (#2458, #2559).
     stationarity_bound: StationarityBound,
-    /// The criterion's statistical resolution ([`outer_criterion_resolution`]):
-    /// the smallest criterion difference the data can distinguish. The railed
-    /// interior judgment applies the Newton-decrement criterion on the interior
-    /// SUB-BLOCK against it (the full-Hessian widening is disabled exactly when
-    /// a noise-corrupted tail entry makes the full matrix non-PD), and the rail
-    /// itself is certified only once the criterion value still available by
-    /// running to the rail falls below it.
+    /// What the criterion resolves. The interior block's decrement is judged against it, and a rail
+    /// is certified only once running on to its limit would gain less.
     objective_tol: f64,
     context: &'a str,
-    /// The run's configuration. It carries the canonical coordinate map, so
-    /// every decline this certificate writes names native coordinates
-    /// ([`native_coordinate`], #2817), and the problem size the probes'
-    /// rounding bands are derived from ([`outer_coordinate_bands`], #3565).
+    /// For the native names of the coordinates (#2817) and the problem size behind the probes'
+    /// rounding bands ([`outer_coordinate_bands`], #3565).
     config: &'a OuterConfig,
 }
 
 impl AsymptoteRailInputs<'_> {
-    /// The canonical run's coordinate map (#2817).
+    /// The run's map to native coordinates (#2817).
     fn native_order(&self) -> Option<&[usize]> {
         self.config.native_coordinate_order.as_deref()
     }
 
-    /// Split the railed set into the coordinates the exponential tail law
-    /// speaks for and the ones it does not (#2453).
+    /// The railed coordinates that are a `log λ`, and the others (#2453).
     ///
-    /// Both halves stay in the active set: they are equally deleted from the
-    /// interior gradient and the interior Hessian sub-block, because that
-    /// reasoning is about a bound and not about a quantity. Only the first
-    /// half may be *certified* by — or *required* to produce — a tail, since
-    /// `OuterThetaLayout::coordinate_is_log_smoothing` is what makes
-    /// `ĉ = ∓e^{±ρ}·∂V/∂ρ` a theorem rather than an arithmetic accident.
-    ///
-    /// The second half needs no tail: its bound is attainable, so the
-    /// outward-gradient complementarity the projector already enforces is a
-    /// complete first-order certificate there.
+    /// Both leave the interior. Only for a `log λ` is `ĉ = ∓e^{±ρ}·∂V/∂ρ` a law of the tail, so
+    /// only those have to show one. The bound of any other coordinate is attained, and the outward
+    /// slope that the projection removed is its whole first-order certificate.
     fn tail_law_coordinates(&self) -> (Vec<usize>, Vec<usize>) {
         self.railed
             .iter()
