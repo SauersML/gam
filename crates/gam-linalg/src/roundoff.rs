@@ -748,88 +748,6 @@ pub fn basis_orthonormality_defect(basis: ndarray::ArrayView2<'_, f64>) -> f64 {
     orthonormality_defect_bound(crate::utils::frobenius_norm(&gram), dimension, rank)
 }
 
-/// A certified upper bound on `‖H·U − U·Σ̃‖₂` from its computed value
-/// `computed_residual_frobenius = ‖fl(H·U − fl(U·Σ̃))‖_F`, for `U` with `rank`
-/// columns and orthonormality defect `ω ≥ ‖UᵀU − I‖₂`
-/// ([`orthonormality_defect_bound`]) and `Σ̃` diagonal with largest entry
-/// `max_abs_eigenvalue`.
-///
-/// Each computed entry is an `n`-term inner product, one product (or quotient)
-/// and one subtraction, within `γ_{n+1}·(|H||U| + |U||Σ̃|)` of the exact one. A
-/// column has `‖u‖₁ ≤ √n·‖u‖₂ ≤ √n·√(1 + ω)`, so `(|H||U|)_{ia} ≤
-/// √n·√(1 + ω)·‖H‖_max`, and the Frobenius norm of the majorant over the
-/// `n × rank` entries is at most `√rank·√(1 + ω)·(n·‖H‖_max + max|σ̃|)`.
-/// `‖·‖₂ ≤ ‖·‖_F` and the triangle inequality give the bound; the computed
-/// Frobenius norm is inflated for its own `n·rank`-term accumulation.
-pub fn eigen_residual_two_norm_bound(
-    computed_residual_frobenius: f64,
-    dimension: usize,
-    rank: usize,
-    orthonormality_defect: f64,
-    matrix_max_abs: f64,
-    max_abs_eigenvalue: f64,
-) -> f64 {
-    if !(orthonormality_defect.is_finite() && orthonormality_defect >= 0.0) {
-        return f64::INFINITY;
-    }
-    let computed = gam_math::roundoff::inflated(
-        computed_residual_frobenius,
-        dimension.saturating_mul(rank),
-    );
-    computed
-        + accumulation_growth(dimension + 1)
-            * (rank as f64 * (1.0 + orthonormality_defect)).sqrt()
-            * (dimension as f64 * matrix_max_abs + max_abs_eigenvalue)
-}
-
-/// η band of the spectral solve `X̂ = fl(U·Z)`, `Z = fl(S·C)`, `C = fl(Uᵀ·B)`,
-/// certified against `B̃ = fl(U·C)`, for `U` with `rank` columns and
-/// orthonormality defect `ω ≥ ‖UᵀU − I‖₂`, `S = diag(s_a)` the stored inverse
-/// eigenvalues, `Σ̃ = S⁻¹` exactly, and `eigen_residual_two_norm ≥
-/// ‖H·U − U·Σ̃‖₂` ([`eigen_residual_two_norm_bound`]).
-///
-/// With `R_e = HU − UΣ̃`, `Z = SC + E_Z`, `X̂ = UZ + E_X` and `B̃ = UC + E_B`,
-/// exactly `Σ̃Z = C + Σ̃E_Z` and
-///
-/// ```text
-///   H·X̂ − B̃ = U·Σ̃·E_Z + R_e·Z + H·E_X − E_B,
-/// ```
-///
-/// with `|Σ̃E_Z| ≤ u|C|` (one product), `|E_X| ≤ γ_rank|U||Z|` and
-/// `|E_B| ≤ γ_rank|U||C|`. The rows of `U` have norm at most `ν = √(1 + ω)`, so
-/// column `j` of the four terms is at most `ν·u‖c_j‖₂`, `‖R_e‖₂‖z_j‖₂`,
-/// `n‖H‖_max·γ_rank·ν‖z_j‖₂` and `γ_rank·ν‖c_j‖₂` in the max norm. Since
-/// `‖Uz‖₂ ≥ √(1 − ω)‖z‖₂` and `‖|U||z|‖₂ ≤ ‖U‖_F‖z‖₂ ≤ √(rank)·ν‖z‖₂`,
-/// `√n‖X̂‖_max ≥ ‖x̂_j‖₂ ≥ θ‖z_j‖₂` with `θ = √(1 − ω) − γ_rank·√rank·ν`, and
-/// likewise `√n‖B̃‖_max ≥ θ‖c_j‖₂`. Against the certificate's denominator
-/// `n‖H‖_max‖X̂‖_max + ‖B̃‖_max` the terms are at most `(ν/θ)·√n·u`,
-/// `‖R_e‖₂/(θ√n‖H‖_max)`, `(ν/θ)·√n·γ_rank` and `(ν/θ)·√n·γ_rank`. The
-/// residual's formation adds `γ_{n+1}`. Infinite when `θ ≤ 0`.
-pub fn spectral_solve_backward_band(
-    dimension: usize,
-    rank: usize,
-    matrix_max_abs: f64,
-    eigen_residual_two_norm: f64,
-    orthonormality_defect: f64,
-) -> f64 {
-    if !(matrix_max_abs > 0.0)
-        || !eigen_residual_two_norm.is_finite()
-        || !(orthonormality_defect >= 0.0 && orthonormality_defect < 1.0)
-    {
-        return f64::INFINITY;
-    }
-    let nu = (1.0 + orthonormality_defect).sqrt();
-    let theta = (1.0 - orthonormality_defect).sqrt()
-        - accumulation_growth(rank) * (rank as f64).sqrt() * nu;
-    if !(theta > 0.0) {
-        return f64::INFINITY;
-    }
-    let root_n = (dimension as f64).sqrt();
-    residual_formation_band(dimension)
-        + eigen_residual_two_norm / (theta * root_n * matrix_max_abs)
-        + nu / theta * root_n * (UNIT_ROUNDOFF + 2.0 * accumulation_growth(rank))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,14 +847,6 @@ mod tests {
         let skewed = array![[1.0, 0.0], [0.0, 1.0], [1.0e-3, 0.0]];
         assert!(basis_orthonormality_defect(skewed.view()) >= 1.0e-6);
         assert_eq!(basis_orthonormality_defect(Array2::zeros((3, 0)).view()), 0.0);
-
-        let spectral =
-            |size, residual, defect| spectral_solve_backward_band(30, 12, size, residual, defect);
-        let exact = spectral(2.0, 0.0, defect);
-        assert!(exact < 1.0e-12);
-        assert!(spectral(2.0, 1.0e-6, defect) > exact + 1.0e-6 / (4.0 * 30.0_f64.sqrt()));
-        assert_eq!(spectral(2.0, 0.0, 1.0), f64::INFINITY);
-        assert_eq!(spectral(0.0, 0.0, defect), f64::INFINITY);
     }
 
     /// A solution that is off by a known step moves the trace by more than an exact solve's band,

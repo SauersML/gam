@@ -20,7 +20,6 @@ pub struct WorkingModelPirlsOptions {
     pub max_iterations: usize,
     pub convergence_tolerance: f64,
     pub max_step_halving: usize,
-    pub firth_bias_reduction: bool,
     /// Optional lower bounds on coefficients (same coordinate system as `beta`).
     /// Use `-inf` for unconstrained entries.
     pub coefficient_lower_bounds: Option<Array1<f64>>,

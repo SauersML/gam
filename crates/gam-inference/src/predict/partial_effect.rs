@@ -5,17 +5,18 @@
 //! (`crate::partial_dependence`), the design from the model's own
 //! mean-block builder at those rows, and the bands from
 //! `crate::effects::effect_bands` on the term's coefficient block, the
-//! covariance the fit publishes and the fit's own interval reference (Student-t
-//! on `n − edf` when the dispersion is estimated, normal otherwise). Every front
-//! end (Python, CLI) reads this one function, so their numbers agree by
-//! construction.
+//! posterior that `predict` reads and the fit's own interval reference
+//! (Student-t on `n − edf` when the dispersion is estimated, normal otherwise).
+//! Every front end (Python, CLI) reads this one function, so their numbers
+//! agree by construction.
 
 use crate::predict::IntervalReference;
 use gam_data::EncodedDataset;
 use crate::difference_smooth::{
     DifferenceSmoothInputs, DifferenceSmoothRequest, DifferenceSmoothRow, difference_smooth_report,
 };
-use crate::effects::{EffectBands, effect_bands, select_published_covariance};
+use crate::effects::{EffectBands, effect_bands};
+use crate::predict::covariance::PublishedPosterior;
 pub use crate::partial_dependence::PartialDependenceGrid;
 use crate::partial_dependence::{
     HeldValue, PARTIAL_DEPENDENCE_SCALE, PartialDependenceInputs, PartialDependenceTable,
@@ -113,14 +114,15 @@ pub fn standard_mean_design(
     )?)
 }
 
-/// The difference of the fitted curve between the two levels of each pair of `request`, with bands
-/// from the covariance and the reference law that the fit publishes.
+/// The difference of the fitted curve between the two levels of each pair of `request`, with the
+/// bands of the posterior that `predict` reads.
 pub fn difference_smooth(
     model: &FittedModel,
     request: DifferenceSmoothRequest,
 ) -> Result<Vec<DifferenceSmoothRow>, WorkflowError> {
     let fit = saved_fit_result(model)?;
-    let covariance = select_published_covariance(fit)?;
+    let posterior = PublishedPosterior::of(fit, "difference_smooth")?;
+    let covariance = posterior.covariance_of(0..fit.beta.len())?;
     let schema = model.require_data_schema()?;
     let inputs = DifferenceSmoothInputs {
         schema,
@@ -132,8 +134,9 @@ pub fn difference_smooth(
             .as_ref()
             .ok_or("difference_smooth needs a model with additive terms")?,
         beta: fit.beta.view(),
-        covariance: covariance.matrix,
-        covariance_source: covariance.source,
+        center: posterior.center.view(),
+        covariance: covariance.view(),
+        covariance_source: posterior.source,
         reference: IntervalReference::of_fit(fit)?,
     };
     difference_smooth_report(inputs, request, |values| {
@@ -158,9 +161,12 @@ pub struct PartialEffect {
 /// The curve is `X_t β_t`, where `X_t` is the term's columns of the model's
 /// design at the grid rows. That design already carries the identifiability
 /// constraint the fit absorbed into the term's basis, so the curve is the
-/// centred effect the fit estimated and its covariance is the term block
-/// `V_tt` of the covariance the fit publishes: smoothing-parameter corrected
-/// when the fit carries it, conditional otherwise, and named in the result.
+/// centred effect the fit estimated, and the terms add up to the predictor at
+/// the coefficients. Its bands lie around the centre of the posterior that
+/// `predict` reads, with the term block `V_tt` of its covariance:
+/// smoothing-parameter corrected when the fit carries it, conditional
+/// otherwise, and named in the result. Under a curved link that centre is
+/// beside the coefficients.
 /// The critical values come from the fit's [`IntervalReference`], the same
 /// pivot law its predict intervals and Wald tests read.
 pub fn partial_effect(
@@ -175,17 +181,6 @@ pub fn partial_effect(
         return Err(NONZERO_ANCHOR_DESIGN_ERROR.into());
     }
     let fit = saved_fit_result(model)?;
-    let covariance_source = fit.published_covariance_mode();
-    let covariance = match covariance_source {
-        InferenceCovarianceMode::SmoothingCorrected => fit.beta_covariance_corrected(),
-        InferenceCovarianceMode::Conditional => fit.beta_covariance(),
-    }
-    .ok_or_else(|| {
-        FitFailure::input(
-            "partial effects require a persisted coefficient covariance; refit before requesting \
-             partial-effect intervals",
-        )
-    })?;
     // The term's coefficient range is a property of the layout, not of the
     // rows, so one grid row places it; the grid itself then realizes only the
     // term's own columns and the blocks they read.
@@ -206,11 +201,10 @@ pub fn partial_effect(
         ).into());
     }
     let p = fit.beta.len();
-    if block.end > p || covariance.dim() != (p, p) {
+    if block.end > p {
         return Err(FitFailure::input(format!(
-            "partial effect of {term:?}: columns {block:?} and the {:?} covariance do not fit \
-             the {p} saved coefficients",
-            covariance.dim()
+            "partial effect of {term:?}: its columns {block:?} are not among the {p} saved \
+             coefficients"
         )).into());
     }
     let term_design =
@@ -223,9 +217,11 @@ pub fn partial_effect(
         )).into());
     }
     let reference = IntervalReference::of_fit(fit)?;
-    let bands = effect_bands(
-        fit.beta.slice(s![block.clone()]),
-        covariance.slice(s![block.clone(), block]),
+    let posterior = PublishedPosterior::of(fit, &format!("partial effect of {term:?}"))?;
+    let covariance = posterior.covariance_of(block.clone())?;
+    let mut bands = effect_bands(
+        posterior.center.slice(s![block.clone()]),
+        covariance.view(),
         term_design.view(),
         level,
         reference,
@@ -233,11 +229,12 @@ pub fn partial_effect(
     .map_err(|error| {
         FitFailure::from(WorkflowError::from(error)).context(format!("partial effect of {term:?}"))
     })?;
+    bands.fit = term_design.dot(&fit.beta.slice(s![block]));
     Ok(PartialEffect {
         term: term.to_string(),
         table,
         bands,
-        covariance_source,
+        covariance_source: posterior.source,
     })
 }
 

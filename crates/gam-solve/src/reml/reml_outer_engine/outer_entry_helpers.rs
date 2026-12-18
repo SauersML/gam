@@ -1161,10 +1161,6 @@ impl HessianFactorization for FaceModeResponse {
         self.span.eigenvalues.iter().map(|sigma| sigma.ln()).sum()
     }
 
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        (a.dot(&self.root) * &self.root).sum()
-    }
-
     fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
         self.root.dot(&self.root.t().dot(rhs))
     }

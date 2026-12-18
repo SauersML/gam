@@ -1490,40 +1490,6 @@ impl TermCollectionDesign {
 }
 
 
-/// How a collection moves with one coordinate of one of its smooths: `ψ = ln κ` of a length scale,
-/// not the logarithm of the length itself, or the curvature of a constant-curvature smooth.
-#[derive(Clone)]
-pub struct SpatialPsiDerivative {
-    /// The number of columns of the whole design.
-    pub total_p: usize,
-    pub design: PsiDesign,
-    pub penalties: SpatialPsiPenalties,
-}
-
-/// How the penalties of a smooth move with one of its own coordinates.
-#[derive(Clone)]
-pub struct SpatialPsiPenalties {
-    /// Their places among the penalties of the model.
-    pub indices: Vec<usize>,
-    /// The columns of the smooth in the whole design.
-    pub columns: Range<usize>,
-    pub first: Vec<crate::basis::PenaltyPsiDerivative>,
-    pub second: Vec<crate::basis::PenaltyPsiDerivative>,
-    /// The number of the smooth among those with a coordinate for each axis.
-    pub aniso_group: Option<usize>,
-    /// The axis of this coordinate there.
-    pub aniso_axis: usize,
-    /// The mixed derivatives with another axis of the group, one for each penalty.
-    pub mixed: Option<
-        std::sync::Arc<
-            dyn Fn(usize) -> Result<Vec<crate::basis::PenaltyPsiDerivative>, EstimationError>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
-}
-
 #[derive(Debug, Clone)]
 pub struct SpatialLogKappaCoords {
     /// Flattened ψ values. For isotropic terms, one entry per term.
@@ -1614,9 +1580,7 @@ impl SpatialLogKappaCoords {
 
             if spatial_term_uses_per_axis_psi(spec, term_idx) {
                 // Per-axis anisotropy is enrolled in the joint outer vector:
-                // ψ_a = ψ̄ + η_a, one slot per axis. The hyper_dirs builder
-                // produces matching per-axis derivatives in
-                // `try_build_spatial_term_log_kappa_aniso_derivativeinfos`.
+                // ψ_a = ψ̄ + η_a, one slot per axis.
                 let d = get_spatial_feature_dim(spec, term_idx).unwrap_or(1);
                 let eta_raw = get_spatial_aniso_log_scales(spec, term_idx)
                     .expect("predicate guarantees aniso_log_scales is Some");
@@ -1629,9 +1593,7 @@ impl SpatialLogKappaCoords {
                 // Isotropic enrollment — either a 1-D term, a multi-D term
                 // without explicit anisotropy, or a basis (e.g. Duchon) whose
                 // η is a fixed geometry parameter rather than a REML hyper
-                // axis. Exactly one ψ̄ slot, matching the single
-                // `SpatialPsiDerivative` produced by
-                // `try_build_spatial_term_log_kappa_derivativeinfo`.
+                // axis. Exactly one ψ̄ slot.
                 vals.push(psi_bar);
                 dims.push(1);
             }

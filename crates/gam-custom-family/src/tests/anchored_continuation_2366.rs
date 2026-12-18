@@ -229,33 +229,6 @@ impl Setting {
         .expect("a mode")
     }
 
-    fn certify(
-        &self,
-        rho: &Array1<f64>,
-        start: Option<&ConstrainedWarmStart>,
-    ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-        correct_labeled_mode(&self.family, &self.specs, &self.options, &self.layout, rho, start)
-            .map(|(inner, _)| inner)
-    }
-
-    fn price(
-        &self,
-        rho: &Array1<f64>,
-        inner: BlockwiseInnerResult,
-        eval_mode: EvalMode,
-    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-        outerobjective_from_coefficient_mode_labeled(
-            &self.family,
-            &self.specs,
-            &self.options,
-            &self.layout,
-            rho,
-            &RhoPrior::Flat,
-            inner,
-            eval_mode,
-        )
-    }
-
     /// An evaluation as the drivers with hyperparameters of their own make it, from `starts` and
     /// the caller's.
     fn joint_evaluation(&self, rho: f64, starts: &[Option<f64>]) -> JointEvaluation {
@@ -263,16 +236,12 @@ impl Setting {
             .iter()
             .map(|start| start.map(|beta| CustomFamilyWarmStart { inner: start_at(beta) }))
             .collect();
-        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &self.family,
-            &self.specs,
-            &self.options,
-            &array![rho],
-            Arc::new(test_design_hyper_layout(vec![Vec::new()])),
-            &starts,
-            EvalMode::ValueOnly,
-        )
-        .expect("a mode");
+        let layout = Arc::new(test_design_hyper_layout(vec![Vec::new()]));
+        let rho = array![rho];
+        let selection =
+            JointPoint::new(&self.family, &self.specs, &self.options, &rho, layout)
+                .and_then(|point| point.lowest_mode(&starts, EvalMode::ValueOnly))
+                .expect("a mode");
         let warm_start = &selection.result.warm_start;
         JointEvaluation {
             solves: selection.rejected_candidates.len(),
@@ -280,6 +249,74 @@ impl Setting {
             beta: warm_start.block_beta_view(0).expect("one coefficient")[0],
             criterion: selection.result.objective,
         }
+    }
+}
+
+/// A point of a [`Setting`] that counts its solves.
+struct Watched<'a> {
+    point: LabeledPoint<'a, Wells>,
+    solves: std::cell::Cell<usize>,
+    /// Added to the criterion at a mode in the deep well.
+    added: f64,
+    /// Whether a solve from a given start fails.
+    refuses_the_incumbent: bool,
+}
+
+impl<'a> Watched<'a> {
+    fn new(criterion: &'a OuterCriterion<'a>, family: &'a Wells, rho: &'a Array1<f64>) -> Self {
+        Self {
+            point: criterion.at(family, rho).expect("a point"),
+            solves: std::cell::Cell::new(0),
+            added: 0.0,
+            refuses_the_incumbent: false,
+        }
+    }
+}
+
+impl SearchPoint for Watched<'_> {
+    fn specs(&self) -> &[ParameterBlockSpec] {
+        self.point.specs()
+    }
+
+    fn rho(&self) -> &Array1<f64> {
+        self.point.rho()
+    }
+
+    fn options(&self) -> &BlockwiseFitOptions {
+        self.point.options()
+    }
+
+    fn may_have_several_modes(&self) -> bool {
+        self.point.may_have_several_modes()
+    }
+
+    fn observations(&self) -> f64 {
+        self.point.observations()
+    }
+
+    fn certified_mode(
+        &self,
+        options: &BlockwiseFitOptions,
+        start: Option<&ConstrainedWarmStart>,
+    ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
+        self.solves.set(self.solves.get() + 1);
+        if start.is_some() && self.refuses_the_incumbent {
+            return Err(CustomFamilyError::trial_point("the incumbent's solve"));
+        }
+        self.point.certified_mode(options, start)
+    }
+
+    fn price(
+        &self,
+        options: &BlockwiseFitOptions,
+        inner: BlockwiseInnerResult,
+        eval_mode: EvalMode,
+    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+        let mut priced = self.point.price(options, inner, eval_mode)?;
+        if priced.warm_start.block_beta[0][0] < 0.0 {
+            priced.objective += self.added;
+        }
+        Ok(priced)
     }
 }
 
@@ -774,22 +811,10 @@ fn a_likelier_incumbent_is_named_beside_the_published_mode() {
     let evaluate = |rho: f64, starts: [Option<&ConstrainedWarmStart>; 2], added: f64| {
         let rho = array![rho];
         begin_certificate_parts_capture();
-        let published = evaluate_lowest_mode(
-            &setting.family,
-            &setting.specs,
-            &rho,
-            &starts,
-            EvalMode::ValueAndGradient,
-            |start| setting.certify(&rho, start),
-            |inner, eval_mode| {
-                let mut priced = setting.price(&rho, inner, eval_mode)?;
-                if priced.warm_start.block_beta[0][0] < 0.0 {
-                    priced.objective += added;
-                }
-                Ok(priced)
-            },
-        )
-        .expect("a mode");
+        let criterion = setting.criterion();
+        let watched = Watched { added, ..Watched::new(&criterion, &setting.family, &rho) };
+        let published = evaluate_lowest_mode(&watched, &starts, EvalMode::ValueAndGradient)
+            .expect("a mode");
         (published.evaluation, take_certificate_evidence())
     };
     let (published, evidence) = evaluate(-1.0, [None, Some(&deep)], 5.0);
@@ -820,30 +845,19 @@ fn a_likelier_incumbent_is_named_beside_the_published_mode() {
 #[test]
 fn a_search_follows_the_mode_its_starts_agree_on_3173() {
     let setting = Setting::double_well(2.0);
-    let solves = std::cell::Cell::new(0);
+    let criterion = setting.criterion();
     let incumbent_refuses = std::cell::Cell::new(false);
     let step = |mode: &mut ConstrainedWarmStart, rho: f64| {
-        solves.set(0);
         let rho = array![rho];
-        *mode = evaluate_lowest_mode(
-            &setting.family,
-            &setting.specs,
-            &rho,
-            &[Some(&*mode), None],
-            EvalMode::ValueAndGradient,
-            |start| {
-                solves.set(solves.get() + 1);
-                if start.is_some() && incumbent_refuses.get() {
-                    return Err(CustomFamilyError::trial_point("the incumbent's solve"));
-                }
-                setting.certify(&rho, start)
-            },
-            |inner, eval_mode| setting.price(&rho, inner, eval_mode),
-        )
-        .expect("a mode")
-        .evaluation
-        .warm_start;
-        solves.get()
+        let watched = Watched {
+            refuses_the_incumbent: incumbent_refuses.get(),
+            ..Watched::new(&criterion, &setting.family, &rho)
+        };
+        *mode = evaluate_lowest_mode(&watched, &[Some(&*mode), None], EvalMode::ValueAndGradient)
+            .expect("a mode")
+            .evaluation
+            .warm_start;
+        watched.solves.get()
     };
     let mut mode = start_at(-2.0);
     let counts = [3.0, 2.9, 2.8, 2.7, 2.6, 2.5, 2.4].map(|rho| step(&mut mode, rho));
@@ -1003,17 +1017,12 @@ fn a_published_mode_near_its_fold_is_probed_past_its_saddle_3173() {
     for (rho, near_its_fold) in [(0.5, true), (0.0, false)] {
         let share = cubic_share(rho, stationary_points(rho)[SHALLOW]);
         assert_eq!(share >= 1.0, near_its_fold, "a share of {share} at rho={rho}");
-        let found = evaluate_labeled_lowest_mode(
-            &setting.family,
-            &setting.specs,
-            &setting.options,
-            &setting.layout,
-            &array![rho, 2.0],
-            &[None],
-            &RhoPrior::Flat,
-            EvalMode::ValueAndGradient,
-        )
-        .expect("a mode");
+        let found = setting
+            .criterion()
+            .at(&setting.family, &array![rho, 2.0])
+            .and_then(|point| evaluate_lowest_mode(&point, &[None], EvalMode::ValueAndGradient))
+            .expect("a mode")
+            .evaluation;
         let well = well_of(rho, found.warm_start.block_beta[0][0]);
         assert_eq!(well, if near_its_fold { DEEP } else { SHALLOW }, "at rho={rho}");
         let excess = found.incumbent_mode_excess;
@@ -1060,15 +1069,19 @@ fn observed_a_thousand_times(potential: Potential, start: f64) -> Setting {
     setting
 }
 
-/// `−ln ∫ β^k·e^{−f} dβ` for `f` with the ridge `½e^ρβ²`, by the trapezoidal rule, in the
-/// criterion's units: the prior's normalizer is in it.
-fn exact_criterion(potential: Potential, rho: f64, k: i32) -> f64 {
+/// `∫ β^k·e^{−f} dβ` for `f` with the ridge `½e^ρβ²`, by the trapezoidal rule.
+fn moment(potential: Potential, rho: f64, k: i32) -> f64 {
     let step = 1e-3;
-    let mass: f64 = (-5000..=5000)
+    let sum: f64 = (-5000..=5000)
         .map(|place| step * f64::from(place))
         .map(|beta| beta.powi(k) * (-potential(beta, 0) - 0.5 * rho.exp() * beta * beta).exp())
         .sum();
-    -(mass * step).ln() + 0.5 * std::f64::consts::TAU.ln() - 0.5 * rho
+    sum * step
+}
+
+/// The criterion without an approximation: the prior's normalizer is in it.
+fn exact_criterion(potential: Potential, rho: f64) -> f64 {
+    -moment(potential, rho, 0).ln() + 0.5 * std::f64::consts::TAU.ln() - 0.5 * rho
 }
 
 /// The average along the line through two solutions is the whole integral, below the fold that ends
@@ -1079,11 +1092,9 @@ fn the_average_over_two_wells_is_the_integral() {
     let setting = observed_a_thousand_times(double_well, 2.0);
     let [shallow, deep] = [2.0, -2.0].map(start_at);
     let at = |rho: f64| {
-        setting.criterion().line_through_two_solutions(
-            &setting.family,
-            &array![rho],
-            &[Some(&shallow), Some(&deep)],
-        )
+        setting.criterion().at(&setting.family, &array![rho]).and_then(|point| {
+            ModeLine::through_two_solutions(&point, &[Some(&shallow), Some(&deep)])
+        })
     };
     let (line, first) = at(0.5).expect("both wells solve").expect("both wells count");
     assert_eq!(well_of(0.5, first.block_beta[0][0]), DEEP, "the first has the most mass");
@@ -1092,12 +1103,14 @@ fn the_average_over_two_wells_is_the_integral() {
     let along = |rho: f64| {
         setting
             .criterion()
-            .along(&setting.family, &line, &array![rho], None, EvalMode::ValueGradientHessian)
+            .at(&setting.family, &array![rho])
+            .and_then(|point| line.average(&point, None, EvalMode::ValueGradientHessian))
             .expect("an average")
+            .evaluation()
     };
     for rho in [-6.0, -1.0, 0.0, 0.5, 0.9, 1.1, 2.0, 4.0] {
         let found = along(rho);
-        let exact = exact_criterion(double_well, rho, 0);
+        let exact = exact_criterion(double_well, rho);
         assert!((found.objective - exact).abs() < 1e-3, "{} at {rho}: {exact}", found.objective);
 
         let step = 1e-3;
@@ -1110,6 +1123,44 @@ fn the_average_over_two_wells_is_the_integral() {
     }
 }
 
+/// A driver with hyperparameters of its own averages the same way. The derivatives are taken at the
+/// fits that its value has solved, and the fit is assembled from the posterior's own mean.
+#[test]
+fn a_joint_evaluation_averages_over_both_wells() {
+    let setting = observed_a_thousand_times(double_well, 2.0);
+    let rho = array![0.5];
+    let mut specs = setting.specs.clone();
+    specs[0].initial_log_lambdas = rho.clone();
+    let layout = Arc::new(test_design_hyper_layout(vec![Vec::new()]));
+    let point = JointPoint::new(&setting.family, &specs, &setting.options, &rho, layout)
+        .expect("a point");
+    let deep = CustomFamilyWarmStart { inner: start_at(-2.0) };
+    let (line, first) = point
+        .line_through_two_solutions(&[Some(deep)])
+        .expect("both wells solve")
+        .expect("both wells count");
+
+    let value = point.along(&line, Some(&first), EvalMode::ValueOnly).expect("an average");
+    let (cost, places) = (value.result.objective, value.held.len());
+    let exact = |rho: f64| exact_criterion(double_well, rho);
+    assert!((cost - exact(0.5)).abs() < 1e-3, "{cost}, exactly {}", exact(0.5));
+
+    let sloped = point.with_derivatives(value, EvalMode::ValueAndGradient).expect("its slope");
+    assert_eq!(sloped.result.objective.to_bits(), cost.to_bits());
+    assert_eq!(sloped.held.len(), places);
+    let slope = (exact(0.501) - exact(0.499)) / 0.002;
+    let found = sloped.result.gradient[0];
+    assert!((found - slope).abs() < 1e-3, "a slope of {found}, exactly {slope}");
+
+    let posterior = sloped
+        .into_posterior(&setting.family, &specs, &setting.options)
+        .expect("a mean and a variance");
+    let mean = posterior.inner.block_states[0].beta[0];
+    let exact = moment(double_well, 0.5, 1) / moment(double_well, 0.5, 0);
+    assert!((mean - exact).abs() < 1e-3, "a mean of {mean}, exactly {exact}");
+    assert_eq!(posterior.objective.to_bits(), cost.to_bits());
+}
+
 /// Two solutions with the same mass give a fit with the mean and the variance of the whole
 /// posterior, at the strength with the best integral. Laplace's rule at one of them falls without
 /// bound where the two meet, at `e^ρ = 4`, and has no best strength.
@@ -1117,12 +1168,12 @@ fn the_average_over_two_wells_is_the_integral() {
 fn a_fit_with_two_equal_solutions_is_their_average() {
     let fit = observed_a_thousand_times(equal_wells, 2.0).fit().expect("a fit");
     let rho = fit.log_lambdas[0];
-    let value = |rho: f64| exact_criterion(equal_wells, rho, 0);
+    let value = |rho: f64| exact_criterion(equal_wells, rho);
     let [below, here, above] = [rho - 0.2, rho, rho + 0.2].map(value);
     assert!(here < below && here < above, "{below}, {here}, {above} around {rho}");
     let mean = fit.beta_flat()[0];
     assert!(mean.abs() < 1e-3, "a mean of {mean}");
     let variance = fit.covariance_conditional.expect("a covariance")[[0, 0]];
-    let exact = (here - exact_criterion(equal_wells, rho, 2)).exp();
+    let exact = moment(equal_wells, rho, 2) / moment(equal_wells, rho, 0);
     assert!((variance / exact - 1.0).abs() < 1e-2, "a variance of {variance}, exactly {exact}");
 }

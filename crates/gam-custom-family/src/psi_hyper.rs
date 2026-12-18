@@ -66,11 +66,7 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     inner: BlockwiseInnerResult,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let hyper_layout = CustomFamilyHyperLayout::new(
-        vec![Vec::<CustomFamilyBlockPsiDerivative>::new(); specs.len()],
-        (0..parameters.len()).collect(),
-        parameters,
-    )?;
+    let hyper_layout = CustomFamilyHyperLayout::of_the_family(specs.len(), parameters)?;
     evaluate_custom_family_hyper_internal_shared(
         family,
         specs,
@@ -284,6 +280,26 @@ pub struct CustomFamilyJointHyperModeSelection {
     /// Crate-internal finalization consumes this directly so a fixed-hyper fit
     /// cannot re-enter the nonconvex inner solver and silently change basins.
     pub(crate) mode: CustomFamilyOwnedMode,
+    /// The fits of the average where the criterion is one along a line; `mode` is then that of the
+    /// heaviest. Empty otherwise.
+    pub(crate) held: Vec<HeldMode>,
+}
+
+impl CustomFamilyJointHyperModeSelection {
+    /// What a fit is assembled from: the mode, or the average's mean and covariance as one.
+    /// `specs` and `options` are those of its point.
+    pub fn into_posterior<F: CustomFamily + Clone + Send + Sync + 'static>(
+        self,
+        family: &F,
+        specs: &[ParameterBlockSpec],
+        options: &BlockwiseFitOptions,
+    ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
+        if self.held.is_empty() {
+            return Ok(self.mode);
+        }
+        let joint = options.joint_penalties.as_deref();
+        average_of_held_modes(family, specs, joint, self.held, self.mode.objective)
+    }
 }
 
 impl CustomFamilyJointHyperOwnedResult {
@@ -307,7 +323,6 @@ impl CustomFamilyJointHyperOwnedResult {
 fn canonicalize_screened_objective(
     screened: f64,
     derivative_sample: f64,
-    selected_candidate: usize,
 ) -> Result<f64, CustomFamilyError> {
     let bound = gam_solve::rho_optimizer::outer_value_agreement_bound(screened, derivative_sample);
     let disagreement = (screened - derivative_sample).abs();
@@ -318,8 +333,8 @@ fn canonicalize_screened_objective(
     {
         return Err(CustomFamilyError::UnsupportedConfiguration {
             reason: format!(
-                "best coefficient-mode candidate {selected_candidate} changed profile objective \
-                 between value screening and derivative assembly: screened={screened:.16e}, \
+                "an owned coefficient mode changed its profile objective between value \
+                 screening and derivative assembly: screened={screened:.16e}, \
                  derivative={derivative_sample:.16e}, disagreement={disagreement:.3e}, \
                  roundoff bound={bound:.3e}"
             ),
@@ -328,165 +343,267 @@ fn canonicalize_screened_objective(
     Ok(screened)
 }
 
-/// Evaluate the outer criterion at the published mode ([`evaluate_lowest_mode`], gam#3173).
-///
-/// A caller carries the mode of its accepted iterate, which its search chose. The blocks' own
-/// coefficients are the one start it did not choose, so they are added for a family whose inner
-/// objective may have several modes.
-pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: SharedCustomFamilyHyperLayout,
-    candidates: &[Option<CustomFamilyWarmStart>],
-    eval_mode: EvalMode,
-) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
-    let mut starts: Vec<Option<&ConstrainedWarmStart>> = candidates
-        .iter()
-        .map(|start| start.as_ref().map(|start| &start.inner))
-        .collect();
-    if starts.is_empty() || inner_objective_may_have_several_modes(family) {
-        starts.push(None);
+/// One point of a search that has hyperparameters of its own beside the smoothing strengths: the
+/// objective there, how it is solved, and what the criterion is at a mode of it ([`SearchPoint`]).
+pub struct JointPoint<'a, F> {
+    family: &'a F,
+    specs: &'a [ParameterBlockSpec],
+    options: BlockwiseFitOptions,
+    penalty_counts: Vec<usize>,
+    rho: &'a Array1<f64>,
+    layout: SharedCustomFamilyHyperLayout,
+}
+
+impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for JointPoint<'_, F> {
+    fn specs(&self) -> &[ParameterBlockSpec] {
+        self.specs
     }
-    let penalty_counts = validate_blockspecs(specs)?;
-    let per_block = split_log_lambdas(rho_current, &penalty_counts)?;
-    let has_psi_derivatives = !hyper_layout.is_empty();
-    let psi_dim = hyper_layout.len();
-    let eval_options = derivative_quality_options(options, has_psi_derivatives);
-    let criterion_options = criterion_inner_solve_options(&eval_options, psi_dim);
-    let solve_options = criterion_options.as_ref().unwrap_or(&eval_options);
-    let certify = |start: Option<&ConstrainedWarmStart>| {
+
+    fn rho(&self) -> &Array1<f64> {
+        self.rho
+    }
+
+    fn options(&self) -> &BlockwiseFitOptions {
+        &self.options
+    }
+
+    fn may_have_several_modes(&self) -> bool {
+        inner_objective_may_have_several_modes(self.family)
+    }
+
+    fn observations(&self) -> f64 {
+        self.family.observation_count(self.specs)
+    }
+
+    fn certified_mode(
+        &self,
+        options: &BlockwiseFitOptions,
+        start: Option<&ConstrainedWarmStart>,
+    ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
+        let tightened = criterion_inner_solve_options(options, self.layout.len());
         let inner = inner_blockwise_fit(
-            family,
-            specs,
-            &per_block,
-            solve_options,
+            self.family,
+            self.specs,
+            &split_log_lambdas(self.rho, &self.penalty_counts)?,
+            tightened.as_ref().unwrap_or(options),
             start,
         )?;
-        certify_inner_mode(&eval_options, &inner, rho_current.len(), psi_dim)?;
+        certify_inner_mode(options, &inner, self.rho.len(), self.layout.len())?;
         Ok(inner)
-    };
-    let price = |inner: BlockwiseInnerResult, eval_mode: EvalMode| {
+    }
+
+    fn price(
+        &self,
+        options: &BlockwiseFitOptions,
+        inner: BlockwiseInnerResult,
+        eval_mode: EvalMode,
+    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
         evaluate_custom_family_hyper_internal_shared(
-            family,
-            specs,
-            &eval_options,
-            &penalty_counts,
-            rho_current,
-            Arc::clone(&hyper_layout),
+            self.family,
+            self.specs,
+            options,
+            &self.penalty_counts,
+            self.rho,
+            Arc::clone(&self.layout),
             None,
             eval_mode,
             Some(inner),
         )
-    };
-    let PublishedMode {
-        evaluation,
-        start: selected_candidate,
-        refusals,
-    } = evaluate_lowest_mode(
-        family, specs, rho_current, &starts, eval_mode, certify, price,
-    )?;
-
-    if !matches!(eval_mode, EvalMode::ValueOnly) {
-        validate_requested_best_mode_derivatives(
-            &evaluation,
-            eval_mode,
-            rho_current.len() + psi_dim,
-            selected_candidate,
-        )?;
-    } else if !evaluation.objective.is_finite() {
-        return Err(CustomFamilyError::trial_point(
-            "the published mode's profile objective is not finite",
-        ));
     }
-    let owned = outer_eval_result_into_joint_hyper_owned_result(evaluation);
-    Ok(CustomFamilyJointHyperModeSelection {
-        result: owned.result,
-        selected_candidate,
-        rejected_candidates: refusals
-            .iter()
-            .map(|refusal| refusal.as_ref().map(ToString::to_string))
-            .collect(),
-        mode: owned.mode,
-    })
 }
 
-/// The derivatives of the criterion at the mode a value-only selection owns, with no further
-/// coefficient solve. The selection must come from bitwise the same ρ and ψ.
-pub fn upgrade_custom_family_joint_hyper_mode_shared<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: SharedCustomFamilyHyperLayout,
-    selection: CustomFamilyJointHyperModeSelection,
-    eval_mode: EvalMode,
-) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
-    if matches!(eval_mode, EvalMode::ValueOnly) {
-        return Ok(selection);
+impl<'a, F: CustomFamily + Clone + Send + Sync + 'static> JointPoint<'a, F> {
+    /// The point with the smoothing strengths `rho` and the other hyperparameters of `layout`, for
+    /// which `family` and `specs` were built.
+    pub fn new(
+        family: &'a F,
+        specs: &'a [ParameterBlockSpec],
+        options: &BlockwiseFitOptions,
+        rho: &'a Array1<f64>,
+        layout: SharedCustomFamilyHyperLayout,
+    ) -> Result<Self, CustomFamilyError> {
+        Ok(Self {
+            family,
+            specs,
+            options: derivative_quality_options(options, !layout.is_empty()),
+            penalty_counts: validate_blockspecs(specs)?,
+            rho,
+            layout,
+        })
     }
 
-    let CustomFamilyJointHyperModeSelection {
-        result: screened_result,
-        selected_candidate,
-        rejected_candidates,
-        mode,
-    } = selection;
-    let same_rho = same_bits(&mode.rho, rho_current);
-    let same_hyper_values = same_bits(&mode.hyper_values, hyper_layout.values());
-    if !same_rho || !same_hyper_values {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "upgrade_custom_family_joint_hyper_mode_shared",
-            reason: format!(
-                "the owned mode belongs to another point: rho_match={same_rho}, \
-                 family_hyper_match={same_hyper_values}"
-            ),
-        });
+    pub fn rho(&self) -> &Array1<f64> {
+        self.rho
     }
 
-    let penalty_counts = validate_blockspecs(specs)?;
-    let has_psi_derivatives = !hyper_layout.is_empty();
-    let eval_options = derivative_quality_options(options, has_psi_derivatives);
-    let mut derivative_eval = evaluate_custom_family_hyper_internal_shared(
-        family,
-        specs,
-        &eval_options,
-        &penalty_counts,
-        rho_current,
-        Arc::clone(&hyper_layout),
-        None,
-        eval_mode,
-        Some(mode.inner),
-    )
-    .map_err(|error| CustomFamilyError::UnsupportedConfiguration {
-        reason: format!("owned coefficient mode failed requested derivative assembly: {error}"),
-    })?;
-    let derivative_objective = derivative_eval.objective;
-    derivative_eval.objective = canonicalize_screened_objective(
-        screened_result.objective,
-        derivative_objective,
-        selected_candidate,
-    )?;
-    derivative_eval.criterion_components[0] += derivative_eval.objective - derivative_objective;
-    validate_requested_best_mode_derivatives(
-        &derivative_eval,
-        eval_mode,
-        rho_current.len() + hyper_layout.len(),
-        selected_candidate,
-    )?;
-    derivative_eval.warm_start = screened_result.warm_start.inner;
-    let owned = outer_eval_result_into_joint_hyper_owned_result(derivative_eval);
-    Ok(CustomFamilyJointHyperModeSelection {
-        result: owned.result,
-        selected_candidate,
-        rejected_candidates,
-        mode: owned.mode,
-    })
+    /// The criterion at the published mode ([`evaluate_lowest_mode`], gam#3173).
+    ///
+    /// A caller carries the mode of its accepted iterate, which its search chose. The blocks' own
+    /// coefficients are the one start it did not choose, so they are added for a family whose inner
+    /// objective may have several modes.
+    pub fn lowest_mode(
+        &self,
+        candidates: &[Option<CustomFamilyWarmStart>],
+        eval_mode: EvalMode,
+    ) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
+        let mut starts: Vec<Option<&ConstrainedWarmStart>> = candidates
+            .iter()
+            .map(|start| start.as_ref().map(|start| &start.inner))
+            .collect();
+        if starts.is_empty() || inner_objective_may_have_several_modes(self.family) {
+            starts.push(None);
+        }
+        let PublishedMode { evaluation, start, refusals } =
+            evaluate_lowest_mode(self, &starts, eval_mode)?;
+        self.validate(&evaluation, eval_mode, start)?;
+        let owned = outer_eval_result_into_joint_hyper_owned_result(evaluation);
+        Ok(CustomFamilyJointHyperModeSelection {
+            result: owned.result,
+            selected_candidate: start,
+            rejected_candidates: refusals
+                .iter()
+                .map(|refusal| refusal.as_ref().map(ToString::to_string))
+                .collect(),
+            mode: owned.mode,
+            held: Vec::new(),
+        })
+    }
+
+    /// The criterion as the average along `line`, whose first fit starts from `start`.
+    pub fn along(
+        &self,
+        line: &ModeLine,
+        start: Option<&CustomFamilyWarmStart>,
+        eval_mode: EvalMode,
+    ) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
+        self.averaged(line.average(self, start.map(|start| &start.inner), eval_mode)?, eval_mode)
+    }
+
+    fn averaged(
+        &self,
+        fits: HeldFits,
+        eval_mode: EvalMode,
+    ) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
+        let evaluation = fits.evaluation();
+        self.validate(&evaluation, eval_mode, 0)?;
+        let held = fits.into_modes();
+        // The last one made is the evaluation that the search hears of.
+        let owned = outer_eval_result_into_joint_hyper_owned_result(evaluation);
+        Ok(CustomFamilyJointHyperModeSelection {
+            result: owned.result,
+            selected_candidate: 0,
+            rejected_candidates: Vec::new(),
+            mode: owned.mode,
+            held,
+        })
+    }
+
+    /// The line through two solutions of the coefficients here, with the one that has the most mass
+    /// ([`ModeLine::through_two_solutions`]). They are looked for from `starts` and from the blocks'
+    /// own coefficients.
+    pub fn line_through_two_solutions(
+        &self,
+        starts: &[Option<CustomFamilyWarmStart>],
+    ) -> Result<Option<(ModeLine, CustomFamilyWarmStart)>, CustomFamilyError> {
+        let mut starts: Vec<_> =
+            starts.iter().map(|start| start.as_ref().map(|start| &start.inner)).collect();
+        starts.push(None);
+        Ok(ModeLine::through_two_solutions(self, &starts)?
+            .map(|(line, first)| (line, CustomFamilyWarmStart { inner: first })))
+    }
+
+    /// `selection`, which was priced at this very point, with the derivatives of `eval_mode` at its
+    /// mode, or at the mode of every place where it is an average. Nothing is solved again.
+    pub fn with_derivatives(
+        &self,
+        selection: CustomFamilyJointHyperModeSelection,
+        eval_mode: EvalMode,
+    ) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
+        if matches!(eval_mode, EvalMode::ValueOnly) {
+            return Ok(selection);
+        }
+        let CustomFamilyJointHyperModeSelection {
+            result,
+            selected_candidate,
+            rejected_candidates,
+            mode,
+            held,
+        } = selection;
+        if !held.is_empty() {
+            let fits = HeldFits::again(result.objective, held, |options, solved| {
+                self.derivatives_at(options, solved.result, solved.mode, eval_mode)
+            })?;
+            return self.averaged(fits, eval_mode);
+        }
+        let evaluation = self.derivatives_at(&self.options, result, mode, eval_mode)?;
+        self.validate(&evaluation, eval_mode, selected_candidate)?;
+        let owned = outer_eval_result_into_joint_hyper_owned_result(evaluation);
+        Ok(CustomFamilyJointHyperModeSelection {
+            result: owned.result,
+            selected_candidate,
+            rejected_candidates,
+            mode: owned.mode,
+            held,
+        })
+    }
+
+    /// The evaluation in `eval_mode` at `mode`, which `options` solved here and whose value is
+    /// `screened`.
+    fn derivatives_at(
+        &self,
+        options: &BlockwiseFitOptions,
+        screened: CustomFamilyJointHyperResult,
+        mode: CustomFamilyOwnedMode,
+        eval_mode: EvalMode,
+    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+        let same_rho = same_bits(&mode.rho, self.rho);
+        let same_hyper_values = same_bits(&mode.hyper_values, self.layout.values());
+        if !same_rho || !same_hyper_values {
+            return Err(CustomFamilyError::InvalidInput {
+                context: "the derivatives at an owned mode",
+                reason: format!(
+                    "the mode belongs to another point: rho_match={same_rho}, \
+                     family_hyper_match={same_hyper_values}"
+                ),
+            });
+        }
+        let mut evaluation = self.price(options, mode.inner, eval_mode).map_err(|error| {
+            CustomFamilyError::UnsupportedConfiguration {
+                reason: format!(
+                    "owned coefficient mode failed requested derivative assembly: {error}"
+                ),
+            }
+        })?;
+        let sampled = evaluation.objective;
+        evaluation.objective = canonicalize_screened_objective(screened.objective, sampled)?;
+        evaluation.criterion_components[0] += evaluation.objective - sampled;
+        evaluation.warm_start = screened.warm_start.inner;
+        Ok(evaluation)
+    }
+
+    /// Refuses an evaluation without the finite numbers that `eval_mode` asks for.
+    fn validate(
+        &self,
+        evaluation: &OuterObjectiveEvalResult,
+        eval_mode: EvalMode,
+        selected_candidate: usize,
+    ) -> Result<(), CustomFamilyError> {
+        if matches!(eval_mode, EvalMode::ValueOnly) {
+            return if evaluation.objective.is_finite() {
+                Ok(())
+            } else {
+                Err(CustomFamilyError::trial_point(
+                    "the published mode's profile objective is not finite",
+                ))
+            };
+        }
+        validate_requested_best_mode_derivatives(
+            evaluation,
+            eval_mode,
+            self.rho.len() + self.layout.len(),
+            selected_candidate,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -499,12 +616,12 @@ mod mode_selection_value_tests {
         let bound = gam_solve::rho_optimizer::outer_value_agreement_bound(screened, screened);
         let derivative_sample = screened + 0.25 * bound;
         let canonical =
-            canonicalize_screened_objective(screened, derivative_sample, 0).expect("same value");
+            canonicalize_screened_objective(screened, derivative_sample).expect("same value");
         assert_eq!(canonical.to_bits(), screened.to_bits());
 
         let inconsistent_sample = screened + 2.0 * bound;
         assert!(
-            canonicalize_screened_objective(screened, inconsistent_sample, 0).is_err(),
+            canonicalize_screened_objective(screened, inconsistent_sample).is_err(),
             "a derivative lane outside the shared roundoff envelope must be rejected"
         );
     }

@@ -9,7 +9,11 @@ use ndarray::array;
 struct RoundedQuadratic;
 
 impl WorkingModel for RoundedQuadratic {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
+    fn update(
+        &mut self,
+        beta: &Coefficients,
+        _: HessianCurvatureKind,
+    ) -> Result<WorkingState, EstimationError> {
         // Two equally weighted observations have their mean halfway between
         // adjacent floats. The exact minimizer cannot be represented in f64.
         // x >= 0 is binding, with multiplier 1, and y remains a free direction.
@@ -66,7 +70,6 @@ fn terminal_face_decrement_certifies_a_representable_quadratic_minimum() {
             max_iterations: 1,
             convergence_tolerance: 1e-11,
             max_step_halving: 4,
-            firth_bias_reduction: false,
             coefficient_lower_bounds: lower_bounds,
             linear_constraints,
         };

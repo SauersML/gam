@@ -50,7 +50,7 @@ pub use term_design::{
 };
 
 mod psi_designs;
-pub use psi_designs::{MovingSmooth, OwnPsiDerivatives, PsiDesign, psi_designs};
+pub use psi_designs::{MovingSmooth, PsiDesign, psi_designs};
 
 mod adaptive_resolution;
 pub use adaptive_resolution::{

@@ -111,10 +111,10 @@ impl RemlState<'_> {
                     .into(),
             ));
         }
-        if self.block_correction_latched() {
+        if self.integrates_directions() {
             return Err(FaceDecline::OutsideClosedForm(
-                "the criterion carries the block quadrature correction, whose lambda -> \
-                 infinity limit and slope this closed form does not model"
+                "the criterion integrates skewed directions, and this closed form is the limit of \
+                 Laplace's"
                     .into(),
             ));
         }
@@ -573,9 +573,9 @@ mod rail_face_limit_tests {
     fn the_drift_of_the_weights_is_part_of_the_constant() {
         let data = Cubic::binomial(5.0);
         let state = data.state(vec![ridge(BEND)]);
-        // The closed form is the limit of the Laplace criterion, which a search prices until
-        // it decides on the block correction at its optimum.
-        state.defer_block_correction_admission();
+        // The closed form is the limit of Laplace's criterion, which a search prices until its
+        // optimum.
+        state.set_skewed_directions(SkewedDirections::Deferred);
         let found = limit(&state, &[0], 9.0);
         let (form, score) = (&found.first_order_form, &found.released_score);
         let drift = found.released_curvature_drift.as_ref().expect("the weights' drift");
@@ -600,11 +600,12 @@ mod rail_face_limit_tests {
         firth.config = config(ResponseFamily::Binomial, StandardLink::Logit, true);
         let corrected = Cubic::binomial(0.02);
         let corrected = corrected.state(vec![ridge(BEND)]);
-        corrected.block_correction_admission.store(2, std::sync::atomic::Ordering::Relaxed);
+        let functional = Arc::new(Array2::ones((corrected.p, 1)));
+        corrected.set_skewed_directions(SkewedDirections::Chosen(functional));
         for (state, term) in [
             (&gamma.state(vec![ridge(BEND), ridge(SLOPE)]), "dispersion"),
             (&firth.state(vec![ridge(BEND)]), "Firth"),
-            (&corrected, "block quadrature"),
+            (&corrected, "skewed directions"),
         ] {
             match state.rail_face_limit(&point(state, &[0], 12.0), &[0]) {
                 Err(FaceDecline::OutsideClosedForm(reason)) => {

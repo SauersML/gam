@@ -21,7 +21,7 @@
 
 use gam_terms::basis::BasisOptions;
 
-use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyError, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PsiDesignMap, evaluate_custom_family_joint_hyper, evaluate_custom_family_joint_hyper_owned, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map};
+use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyError, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointHyperModeSelection, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, JointPoint, ParameterBlockSpec, ParameterBlockState, PsiDesignMap, evaluate_custom_family_joint_hyper, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map};
 use gam_problem::{ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiWorkspace};
 
 use crate::model_types::UnifiedFitResult;
@@ -61,7 +61,7 @@ use gam_solve::mixture_link::inverse_link_jet_for_inverse_link;
 use crate::probability::{normal_logcdf, normal_logsf, standard_normal_quantile};
 
 use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, SpatialFitProvenance,
+    SpatialFitProvenance,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
     spatial_dims_per_term, spatial_length_scale_term_indices,
 };

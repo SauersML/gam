@@ -104,10 +104,22 @@ pub struct WorkingState {
 }
 
 impl WorkingState {
-    /// Value minimized by PIRLS for this fully evaluated state.
+    /// Value minimized by PIRLS for this fully evaluated state, of a family whose working weight
+    /// carries no dispersion factor.
     #[inline]
     pub fn penalized_objective(&self) -> f64 {
-        0.5 * (self.deviance + self.penalty_term)
+        self.penalized_objective_at_scale(1.0)
+    }
+
+    /// The objective that the inner solve minimizes, `½(k·D + βᵀSβ) − Φ`. The gradient and the
+    /// Hessian come from weights scaled by the dispersion's factor `k`
+    /// (`WorkingModel::penalized_deviance_scale`), so the value has to be as well, or a heavily
+    /// penalized gamma smooth stands still (#2128). The Jeffreys term `Φ` is there under Firth
+    /// alone; it is added to the log-likelihood, so the deviance drops by `2Φ`.
+    #[inline]
+    pub(crate) fn penalized_objective_at_scale(&self, deviance_scale: f64) -> f64 {
+        let value = 0.5 * (deviance_scale * self.deviance + self.penalty_term);
+        self.jeffreys_logdet().map_or(value, |jeffreys_logdet| value - jeffreys_logdet)
     }
 
     #[inline]

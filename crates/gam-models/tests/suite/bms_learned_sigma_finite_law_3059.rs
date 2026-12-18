@@ -13,6 +13,7 @@ use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
+use gam_models::inference::model::{FittedFamily, FittedModel};
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use gam_test_support::rng::TestRng;
@@ -90,4 +91,12 @@ fn identified_learned_sigma_fits_a_skewed_score_on_its_finite_law_3059() {
         payload.fit_result.is_some(),
         "the finite-law learned-σ fit converged"
     );
+    // The model keeps the σ that the fit found. With the one it started from, a model could be
+    // neither saved nor asked for a prediction.
+    let FittedFamily::MarginalSlope { frailty, .. } = &payload.family_state else {
+        panic!("a marginal slope, not {:?}", payload.family_state);
+    };
+    let sigma = frailty.fixed_gaussian_shift_sd().expect("a known σ").expect("a frailty");
+    assert!(sigma > 0.0 && sigma != 0.5, "σ = {sigma} is where the search began");
+    FittedModel::from_payload(payload).validate_for_persistence().expect("a model that saves");
 }

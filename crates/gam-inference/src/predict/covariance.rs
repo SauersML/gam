@@ -6,7 +6,8 @@ use crate::predict::linalg::PredictionCovarianceBackend;
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::EstimationError;
 use gam_solve::model_types::{CovarianceDeclined, UnifiedFitResult};
-use ndarray::{Array2, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView2, s};
+use std::ops::Range;
 
 /// What the posterior-mean point is conditional on when the fit withheld its coefficient covariance
 /// (gam#2718, gam#2985): it then integrates the penalized Hessian, without the generated-regressor
@@ -190,6 +191,37 @@ pub fn reported_covariance<'a>(
             None => "fit result does not contain smoothing-corrected covariance".to_string(),
         },
     ))
+}
+
+/// The normal law of a fit's coefficients behind every band whose covariance the caller does not
+/// name. Under a curved link neither moment is that of the mode.
+pub(crate) struct PublishedPosterior<'a> {
+    pub center: Array1<f64>,
+    pub source: InferenceCovarianceMode,
+    covariance: PredictionCovarianceBackend<'a>,
+}
+
+impl<'a> PublishedPosterior<'a> {
+    pub fn of(fit: &'a UnifiedFitResult, label: &str) -> Result<Self, EstimationError> {
+        let center = match fit.posterior_shift()? {
+            Some(shift) => &fit.beta + shift,
+            None => fit.beta.clone(),
+        };
+        let source = fit.published_covariance_mode();
+        let covariance = reported_covariance(fit, center.len(), source, label)?;
+        Ok(Self { center, source, covariance })
+    }
+
+    /// The covariance of the coefficients `block`.
+    pub fn covariance_of(&self, block: Range<usize>) -> Result<Array2<f64>, EstimationError> {
+        let mut columns = Array2::zeros((self.center.len(), block.len()));
+        columns.slice_mut(s![block.clone(), ..]).diag_mut().fill(1.0);
+        let applied = self
+            .covariance
+            .apply_columns(&columns)
+            .map_err(EstimationError::InvalidInput)?;
+        Ok(applied.slice_move(s![block, ..]))
+    }
 }
 
 /// The smoothing-corrected law `Vp` of a fit whose inference stayed factorized (#3283), applied

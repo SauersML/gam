@@ -587,7 +587,7 @@ fn the_observed_beta_weight_keeps_its_order_in_the_tails() {
 }
 
 /// Every family that isn't canonical is priced with its observed information, and that is the slope
-/// of its score wherever the row has one. The nodes of the block correction reach `|η|` near 1700,
+/// of its score wherever the row has one. The integrals of the criterion reach `|η|` near 1700,
 /// where `μ` and `1 − μ` have long left the doubles. A large residual turns the curvature of a
 /// mixture of links negative, which is an ordinary row (#1598).
 #[test]
@@ -1248,6 +1248,8 @@ struct Objective<F> {
     rise: f64,
     /// The squared Newton decrement of a model that knows it better than from its Hessian.
     decrement_sq: Option<f64>,
+    /// Curvature that the Hessian holds and the objective doesn't have.
+    kept_back: Option<Array2<f64>>,
     decrements_asked: usize,
     kinds_asked: Vec<HessianCurvatureKind>,
 }
@@ -1259,6 +1261,7 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
             kind: HessianCurvatureKind::Fisher,
             rise: 0.0,
             decrement_sq: None,
+            kept_back: None,
             decrements_asked: 0,
             kinds_asked: Vec::new(),
         }
@@ -1275,7 +1278,6 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
             max_iterations,
             convergence_tolerance: 1e-10,
             max_step_halving,
-            firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: bound
                 .map(|bound| LinearInequalityConstraints { a: array![[1.0]], b: array![bound] }),
@@ -1286,11 +1288,7 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
 }
 
 impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, self.kind)
-    }
-
-    fn update_with_curvature(
+    fn update(
         &mut self,
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
@@ -1299,17 +1297,22 @@ impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
         Ok((self.at)(beta.as_ref()).state(curvature, 0.0))
     }
 
-    fn update_candidate(
+    fn evaluate_candidate(
         &mut self,
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
+    ) -> Result<CandidateEvaluation, EstimationError> {
         self.kinds_asked.push(curvature);
-        Ok((self.at)(beta.as_ref()).state(curvature, self.rise))
+        let state = (self.at)(beta.as_ref()).state(curvature, self.rise);
+        Ok(CandidateEvaluation::Full(state))
     }
 
     fn supports_observed_information_curvature(&self) -> bool {
         self.kind == HessianCurvatureKind::Observed
+    }
+
+    fn objective_hessian_matrix_correction(&self) -> Option<&Array2<f64>> {
+        self.kept_back.as_ref()
     }
 
     fn exact_unconstrained_decrement_sq(
@@ -1437,6 +1440,21 @@ fn a_last_step_is_judged_by_its_slope_where_the_values_are_noise() {
         let end = model.solve(array![1e-7], 5, 4, None);
         assert_eq!(end.status, status, "a slope of {left:e} is left");
     }
+}
+
+/// Curvature that a model keeps outside its Hessian, as it does the Jeffreys term's, is taken off
+/// once, and then one Newton step ends at the minimum of a quadratic. Taken off twice, a step went
+/// past it by a third of the way (#2273).
+#[test]
+fn curvature_kept_outside_the_hessian_is_taken_off_once() {
+    let mut model = Objective::new(|beta: &Array1<f64>| Point {
+        scale: 1.0,
+        curvature: array![[1.25]],
+        ..incline(1.0 + 0.5 * beta[0] * beta[0], beta[0])
+    });
+    model.kept_back = Some(array![[0.25]]);
+    let end = model.solve(array![1.0], 20, 4, None);
+    assert_eq!((end.status, end.iterations), (PirlsStatus::Converged, 1));
 }
 
 /// At a bound that holds the point the slope is a multiplier, and the solve is done.

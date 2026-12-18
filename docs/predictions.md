@@ -31,6 +31,10 @@ in `covariance_source`. For a band that covers a whole curve at once, see
 narrow at a step or a corner of the curve: see
 [Shape constraints](formulas.md#shape-constrained-smooths).
 
+An upper limit can be `inf`. Under the links `inverse` and `inverse-squared`, the default
+of the inverse Gaussian family, the mean has no upper limit where the interval of the
+linear predictor reaches zero.
+
 ## Conformal intervals
 
 A conformal band covers a new observation at the stated rate even if the model is

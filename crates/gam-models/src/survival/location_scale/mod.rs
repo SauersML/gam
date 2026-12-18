@@ -32,7 +32,7 @@
 //! - `truncated_moments` — the cone-truncated coefficient posterior as a rule.
 //! - `numeric_guards`   — the stable softplus and the compensated subtraction.
 
-use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, shared_dense_arc};
+use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, JointPoint, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, build_rowwise_kronecker_psi_operator, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, shared_dense_arc};
 
 use gam_problem::{
     DenseMatrixHyperOperator, DriftDerivResult, ExactNewtonJointPsiSecondOrderTerms,
@@ -74,7 +74,7 @@ use gam_solve::mixture_link::{
 use gam_solve::pirls::LinearInequalityConstraints;
 
 use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, SpatialFitProvenance, optimize_spatial_length_scale_exact_joint_typed,
+    SpatialFitProvenance, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };
 use gam_terms::smooth::{

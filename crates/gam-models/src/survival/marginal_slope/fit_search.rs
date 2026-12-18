@@ -280,7 +280,7 @@ impl<'a> SurvivalFitSearch<'a> {
             self.kappa_options,
             setup,
             outer_hessian_available,
-            Some(walk_signals.clone()),
+            walk_signals.clone(),
             |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
                 let (mut blocks, family) = self
                     .blocks_and_family(theta, [&designs[0], &designs[1]], armed)
@@ -331,7 +331,6 @@ impl<'a> SurvivalFitSearch<'a> {
              designs: &[TermCollectionDesign],
              mode,
              owned_value_mode| {
-                use gam_problem::EvalMode;
                 let started = std::time::Instant::now();
                 let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
                 let (mut blocks, family) = self.blocks_and_family(theta, [&designs[0], &designs[1]], armed)?;
@@ -356,65 +355,18 @@ impl<'a> SurvivalFitSearch<'a> {
                     self.refusal_evidence.replace(error.jeffreys_arming_evidence());
                     ExactJointRefusal::from(error)
                 };
-                let selection = match owned_value_mode {
-                    Some(value_selection) => {
-                        upgrade_custom_family_joint_hyper_mode_shared(
-                            &family,
-                            &blocks,
-                            &outer_options,
-                            &rho,
-                            layout,
-                            value_selection,
-                            mode,
-                        )
-                    }
-                    None => {
-                        let (_, candidates) =
-                            mode_branch.borrow_mut().candidates(mode, theta, &rho);
-                        evaluate_custom_family_joint_hyper_best_mode_shared(
-                            &family,
-                            &blocks,
-                            &outer_options,
-                            &rho,
-                            layout,
-                            &candidates,
-                            mode,
-                        )
-                    }
-                }
-                .map_err(refuse)?;
+                let evaluation = JointPoint::new(&family, &blocks, &outer_options, &rho, layout)
+                    .and_then(|point| {
+                        mode_branch.borrow_mut().evaluate(&point, theta, mode, owned_value_mode)
+                    })
+                    .map_err(refuse)?;
                 self.refusal_evidence.replace(None);
-                mode_branch.borrow_mut().record_value(
-                    mode,
-                    theta,
-                    selection.result.warm_start.clone(),
-                    selection.result.inner_converged,
-                );
-                if !selection.result.inner_converged {
-                    return Err("exact survival marginal-slope inner solve did not converge"
-                        .to_string()
-                        .into());
-                }
-                // An inner mode with an indefinite constrained Hessian is no Laplace mode, so
-                // no curvature exists there: the point is infeasible, and an infinite
-                // objective makes the search step back instead of ending the fit (gam#979).
-                let infeasible = matches!(mode, EvalMode::ValueGradientHessian)
-                    && selection.result.outer_hessian.is_none();
                 log::debug!(
-                    "[survival-marginal-slope/outer-eval] objective={:.6e} mode={mode:?} infeasible={infeasible} elapsed={:.3}s",
-                    selection.result.objective,
+                    "[survival-marginal-slope/outer-eval] objective={:.6e} mode={mode:?} elapsed={:.3}s",
+                    evaluation.objective,
                     started.elapsed().as_secs_f64(),
                 );
-                Ok(ExactJointEvaluation {
-                    objective: if infeasible {
-                        f64::INFINITY
-                    } else {
-                        selection.result.objective
-                    },
-                    gradient: selection.result.gradient.clone(),
-                    hessian: selection.result.outer_hessian.clone(),
-                    mode: selection,
-                })
+                Ok(evaluation)
             },
         )
     }

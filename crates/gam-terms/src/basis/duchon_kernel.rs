@@ -299,14 +299,14 @@ impl BlendedKernel {
 enum RadialKernel {
     /// Without a length scale: `r^(2(p + s) − d)`, times a logarithm where that exponent is an even
     /// whole number.
-    Power(PolyharmonicBlockCoeff),
+    Power(LogPower),
     Blended(BlendedKernel),
 }
 
 impl RadialKernel {
     fn value(&self, r: f64) -> Result<f64, BasisError> {
         match self {
-            Self::Power(kernel) => Ok(kernel.eval(r)),
+            Self::Power(kernel) => Ok(kernel.value(r)),
             Self::Blended(kernel) => kernel.value(r),
         }
     }
@@ -354,7 +354,7 @@ impl DuchonKernel {
             );
         }
         let radial = match length_scale {
-            None => RadialKernel::Power(PolyharmonicBlockCoeff::new(
+            None => RadialKernel::Power(LogPower::polyharmonic(
                 pure_duchon_block_order(p_order, power),
                 dim,
             )),
@@ -481,7 +481,7 @@ impl DuchonKernel {
     /// ([`BlendedKernel::reduced_value`]). A power of the distance has none.
     pub(crate) fn between_centers_reduced(&self) -> Result<Array2<f64>, BasisError> {
         self.fill_between_centers(|r| match &self.radial {
-            RadialKernel::Power(kernel) => Ok(kernel.eval(r)),
+            RadialKernel::Power(kernel) => Ok(kernel.value(r)),
             RadialKernel::Blended(kernel) => kernel.reduced_value(r),
         })
     }
@@ -604,7 +604,7 @@ impl DuchonKernel {
         interpolation: Option<&(RadialScalarKind, radial_profile::RadialProfile)>,
     ) -> Result<(), BasisError> {
         match (&self.radial, interpolation) {
-            (RadialKernel::Power(kernel), _) => row.mapv_inplace(|r| kernel.eval(r)),
+            (RadialKernel::Power(kernel), _) => row.mapv_inplace(|r| kernel.value(r)),
             (RadialKernel::Blended(_), Some((kind, profile))) => {
                 for r in &mut row {
                     *r = profile.eval_or_exact(kind, *r)?.0;

@@ -233,12 +233,13 @@ impl<'a> OuterFirstOrder<'a> {
         let rate = |idx: usize| {
             if idx >= k {
                 return LogdetRates {
-                    curvature: self.drift(idx).trace_logdet(hop) - self.free_logdet_rate(idx),
+                    curvature: hop.trace_logdet_drift(self.drift(idx)) - self.free_logdet_rate(idx),
                     penalty: penalty_rate(idx),
                     mode_share: None,
                 };
             }
-            let mode = self.corrections[idx].as_ref().map_or(0.0, |drift| drift.trace_logdet(hop))
+            let correction = self.corrections[idx].as_ref();
+            let mode = correction.map_or(0.0, |drift| hop.trace_logdet_drift(drift))
                 - self.free_logdet_rate(idx);
             let (frozen, penalty) = fused[idx].map_or_else(
                 || {
@@ -400,7 +401,7 @@ pub(crate) fn criterion_logdet_trace(
         (Some(kernel), DriftDerivResult::Operator(operator)) => {
             kernel.trace_operator(operator.as_ref())
         }
-        (None, drift) => drift.trace_logdet(&*solution.hessian_op),
+        (None, drift) => solution.hessian_op.trace_logdet_drift(drift),
     };
     whole - solution.free_curvature.as_ref().map_or(0.0, |free| free.trace(drift))
 }

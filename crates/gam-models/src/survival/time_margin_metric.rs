@@ -239,37 +239,26 @@ pub(crate) fn time_penalty_psi_components(
     let mut forward: Vec<Vec<(usize, Array1<f64>)>> = Vec::with_capacity(psi_dim);
     for axis in axes {
         let mut columns = Vec::with_capacity(axis.range.len());
-        if let Some(operator) = axis.operator.as_ref() {
-            for i in axis.range.clone() {
-                let column = operator
-                    .forward(PsiDerivative::First(axis.axis), &unit(i).view())
-                    .map_err(|e| e.to_string())?;
-                columns.push((i, column));
-            }
+        for i in axis.range.clone() {
+            let column = axis
+                .operator
+                .forward(PsiDerivative::First(axis.axis), &unit(i).view())
+                .map_err(|e| e.to_string())?;
+            columns.push((i, column));
         }
         forward.push(columns);
     }
 
     let mut first = Vec::with_capacity(psi_dim);
-    for (a, axis) in axes.iter().enumerate() {
-        if axis.operator.is_none() {
-            first.push(Vec::new());
-            continue;
-        }
-        let moved = transpose_rows(&forward[a])?;
+    for forward in &forward {
+        let moved = transpose_rows(forward)?;
         let derivative = (&moved + &moved.t()).mapv(|value| value * scale);
         first.push(lift(&derivative));
     }
 
     let mut second = vec![vec![Vec::new(); psi_dim]; psi_dim];
     for a in 0..psi_dim {
-        let Some(operator) = axes[a].operator.as_ref() else {
-            continue;
-        };
         for b in 0..psi_dim {
-            if axes[b].operator.is_none() {
-                continue;
-            }
             let mut cross = Array2::<f64>::zeros((p, p));
             for (i, left) in &forward[a] {
                 for (j, right) in &forward[b] {
@@ -277,13 +266,14 @@ pub(crate) fn time_penalty_psi_components(
                 }
             }
             let mut derivative = &cross + &cross.t();
-            let one_term = a == b || (axes[a].group.is_some() && axes[a].group == axes[b].group);
-            if one_term {
+            if axes[a].group == axes[b].group {
                 let mut curved_columns = Vec::with_capacity(axes[a].range.len());
                 for i in axes[a].range.clone() {
                     let second = PsiDerivative::Second(axes[a].axis, axes[b].axis);
-                    let column =
-                        operator.forward(second, &unit(i).view()).map_err(|e| e.to_string())?;
+                    let column = axes[a]
+                        .operator
+                        .forward(second, &unit(i).view())
+                        .map_err(|e| e.to_string())?;
                     curved_columns.push((i, column));
                 }
                 let curved = transpose_rows(&curved_columns)?;
@@ -521,15 +511,15 @@ mod tests {
             };
         let axes = vec![
             SpatialPsiAxisDesign {
-                operator: Some(axis_operator(0, &x_a, &x_aa, 1)),
+                operator: axis_operator(0, &x_a, &x_aa, 1),
                 axis: 0,
-                group: Some(0),
+                group: 0,
                 range: range.clone(),
             },
             SpatialPsiAxisDesign {
-                operator: Some(axis_operator(1, &x_b, &x_bb, 0)),
+                operator: axis_operator(1, &x_b, &x_bb, 0),
                 axis: 1,
-                group: Some(0),
+                group: 0,
                 range: range.clone(),
             },
         ];

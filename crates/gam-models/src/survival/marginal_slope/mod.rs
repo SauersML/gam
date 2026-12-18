@@ -12,11 +12,10 @@ pub(crate) use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyJointHyperModeSelection,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace,
     FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper_best_mode_shared,
+    JointPoint, custom_family_outer_hessian_absence,
     fit_custom_family_fixed_log_lambda_warm_start,
     fit_custom_family_fixed_log_lambdas_from_mode_selection,
     joint_hyper_options_for_outer_tolerance,
-    upgrade_custom_family_joint_hyper_mode_shared,
 };
 pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
@@ -59,8 +58,6 @@ pub(crate) use crate::row_kernel::{
 
 pub(crate) use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 
-pub(crate) use crate::survival::{OffsetChannelCurvatures, OffsetChannelResiduals};
-
 pub(crate) use crate::survival::location_scale::{
     TimeBlockInput, TimeWiggleBlockInput, project_onto_linear_constraints,
 };
@@ -77,7 +74,7 @@ pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, SymmetricMatri
 pub(crate) use gam_solve::pirls::LinearInequalityConstraints;
 
 pub(crate) use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
+    ExactJointHyperSetup, ExactJointRefusal,
     SpatialFitProvenance, SpatialLengthScaleOptimizationResult,
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,

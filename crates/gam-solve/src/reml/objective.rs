@@ -1,6 +1,8 @@
 use super::*;
 
+use crate::rho_optimizer::OuterEvalOrder;
 use gam_terms::construction::PenaltyFrame;
+use std::sync::atomic::Ordering;
 
 impl<'a> RemlState<'a> {
     /// The criterion `V(ρ)` that the outer search minimizes over `ρ = log λ`, at the mode `β̂(ρ)`:
@@ -31,8 +33,8 @@ impl<'a> RemlState<'a> {
     ///
     /// Value and derivatives read the same `H` and `S`, or the search would follow the slope of
     /// another function.
-    pub(crate) fn compute_cost(&self, p: &Array1<f64>) -> Result<f64, EstimationError> {
-        self.compute_cost_with_ext_count(p, 0)
+    pub(crate) fn compute_cost(&self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
+        self.compute_cost_with_ext_count(rho, 0)
     }
 
     /// A key for each ρ-coordinate, listed in the formula's order but not depending on it. The
@@ -81,87 +83,14 @@ impl<'a> RemlState<'a> {
         )
     }
 
+    /// The value of a criterion that has `designs` coordinates beside `rho`, which move the design.
+    /// A correction without a derivative along them is left out of the value too.
     pub(crate) fn compute_cost_with_ext_count(
         &self,
-        p: &Array1<f64>,
-        synthetic_ext_count: usize,
+        rho: &Array1<f64>,
+        designs: usize,
     ) -> Result<f64, EstimationError> {
-        let cost_call_idx = {
-            let mut calls = self
-                .arena
-                .cost_eval_count
-                .write()
-                .expect("cost-eval counter lock is never held across a panic");
-            *calls += 1;
-            *calls
-        };
-        let t_eval_start = std::time::Instant::now();
-        {
-            let prefix: Vec<String> = p.iter().take(4).map(|v| format!("{:.3}", v)).collect();
-            log::trace!(
-                "[REML] eval#{} begin cost-only | rho[..4]=[{}] | k={}",
-                cost_call_idx,
-                prefix.join(","),
-                p.len()
-            );
-        }
-        let rho_key = self.rhokey_sanitized(p);
-        if let Some(eval) = self.cached_outer_eval_at(p, &rho_key)? {
-            log::trace!(
-                "[REML] eval#{} cache hit | cost {:.6e} | elapsed {:.1}ms",
-                cost_call_idx,
-                eval.cost,
-                t_eval_start.elapsed().as_secs_f64() * 1000.0
-            );
-            return Ok(eval.cost);
-        }
-        let t_pirls = std::time::Instant::now();
-        // A point whose inner solve is refused leaves as that refusal: the search reads
-        // from its variant whether another rho can do better, and the reason gets out.
-        let bundle = self
-            .obtain_outer_eval_bundle(p)
-            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
-        let pirls_ms = t_pirls.elapsed().as_secs_f64() * 1000.0;
-        // The backend's name does not say which route led to it nor whether a density was measured,
-        // so its basis is logged beside it (#2465).
-        log::trace!(
-            "[REML] eval#{} pirls done | elapsed {:.1}ms | backend {:?} | {}",
-            cost_call_idx,
-            pirls_ms,
-            bundle.geometry.geometry,
-            bundle.geometry.basis()
-        );
-        if bundle.geometry.geometry != RemlGeometry::SparseExactSpd && !p.is_empty() {
-            let reparam = &bundle.pirls_result.reparam_result;
-            let (roots, slopes) = (reparam.canonical_transformed.len(), reparam.det1.len());
-            if (roots, slopes) != (p.len(), p.len()) {
-                return Err(EstimationError::LayoutError(format!(
-                    "Penalty dimension mismatch: lambdas={}, R={roots}, det1={slopes}",
-                    p.len()
-                )));
-            }
-        }
-        // Delegate to the unified evaluator for the actual formula computation.
-        // This ensures cost and gradient share the exact same formula.
-        let t_assemble = std::time::Instant::now();
-        let result = if synthetic_ext_count == 0 {
-            self.evaluate_unified(p, &bundle, super::reml_outer_engine::EvalMode::ValueOnly)?
-        } else {
-            self.evaluate_unified_value_only_with_synthetic_ext_count(
-                p,
-                &bundle,
-                synthetic_ext_count,
-            )?
-        };
-        let cost = result.cost;
-        log::trace!(
-            "[REML] eval#{} cost {:.6e} | assemble {:.1}ms | total {:.1}ms",
-            cost_call_idx,
-            cost,
-            t_assemble.elapsed().as_secs_f64() * 1000.0,
-            t_eval_start.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(cost)
+        Ok(self.outer_eval(rho, OuterEvalOrder::Value, designs)?.cost)
     }
 
     /// Build the dispersion handling, derivative provider and log-likelihood every
@@ -855,10 +784,10 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    /// Evaluate `assembly` with the ρ-prior and the adaptive block-local
-    /// quadrature of issue #784, which replaces the Laplace summary in the
-    /// curvature directions it does not fit. Every evaluation passes through
-    /// here, so every search optimizes one criterion.
+    /// Evaluate `assembly` with the ρ-prior and the integrals along the skewed
+    /// directions of the posterior (#784), which Laplace's parabola does not
+    /// fit. Every evaluation passes through here, so every search optimizes one
+    /// criterion.
     fn evaluate_corrected(
         &self,
         rho: &Array1<f64>,
@@ -887,14 +816,14 @@ impl<'a> RemlState<'a> {
         )
         .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
         let laplace = LaplaceValue::of(&result, self.y.len(), solution.beta.len());
-        let block = self.block_local_quadrature_correction(
+        let correction = self.skewness_correction(
             rho,
             bundle,
             ext_len,
             mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
             laplace,
         )?;
-        let result = self.add_correction(result, "block quadrature", &block)?;
+        let result = self.add_correction(result, "skewness", &correction)?;
         Ok((solution, result))
     }
 
@@ -1018,206 +947,101 @@ impl<'a> RemlState<'a> {
         Ok(result)
     }
 
-    pub(crate) fn compute_gradient(&self, p: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        let t_eval_start = std::time::Instant::now();
-        {
-            let prefix: Vec<String> = p.iter().take(4).map(|v| format!("{:.3}", v)).collect();
-            log::trace!(
-                "[REML] grad-only begin | rho[..4]=[{}] | k={}",
-                prefix.join(","),
-                p.len()
-            );
-        }
-        let rho_key = self.rhokey_sanitized(p);
-        if let Some(eval) = self.cached_outer_eval_at(p, &rho_key)? {
-            let gnorm = eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-            log::trace!(
-                "[REML] grad-only cache hit | |g| {:.3e} | elapsed {:.1}ms",
-                gnorm,
-                t_eval_start.elapsed().as_secs_f64() * 1000.0
-            );
-            return Ok(eval.gradient);
-        }
-        let t_pirls = std::time::Instant::now();
-        let bundle = match self.obtain_outer_eval_bundle(p) {
-            Ok(bundle) => bundle,
-            Err(e) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(e);
-            }
-        };
-        let pirls_ms = t_pirls.elapsed().as_secs_f64() * 1000.0;
-        log::trace!(
-            "[REML] grad-only pirls done | elapsed {:.1}ms | backend {:?} | {}",
-            pirls_ms,
-            bundle.geometry.geometry,
-            bundle.geometry.basis()
-        );
-        let t_assemble = std::time::Instant::now();
-        let result = self.evaluate_unified(
-            p,
-            &bundle,
-            super::reml_outer_engine::EvalMode::ValueAndGradient,
-        )?;
-        let grad = result
-            .gradient
-            .ok_or(EstimationError::GradientUnavailable {
-                context: "REML dense gradient evaluation requires gradient",
-                mode: "ValueAndGradient",
-            })?;
-        let gnorm = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
-        log::trace!(
-            "[REML] grad-only dense done | |g| {:.3e} | assemble {:.1}ms | total {:.1}ms",
-            gnorm,
-            t_assemble.elapsed().as_secs_f64() * 1000.0,
-            t_eval_start.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(grad)
+    pub(crate) fn compute_gradient(
+        &self,
+        rho: &Array1<f64>,
+    ) -> Result<Array1<f64>, EstimationError> {
+        Ok(self.compute_outer_eval_with_order(rho, OuterEvalOrder::ValueAndGradient)?.gradient)
     }
 
     pub(crate) fn compute_cost_and_gradient(
         &self,
-        p: &Array1<f64>,
+        rho: &Array1<f64>,
     ) -> Result<(f64, Array1<f64>), EstimationError> {
-        let eval = self.compute_outer_eval_with_order(
-            p,
-            crate::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-        )?;
+        let eval = self.compute_outer_eval_with_order(rho, OuterEvalOrder::ValueAndGradient)?;
         Ok((eval.cost, eval.gradient))
     }
 
+    /// The criterion at `rho` with the derivatives of `order`.
     pub(crate) fn compute_outer_eval_with_order(
         &self,
-        p: &Array1<f64>,
-        order: crate::rho_optimizer::OuterEvalOrder,
+        rho: &Array1<f64>,
+        order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
-        let allow_second_order = matches!(
-            order,
-            crate::rho_optimizer::OuterEvalOrder::ValueGradientHessian
-        );
-        let t_eval_start = std::time::Instant::now();
-        {
-            let prefix: Vec<String> = p.iter().take(4).map(|v| format!("{:.3}", v)).collect();
-            log::trace!(
-                "[REML] outer-eval begin {:?} | rho[..4]=[{}] | k={} | 2nd-order={}",
-                order,
-                prefix.join(","),
-                p.len(),
-                allow_second_order
-            );
-        }
-        let rho_key = self.rhokey_sanitized(p);
-        if let Some(eval) = self.cached_outer_eval_at(p, &rho_key)? {
-            let cache_satisfies_request = !allow_second_order || eval.hessian.is_some();
-            if cache_satisfies_request {
-                let gnorm = eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-                log::trace!(
-                    "[REML] outer-eval cache hit | cost {:.6e} | |g| {:.3e} | elapsed {:.1}ms",
-                    eval.cost,
-                    gnorm,
-                    t_eval_start.elapsed().as_secs_f64() * 1000.0
-                );
-                return Ok(eval);
-            }
-        }
+        self.outer_eval(rho, order, 0)
+    }
 
-        let t_pirls = std::time::Instant::now();
-        let bundle = self
-            .obtain_outer_eval_bundle(p)
-            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
-
-        // A value needs no gradient: only the cost is assembled, and the mode goes along as a hint
-        // (#979).
-        if matches!(order, crate::rho_optimizer::OuterEvalOrder::Value) {
-            let t_assemble = std::time::Instant::now();
-            let result =
-                self.evaluate_unified(p, &bundle, super::reml_outer_engine::EvalMode::ValueOnly)?;
-            let cost = result.cost;
-            log::trace!(
-                // The four parts and not their sum alone, which cannot say what moved (#2748).
-                "[REML] outer-eval value-only done | cost {:.12e} | \
-                 fixed_beta {:.12e} logdet_h {:.12e} logdet_s {:.12e} kkt {:.12e} | \
-                 assemble {:.1}ms | total {:.1}ms",
-                cost,
-                result.criterion_components.fixed_beta,
-                result.criterion_components.logdet_h,
-                result.criterion_components.logdet_s,
-                result.criterion_components.kkt,
-                t_assemble.elapsed().as_secs_f64() * 1000.0,
-                t_eval_start.elapsed().as_secs_f64() * 1000.0
-            );
-            // Not stored: that cache answers requests for derivatives, which an entry without them
-            // can't.
-            return Ok(OuterEval::value_only(
-                cost,
-                p.len(),
-                self.current_original_basis_beta(),
-            ));
-        }
-
-        // `Value` returned above. A ValueGradientHessian order whose analytic
-        // outer Hessian is disabled is fulfilled as value+gradient with the
-        // Hessian reported Unavailable.
-        let eval_mode = if allow_second_order {
-            super::reml_outer_engine::EvalMode::ValueGradientHessian
-        } else {
-            super::reml_outer_engine::EvalMode::ValueAndGradient
+    fn outer_eval(
+        &self,
+        rho: &Array1<f64>,
+        order: OuterEvalOrder,
+        designs: usize,
+    ) -> Result<OuterEval, EstimationError> {
+        use super::reml_outer_engine::EvalMode;
+        let mode = match order {
+            OuterEvalOrder::Value => EvalMode::ValueOnly,
+            OuterEvalOrder::ValueAndGradient => EvalMode::ValueAndGradient,
+            OuterEvalOrder::ValueGradientHessian => EvalMode::ValueGradientHessian,
         };
+        if mode == EvalMode::ValueOnly {
+            self.arena.cost_eval_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let start = std::time::Instant::now();
+        let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.0;
+        let rho_key = self.rhokey_sanitized(rho);
+        if let Some(eval) = self.cached_outer_eval_at(rho, &rho_key)?
+            && (mode != EvalMode::ValueGradientHessian || eval.hessian.is_some())
+        {
+            log::trace!("[REML] {order:?} from the cache | cost {:.12e}", eval.cost);
+            return Ok(eval);
+        }
 
-        let pirls_ms = t_pirls.elapsed().as_secs_f64() * 1000.0;
+        // A point whose inner solve is refused leaves as that refusal: the search reads
+        // from its variant whether another rho can do better, and the reason gets out.
+        let bundle = self
+            .obtain_outer_eval_bundle(rho)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
+        let solved_ms = elapsed_ms();
+        let mut result = if designs == 0 {
+            self.evaluate_unified(rho, &bundle, mode)?
+        } else {
+            self.evaluate_unified_value_only_with_synthetic_ext_count(rho, &bundle, designs)?
+        };
+        let gradient = result
+            .gradient_for_mode(mode, rho.len())
+            .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
+        let components = &result.criterion_components;
+        // The four parts and not their sum alone, which cannot say what moved (#2748). The
+        // backend's name does not say which route led to it nor whether a density was measured, so
+        // its basis is logged beside it (#2465).
         log::trace!(
-            "[REML] outer-eval pirls done | elapsed {:.1}ms | backend {:?} | mode {:?} | {}",
-            pirls_ms,
+            "[REML] {order:?} at {rho:.3} | cost {:.12e} | |g| {:.3e} | \
+             fixed_beta {:.12e} logdet_h {:.12e} logdet_s {:.12e} kkt {:.12e} | \
+             inner solve {solved_ms:.1}ms, total {:.1}ms | backend {:?} | {}",
+            result.cost,
+            gradient.dot(&gradient).sqrt(),
+            components.fixed_beta,
+            components.logdet_h,
+            components.logdet_s,
+            components.kkt,
+            elapsed_ms(),
             bundle.geometry.geometry,
-            eval_mode,
             bundle.geometry.basis()
         );
-
-        let t_assemble = std::time::Instant::now();
-        let mut result = self.evaluate_unified(p, &bundle, eval_mode)?;
-        let assemble_ms = t_assemble.elapsed().as_secs_f64() * 1000.0;
-
-        let gradient = result
-            .gradient_for_mode(eval_mode, p.len())
-            .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
-
-        let hessian = if allow_second_order {
-            result.hessian
-        } else {
-            None
-        };
-
-        // Cost, gradient, and optional Hessian are projections of the same
-        // certified-mode evaluator result.
-        let cost = result.cost;
-        let components = result.criterion_components;
         let eval = OuterEval {
-            cost,
+            cost: result.cost,
             gradient,
-            hessian,
+            hessian: result.hessian.filter(|_| mode == EvalMode::ValueGradientHessian),
             inner_beta_hint: self.current_original_basis_beta(),
         };
-        {
-            let gnorm = eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-            log::trace!(
-                "[REML] outer-eval done | cost {:.12e} | |g| {:.3e} | \
-                 fixed_beta {:.12e} logdet_h {:.12e} logdet_s {:.12e} kkt {:.12e} | \
-                 assemble {:.1}ms | total {:.1}ms",
-                eval.cost,
-                gnorm,
-                components.fixed_beta,
-                components.logdet_h,
-                components.logdet_s,
-                components.kkt,
-                assemble_ms,
-                t_eval_start.elapsed().as_secs_f64() * 1000.0
+        // A value alone is not stored: the cache answers requests for derivatives too.
+        if mode != EvalMode::ValueOnly {
+            self.cache_manager.store_outer_eval_with_provenance(
+                &rho_key,
+                &eval,
+                Some(&self.inner_problem_identity()),
             );
         }
-        self.cache_manager.store_outer_eval_with_provenance(
-            &rho_key,
-            &eval,
-            Some(&self.inner_problem_identity()),
-        );
         Ok(eval)
     }
 

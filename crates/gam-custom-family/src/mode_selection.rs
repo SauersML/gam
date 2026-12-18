@@ -122,6 +122,42 @@ pub(crate) fn inner_objective_may_have_several_modes<F: CustomFamily + ?Sized>(f
         && !family.inner_coefficient_objective_is_globally_convex()
 }
 
+/// One point of a search: the objective of the coefficients there, how a mode of it is solved, and
+/// what the criterion is at a mode.
+///
+/// A fit whose only outer coordinates are smoothing strengths and the family's own parameters
+/// searches [`LabeledPoint`]s, a driver with length scales or other parameters of its own
+/// [`JointPoint`]s. The rule that publishes a mode and the average over two are the same for both.
+pub(crate) trait SearchPoint {
+    /// The blocks as the search has them. Their strengths are the point's only in a joint search.
+    fn specs(&self) -> &[ParameterBlockSpec];
+
+    fn rho(&self) -> &Array1<f64>;
+
+    /// The options of a solve here, with the joint penalties at this point's strengths.
+    fn options(&self) -> &BlockwiseFitOptions;
+
+    fn may_have_several_modes(&self) -> bool;
+
+    /// How many observations the criterion sums over ([`CustomFamily::observation_count`]).
+    fn observations(&self) -> f64;
+
+    /// The certified mode that `options` solve from `start`, as strictly as the criterion needs it.
+    fn certified_mode(
+        &self,
+        options: &BlockwiseFitOptions,
+        start: Option<&ConstrainedWarmStart>,
+    ) -> Result<BlockwiseInnerResult, CustomFamilyError>;
+
+    /// The criterion in `eval_mode` at a mode that `options` solved here.
+    fn price(
+        &self,
+        options: &BlockwiseFitOptions,
+        inner: BlockwiseInnerResult,
+        eval_mode: EvalMode,
+    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError>;
+}
+
 /// An evaluation at the published mode.
 pub(crate) struct PublishedMode {
     pub(crate) evaluation: OuterObjectiveEvalResult,
@@ -131,30 +167,26 @@ pub(crate) struct PublishedMode {
     pub(crate) refusals: Vec<Option<CustomFamilyError>>,
 }
 
-/// Solve a mode from each distinct start, publish the one the rule names, and price it.
+/// Solve a mode of `point` from each distinct start, publish the one the rule names, and price it.
 ///
 /// The first of `starts` is the incumbent's, the walk's own mode, and `None` is the blocks' own
 /// coefficients. The others are left out while the incumbent's agreement with them lasts
-/// ([`StartAgreement`]). A tie within rounding keeps the earlier start. `certify` solves and
-/// certifies a mode from one start; `price` evaluates the criterion at a mode, in `eval_mode` for
-/// the published one. A published mode that cannot be priced refuses the evaluation, since a
-/// higher mode in its place would change the criterion.
+/// ([`StartAgreement`]). A tie within rounding keeps the earlier start. A published mode that cannot
+/// be priced refuses the evaluation, since a higher mode in its place would change the criterion.
 ///
 /// The crossing repeats until the start past the published mode's saddle leads nowhere lower. An
 /// evaluation that begins at the published mode therefore publishes it again, and the criterion
 /// does not change when a search returns to a θ it has seen.
-pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized, P>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    rho: &Array1<f64>,
+pub(crate) fn evaluate_lowest_mode<P: SearchPoint>(
+    point: &P,
     starts: &[Option<&ConstrainedWarmStart>],
     eval_mode: EvalMode,
-    certify: impl Fn(Option<&ConstrainedWarmStart>) -> Result<BlockwiseInnerResult, CustomFamilyError>,
-    price: P,
-) -> Result<PublishedMode, CustomFamilyError>
-where
-    P: Fn(BlockwiseInnerResult, EvalMode) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
-{
+) -> Result<PublishedMode, CustomFamilyError> {
+    let rho = point.rho();
+    let certify = |start: Option<&ConstrainedWarmStart>| {
+        point.certified_mode(point.options(), start)
+    };
+    let price = |inner| point.price(point.options(), inner, eval_mode);
     let mut identities = Vec::with_capacity(starts.len());
     let mut objectives: Vec<Option<PenalizedObjective>> = Vec::with_capacity(starts.len());
     let mut refusals = Vec::with_capacity(starts.len());
@@ -203,8 +235,8 @@ where
             .all(|other| other.is_some_and(|other| !inner.objective.resolvably_below(&other)))
             .then(|| StartAgreement::renewed(walk.and_then(|walk| walk.agreement)))
     };
-    let mut evaluation = price(inner, eval_mode)?;
-    while inner_objective_may_have_several_modes(family)
+    let mut evaluation = price(inner)?;
+    while point.may_have_several_modes()
         && let Some(seed) = fold_crossing_seed(rho, &evaluation)
     {
         let inner = match certify(Some(&seed)) {
@@ -221,7 +253,7 @@ where
         if !lower {
             break;
         }
-        let left = std::mem::replace(&mut evaluation, price(inner, eval_mode)?);
+        let left = std::mem::replace(&mut evaluation, price(inner)?);
         higher.push((start, left.inner));
         start = objectives.len() - 1;
         agreement = None;
@@ -235,7 +267,7 @@ where
         && certificate_parts_capture_enabled()
         && let Some((_, mode)) = higher.into_iter().find(|(place, _)| *place == 0)
     {
-        name_a_likelier_incumbent(specs, &evaluation, mode, &price);
+        name_a_likelier_incumbent(point, &evaluation, mode);
     }
     if objectives.len() > 1 {
         log::debug!(
@@ -256,16 +288,13 @@ where
 /// Price the incumbent's own `mode` beside the `published` one, and name it to the search where it
 /// has the lower Laplace value. Near its fold a mode's Laplace value falls without bound and says
 /// nothing about its mass, so such a mode is not named. The published mode's evidence stays.
-fn name_a_likelier_incumbent<P>(
-    specs: &[ParameterBlockSpec],
+fn name_a_likelier_incumbent<P: SearchPoint>(
+    point: &P,
     published: &OuterObjectiveEvalResult,
     mode: BlockwiseInnerResult,
-    price: &P,
-) where
-    P: Fn(BlockwiseInnerResult, EvalMode) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
-{
+) {
     let evidence = peek_certificate_evidence();
-    let priced = price(mode, EvalMode::ValueOnly);
+    let priced = point.price(point.options(), mode, EvalMode::ValueOnly);
     if let Some(evidence) = evidence.as_ref() {
         republish_certificate_evidence(evidence);
     }
@@ -294,7 +323,7 @@ fn name_a_likelier_incumbent<P>(
             .collect(),
     };
     record_likelier_optimum(LikelierOptimum {
-        blocks: specs.iter().map(|spec| spec.name.clone()).collect(),
+        blocks: point.specs().iter().map(|spec| spec.name.clone()).collect(),
         priced: summary(published),
         likelier: summary(&incumbent),
     });

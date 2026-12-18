@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **A marginal slope that learns its frailty can be saved and predicts.** With `frailty_kind="gaussian-shift"` and
+  no `frailty_sd=`, where the data can tell the two apart, the fit found the standard deviation and then ended
+  with "requires a fixed GaussianShift sigma". The model now keeps the one that the fit found.
 - **A weight of 3 gives the same fit as three rows in more models.** With three or more classes the probabilities
   could differ by up to 7.6e-5 on a table with 15 rows, because the search for the smoothing started at another
   place and stopped at a resolution counted in rows. It starts now where a penalty weighs as much as the data, and
@@ -31,6 +34,14 @@
   `gam fit` ends with the matching exit code. The tables may be of every kind that `gamfit.fit` takes, and
   date columns are refused as there.
 - **Explicit knots work for a covariate whose whole range is below 1e-12.** Every one of them was refused.
+- **`gam predict` writes a limit that is infinite.** Under the links `inverse` and `inverse-squared` the mean
+  has no upper limit where the interval of the linear predictor reaches zero. One such row stopped the whole
+  file. It now holds `inf`, as the table in Python does.
+- **The bands of a term's curve and of `difference_smooth` are those of `predict`.** Under a curved link they
+  used the curvature at the fitted coefficients, and `predict` the posterior itself. The two differ most where
+  the data say little, as for a group without events. The curve stays the one at the coefficients, so it need
+  not run through the middle of its band. Fits too wide to store their covariance have both bands too; they
+  were refused.
 - **Rust: a basis is described by less.** `BSplineBasisSpec` has no `boundary` and `TensorBSplineSpec` no
   `periods`: a spline goes round when its knots are `PeriodicUniform`. Saved models still load.
   `BasisWorkspace` is gone, with the `..._withworkspace` builders and the last argument of
@@ -71,12 +82,18 @@
 - **A yes/no fit with a noise formula knows which directions its penalties leave free.** It read them off
   the eigenvalues of the stored penalty, where rounding can make a free direction look penalized. It now takes
   the number known from the construction, as every other fit with a noise formula does.
-- **The criterion of a skewed fit no longer steps where two directions of the posterior swap places.** A
-  yes/no, count or other non-Gaussian fit with few events integrates its most skewed directions exactly.
-  While the smoothing changed, they were followed by the order of their curvatures. On 300 rows with
-  events at both ends, the criterion stepped by 0.58 where two curvatures crossed, and the fit was reported
-  as converged on a slope. The directions are now fixed once and followed continuously. Smoothing and
-  `reml_score` of such fits can change (#2748).
+- **With few events, the smoothing is chosen by a more exact criterion.** Where the posterior of a yes/no or
+  count fit is skewed, its most skewed directions are integrated instead of taken as normal. All other
+  coefficients now follow along each of these directions; so far they stood still. The directions are chosen
+  once per fit, so the criterion no longer steps where two of them swap places. On 300 rows with events at
+  both ends it had stepped by 0.58, and the fit was reported as converged on a slope. Smoothing and
+  `reml_score` of such fits can change (#2748). It holds for yes/no answers with a logit, probit, cloglog or
+  loglog link, and for counts, negative binomial, Gamma and Tweedie with a log link.
+- **Some models no longer correct the smoothing for a skewed posterior.** The new integrals need a likelihood
+  with one peak along every line. These models had the old correction and now use the usual normal
+  approximation: Gamma with an inverse link; inverse Gaussian; yes/no answers with a cauchit, log or identity
+  link; counts with a square-root or identity link; a normal response with a log or inverse link; Student
+  noise with a fixed shape; and every fit with linear constraints on its coefficients.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
@@ -261,13 +278,9 @@
   not. The slope then had no p-value, and those of the other terms were computed as if `x` were not in
   the model. The coefficients, curves and intervals were right.
 
-- **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
-  the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
-  larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
-  data get almost the same knots as before. A curve that bends in the thin tail as well would need very
-  many of them, so a smooth that grows takes even knots where fewer of those do as well.
-  `knot_placement=uniform` now keeps even knots at every size.
-- **So do those of `s(x, k=25)`.** A size you give had even knots, and on a skewed variable most of them
+- **`s(x, knot_placement=uniform)` keeps even knots at every size.** When such a smooth grew, it added knots
+  only where there are rows, as `s(x)` does.
+- **The knots of `s(x, k=25)` go where the rows are.** A size you give had even knots, and on a skewed variable most of them
   lay in its thin tail. They now start at quantiles, and the fit changes to as many even knots where the
   data show that those are better, as for waves of one length that reach into the tail. The number is
   always the one you gave. `knot_placement=uniform` or `quantile` settles it beforehand.

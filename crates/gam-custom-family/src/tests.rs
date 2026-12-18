@@ -1651,16 +1651,11 @@ pub(crate) fn returned_mode_finalizer_rejects_another_certificate() {
     let specs = SaddleOnTheWay::specs();
     let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
     let refusal = |theta: Array1<f64>, certified_theta: Array1<f64>, objective_shift: f64| {
-        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &family,
-            &specs,
-            &options,
-            &Array1::zeros(0),
-            Arc::new(test_design_hyper_layout(vec![Vec::new(); specs.len()])),
-            &[None],
-            EvalMode::ValueOnly,
-        )
-        .expect("the bounded hard case should select a mode");
+        let layout = Arc::new(test_design_hyper_layout(vec![Vec::new(); specs.len()]));
+        let rho = Array1::zeros(0);
+        let selection = JointPoint::new(&family, &specs, &options, &rho, layout)
+            .and_then(|point| point.lowest_mode(&[None], EvalMode::ValueOnly))
+            .expect("the bounded hard case should select a mode");
         let certified_outer =
             certified_test_outer(certified_theta, selection.result.objective + objective_shift);
         fit_custom_family_fixed_log_lambdas_from_mode_selection(

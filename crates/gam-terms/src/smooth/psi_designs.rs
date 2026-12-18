@@ -13,21 +13,15 @@
 //! and of `R`. The penalties of the smooth are those of `X` and stand still.
 
 use super::*;
-use crate::basis::{FixedRowSpaceProjector, ImplicitDesignPsiDerivative};
+use crate::basis::{DesignPsiDerivatives, FixedRowSpaceProjector};
 use gam_linalg::faer_ndarray::fast_atb;
 use gam_problem::{
     CustomFamilyPsiDerivativeOperator, JointPsiDerivatives, PsiDerivative, PsiDerivativeMatrices,
     PsiDerivativePart,
 };
 
-/// The derivatives of a smooth's own columns `X` in its own coordinates.
-pub enum OwnPsiDerivatives {
-    Radial(ImplicitDesignPsiDerivative),
-    Matrices(PsiDerivativeMatrices),
-}
-
-impl OwnPsiDerivatives {
-    /// Those of `D`, whose `C` stands still.
+impl DesignPsiDerivatives {
+    /// Those of `D`, if these are those of `X` and `C` stands still.
     fn of_rest(
         self,
         gauge: Option<&SmoothCollectionGauge>,
@@ -36,7 +30,7 @@ impl OwnPsiDerivatives {
         let projector =
             FixedRowSpaceProjector::from_constraint_block(gauge.constraint_block.view())?;
         Ok(match self {
-            Self::Radial(operator) => Arc::new(operator.with_fixed_row_space_projection(projector)?),
+            Self::Scales(operator) => Arc::new(operator.with_fixed_row_space_projection(projector)?),
             Self::Matrices(mut matrices) => {
                 for matrix in matrices.values_mut() {
                     projector.project_matrix_in_place(matrix)?;
@@ -48,7 +42,7 @@ impl OwnPsiDerivatives {
 
     fn of_own_columns(self) -> Arc<dyn CustomFamilyPsiDerivativeOperator> {
         match self {
-            Self::Radial(operator) => Arc::new(operator),
+            Self::Scales(operator) => Arc::new(operator),
             Self::Matrices(matrices) => Arc::new(matrices),
         }
     }
@@ -59,7 +53,7 @@ pub struct MovingSmooth {
     pub term: usize,
     /// How many coordinates it has.
     pub axes: usize,
-    pub derivatives: OwnPsiDerivatives,
+    pub derivatives: DesignPsiDerivatives,
 }
 
 /// How the design moves with one coordinate `ψ`.
@@ -86,7 +80,7 @@ pub fn psi_designs(
     moving: Vec<MovingSmooth>,
 ) -> Result<Vec<PsiDesign>, BasisError> {
     let mut term_of_axis = Vec::new();
-    let mut own: Vec<Option<(Range<usize>, OwnPsiDerivatives)>> =
+    let mut own: Vec<Option<(Range<usize>, DesignPsiDerivatives)>> =
         termspecs.iter().map(|_| None).collect();
     for MovingSmooth { term, axes, derivatives } in moving {
         let first = term_of_axis.len();

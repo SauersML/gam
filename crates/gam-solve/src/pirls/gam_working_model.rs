@@ -179,7 +179,7 @@ impl<'a> GamWorkingModel<'a> {
         if self.working_arrays_match_state(beta, state) {
             return Ok(());
         }
-        let refreshed = self.update_with_curvature(beta, state.hessian_curvature)?;
+        let refreshed = self.update(beta, state.hessian_curvature)?;
         if refreshed.eta.as_ref() != state.eta.as_ref() {
             crate::bail_invalid_estim!(
                 "PIRLS {operation} refresh changed the authoritative linear predictor"
@@ -700,10 +700,6 @@ impl<'a> GamWorkingModel<'a> {
 }
 
 impl<'a> WorkingModel for GamWorkingModel<'a> {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
-    }
-
     fn penalized_deviance_scale(&self) -> Result<f64, EstimationError> {
         // Matches the constant dispersion factor `write_*_working_state` bakes
         // into `self.lastweights` (Gamma `·shape`, Tweedie/fixed-φ Gaussian
@@ -714,7 +710,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         super::curvature::penalized_objective_deviance_scale(&self.likelihood)
     }
 
-    fn update_with_curvature(
+    fn update(
         &mut self,
         beta: &Coefficients,
         requested_curvature: HessianCurvatureKind,
@@ -966,9 +962,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
     ) -> Result<CandidateEvaluation, EstimationError> {
         // The Jeffreys term of the Firth objective needs the full state.
         if self.firth_bias_reduction {
-            return self
-                .update_candidate(beta, curvature)
-                .map(CandidateEvaluation::Full);
+            return self.update(beta, curvature).map(CandidateEvaluation::Full);
         }
         self.evaluate_rows(beta).map(CandidateEvaluation::Rows)
     }
@@ -977,15 +971,14 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         self.supports_observed_hessian_curvature()
     }
 
-    fn solve_unconstrained_direction(
+    fn solve_direction_from_root(
         &mut self,
         beta: &Coefficients,
         state: &WorkingState,
         loop_lambda: f64,
         lm_d2: &Array1<f64>,
-        regularized_hessian: &Array2<f64>,
         direction_out: &mut Array1<f64>,
-    ) -> Result<(), EstimationError> {
+    ) -> Result<bool, EstimationError> {
         // Firth scoring is itself defined by the adjusted working residual.
         // Forming X'W(eta-z*) before solving discards digits whenever the
         // Jeffreys score cancels the ordinary score, even when the penalty is
@@ -995,68 +988,31 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // noncanonical curvature is not the curvature of the Firth working
         // residual (even when every realized row weight happens to be
         // positive), so it retains the assembled dense solve.
-        if self.prepare_root_solve(beta, state, "square-root operand")? {
-            let firth_hessian = if self.firth_bias_reduction {
-                Some(self.last_firth_hessian.as_ref().ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "Firth root solve is missing the state-local Jeffreys Hessian".to_string(),
-                    )
-                })?)
-            } else {
-                None
-            };
-            self.solve_fisher_direction_from_root(
-                beta,
-                state,
-                loop_lambda,
-                lm_d2,
-                firth_hessian,
-                direction_out,
-            )?;
-            Ok(())
-        } else {
-            // The assembled Hessian is `XᵀWX + S` without `HΦ`, so the direction is solved from the
-            // objective's own curvature, as the root branch above does by congruence (#2273). With
-            // the Jeffreys score in the gradient and no Jeffreys curvature in the system the
-            // iteration is Newton for no objective and contracts only linearly.
-            let curvature = objective_curvature_for_direction(
-                regularized_hessian,
-                self.objective_hessian_matrix_correction(),
-            )?;
-            solve_newton_direction_dense(curvature.as_ref(), &state.gradient, direction_out)?;
-            Ok(())
+        if !self.prepare_root_solve(beta, state, "square-root operand")? {
+            return Ok(false);
         }
+        let firth_hessian = if self.firth_bias_reduction {
+            Some(self.last_firth_hessian.as_ref().ok_or_else(|| {
+                EstimationError::InvalidInput(
+                    "Firth root solve is missing the state-local Jeffreys Hessian".to_string(),
+                )
+            })?)
+        } else {
+            None
+        };
+        self.solve_fisher_direction_from_root(
+            beta,
+            state,
+            loop_lambda,
+            lm_d2,
+            firth_hessian,
+            direction_out,
+        )?;
+        Ok(true)
     }
 
-    /// The Jeffreys coefficient Hessian `HΦ`, which `WorkingState.hessian`
-    /// deliberately omits (the outer Laplace layer consumes `H₀` and `HΦ`
-    /// separately). This is the matrix behind
-    /// `objective_hessian_quadratic_correction`'s `-dᵀHΦd`, so the two are one
-    /// fact reported two ways rather than two independent choices.
     fn objective_hessian_matrix_correction(&self) -> Option<&Array2<f64>> {
         self.last_firth_hessian.as_ref()
-    }
-
-    fn objective_hessian_quadratic_correction(
-        &self,
-        direction: &Array1<f64>,
-    ) -> Result<f64, EstimationError> {
-        let Some(firth_hessian) = self.objective_hessian_matrix_correction() else {
-            return Ok(0.0);
-        };
-        if firth_hessian.dim() != (direction.len(), direction.len()) {
-            crate::bail_invalid_estim!(
-                "Firth objective-curvature correction shape {}x{} does not match direction length {}",
-                firth_hessian.nrows(),
-                firth_hessian.ncols(),
-                direction.len()
-            );
-        }
-        let correction = -direction.dot(&firth_hessian.dot(direction));
-        if !correction.is_finite() {
-            crate::bail_invalid_estim!("Firth objective-curvature correction is non-finite");
-        }
-        Ok(correction)
     }
 
     fn exact_unconstrained_decrement_sq(

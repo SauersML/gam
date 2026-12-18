@@ -564,35 +564,3 @@ pub(crate) fn build_design_psi_derivatives(
         projection: None,
     })
 }
-
-/// [`build_design_psi_derivatives`] in all axes.
-pub(crate) fn build_aniso_design_psi_derivatives(
-    data: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    eta: &[f64],
-    kernel_transform: Option<Array2<f64>>,
-    transform: Option<Array2<f64>>,
-    polynomials: usize,
-    kind: &RadialScalarKind,
-    chart: DesignKernelChart,
-) -> Result<AnisoBasisPsiDerivatives, BasisError> {
-    let operator = build_design_psi_derivatives(
-        data,
-        centers,
-        Some(eta),
-        true,
-        kernel_transform,
-        transform,
-        polynomials,
-        kind,
-        chart,
-    )?;
-    let dim = data.ncols();
-    Ok(AnisoBasisPsiDerivatives {
-        penalties_first: vec![Vec::new(); dim],
-        penalties_second_diag: vec![Vec::new(); dim],
-        penalties_cross_pairs: Vec::new(),
-        penalties_cross_provider: None,
-        implicit_operator: Some(operator),
-    })
-}
