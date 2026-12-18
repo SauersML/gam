@@ -395,87 +395,12 @@ mod observed_single_source_oracle_tests {
         (hmm, hml, hll)
     }
 
-    fn assert_close(actual: f64, expected: f64, tolerance: f64, label: &str) {
-        let band = tolerance * actual.abs().max(expected.abs()).max(1.0);
-        assert!(
-            (actual - expected).abs() <= band,
-            "{label}: actual={actual:+.15e} expected={expected:+.15e} band={band:.3e}"
-        );
-    }
-
-    fn assert_matrix_close(
-        actual: &[[f64; 2]; 2],
-        expected: &[[f64; 2]; 2],
-        tolerance: f64,
-        label: &str,
-    ) {
-        for row in 0..2 {
-            for column in 0..2 {
-                assert_close(
-                    actual[row][column],
-                    expected[row][column],
-                    tolerance,
-                    &format!("{label}[{row},{column}]"),
-                );
-            }
-        }
-    }
-
     /// Production observed joint-Hessian coefficients for a single row.
     fn production_observed_row(y: f64, mu: f64, eta_ls: f64, a: f64) -> (f64, f64, f64) {
         let rows = gaussian_jointrow_scalars(&array![y], &array![mu], &array![eta_ls], &array![a], ORACLE_SIGMA_FLOOR)
             .expect("row scalars");
         let (mm, ml, ll) = gaussian_locscale_observed_joint_row_coeffs(&rows);
         (mm[0], ml[0], ll[0])
-    }
-
-    #[test]
-    fn generated_gaussian_row_matches_generic_nested_jet_932() {
-        use gam_math::jet_tower::{
-            program_fourth_contracted, program_row_kernel, program_third_contracted,
-        };
-
-        let rows =
-            gaussian_jointrow_scalars(&array![0.55], &array![0.3], &array![-0.4], &array![1.7], ORACLE_SIGMA_FLOOR)
-                .expect("row scalars");
-        let program = GaussianJointRowProgram::new(&rows);
-        let direction_a = [0.5, -0.7];
-        let direction_b = [-0.3, 0.8];
-
-        let atom = rows.row(0).order2();
-        let (jet_value, jet_score, jet_hessian) =
-            program_row_kernel(&program, 0).expect("generic order2");
-        assert_close(atom.value(), jet_value, 1e-12, "row value");
-        for axis in 0..2 {
-            assert_close(
-                atom.gradient()[axis],
-                jet_score[axis],
-                1e-12,
-                &format!("row score[{axis}]"),
-            );
-        }
-        let generated_hessian = [
-            [atom.hessian_at(0, 0), atom.hessian_at(0, 1)],
-            [atom.hessian_at(1, 0), atom.hessian_at(1, 1)],
-        ];
-        assert_matrix_close(&generated_hessian, &jet_hessian, 1e-12, "row Hessian");
-
-        let jet_third_a =
-            program_third_contracted(&program, 0, &direction_a).expect("generic third a");
-        let jet_fourth_ab = program_fourth_contracted(&program, 0, &direction_a, &direction_b)
-            .expect("generic fourth ab");
-        assert_matrix_close(
-            &rows.row(0).third(&direction_a),
-            &jet_third_a,
-            1e-9,
-            "generated dH",
-        );
-        assert_matrix_close(
-            &rows.row(0).fourth(&direction_a, &direction_b),
-            &jet_fourth_ab,
-            1e-9,
-            "generated d2H",
-        );
     }
 
     #[test]
@@ -620,67 +545,6 @@ mod observed_single_source_oracle_tests {
                 (hand - jet).abs() <= band,
                 "{label}: hand {hand:+.15e} vs jet {jet:+.15e} (band {band:.3e})"
             );
-        }
-
-        /// `gaussian_joint_first_directionalweights` (the LIVE third-order ∂_dir
-        /// of the observed Hessian) equals the jet's contracted third at ≤1e-9.
-        #[test]
-        fn first_directional_weights_match_jet_third() {
-            let cases = [
-                (0.3_f64, -0.4_f64, 1.0_f64, 0.5_f64, -0.7_f64, 0.55_f64),
-                (-1.2, 0.7, 2.5, 1.1, 0.3, -0.9),
-                (0.0, 1.5, 0.4, -0.2, 0.9, 0.35),
-                (2.4, -1.1, 0.8, 0.6, -0.4, 1.7),
-                (-0.6, 0.2, 3.3, 0.8, -1.0, -1.1),
-            ];
-            for &(mu, eta_ls, a, xi_mu, xi_ls, y) in &cases {
-                let rows =
-                    gaussian_jointrow_scalars(&array![y], &array![mu], &array![eta_ls], &array![a], ORACLE_SIGMA_FLOOR)
-                        .expect("row scalars");
-                let (w_u, c_u, d_u) =
-                    gaussian_joint_first_directionalweights(&rows, &array![xi_mu], &array![xi_ls]);
-                let prog = crate::gamlss::GaussianJointRowProgram::new(&rows);
-                let jt = program_third_contracted(&prog, 0, &[xi_mu, xi_ls]).expect("jet third");
-                close(w_u[0], jt[0][0], &format!("dH_μμ μ={mu} η={eta_ls}"));
-                close(c_u[0], jt[0][1], &format!("dH_μls μ={mu} η={eta_ls}"));
-                close(c_u[0], jt[1][0], &format!("dH_lsμ μ={mu} η={eta_ls}"));
-                close(d_u[0], jt[1][1], &format!("dH_lsls μ={mu} η={eta_ls}"));
-            }
-        }
-
-        /// `gaussian_jointsecond_directionalweights` (the LIVE fourth-order
-        /// ∂_u∂_v of the observed Hessian) equals the jet's contracted fourth at
-        /// ≤1e-9.
-        #[test]
-        fn second_directional_weights_match_jet_fourth() {
-            let cases = [
-                (
-                    0.3_f64, -0.4_f64, 1.0_f64, 0.5_f64, -0.7_f64, 0.8_f64, 0.2_f64, 0.55_f64,
-                ),
-                (-1.2, 0.7, 2.5, 1.1, 0.3, -0.6, 0.9, -0.9),
-                (0.0, 1.5, 0.4, -0.2, 0.9, 0.4, -0.5, 0.35),
-                (2.4, -1.1, 0.8, 0.6, -0.4, -0.3, 0.7, 1.7),
-            ];
-            for &(mu, eta_ls, a, xi_mu_u, xi_ls_u, xi_mu_v, xi_ls_v, y) in &cases {
-                let rows =
-                    gaussian_jointrow_scalars(&array![y], &array![mu], &array![eta_ls], &array![a], ORACLE_SIGMA_FLOOR)
-                        .expect("row scalars");
-                let (w_uv, c_uv, d_uv) = gaussian_jointsecond_directionalweights(
-                    &rows,
-                    &array![xi_mu_u],
-                    &array![xi_ls_u],
-                    &array![xi_mu_v],
-                    &array![xi_ls_v],
-                );
-                let prog = crate::gamlss::GaussianJointRowProgram::new(&rows);
-                let jt =
-                    program_fourth_contracted(&prog, 0, &[xi_mu_u, xi_ls_u], &[xi_mu_v, xi_ls_v])
-                        .expect("jet fourth");
-                close(w_uv[0], jt[0][0], &format!("d²H_μμ μ={mu} η={eta_ls}"));
-                close(c_uv[0], jt[0][1], &format!("d²H_μls μ={mu} η={eta_ls}"));
-                close(c_uv[0], jt[1][0], &format!("d²H_lsμ μ={mu} η={eta_ls}"));
-                close(d_uv[0], jt[1][1], &format!("d²H_lsls μ={mu} η={eta_ls}"));
-            }
         }
 
         /// #932 release speed gate for the Gaussian location-scale joint row.

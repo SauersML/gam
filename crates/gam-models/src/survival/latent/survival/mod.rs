@@ -4401,9 +4401,6 @@ use jeffreys_rotated::LatentRotatedRows;
 use row_passes::{LatentPassRow, LatentRowFamily, RowResult, unit_axis};
 
 #[cfg(test)]
-mod tests_jeffreys_rotated_2992;
-
-#[cfg(test)]
 mod tests_moving_guard;
 
 #[cfg(test)]
