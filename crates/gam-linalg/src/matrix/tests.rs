@@ -101,7 +101,7 @@ fn cases() -> Vec<Case> {
         conditioned.column_mut(j).mapv_inplace(|value| (value - mean) / scale);
     }
     let marginals = |parts: &[&Array2<f64>]| {
-        TensorProductDesignOperator::new(parts.iter().map(|&part| Arc::new(part.clone())).collect())
+        tensor_product_design(parts.iter().map(|&part| DesignMatrix::from(part)).collect())
             .expect("marginals")
     };
     let by_time = |covariates: DesignMatrix| {
