@@ -549,7 +549,7 @@ fn a_gradient_of_the_wrong_length_is_named() {
         problem.closed_form(|_: &Array1<f64>| Ok(evaluation(0.0, Array1::zeros(1), None)));
     let refusal =
         problem.run(&mut objective, "a short gradient").expect_err("one slope of two").to_string();
-    for part in ["gradient length mismatch", "got 1", "expected 2"] {
+    for part in ["outer gradient has shape", "[1]", "expected 2"] {
         assert!(refusal.contains(part), "{refusal}");
     }
 }

@@ -750,7 +750,8 @@ impl<V: Clone> RecentPoints<V> {
 /// `RemlState` lives (#4595). Design, response, weights, offset, bounds and constraints can't, and
 /// `reset_surface` clears every cache itself when it replaces the penalties; their list is held by
 /// identity all the same, so no entry outlives it. All of it is compared exactly and never by a
-/// hash.
+/// hash. The directions the criterion integrates (#784) are not in it: no inner solve reads them,
+/// and `set_skewed_directions` drops what was priced with others.
 #[derive(Clone, PartialEq)]
 pub(crate) struct InnerProblemIdentity {
     /// [`RemlState::frozen_scale`], as bits.
@@ -759,8 +760,6 @@ pub(crate) struct InnerProblemIdentity {
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
     pub(crate) student_t: Option<(u64, u64)>,
     pub(crate) rho_prior: gam_problem::RhoPrior,
-    /// Which directions the criterion integrates (#784).
-    pub(crate) skewed_directions: outer_eval::SkewedDirections,
     pub(crate) penalties: PenaltySurface,
 }
 
@@ -938,6 +937,10 @@ impl EvalCacheManager {
 
     pub(crate) fn invalidate_eval_bundle(&self) {
         *held(&self.current_eval_bundle) = None;
+        self.forget_outer_evaluations();
+    }
+
+    pub(crate) fn forget_outer_evaluations(&self) {
         held(&self.outer_eval_lru).entries.clear();
     }
 

@@ -119,7 +119,13 @@ impl<'a> RemlState<'a> {
         self.skewed_directions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// Another choice is another criterion: what the last one priced goes. The inner solves stay,
+    /// since no direction enters them (#4595).
     pub(crate) fn set_skewed_directions(&self, to: SkewedDirections) {
+        if self.skewed_directions() != to {
+            self.cache_manager.forget_outer_evaluations();
+            self.skewness_corrections.forget();
+        }
         *self.skewed_directions.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = to;
     }
 
@@ -222,8 +228,12 @@ impl<'a> RemlState<'a> {
                 (raw.clone(), vectors, left_out)
             }
             None => {
-                let hessian = bundle.h_total.as_ref();
-                let symmetric = (hessian + &hessian.t()) * 0.5;
+                // A sparse bundle holds no dense Hessian, only the factor its criterion is priced on.
+                let hessian = match &bundle.sparse_exact {
+                    Some(sparse) => Arc::new(sparse.factor.assemble_dense()),
+                    None => Arc::clone(&bundle.h_total),
+                };
+                let symmetric = (&*hessian + &hessian.t()) * 0.5;
                 let (values, vectors) = symmetric.eigh(Side::Lower).map_err(|error| {
                     EstimationError::InvalidInput(format!("the eigenpairs of the Hessian: {error}"))
                 })?;
@@ -510,6 +520,10 @@ impl CorrectionStore {
             }
             None => *held = Some((problem, HashMap::from([(rho, entry)]))),
         }
+    }
+
+    fn forget(&self) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

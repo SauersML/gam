@@ -378,12 +378,6 @@ pub(crate) fn penalty_coord_to_operator(
             self
         }
 
-        fn mul_vec_view(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-            let mut out = Array1::<f64>::zeros(v.len());
-            self.mul_vec_into(v, out.view_mut());
-            out
-        }
-
         fn mul_vec_into(&self, v: ArrayView1<'_, f64>, out: ArrayViewMut1<'_, f64>) {
             self.coord.apply_penalty_view_into(v, self.scale, out);
         }

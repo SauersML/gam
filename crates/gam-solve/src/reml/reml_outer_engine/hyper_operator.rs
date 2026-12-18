@@ -129,12 +129,6 @@ impl HyperOperator for CompositeHyperOperator {
         out
     }
 
-    fn mul_vec_view(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(v.len());
-        self.mul_vec_into(v, out.view_mut());
-        out
-    }
-
     fn mul_vec_into(&self, v: ArrayView1<'_, f64>, mut out: ArrayViewMut1<'_, f64>) {
         if self.dense.is_none() && self.operators.len() == 1 {
             self.operators[0].mul_vec_into(v, out);

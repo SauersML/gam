@@ -227,14 +227,9 @@ pub trait HyperOperator: Send + Sync {
         &NON_DOWNCASTABLE_HYPER_OPERATOR
     }
 
-    /// `B · v` for a view.
-    fn mul_vec_view(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-        self.mul_vec(&v.to_owned())
-    }
-
     /// `out = B · v`.
     fn mul_vec_into(&self, v: ArrayView1<'_, f64>, mut out: ArrayViewMut1<'_, f64>) {
-        out.assign(&self.mul_vec_view(v));
+        out.assign(&self.mul_vec(&v.to_owned()));
     }
 
     /// `B · F`, with `F` of shape `p × k`.
@@ -496,10 +491,6 @@ impl HyperOperator for DenseMatrixHyperOperator {
 
     fn as_any(&self) -> &(dyn Any + 'static) {
         self
-    }
-
-    fn mul_vec_view(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-        self.matrix.dot(&v)
     }
 
     fn mul_vec_into(&self, v: ArrayView1<'_, f64>, mut out: ArrayViewMut1<'_, f64>) {
