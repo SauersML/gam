@@ -379,6 +379,7 @@ fn inner_residual_shift(
 /// `energy` is the shift the value already holds. Without one, the residual handed over for the
 /// certificate alone is priced the same way and not added to the value. A profiled criterion reads
 /// the penalized deviance through `½ν log D`, which turns an excess in `D` into `D'/φ̂` times as much.
+/// The rounding of a deviance that was read off the factor is such an excess, of either sign.
 fn record_certificate_inputs(
     solution: &InnerSolution<'_>,
     mode_kernel: &dyn HessianFactorization,
@@ -403,6 +404,8 @@ fn record_certificate_inputs(
     let handed = take_certificate_band_residual();
     let source =
         handed.as_ref().map_or(InnerResidualSource::InnerGradient, |(_, source)| *source);
+    let in_the_value =
+        |half_excess: f64| profiled.map_or(half_excess, |profile| profile.data_fit_rate(half_excess));
     let energy = energy.or_else(|| {
         let (residual, _) = handed?;
         if residual.as_array().len() != mode_kernel.dim() {
@@ -413,9 +416,12 @@ fn record_certificate_inputs(
             None => residual,
         };
         let half_energy = 0.5 * reduced.as_array().dot(&mode_kernel.solve(reduced.as_array()));
-        Some(profiled.map_or(half_energy, |profile| profile.data_fit_rate(half_energy)))
+        Some(in_the_value(half_energy))
     });
-    if let Some(energy) = energy.filter(|energy| energy.is_finite()) {
+    let rounding = in_the_value(0.5 * solution.hessian_op.deviance_rounding());
+    if let Some(energy) =
+        energy.map(|energy| energy.abs() + rounding).filter(|energy| energy.is_finite())
+    {
         record_certificate_inner_residual(InnerResidualCharge { energy, source });
     }
 }
