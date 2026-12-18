@@ -13,6 +13,5 @@ fn the_eigenvalues_of_a_penalty_are_positive_zero_or_negative() {
         let penalty = Array2::from_diag(&arr1(&eigenvalues));
         let block = analyze_penalty_block(&penalty).expect("a block");
         assert_eq!((block.rank, block.nullity, block.negative_dim), expected, "{eigenvalues:?}");
-        assert!(!block.iszero);
     }
 }

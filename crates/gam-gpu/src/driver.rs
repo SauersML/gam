@@ -21,15 +21,9 @@ use std::sync::OnceLock;
 
 use super::gpu_error::GpuError;
 
-// NOTE (#1017): the `DriverApi` / `CudaWorkingState` / `DeviceAllocation` cluster
-// that lived here was REMOVED. It created a SEPARATE user CUDA context via
-// `cuCtxCreate` — distinct from cudarc's device PRIMARY context (cuDevicePrimaryCtxRetain)
-// that the live GPU path actually uses — which is the documented cause of the
-// cuBLAS NOT_INITIALIZED handle failures (handles bind to whichever
-// context is current). The cluster had ZERO consumers once the runtime routed
-// through `cuda_context_for` (the primary context) in `device_runtime.rs`, so it
-// was dead dual-context code. Keep ONE context model: the cudarc primary context.
-// Do not reintroduce `cuCtxCreate` for issuing work.
+// All work runs in cudarc's primary context (`cuda_context_for`). A second one from `cuCtxCreate`
+// would take the cuBLAS handles that are created while it is current, and they fail with
+// NOT_INITIALIZED on the primary one (#1017).
 
 /// Bind to a CUDA driver that is ALREADY RESIDENT in this process, if any.
 ///

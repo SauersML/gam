@@ -1717,10 +1717,6 @@ pub(crate) enum StationarityBoundSource {
     /// representable (#2627, #2954). Stationarity against it says nothing about the data, so the
     /// point is refused and not railed. The bound is the decrement's.
     RepresentabilityFace,
-    /// The polish backtracked along its Newton step to where the model's own decrease reaches
-    /// `band_f`, and neither a step nor a limit face lowered the criterion by more (#3012). The
-    /// promised decrease is not there, and the point is refused. The bound is the decrement's.
-    NewtonBacktrackUnresolved,
 }
 
 impl StationarityBoundSource {
@@ -1733,7 +1729,6 @@ impl StationarityBoundSource {
             Self::NewtonDecrement => "newton-decrement",
             Self::NewtonDecrementUndecided => "newton-decrement-undecided",
             Self::RepresentabilityFace => "representability-face",
-            Self::NewtonBacktrackUnresolved => "newton-backtrack-unresolved",
         }
     }
 

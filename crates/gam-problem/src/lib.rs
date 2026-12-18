@@ -48,6 +48,8 @@ pub mod serde_finite;
 pub mod laplace_sampler_contract;
 pub mod row_reduction;
 #[cfg(test)]
+mod hyper_operator_tests;
+#[cfg(test)]
 mod projected_factor_cache_tests;
 mod seeding;
 pub mod solver_contract;
@@ -552,6 +554,10 @@ impl HyperOperator for DenseMatrixHyperOperator {
         }
     }
 
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        gam_linalg::faer_ndarray::fast_ab(&self.matrix, factor)
+    }
+
     fn mul_basis_columns_into(&self, start: usize, mut out: ArrayViewMut2<'_, f64>) {
         let end = start + out.ncols();
         assert!(end <= self.matrix.ncols());
@@ -623,6 +629,15 @@ impl HyperOperator for BlockLocalDrift {
         let v_block = v.slice(ndarray::s![self.start..self.end]);
         let mut out_block = out.slice_mut(ndarray::s![self.start..self.end]);
         dense::matvec_into(&self.local, v_block, out_block.view_mut());
+    }
+
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        assert_eq!(factor.nrows(), self.total_dim);
+        let rows = factor.slice(ndarray::s![self.start..self.end, ..]);
+        let mut out = Array2::zeros(factor.raw_dim());
+        out.slice_mut(ndarray::s![self.start..self.end, ..])
+            .assign(&gam_linalg::faer_ndarray::fast_ab(&self.local, &rows));
+        out
     }
 
     fn scaled_add_mul_vec(
