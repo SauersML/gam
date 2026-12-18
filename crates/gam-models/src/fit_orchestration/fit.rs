@@ -68,7 +68,6 @@ fn survival_pirls_options(
         firth_bias_reduction: false,
         coefficient_lower_bounds: lower_bounds.cloned(),
         linear_constraints: None,
-        initial_lm_lambda: None,
     }
 }
 
