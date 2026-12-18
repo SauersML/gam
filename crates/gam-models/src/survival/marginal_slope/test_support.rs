@@ -62,8 +62,8 @@ impl SurvivalMarginalSlopeFamily {
         states: &[ParameterBlockState],
     ) -> Result<FlexRow, String> {
         let q = self.row_dynamic_q_values(row, states)?;
-        let primary = flex_primary_slices(self);
-        self.flex_row(row, states, &primary, [q.q0, q.q1, q.qd1])
+        let flex = self.flex_rows_at(states)?.ok_or("a fit without a deviation")?;
+        flex.at(row, [q.q0, q.q1, q.qd1], states[2].eta[row])
     }
 }
 

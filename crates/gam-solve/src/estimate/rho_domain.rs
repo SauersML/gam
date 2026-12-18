@@ -232,10 +232,20 @@ fn shared_columns_companions<'a, S: ndarray::Data<Elem = f64> + 'a>(
 }
 
 /// Orthonormal frame of the null space of a symmetric PSD matrix, classified at
-/// the pseudo-determinant's positive-eigenvalue threshold. `None` when the
-/// eigendecomposition fails.
-pub(crate) fn psd_null_frame(matrix: &Array2<f64>) -> Option<Array2<f64>> {
-    split_blocks(std::slice::from_ref(matrix))?.pop().map(|block| block.null)
+/// the pseudo-determinant's positive-eigenvalue threshold, and how far rounding can have turned a
+/// unit vector of it out of that space. `None` when the eigendecomposition fails.
+///
+/// The decomposition is that of a matrix within `p·ε·‖S‖` of this one, which turns the null space by
+/// at most this over the least positive eigenvalue (Davis & Kahan 1970).
+pub(crate) fn psd_null_frame(matrix: &Array2<f64>) -> Option<(Array2<f64>, f64)> {
+    let block = split_blocks(std::slice::from_ref(matrix))?.pop()?;
+    let tilt = match (block.eigenvalues.first(), block.eigenvalues.last()) {
+        (Some(least), Some(largest)) => {
+            matrix.nrows() as f64 * f64::EPSILON * largest / least
+        }
+        _ => 0.0,
+    };
+    Some((block.null, tilt))
 }
 
 /// A penalty range's weighted Gram. Columns that never share a row (a factor's

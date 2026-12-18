@@ -612,14 +612,15 @@ impl EventHistoryFamily {
         key
     }
 
-    /// Value and Hessian of the log-likelihood in coefficient space ([`Self::louis_joint`]),
-    /// generic in the scalar so a seeded scalar yields directional derivatives.
+    /// Value and Hessian of the log-likelihood in coefficient space, with a free rate also
+    /// its gradient ([`Self::louis_joint`]), generic in the scalar so a seeded scalar yields
+    /// directional derivatives.
     fn evaluate_generic<S: Directional>(
         &self,
         states: &[ParameterBlockState],
         u: Option<&Array1<f64>>,
         v: Option<&Array1<f64>>,
-    ) -> Result<(S, Vec<S>), String> {
+    ) -> Result<(S, Vec<S>, Option<Vec<S>>), String> {
         self.validate_states(states)?;
         for direction in [u, v].into_iter().flatten() {
             if direction.len() != self.total_width() || direction.iter().any(|x| !x.is_finite()) {
@@ -805,8 +806,11 @@ impl EventHistoryFamily {
         {
             return Ok(Arc::clone(value));
         }
-        let (loglik, hessian) = self.evaluate_generic::<f64>(states, None, None)?;
-        let gradient = self.exact_gradient(states)?;
+        let (loglik, hessian, swept) = self.evaluate_generic::<f64>(states, None, None)?;
+        let gradient = match swept {
+            Some(gradient) => gradient,
+            None => self.exact_gradient(states)?,
+        };
         let total = self.total_width();
         let mut negative_hessian = Array2::<f64>::zeros((total, total));
         for i in 0..total {
@@ -841,7 +845,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, hessian) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
+        let (_, hessian, _) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -860,7 +864,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, hessian) = self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
+        let (_, hessian, _) = self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -2771,7 +2775,7 @@ fn added_atom_probe_on_mesh(
 fn loading_curvature(probe: &EventHistoryFamily, states: &[ParameterBlockState]) -> Result<Array2<f64>, EventHistoryError> {
     let marks = probe.marks();
     let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-    let (_, hessian) = probe.louis_joint(states, &beta)?;
+    let (_, hessian, _) = probe.louis_joint(states, &beta)?;
     if hessian.iter().any(|x| !x.is_finite()) {
         return Err(EventHistoryError::NumericalFailure {
             reason: format!(

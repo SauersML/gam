@@ -126,6 +126,9 @@ pub use types::*;
 pub use workspace_cache::*;
 
 #[cfg(test)]
+mod ispline_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

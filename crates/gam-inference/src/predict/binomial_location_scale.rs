@@ -353,7 +353,8 @@ mod tests {
         }
     }
 
-    /// With a warp the mean is that of the probabilities of drawn coefficients.
+    /// With a warp the mean is that of the probabilities of drawn coefficients. Their normal law
+    /// gives some warps that fall somewhere. A saved model may not have one, so `η` is added up here.
     #[test]
     fn the_mean_of_a_warped_link_is_that_of_its_draws() {
         use rand::SeedableRng;
@@ -362,6 +363,7 @@ mod tests {
         let variances: Array1<f64> = array![0.2, 10.0, 0.4, 0.3, 0.2, 0.1, 0.1, 0.1];
         let input = intercepts(array![0.0], array![0.0]);
         let mut rng = rand::rngs::StdRng::seed_from_u64(99);
+        let warp = model(&beta).link_wiggle.expect("a warp");
         let draws = 80_000;
         let sampled = (0..draws)
             .map(|_| {
@@ -369,7 +371,9 @@ mod tests {
                     let deviate: f64 = StandardNormal.sample(&mut rng);
                     beta[index] + variances[index].sqrt() * deviate
                 });
-                normal_cdf(model(&drawn).linear_predictor(&input).expect("η")[0])
+                let (argument, _, _) = standardized_argument(drawn[0], drawn[1]);
+                let basis = warp.basis_row_scalar(argument).expect("a row");
+                normal_cdf(argument + basis.dot(&drawn.slice(s![2..])))
             })
             .sum::<f64>()
             / f64::from(draws);

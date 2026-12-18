@@ -173,6 +173,7 @@ pub use spec::*;
 pub(crate) use crate::bms::flex_index::{CalibrationLaw, Deviations};
 pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
 pub(crate) use timepoint_exact::flex_row::scores::FlexRowInScores;
+pub(crate) use intercept::FlexRows;
 
 #[cfg(test)]
 mod test_support;

@@ -44,7 +44,7 @@ pub(crate) use index_line::{CutGaussian, CutLine, HazardLine};
 /// of the reported uncertainty is below what the uncertainty itself resolves.
 pub(crate) const RELATIVE_ACCURACY: f64 = 1e-2;
 
-/// Nodes per replicate lattice of the first pass: a starting point that the certificate doubles
+/// Nodes per replicate of the first pass: a starting point that the certificate doubles
 /// from.
 const INITIAL_NODES: usize = 1 << 8;
 
@@ -130,7 +130,7 @@ impl Shape {
     }
 }
 
-/// The nodes one pass adds to one replicate lattice.
+/// The nodes one pass adds to one replicate.
 struct NodeSet {
     log_weight: Vec<f64>,
     /// Nodes × coefficients.
@@ -275,7 +275,7 @@ impl CoefficientLaw {
         INITIAL_NODES << pass
     }
 
-    /// The nodes pass `pass` adds to one replicate lattice.
+    /// The nodes pass `pass` adds to one replicate.
     fn node_set(&self, pass: usize, replicate: usize) -> Result<NodeSet, String> {
         let first = if pass == 0 { 0 } else { self.nodes_after(pass - 1) };
         let last = self.nodes_after(pass);
@@ -309,7 +309,7 @@ impl CoefficientLaw {
     /// that block. Splitting them lets a caller share the work a whole block or a whole time grid
     /// has in common.
     ///
-    /// Each replicate lattice of the rule is doubled until every functional of a row is within
+    /// Each replicate of the rule is doubled until every functional of a row is within
     /// [`RELATIVE_ACCURACY`] on the spread of the replicates, and a certified row is not evaluated
     /// again. The nodes are consumed in one fixed order, so the result does not depend on the
     /// thread count.
@@ -464,7 +464,7 @@ impl CoefficientLaw {
             }
             if let Some(empty) = weights.log_scale.iter().position(|scale| !scale.is_finite()) {
                 return Err(format!(
-                    "coefficient law: replicate lattice {empty} accumulated no node inside the \
+                    "coefficient law: replicate {empty} accumulated no node inside the \
                      fit's cone"
                 ));
             }
