@@ -286,7 +286,11 @@ fn prediction_design(
     })
 }
 
-fn build_predict_input_for_model_inner(
+/// Build a `PredictInput` for model types with one response per row.
+///
+/// Survival prediction has its own design assembly because it needs entry/exit
+/// time geometry before it can call the same predictor/output machinery.
+pub fn build_predict_input_for_model(
     model: &FittedModel,
     data: ndarray::ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
@@ -487,31 +491,6 @@ fn build_predict_input_for_model_inner(
             transformation_normal::predict_input(model, &design, offset)
         }
     }
-}
-
-/// Build a `PredictInput` for model types with one response per row.
-///
-/// Survival prediction has its own design assembly because it needs entry/exit
-/// time geometry before it can call the same predictor/output machinery.
-pub fn build_predict_input_for_model(
-    model: &FittedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    offset: &Array1<f64>,
-    offset_noise: &Array1<f64>,
-    noise_offset_supplied: bool,
-) -> Result<PredictInput, String> {
-    build_predict_input_for_model_inner(
-        model,
-        data,
-        col_map,
-        training_headers,
-        offset,
-        offset_noise,
-        noise_offset_supplied,
-    )
-    .map_err(Into::into)
 }
 
 impl FittedModel {
