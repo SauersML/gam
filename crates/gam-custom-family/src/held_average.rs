@@ -5,9 +5,8 @@
 //! [`gam_problem::HeldDirection`] holds such a fit at a place `c` with `h_c(β) = ½τ(vᵀβ − c)²`.
 //! Where the places have weights with `∫ e^{−h_c(β)} w(c) dc = 1` for every `β`, the posterior is
 //! the average of the held ones, and its integral, its mean and its covariance come from theirs.
-//! Each held fit has an ordinary mode, which the search evaluates like any other. The caller
-//! chooses the places and knows their shares; here they become the one point a fit is assembled
-//! from.
+//! Each held fit has an ordinary mode. The caller chooses the places and knows their shares; here
+//! they become the one point a fit is assembled from.
 
 use super::*;
 
@@ -16,12 +15,52 @@ pub struct HeldMode {
     pub share: f64,
     /// The options that hold the direction there.
     pub options: BlockwiseFitOptions,
-    pub selection: CustomFamilyJointHyperModeSelection,
+    pub solved: CustomFamilyJointHyperOwnedResult,
+}
+
+/// The mean and the covariance of the coefficients under the law at one mode, which `options` solved.
+fn law_at<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    mode: &CustomFamilyOwnedMode,
+) -> Result<(Array1<f64>, Array2<f64>), CustomFamilyError> {
+    let options = BlockwiseFitOptions { compute_covariance: true, ..options.clone() };
+    let law = compute_joint_posterior(family, specs, &mode.inner, &options)?;
+    let covariance = law.covariance_conditional.ok_or_else(|| {
+        let declined = law
+            .geometry
+            .constrained_posterior
+            .as_ref()
+            .and_then(|geometry| geometry.decline())
+            .map_or_else(|| "no reason was given".to_string(), |decline| decline.summary());
+        CustomFamilyError::Optimization {
+            context: "the law at one mode of an average",
+            reason: format!("it has no covariance: {declined}"),
+        }
+    })?;
+    let mean = law
+        .reported_beta
+        .unwrap_or_else(|| flatten_state_betas(&mode.inner.block_states, specs));
+    Ok((mean, covariance))
+}
+
+/// The mean and the standard deviation of `vᵀβ`, with `v` the `direction`, under the law at `mode`,
+/// which `options` solved.
+pub fn extent_along<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    mode: &CustomFamilyJointHyperModeSelection,
+    direction: &Array1<f64>,
+) -> Result<[f64; 2], CustomFamilyError> {
+    let (mean, covariance) = law_at(family, specs, options, &mode.mode)?;
+    Ok([direction.dot(&mean), direction.dot(&covariance.dot(direction)).sqrt()])
 }
 
 /// The average of `places` as one normal law with its mean and covariance, which the fit's
 /// assembly cuts at the family's bounds like every other law. `specs` hold no direction, and
-/// `objective` is the averaged criterion. The shares add up to one.
+/// `objective` is the criterion the fit reports. The shares add up to one.
 ///
 /// The published coefficients are a mean and not a mode, so nothing is stationary at them but the
 /// law itself. Its precision is `C⁻¹`, and what the penalties do not account for is the data's.
@@ -40,30 +79,14 @@ pub fn average_of_held_modes<F: CustomFamily + Clone + Send + Sync + 'static>(
 
     let mut laws = Vec::with_capacity(places.len());
     for place in &places {
-        let owned = &place.selection.mode;
+        let owned = &place.solved.mode;
         if !same_bits(&owned.rho, &rho) {
             return Err(CustomFamilyError::InvalidInput {
                 context,
                 reason: "a place was solved at other smoothing strengths".to_string(),
             });
         }
-        let options = BlockwiseFitOptions { compute_covariance: true, ..place.options.clone() };
-        let law = compute_joint_posterior(family, specs, &owned.inner, &options)?;
-        let covariance = law.covariance_conditional.ok_or_else(|| {
-            failed(format!(
-                "a place with a share of {:.1e} has no covariance: {}",
-                place.share,
-                law.geometry
-                    .constrained_posterior
-                    .as_ref()
-                    .and_then(|geometry| geometry.decline())
-                    .map_or_else(|| "no reason was given".to_string(), |decline| decline.summary()),
-            ))
-        })?;
-        let mean = law
-            .reported_beta
-            .unwrap_or_else(|| flatten_state_betas(&owned.inner.block_states, specs));
-        laws.push((mean, covariance));
+        laws.push(law_at(family, specs, &place.options, owned)?);
     }
     let mut mean = Array1::<f64>::zeros(width);
     for (place, (at, _)) in places.iter().zip(&laws) {
@@ -81,12 +104,12 @@ pub fn average_of_held_modes<F: CustomFamily + Clone + Send + Sync + 'static>(
     let precision = spd_covariance_from_precision(&covariance, "covariance of the average")?;
     let psi_scores = averaged_psi_scores(&places, &laws, &mean, &precision, rho.len());
 
-    let cycles: usize = places.iter().map(|place| place.selection.mode.inner.cycles).sum();
+    let cycles: usize = places.iter().map(|place| place.solved.mode.inner.cycles).sum();
     let CustomFamilyOwnedMode { hyper_values, mut inner, .. } = places
         .into_iter()
         .max_by(|left, right| left.share.total_cmp(&right.share))
         .ok_or_else(|| failed("it has no places".to_string()))?
-        .selection
+        .solved
         .mode;
     set_states_from_flat_beta(&mut inner.block_states, specs, &mean)?;
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
@@ -142,8 +165,8 @@ fn averaged_psi_scores(
 ) -> Option<Array2<f64>> {
     let mut moved: Option<Array2<f64>> = None;
     for (place, (at, within)) in places.iter().zip(laws) {
-        let scores = place.selection.mode.psi_scores.as_ref()?;
-        let slopes = place.selection.result.gradient.slice(s![strengths..]);
+        let scores = place.solved.mode.psi_scores.as_ref()?;
+        let slopes = place.solved.result.gradient.slice(s![strengths..]);
         let away = at - mean;
         let moved = moved.get_or_insert_with(|| Array2::zeros(scores.dim()));
         moved.scaled_add(place.share, &within.dot(scores));
@@ -234,7 +257,7 @@ mod tests {
                     joint_penalties: Some(Arc::new(bundle)),
                     ..BlockwiseFitOptions::default()
                 };
-                let selection = CustomFamilyJointHyperModeSelection {
+                let solved = CustomFamilyJointHyperOwnedResult {
                     result: CustomFamilyJointHyperResult {
                         objective,
                         gradient: array![0.0, -a.dot(&away)],
@@ -245,8 +268,6 @@ mod tests {
                         },
                         inner_converged: true,
                     },
-                    selected_candidate: 0,
-                    rejected_candidates: vec![None],
                     mode: CustomFamilyOwnedMode {
                         objective,
                         rho,
@@ -255,7 +276,7 @@ mod tests {
                         psi_scores: Some(array![[-a[0]], [-a[1]]]),
                     },
                 };
-                HeldMode { share: (-objective).exp(), options, selection }
+                HeldMode { share: (-objective).exp(), options, solved }
             })
             .collect();
         let total: f64 = places.iter().map(|place| place.share).sum();
