@@ -18,8 +18,8 @@ pub(crate) struct DecrementResolution {
 pub(crate) struct JointSpectralNewtonStep {
     pub(crate) delta: Array1<f64>,
     /// The multiplier `λ` in `(H + λI)δ = rhs`: zero inside the region, positive on its
-    /// boundary, `None` for the reflected step of an indefinite model without a region.
-    pub(crate) trust_region_shift: Option<f64>,
+    /// boundary.
+    pub(crate) trust_region_shift: f64,
 }
 
 /// The eigendecomposition of a penalized Hessian `H` in coordinates in which the region is a ball
@@ -261,23 +261,12 @@ impl WhitenedHessianSpectrum {
         }));
         JointSpectralNewtonStep {
             delta,
-            trust_region_shift: Some(lambda),
+            trust_region_shift: lambda,
         }
     }
 
-    /// The exact minimizer of the model within `radius`; a radius that is not positive and
-    /// finite stands for no region.
+    /// The exact minimizer of the model within `radius`, which is positive and finite.
     pub(crate) fn trust_region_step(&self, radius: f64) -> JointSpectralNewtonStep {
-        if !(radius.is_finite() && radius > 0.0) {
-            // Nothing bounds the step along a flat mode, and an indefinite model has no minimum.
-            // The step with every resolved curvature reflected to `|γ|` is a finite descent
-            // direction, and Newton's where the model is convex.
-            let convex = !self.has_resolvable_negative_curvature();
-            return JointSpectralNewtonStep {
-                delta: self.step_from(self.resolved().map(|(k, gamma, c)| (k, c / gamma.abs()))),
-                trust_region_shift: convex.then_some(0.0),
-            };
-        }
         let Some(lowest) = self.moving().map(|(_, gamma, _)| gamma).reduce(f64::min) else {
             return self.shifted_step(0.0, None);
         };
@@ -499,9 +488,8 @@ mod tests {
             assert_eq!(spectrum.resolved().count(), 1);
             spectrum.trust_region_step(radius).delta
         };
-        for gauge in [step(0.6, 10.0), step(0.0, f64::INFINITY)] {
-            assert!((gauge[0] - 0.5).abs() < 1e-10 && gauge[1] == 0.0, "{gauge}");
-        }
+        let gauge = step(0.6, 10.0);
+        assert!((gauge[0] - 0.5).abs() < 1e-10 && gauge[1] == 0.0, "{gauge}");
         let slope = step(0.4, 10.0);
         assert!((length(&slope) - 10.0).abs() < 1e-8, "{slope}");
         assert!(slope[1] > 9.9 && slope[0] > 0.48, "{slope}");
@@ -577,7 +565,7 @@ mod tests {
             let step = spec.trust_region_step(radius);
             let norm = step.delta.dot(&step.delta).sqrt();
             assert!((norm - length).abs() <= 1.0e-6 * length, "{pole:e}: length {norm}");
-            let shift = step.trust_region_shift.expect("trust-region solution");
+            let shift = step.trust_region_shift;
             assert!(shift > 0.0);
             assert_eq!(
                 shift > spec.negative_curvature_fill_bar(),
@@ -598,7 +586,7 @@ mod tests {
         let rhs = array![1.0, 0.5];
         let spec = exact(&array![[1.0e12, 0.0], [0.0, 1.0]], &rhs);
         assert!(spec.numerical_floor < 1.0 && 1.0 < spec.null_cutoff);
-        let step = spec.trust_region_step(f64::INFINITY);
+        let step = spec.trust_region_step(10.0);
         assert!((step.delta[1] - 0.5).abs() < 1e-10, "{}", step.delta);
         let decrement = spec.newton_decrement();
         assert!(decrement < 1e-10, "{decrement}");

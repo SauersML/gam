@@ -215,12 +215,12 @@ impl FaceModel {
         if feasible_fraction(constraints, beta, &delta)?.0 == 1.0 {
             return onto_bounds(delta, beta, constraints, &self.pinned);
         }
-        let shift = free.trust_region_shift.unwrap_or(0.0);
-        let (mut best, mut face) = self.step_against_walls(beta, constraints, radius, shift)?;
+        let (mut best, mut face) =
+            self.step_against_walls(beta, constraints, radius, free.trust_region_shift)?;
         // The convexified step is blind to a negative direction the right-hand
         // side does not excite, so a saddle is left along that direction itself,
         // on whichever side the walls leave open.
-        if radius.is_finite() && self.spectrum.has_resolvable_negative_curvature() {
+        if self.spectrum.has_resolvable_negative_curvature() {
             let mut best_reduction = self.reduction(&best);
             for length in [radius, -radius] {
                 let mut ray = self.most_negative_direction() * length;
@@ -794,30 +794,6 @@ mod tests {
         );
     }
 
-    /// Without a radius a null mode takes no step and a negative one takes the step of its
-    /// magnitude, up to the wall it meets.
-    #[test]
-    fn a_singular_or_indefinite_model_has_a_step_without_a_radius() {
-        let free = |hessian: Array2<f64>, rhs: Array1<f64>| {
-            let beta = Array1::zeros(rhs.len());
-            let model = unpenalized(&hessian, &rhs, &Array1::ones(beta.len()), &beta, None)
-                .expect("model");
-            model.step(&beta, None, f64::INFINITY).expect("step")
-        };
-        let step = free(array![[1.0, 1.0], [1.0, 1.0]], array![3.0, 1.0]);
-        assert_close(&step, &[1.0, 1.0], 1e-12);
-        let step = free(array![[3.0, 0.0], [0.0, -2.0]], array![3.0, 2.0]);
-        assert_close(&step, &[1.0, 1.0], 1e-12);
-
-        let set = walls(array![[1.0]], array![1.0]);
-        let beta = array![1.5];
-        let model =
-            unpenalized(&array![[-1.0]], &array![-1.0], &array![1.0], &beta, Some(&set))
-                .expect("model");
-        let step = model.step(&beta, Some(&set), f64::INFINITY).expect("step");
-        assert_close(&step, &[-0.5], 1e-12);
-    }
-
     /// The region measures a step by the curvature along each coefficient.
     #[test]
     fn the_region_weighs_each_coefficient_by_its_scale() {
@@ -854,8 +830,14 @@ mod tests {
                 penalty: &penalty,
             };
             let model = FaceModel::new(at, &beta, None).expect("model");
-            let step = model.step(&beta, None, f64::INFINITY).expect("step");
-            assert_close(&step, (&across * 0.5).as_slice().expect("contiguous"), 1e-12);
+            let step = model.step(&beta, None, 2.0).expect("step");
+            let along = step.dot(&across);
+            assert_close(&step, (&across * along).as_slice().expect("contiguous"), 1e-12);
+            if curvature > 0.0 {
+                assert!((along - 0.5).abs() < 1e-12, "{along}");
+            } else {
+                assert!((model.length(&step) - 2.0).abs() < 1e-8, "{step}");
+            }
         }
     }
 
