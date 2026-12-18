@@ -449,38 +449,11 @@ pub(crate) fn optimize_external_design_with_specs(
     let (log_likelihood, log_likelihood_normalization) = if dispersion.is_zero {
         (0.0, LogLikelihoodNormalization::UserProvided)
     } else {
-        // The kernel reads a concrete `φ`, which a profiled Gaussian's metadata
-        // does not carry (#2096). The fit still publishes it as profiled.
-        let mut reporting = likelihood.clone();
-        if matches!(reporting.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
-            reporting.scale = LikelihoodScaleMetadata::FixedDispersion {
-                phi: standard_deviation * standard_deviation,
-            };
-        }
-        let value = pirls::evaluate_full_log_likelihood_from_eta(
-            y,
-            eta.view(),
-            &reporting,
-            w,
-        )?;
-        (value.total(), LogLikelihoodNormalization::Full)
+        let value =
+            pirls::fitted_log_likelihood(y, eta.view(), &likelihood, standard_deviation, w)?;
+        (value, LogLikelihoodNormalization::Full)
     };
-    let fitted_link = match cfg.link_kind.clone() {
-        InverseLink::Mixture(state) => FittedLinkState::Mixture {
-            state,
-            covariance: None,
-        },
-        InverseLink::LatentCLogLog(state) => FittedLinkState::LatentCLogLog { state },
-        InverseLink::Sas(state) => FittedLinkState::Sas {
-            state,
-            covariance: None,
-        },
-        InverseLink::BetaLogistic(state) => FittedLinkState::BetaLogistic {
-            state,
-            covariance: None,
-        },
-        InverseLink::Standard(_) => FittedLinkState::Standard(None),
-    };
+    let fitted_link = FittedLinkState::from(cfg.link_kind.clone());
     let mut result = ExternalOptimResult {
         log_lambdas: rho,
         lambdas,

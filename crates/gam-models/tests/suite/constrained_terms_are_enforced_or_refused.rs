@@ -100,6 +100,54 @@ fn the_standard_fit_enforces_the_constraint() {
     assert!((0.0..0.05).contains(&slope), "slope {slope:e} of a falling response");
 }
 
+/// `bounded()` has a fit of its own. What it reports is the deviance and the log-density of the
+/// response at the fitted means, as every other fit does, so that `AIC` compares the two.
+#[test]
+fn a_bounded_fit_reports_its_deviance_and_its_log_density() {
+    let data = table();
+    let column = |name: &str| {
+        let at = data.headers.iter().position(|header| header == name).expect("the column");
+        data.values.column(at).to_vec()
+    };
+    let x = column("x");
+    for (name, response) in [("gaussian", "y"), ("gamma", "positive"), ("binomial", "binary")] {
+        let formula = format!("{response} ~ bounded(x, min=-3, max=4)");
+        let fit = match fit_from_formula(&formula, &data, &family(name)) {
+            Ok(FitResult::Standard(fit)) => fit.fit,
+            Ok(_) => panic!("{formula}: expected a standard fit"),
+            Err(error) => panic!("{formula}: {error}"),
+        };
+        let phi = fit.standard_deviation.powi(2);
+        let (mut deviance, mut log_likelihood) = (0.0, 0.0);
+        for (x, y) in x.iter().zip(column(response)) {
+            let eta = fit.beta[0] + fit.beta[1] * x;
+            let (unit_deviance, log_density) = match name {
+                "gaussian" => {
+                    let square = (y - eta).powi(2);
+                    (square, -0.5 * (2.0 * std::f64::consts::PI * phi).ln() - 0.5 * square / phi)
+                }
+                "gamma" => {
+                    let (ratio, shape) = (y / eta.exp(), 1.0 / phi);
+                    let log_density =
+                        shape * (shape * ratio).ln() - shape * ratio - y.ln() - libm::lgamma(shape);
+                    (2.0 * (ratio - 1.0 - ratio.ln()), log_density)
+                }
+                _ => {
+                    let log_density = if y == 1.0 { -(-eta).exp().ln_1p() } else { -eta.exp().ln_1p() };
+                    (-2.0 * log_density, log_density)
+                }
+            };
+            deviance += unit_deviance;
+            log_likelihood += log_density;
+        }
+        let close = |got: f64, want: f64, what: &str| {
+            assert!((got - want).abs() <= 1e-8 * want.abs(), "{name}: {what} {got} against {want}");
+        };
+        close(fit.deviance, deviance, "deviance");
+        close(fit.log_likelihood, log_likelihood, "log-likelihood");
+    }
+}
+
 #[test]
 fn a_family_that_reads_no_constraint_refuses_the_term() {
     let data = table();
