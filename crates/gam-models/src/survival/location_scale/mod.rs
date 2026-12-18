@@ -93,7 +93,6 @@ use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
-use rayon::slice::ParallelSliceMut;
 
 use std::sync::Arc;
 
