@@ -348,8 +348,8 @@ impl RunRows {
 
 impl SparseFactorDesign {
     /// The triangle of `√W·X`, or of `√W·[X z]` with a response `z`, for weights that are not
-    /// negative: what a QR of the rows gives, with a rounding relative to the length of each column.
-    /// Directions of `X` below that rounding are zero rows, and no share of the response is in them.
+    /// negative: what a QR of the rows gives, with a rounding relative to each column's length.
+    /// Directions of `X` below that rounding are zero rows without a share of the response.
     pub fn weighted_row_root(
         &self,
         weights: ArrayView1<'_, f64>,
@@ -366,16 +366,20 @@ impl SparseFactorDesign {
         for (mut column, unit) in root.columns_mut().into_iter().zip(&units) {
             column /= *unit;
         }
-        // The rows from `p` on belong to the response alone, however few directions `X` has.
         let rank = root.nrows();
-        let mut stacked = Array2::<f64>::zeros((rank.max(p) + 1, p + gram.columns - q).f());
+        let columns = p + gram.columns - q;
+        let mut stacked = Array2::<f64>::zeros((rank.max(columns), columns).f());
         let of_design = fast_ab(&root.slice(s![.., ..q]), &self.transform);
         stacked.slice_mut(s![..rank, ..p]).assign(&of_design);
         if response.is_some() {
             stacked.slice_mut(s![..rank, p]).assign(&root.column(q));
-            stacked[[rank.max(p), p]] = unreachable.sqrt() / units[q];
         }
-        Ok(householder_r(stacked))
+        let mut upper = householder_r(stacked);
+        if response.is_some() {
+            // Added after the QR, which may move it up into the row of a direction `X` lacks.
+            upper[[p, p]] = upper[[p, p]].hypot(unreachable.sqrt() / units[q]);
+        }
+        Ok(upper)
     }
 
     /// `(XF)ᵀ·diag(w)·XF` for weights of either sign, or `None` where the product of the rows of
@@ -468,8 +472,10 @@ mod tests {
         for (got, wanted_one) in got.iter().zip(&wanted) {
             assert!((got - wanted_one).abs() <= 1e-13 * wanted[0], "{got:e}, not {wanted_one:e}");
         }
+        // Each way rounds the rows once, which turns the weakest direction by this much.
+        let turned = f64::EPSILON * wanted[0] / wanted[p - 1];
         let (rho, wanted) = (upper[[p, p]].abs(), expected[[p, p]].abs());
-        assert!((rho - wanted).abs() <= 1e-12 * wanted, "{rho}, not {wanted}");
+        assert!((rho - wanted).abs() <= turned * wanted, "{rho}, not {wanted}: {turned:e}");
         let far = root(&(&z * 1e200));
         assert!((far[[p, p]].abs() / 1e200 - rho).abs() <= 1e-12 * rho, "{:e}", far[[p, p]]);
     }
