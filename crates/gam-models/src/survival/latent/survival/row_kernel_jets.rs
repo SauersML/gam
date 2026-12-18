@@ -5,20 +5,16 @@
 const LATENT_SURVIVAL_PRIMARY_Q_ENTRY: usize = 0;
 const LATENT_SURVIVAL_PRIMARY_Q_EXIT: usize = 1;
 const LATENT_SURVIVAL_PRIMARY_QDOT_EXIT: usize = 2;
-// Interval-censored right boundary R: q_right = log B(R) shares the time-block
-// coefficients with q_exit (same monotone transform, different time point), so
-// it is a fourth linear functional of the time block, NOT an independent eta
-// channel. It sits before `mu`/`log_sigma` so the "trailing optional log_sigma"
-// invariant used by `active_primary` (= `LATENT_SURVIVAL_PRIMARY_LOG_SIGMA`)
-// keeps q_right always active.
+// `q_right = log B(R)` is a fourth linear functional of the time block, the transform at another time,
+// and no channel of its own. It stands before `mu` and `log_sigma`, so that `log_sigma` stays the last
+// primary, the only one that `active_primary` can leave out.
 const LATENT_SURVIVAL_PRIMARY_Q_RIGHT: usize = 3;
 const LATENT_SURVIVAL_PRIMARY_MU: usize = 4;
 const LATENT_SURVIVAL_PRIMARY_LOG_SIGMA: usize = 5;
 const LATENT_SURVIVAL_PRIMARY_DIM: usize = 6;
 
-/// Certified derivative tower of `f(x) = log(1 - exp(x))` for `x < 0`.
-///
-/// The value uses `log1mexp`; derivative magnitudes are assembled in log space:
+/// The derivatives of `f(x) = log(1 - exp(x))` for `x < 0` up to `derivative_order`; the ones above are
+/// left at zero.
 ///
 /// ```text
 /// |f'|    = r / s
@@ -29,11 +25,7 @@ const LATENT_SURVIVAL_PRIMARY_DIM: usize = 6;
 /// r = exp(x), s = 1 - r.
 /// ```
 ///
-/// This never forms `1/s^k`. If a true derivative magnitude cannot be
-/// represented by `f64`, the routine returns a typed numerical refusal instead
-/// of publishing an infinite jet. Only the derivatives through
-/// `derivative_order` are certified, and the ones above it are left at zero.
-/// There is no clamp or magnitude cutoff.
+/// They are formed in log space, so `1/s^k` never appears, and one that `f64` cannot hold is refused.
 fn latent_unary_derivatives_log1mexp_negative(
     x: f64,
     derivative_order: usize,
@@ -84,13 +76,11 @@ struct LatentKernelPrimaryTerm {
     k: usize,
 }
 
-/// One signed magnitude kept in logarithmic coordinates.
+/// A signed number by the logarithm of its size.
 ///
-/// The latent-kernel recurrence naturally produces derivatives as signed
-/// log-sums.  Keeping that representation through the moment-to-cumulant
-/// conversion is essential: materialising `S_ab / S` and `S_a / S` separately
-/// before computing `S_ab / S - (S_a / S)(S_b / S)` rounds both large moments
-/// and destroys the small curvature left by their cancellation.
+/// The recurrence of the latent kernels gives derivatives as signed sums of logarithms, and the
+/// cumulants are formed from those: `S_ab / S - (S_a / S)(S_b / S)` with both moments rounded first
+/// loses the small curvature that their cancellation leaves.
 #[derive(Clone, Copy, Debug)]
 struct LatentSignedLog {
     log_abs: f64,
@@ -108,18 +98,15 @@ impl LatentSignedLog {
     };
 }
 
-// A pointed cumulant over `r` slots consists of one leading moment and every
-// proper pointed block of sizes `1..r-1`. Multiplication by the complementary
-// rounded moment can at most double an exact expansion's length:
+// A pointed cumulant over `r` slots is one leading moment and every proper pointed block of sizes
+// `1..r-1`, each times a rounded moment, which at most doubles the length of an exact expansion:
 //
 // C₁ = 1
 // C₂ = 1 + 1·2C₁ = 3
 // C₃ = 1 + 1·2C₁ + 2·2C₂ = 15
 // C₄ = 1 + 1·2C₁ + 3·2C₂ + 3·2C₃ = 111.
 //
-// Certifying the final rounding subtracts one candidate binary64, requiring
-// exactly one additional component. These are structural support bounds, not
-// tunable numerical capacities.
+// Certifying the final rounding subtracts one candidate and so needs one component more.
 const LATENT_EXACT_EXPANSION_ORDER1: usize = 1;
 const LATENT_EXACT_EXPANSION_ORDER2: usize = 1 + 2 * LATENT_EXACT_EXPANSION_ORDER1;
 const LATENT_EXACT_EXPANSION_ORDER3: usize =
@@ -142,29 +129,18 @@ const _: () = assert!(LATENT_EXACT_EXPANSION_ORDER3 == 15);
 const _: () = assert!(LATENT_EXACT_EXPANSION_ORDER4 == 111);
 const _: () = assert!(LATENT_EXACT_EXPANSION_CAPACITY == 112);
 
-/// Increasing-magnitude floating-point expansion of at most
-/// [`LATENT_EXACT_EXPANSION_CAPACITY`] components.
+/// A sum of at most [`LATENT_EXACT_EXPANSION_CAPACITY`] binary64 components of increasing size, which
+/// is the value it stands for to within [`Self::unrepresentable_mass`].
 ///
-/// Each component is an exact binary64 and their real sum is the represented
-/// value TO WITHIN [`Self::unrepresentable_mass`]. `TwoSum` and FMA
-/// `TwoProduct` retain every arithmetic residual the format can hold, so the
-/// pointed cumulant polynomial is evaluated exactly over its rounded binary64
-/// moments wherever binary64 is capable of it. The sole rounding occurs in
-/// [`Self::certified_round`], which proves its cell against the components AND
-/// that mass.
+/// `TwoSum` and the fused `TwoProduct` keep every residual that the format can hold, so a pointed
+/// cumulant is evaluated exactly in its rounded moments. It is rounded once, in
+/// [`Self::certified_round`].
 #[derive(Clone, Default)]
 struct LatentExactExpansion {
     /// Inline up to the longest third-order expansion.
     components: SmallVec<[f64; LATENT_EXACT_EXPANSION_ORDER3 + 1]>,
-    /// Outward upper bound on `|exact value − Σ components|` (gam#2714).
-    ///
-    /// `TwoSum` is exact for every finite pair, and `TwoProduct` is exact
-    /// whenever the product stays at or above `2^-970`, so this is `0.0` on
-    /// every expansion the recurrence could already build. It becomes nonzero
-    /// exactly where an FMA residual needs bits under `2^-1074` — see
-    /// [`Self::two_product`] for the bound and its proof — and it is the reason
-    /// a monomial binary64 cannot carry no longer refuses a derivative binary64
-    /// can round perfectly well.
+    /// An upper bound on `|exact value − Σ components|` (gam#2714): `0.0` unless a product fell below
+    /// `2^-970`, where its residual can need bits under `2^-1074` ([`Self::two_product`]).
     unrepresentable_mass: f64,
 }
 
@@ -188,17 +164,12 @@ impl LatentCertifiedCumulant {
 }
 
 impl LatentExactExpansion {
-    /// One subnormal ulp — the outward bound on a single FMA product residual
-    /// that binary64 cannot represent (gam#2714).
+    /// The bound on the part of one product's residual that binary64 cannot hold (gam#2714).
     ///
-    /// In the guarded band `|p| = |fl(a·b)| < 2^-970` the exact residual obeys
-    /// `|r| = |a·b − p| ≤ ulp(p)/2 ≤ 2^-1023`, so `r` lies inside the subnormal
-    /// range where the grid spacing is exactly `2^-1074`. `fma(a, b, −p)`
-    /// returns `r` correctly rounded onto that grid, so its error is at most a
-    /// half spacing, `2^-1075`. That half is not itself representable, so the
-    /// bound carried here is the full spacing — strictly conservative, and the
-    /// smallest positive binary64 there is. The completely-underflowed case
-    /// `p = 0` is the same statement with `|a·b| ≤ 2^-1075`.
+    /// For `|p| = |fl(a·b)| < 2^-970` the exact residual `|a·b − p| ≤ ulp(p)/2 ≤ 2^-1023` lies in the
+    /// subnormal range, whose spacing is `2^-1074`. `fma(a, b, −p)` rounds it onto that grid and errs by
+    /// at most half a spacing, which is no binary64 itself, so the bound is a whole one. For `p = 0` it
+    /// is `|a·b| ≤ 2^-1075`.
     const SUBNORMAL_ULP: f64 = f64::from_bits(1);
 
     /// Round a nonnegative bound outward, so an accumulated bound stays a
@@ -253,33 +224,15 @@ impl LatentExactExpansion {
         Ok((sum, error))
     }
 
-    /// Finite product through one fused residual, with an outward bound on the
-    /// part of the exact product binary64 cannot carry.
+    /// A product and its residual, with a bound on the part of the exact product that binary64 cannot
+    /// hold.
     ///
-    /// An FMA product residual is EXACT provided neither the product nor its
-    /// residual underflows: a product at least `2^-970` has an exact-product
-    /// least-significant bit no smaller than `2^-1074` for binary64 operands,
-    /// so `mul_add(a, b, -product)` IS `a·b − product` with no rounding, and
-    /// the returned bound is `0.0`.
-    ///
-    /// Below that proved range the residual can need bits the format does not
-    /// have. **That is a fact about binary64, not about the derivative**
-    /// (gam#2714). This used to `Err` there, which threw away an entire
-    /// certified cumulant over one monomial — and the monomials that land there
-    /// are, by construction, the ones too small to reach the answer: two
-    /// perfectly ordinary normal moments at `1e-152` multiply to `1e-304`, 252
-    /// orders below the half-ulp of a leading moment of `1`. Measured on the
-    /// #2714 witness, five of seven outer seeds of the veteran latent-frailty
-    /// fit died on exactly that. It is the same shape as the tie-to-even
-    /// refusal fixed for gam#2538 in [`Self::certified_round`]: the
-    /// certification refusing precisely the inputs it can decide.
-    ///
-    /// So the residual is KEPT — it is still the correctly rounded value of
-    /// `a·b − product`, which is the best binary64 has — and the mass it may be
-    /// off by is carried outward in [`Self::unrepresentable_mass`] and proved
-    /// against the rounding cell at the end. See [`Self::SUBNORMAL_ULP`] for
-    /// the bound. Nothing is loosened: an expansion whose products all clear
-    /// `2^-970` carries a bound of exactly zero and certifies bit-identically.
+    /// From `2^-970` on, the last bit of the exact product is no smaller than `2^-1074`, so
+    /// `mul_add(a, b, -product)` is `a·b − product` exactly and the bound is `0.0`. Below, the residual
+    /// is still the best that binary64 has, and what it may be off by goes into
+    /// [`Self::unrepresentable_mass`] ([`Self::SUBNORMAL_ULP`]) and is proved against the rounding at
+    /// the end. Such a product is no reason to refuse (gam#2714): two moments of `1e-152` multiply to
+    /// `1e-304`, far below half an ulp of a leading moment of `1`.
     #[inline]
     fn two_product(a: f64, b: f64) -> Result<(f64, f64, f64), &'static str> {
         if a == 0.0 || b == 0.0 {
@@ -413,24 +366,18 @@ impl LatentExactExpansion {
         -Self::next_up(-value)
     }
 
-    /// Sign of the exact expansion after adding one binary64 scalar.
+    /// The sign of the expansion plus one binary64.
     ///
-    /// Every finite binary64 is an integer multiple of 2^-1074. Accumulating
-    /// positive and negative significands into separate fixed unsigned integers
-    /// and comparing those integers is therefore an exact, order-independent
-    /// sign decision. It does not assume that a preceding error-free transform
-    /// happened to retain a particular nonoverlap strength.
+    /// Every finite binary64 is an integer multiple of `2^-1074`. The positive and the negative ones
+    /// are summed as fixed-width integers and compared, so the sign is exact in any order and assumes
+    /// nothing about how the components overlap.
     fn exact_sign_after_adding_scalar(&self, scalar: f64) -> Result<f64, &'static str> {
         self.exact_sign_after_adding_scalars(scalar, 0.0)
     }
 
-    /// As [`Self::exact_sign_after_adding_scalar`], with two addends.
-    ///
-    /// The second is the unrepresentable-mass offset that turns a statement
-    /// about `Σ components` into a statement about the whole interval the exact
-    /// value is known to lie in (gam#2714). Both go through the same exact
-    /// fixed-point accumulator, so nothing about the decision becomes a
-    /// tolerance comparison.
+    /// As [`Self::exact_sign_after_adding_scalar`] with two addends. The second is the offset of the
+    /// unrepresentable mass, which turns a statement about the components into one about the interval
+    /// that holds the exact value (gam#2714).
     fn exact_sign_after_adding_scalars(
         &self,
         first: f64,
@@ -474,23 +421,12 @@ impl LatentExactExpansion {
         Err(LATENT_UNREPRESENTABLE_MASS_REACHES_CELL)
     }
 
-    /// Unique nearest-even binary64 rounding, proved against both adjacent
-    /// midpoint boundaries and against the mass binary64 could not carry.
+    /// The binary64 nearest to the exact value, ties to even, proved against both neighbouring
+    /// midpoints.
     ///
-    /// The starting point is the accumulated sum of the components, which is
-    /// only a neighbourhood of the exact value. Where it is not the nearest
-    /// binary64 the boundary comparison says so exactly, and the walk below
-    /// steps one ulp onto the neighbour that comparison names, so the returned
-    /// value is the correctly rounded one regardless of how the accumulation
-    /// happened to round.
-    ///
-    /// gam#2714 adds the second half of the proof. `Σ components` is the exact
-    /// value only to within [`Self::unrepresentable_mass`], so every boundary
-    /// comparison is made at the END of that interval that is nearest the
-    /// boundary. `mass == 0` — every expansion whose products all cleared
-    /// `2^-970`, which is every expansion this routine could previously be
-    /// handed at all — reduces each comparison to the one made before, so the
-    /// returned value is bit-identical there.
+    /// It starts at the accumulated sum of the components, which is only near the exact value, and
+    /// steps to the neighbour that the exact comparison names. Each comparison is made at the end of
+    /// the interval of [`Self::unrepresentable_mass`] that lies nearest the midpoint (gam#2714).
     fn certified_round(&self) -> Result<f64, &'static str> {
         let mass = self.unrepresentable_mass;
         if !(mass.is_finite() && mass >= 0.0) {
@@ -507,20 +443,10 @@ impl LatentExactExpansion {
             return Err("the exact cumulant is outside the finite binary64 range");
         }
 
-        // The accumulation above rounds once per component, so `candidate` is a
-        // NEIGHBOURHOOD of the exact value, not provably its nearest binary64.
-        // When it is not, the certification below can say so exactly -- the
-        // residual expansion and the sign accumulator are both exact -- and the
-        // honest response is to MOVE to the neighbour it names rather than to
-        // refuse. A step is taken only when the exact value lies strictly
-        // beyond the midpoint separating `candidate` from `adjacent`, which is
-        // precisely the statement that `adjacent` is strictly nearer, so the
-        // walk contracts by one ulp per step, never reverses direction, and is
-        // bounded by the (finite) ulp distance to the exact value. The step cap
-        // is a runaway backstop, not the decision: it is the same structural
-        // support bound that bounds the number of roundings the accumulation
-        // above could have committed, since each component contributes at most
-        // one.
+        // `candidate` has one rounding for each component. A step to `adjacent` is taken only where the
+        // exact value lies beyond the midpoint between the two, so every step comes one ulp nearer and
+        // none turns back. The cap only guards against an endless loop: there are no more steps than
+        // roundings, one for each component.
         let mut walked = 0usize;
         loop {
             let residual = self.add(&Self::scalar(-candidate))?;
@@ -577,28 +503,11 @@ impl LatentExactExpansion {
                     return Err(LATENT_UNREPRESENTABLE_MASS_REACHES_CELL);
                 }
                 Some(std::cmp::Ordering::Equal) => {
-                    // An exact midpoint is not an unroundable value. IEEE-754's
-                    // default mode -- round to nearest, ties to EVEN -- makes it
-                    // unique, and it is the mode every binary64 operation
-                    // downstream of this one already uses. This function's own doc
-                    // comment names that rule ("Unique nearest-even binary64
-                    // rounding"), so refusing here contradicted the contract and
-                    // was stricter than the arithmetic the result feeds.
-                    //
-                    // It is not a measure-zero case in practice. Measured on
-                    // gam#2538 at current main: the latent-survival frailty fit
-                    // rejects ALL SEVEN outer seeds in 0.49 s with
-                    // `latent survival numerator derivative mask 0b0011 has no
-                    // certified binary64 value`, because at the beta = 0 outer
-                    // seed the cumulant is a small dyadic rational and lands
-                    // exactly on a midpoint. The certification refused precisely
-                    // the inputs it can round exactly.
-                    //
-                    // `candidate` and `adjacent` are bit-adjacent -- `next_up` /
-                    // `next_down` are `to_bits() +/- 1` -- so exactly one of the
-                    // two has an even significand, and the low bit of the pattern
-                    // is that significand's LSB. Selecting the even one IS the
-                    // tie-to-even neighbour; no tolerance and no choice enter.
+                    // An exact midpoint rounds to the even one of the two, as everywhere in IEEE-754.
+                    // It is no rare case: at the outer seed `beta = 0` the cumulant is a small dyadic
+                    // rational, and refusing it refused every seed of a frailty fit (gam#2538).
+                    // `candidate` and `adjacent` differ by one in their bits, so the low bit says
+                    // which is even.
                     return Ok(if candidate.to_bits() % 2 == 0 {
                         candidate
                     } else {
@@ -606,12 +515,8 @@ impl LatentExactExpansion {
                     });
                 }
                 _ => {
-                    // The exact value lies AT OR BEYOND the far side of the
-                    // midpoint, so `adjacent` is strictly nearer than `candidate`:
-                    // the accumulated sum simply missed the nearest binary64. Step
-                    // onto the neighbour the exact comparison named and certify
-                    // again. Nothing here is a tolerance -- the step is decided by
-                    // the same exact sign accumulator that decides the return.
+                    // The exact value lies beyond the midpoint: `adjacent` is nearer. Certify again
+                    // from there.
                     if walked == LATENT_EXACT_EXPANSION_CAPACITY {
                         return Err(
                             "the exact cumulant stayed outside its rounding cell after a full \

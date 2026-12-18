@@ -1,13 +1,5 @@
-//! Survival model construction helpers.
-//!
-//! Types and functions for building survival model components:
-//! - Baseline hazard targets (Weibull, Gompertz, Gompertz-Makeham)
-//! - Time basis construction (I-spline on log-time)
-//! - Baseline offset computation
-//! - Time wiggle construction
-//!
-//! These are the building blocks a library consumer needs to construct
-//! a `FitRequest::SurvivalLocationScale` without going through the CLI.
+//! The parts of a survival model: its baseline hazard (Weibull, Gompertz, Gompertz-Makeham) with the
+//! offsets it gives, the I-spline basis in log time, and the time wiggle.
 
 use crate::probability::{
     signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
@@ -98,14 +90,9 @@ pub struct SurvivalBaselineConfig {
     pub makeham: Option<f64>,
 }
 
-/// Recover the fitted Weibull baseline from the single-column `log(t)`
-/// time-basis coefficient.
-///
-/// The redundant constant column was dropped at design build (#2301 — it was the
-/// intercept-confounded `−shape·log_scale` location, now carried by the mean
-/// intercept), so the identified shape is the sole time coefficient `beta[0]` and
-/// the identified scale is the anchor itself. The fitted baseline is
-/// `shape * (log(t) - log(anchor))`.
+/// The Weibull baseline `shape·(log t − log anchor)` of a fit whose time basis is one column `log t`:
+/// its coefficient is the shape, and the anchor the scale. The constant belongs to the mean's
+/// intercept (#2301).
 pub(crate) fn fitted_weibull_baseline_from_linear_time_beta(
     beta: &Array1<f64>,
     anchor: f64,
@@ -184,13 +171,8 @@ pub struct SurvivalTimeBuildOutput {
 
 pub const SURVIVAL_TIME_FLOOR: f64 = 1e-9;
 
-/// Default initial Gompertz / Gompertz-Makeham shape parameter when the user
-/// does not supply `--baseline-shape`. The Gompertz hazard is
-/// `h(t) = rate · exp(shape · t)`; a near-zero shape seeds the baseline at an
-/// almost-flat (exponential-like) hazard, letting the fit grow the
-/// age-acceleration term from the data rather than committing to a strong
-/// curvature up front. Shared by the parse and fit-seed paths so both start
-/// from the same neutral shape.
+/// The shape a Gompertz baseline `h(t) = rate · exp(shape · t)` starts at without
+/// `--baseline-shape`: nearly constant, so that the data bend it.
 const GOMPERTZ_DEFAULT_SHAPE_SEED: f64 = 0.01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,19 +592,13 @@ pub fn initial_survival_baseline_config_for_fit(
     cfg.checked()
 }
 
-/// The range each baseline θ coordinate can move while the criterion still
-/// resolves it, centred on the seed.
+/// The range of each baseline coordinate, centred on the seed: as far as the criterion still
+/// resolves it.
 ///
-/// Every coordinate gets the same number of e-folds either side of its seed:
-/// `ln(1/√ε)`, the gradient resolution every derived ρ-domain edge sits at
-/// (`gam_problem::log_gradient_resolution`, #2812). A log-scale coordinate
-/// (Weibull scale and shape, Gompertz rate, the Makeham term) moves its
-/// quantity by one e-fold per unit, so its interval is `seed ± ln(1/√ε)`.
-/// The Gompertz shape enters the hazard as `exp(shape·t)`, so the same
-/// number of e-folds at the oldest observed exit age is `ln(1/√ε) / max t`.
-/// It is the one baseline θ domain: the frozen offset charts of the marginal-slope
-/// and the latent families own it for their joint solvers, and the standalone
-/// baseline optimizer searches it.
+/// Every coordinate gets `ln(1/√ε)` e-folds either side, like every other outer coordinate
+/// (`gam_problem::log_gradient_resolution`, #2812). A coordinate on a log scale moves its quantity by
+/// one e-fold per unit. The Gompertz shape enters as `exp(shape·t)`, so its range is `ln(1/√ε) / max t`
+/// at the oldest exit age. The joint solvers and the search of a baseline alone all use this range.
 fn survival_baseline_theta_domain(
     target: SurvivalBaselineTarget,
     seed: &Array1<f64>,
@@ -659,12 +635,9 @@ fn survival_baseline_theta_domain(
     let mut lower = seed - &radius;
     let upper = seed + &radius;
     if target == SurvivalBaselineTarget::Weibull {
-        // #2969: the chart's log-normal limit is `l → −∞` at fixed slope, and
-        // the interval above ends where the published scale leaves the normal
-        // f64 range, not where the criterion stops resolving `l`. The face is
-        // raised to the representability crossing so that the search can reach
-        // it: a trial past the crossing publishes an unrepresentable scale and
-        // is refused, and the coordinate could never rail.
+        // The chart tends to a log-normal at `l → −∞` (#2969). Below the floor here the scale is no
+        // normal f64, and every trial would be refused, so that the coordinate could never come to
+        // rest on its bound.
         if let Some(floor) = weibull_chart_shape_floor(upper[0], lower[1])? {
             // The seed is a chart member, so it publishes a normal scale and
             // sits at or above the crossing; keeping the face at or below the
@@ -675,35 +648,21 @@ fn survival_baseline_theta_domain(
     Ok((lower, upper))
 }
 
-/// The Weibull baseline chart's coordinates `θ = (b, l)` (#2969).
-///
-/// The chart realizes the probit index `q(t) = −Φ⁻¹(exp(−H))`, `H = (t/λ)^k`.
-/// Where `H` is large — the region a baseline nearer log-normal than Weibull
-/// drives the search into — `q ≈ √(2H) = C·t^{k/2}` with `C = √2·λ^{−k/2}`, so
-/// `q ≈ C·(1 + (k/2)·ln t)` and the chart tends to a baseline LINEAR in `ln t`
-/// as `k → 0` and `λ → 0` with the log-`t` slope `C·k/2` held fixed. In
-/// `(ln λ, ln k)` that limit is a curve through the interior of θ: the criterion
-/// falls along it, no interior optimum exists, and the outer search exhausts its
-/// iterations without a certificate, which is this issue.
-///
-/// The chart is therefore read in the limit's own invariant and the log shape:
+/// The coordinates `θ = (b, l)` that a Weibull baseline is searched in (#2969):
 ///
 /// ```text
 ///   b = ln(C·k/2) = ln k − ½ln 2 − (k/2)·ln λ,     l = ln k.
 /// ```
 ///
-/// `b` is the log of the limiting log-`t` slope — the quantity the limit holds
-/// fixed, taken from the expansion above, not chosen — so the limit becomes
-/// `l → −∞` at FIXED `b`: one coordinate axis, not a curve. Its floor is where
-/// the published scale leaves the normal f64 range
-/// ([`weibull_chart_shape_floor`]), so the box-face treatment every outer
-/// coordinate already gets (`certificate_railed_coordinates`: the projected
-/// gradient of a coordinate pinned against its own bound is zero, and the
-/// second-order condition is taken on the feasible tangent subspace) mints the
-/// limit with no new certification rule.
+/// The chart is the probit index `q(t) = −Φ⁻¹(exp(−H))`, `H = (t/λ)^k`. Where `H` is large
+/// `q ≈ √(2H) = C·t^{k/2}` with `C = √2·λ^{−k/2}`, so a baseline nearer a log-normal drives the search
+/// to `k → 0`, `λ → 0` with the slope `C·k/2` in `ln t` fixed. In `(ln λ, ln k)` that is a curve through
+/// the interior along which the criterion falls, and the search ends without a certificate. `b` is the
+/// log of that slope, so here the limit is `l → −∞` at fixed `b`: a coordinate at its bound, which
+/// every outer search can certify. The bound is [`weibull_chart_shape_floor`].
 ///
-/// The inverse is [`weibull_chart_scale_shape`], and the chart's whole algebra
-/// is `ln H = k·ln t + 2u`, `u = b − l + ½ln 2`, in which `λ` never appears.
+/// The inverse is [`weibull_chart_scale_shape`]. In the chart `ln H = k·ln t + 2u` with
+/// `u = b − l + ½ln 2`, and `λ` never appears.
 fn weibull_chart_theta(scale: f64, shape: f64) -> [f64; 2] {
     let l = shape.ln();
     [
@@ -712,14 +671,9 @@ fn weibull_chart_theta(scale: f64, shape: f64) -> [f64; 2] {
     ]
 }
 
-/// The published `(λ, k)` of the chart coordinates `(b, l)`: the inverse of
-/// [`weibull_chart_theta`], `k = e^l` and `ln λ = −2u·e^{−l}`.
-///
-/// A pair whose published scale is not a NORMAL f64 is refused rather than
-/// rounded to zero: the saved model carries `λ` itself, so a chart member the
-/// payload cannot hold is not a member. [`weibull_chart_shape_floor`] puts the
-/// search box's face exactly there, so the search reaches the face instead of
-/// meeting this refusal inside the box.
+/// The `(λ, k)` of the coordinates `(b, l)`: `k = e^l` and `ln λ = −2u·e^{−l}`, the inverse of
+/// [`weibull_chart_theta`]. The saved model carries `λ` itself, so a pair whose `λ` is no normal f64 is
+/// refused and not rounded to zero.
 fn weibull_chart_scale_shape(b: f64, l: f64) -> Result<(f64, f64), String> {
     let shape = l.exp();
     let log_scale = weibull_chart_log_scale(b, l);
@@ -743,18 +697,13 @@ fn weibull_chart_log_scale(b: f64, l: f64) -> f64 {
     -2.0 * (b - l + 0.5 * std::f64::consts::LN_2) * (-l).exp()
 }
 
-/// The Weibull chart's log-shape floor: the smallest `l` at which EVERY slope
-/// coordinate the box admits still publishes a normal f64 scale (#2969).
+/// The smallest `l` at which every `b` up to `b_upper` still gives a scale that is a normal f64
+/// (#2969), or `None` when `l_floor` already does.
 ///
-/// `ln λ(l) = −2u·e^{−l}` with `u = b − l + ½ln 2` falls without bound as
-/// `l → −∞` once `u > 0`, and reaches the smallest normal f64 at
-/// `2u·e^{−l} = L`, `L = −ln(f64::MIN_POSITIVE)`. Taking `b` at the box's upper
-/// slope edge makes the whole rectangle publishable, since `ln λ` decreases in
-/// `b`. The crossing is the fixed point of `l ↦ ln(2u) − ln L`, whose
-/// derivative is `−1/u`, and `u ≥ L·e^{l}/2 > 1` at every point below the
-/// crossing, so the iteration contracts; it stops when the update no longer
-/// moves the value. `None` when the requested floor already publishes a normal
-/// scale, i.e. the representability face is outside the box and does not bind.
+/// `ln λ(l) = −2u·e^{−l}` with `u = b − l + ½ln 2` falls in `b` and, once `u > 0`, without bound as
+/// `l → −∞`. It reaches the smallest normal f64 at `2u·e^{−l} = L`, `L = −ln(f64::MIN_POSITIVE)`, the
+/// fixed point of `l ↦ ln(2u) − ln L`. That map has the derivative `−1/u` and `u > 1` below the
+/// crossing, so the iteration contracts; it stops when it no longer moves.
 fn weibull_chart_shape_floor(b_upper: f64, l_floor: f64) -> Result<Option<f64>, String> {
     let ln_min_positive = f64::MIN_POSITIVE.ln();
     if weibull_chart_log_scale(b_upper, l_floor) >= ln_min_positive {
@@ -919,53 +868,30 @@ pub fn survival_baseline_config_from_theta(
     cfg.checked()
 }
 
-/// The Weibull scaffold as a direct summand of the monotone I-spline time
-/// block (gam#1561).
+/// A Weibull target of a fit whose I-spline time block can carry the whole Weibull baseline: the
+/// linear target it is then fitted with, `None` where the target keeps its parameters (gam#1561).
 ///
-/// The Weibull target enters the log-cumulative-hazard channel as the offset
-/// `o_θ(t) = k·(log t − log λ)`, with `o_D = k/t`. Both θ tangents,
-/// `∂o/∂log λ = −k` and `∂o/∂log k = o_θ`, lie in span{1, log t}:
+/// The target enters the log cumulative hazard as the offset `o(t) = k·(log t − log λ)`, with
+/// `o_D = k/t`. Its constant is the location's own. And `log t` is a direction `a` of the time block:
+/// a clamped B-spline of degree ≥ 1 with linear tails reproduces its argument, so in the
+/// right-cumulative sums `I_j = Σ_{i≥j} B_i` it is `Σ_{j≥1} a_j I_j` plus a constant, with the
+/// increments `a_j > 0` of the Greville abscissae. The derivative design maps `a` to `1/t`, and the
+/// curvature penalty does not see it.
 ///
-/// * The constant is the location's unpenalized constant (`ModelLevel::Intercept`:
-///   the intercept column, or a term that spans it).
-/// * `log t` is the time block's own affine direction. The I-spline time basis
-///   is the right-cumulative sum `I_j = Σ_{i≥j} B_i` of a clamped B-spline of
-///   degree ≥ 1 on the `log t` axis, with linear tails, so it reproduces
-///   `u = log t` exactly: `u = Σ_i ξ*_i B_i` (Greville abscissae) gives
-///   `u = ξ*_0 + Σ_{j≥1} a_j I_j` with `a_j = ξ*_j − ξ*_{j−1} > 0`. The anchor
-///   centering moves only the constant. The time penalty is a curvature Gram,
-///   so `a` lies in its null space, and the derivative design maps `a` to
-///   `1/t = o_D/k` row by row.
-/// * The build keeps the columns that vary on the data (`keep_cols`), and its
-///   penalty is the principal submatrix of the full congruence on them. The
-///   full congruence has the one-dimensional null space span{a}, so a null
-///   vector `v` of the kept block extends by zeros to a multiple of `a`. The
-///   kept block therefore has a null direction (`nullspace_dims == [1]`)
-///   exactly when every dropped column has `a_j = 0`, i.e. when the kept
-///   columns alone carry `log t`. That recorded nullity is the certificate
-///   read here.
+/// So `γ' = γ + k·a` turns the Weibull model into the linear one with the same likelihood and penalty.
+/// Its guard `X'γ + k/t ≥ g` becomes `X'γ' ≥ g`, and its cone `γ ≥ 0` the smaller `γ' ≥ k·a`, which
+/// fills `γ' ≥ 0` as `k → 0`. The infimum of the Weibull criterion is therefore the optimum of the
+/// linear one. A search over `(k, λ)` would move along a flat direction or run to `k → 0`, where there
+/// is no minimizer.
 ///
-/// So `γ' = γ + k·a` turns the Weibull(k) model into the Linear-target model
-/// with the same likelihood and the same penalty. The monotone guard
-/// `X'γ + k/t ≥ g` becomes `X'γ' ≥ g`, and the coordinate cone `γ ≥ 0` becomes
-/// `γ' ≥ k·a ⊂ {γ' ≥ 0}`. The union of these sets over `k > 0` is dense in
-/// the Linear-target domain, so `inf_{θ,γ}` of the Weibull-target criterion is
-/// the Linear-target optimum. A θ search over that criterion moves along an
-/// exact flat direction whenever the Linear optimum clears `γ' ≥ k·a`, and
-/// otherwise it walks `k → 0`, a boundary with no minimizer. The fit therefore
-/// runs the Linear target, with no θ.
+/// That holds when
+/// * the offset is on the log cumulative hazard; the probit index is not linear in `log t`;
+/// * the time basis is the structural I-spline and its single penalty has a null direction
+///   (`nullspace_dims == [1]`). The full penalty has only the multiples of `a` there, so the columns
+///   kept of it have one exactly when no dropped column has a part in `log t`;
+/// * the location has an unpenalized constant (`ModelLevel::Intercept`).
 ///
-/// It returns the Linear configuration exactly when that argument holds:
-/// * the target is Weibull;
-/// * the offset is the log-cumulative-hazard channel (not the probit channel
-///   `−Φ⁻¹(exp(−H₀))`, which is nonlinear in `log t`);
-/// * the time basis is the structural I-spline, and its single penalty keeps
-///   the affine null direction;
-/// * the location carries an unpenalized constant.
-///
-/// Otherwise it returns `None` and the target keeps its parameters. The
-/// Gompertz shape enters as `exp(shape·t)`, which is not in the span, so it is
-/// never collapsed here.
+/// A Gompertz shape enters as `exp(shape·t)`, which no such direction carries.
 pub fn weibull_scaffold_direct_sum(
     cfg: &SurvivalBaselineConfig,
     time_build: &SurvivalTimeBuildOutput,
@@ -1445,14 +1371,12 @@ pub fn resolved_survival_time_basis_config_from_build(
 }
 
 // ---------------------------------------------------------------------------
-// Survival time-basis anchor: ONE rule, three primitives
+// The anchor of the survival time basis
 // ---------------------------------------------------------------------------
 //
-// `center_survival_time_designs_at_anchor` subtracts the time-basis row at the
-// anchor from every entry/exit design row, so the anchor sets the origin of the
-// baseline-hazard reparameterization. WHICH time to anchor at is a function of
-// the likelihood mode and the entry/exit data, decided in one place,
-// [`resolve_survival_time_anchor_for_mode`], which every front end calls.
+// `center_survival_time_designs_at_anchor` subtracts the time basis at the anchor from every entry and
+// exit row, so the anchor is the origin of the baseline. [`resolve_survival_time_anchor_for_mode`]
+// chooses it for every front end.
 
 /// Earliest-entry anchor, the default for data that is NOT left-truncated.
 ///
@@ -1467,25 +1391,14 @@ pub fn survival_earliest_entry_time_anchor(age_entry: &Array1<f64>) -> Result<f6
     Ok(min_entry.max(SURVIVAL_TIME_FLOOR))
 }
 
-/// Robust interior anchor — the median exit age, a time on the **exit** scale
-/// where the at-risk mass concentrates.
+/// The median exit age, an anchor in the middle of the exits.
 ///
-/// Under left truncation the earliest entry age is a genuine positive
-/// *left-tail* point, and centering the time basis there leaves the centered
-/// linear-trend column `X(exit) − X(anchor)` large and one-signed across all
-/// rows (every exit sits far to the right of the earliest entry). That column is
-/// the unpenalized polynomial null space of the 2nd-difference time penalty, so
-/// the inflated one-signed column multiplies the time-block score at the
-/// smoothing seed up by hundreds: the marginal-slope constrained joint Newton
-/// cannot certify KKT on it and REML rejects every seed (#751), and the
-/// transformation (Royston-Parmar) smoothing selection rails a penalty
-/// direction and collapses the baseline to a covariate-independent surface with
-/// `H` inflated ~10³× and `S(t) ≡ 0` (#1790).
-///
-/// Centering at the median exit keeps that column small and two-signed (some
-/// exits below the median, some above) so the exit-event likelihood pins the
-/// linear trend and the seed score stays bounded. The median is chosen over the
-/// mean for robustness to the heavy right tail of survival times.
+/// Under left truncation the earliest entry lies far to the left of every exit. Centred there, the
+/// linear trend, which the time penalty leaves free, is large and has one sign in all rows. It
+/// multiplies the score of the time block by hundreds: the joint Newton of a marginal slope can't
+/// certify its solution (#751), and the smoothing selection of a transformation model runs a penalty
+/// to its bound and gives `S(t) ≡ 0` (#1790). Centred at the median the column is small and has both
+/// signs. The mean would follow the heavy right tail of survival times.
 pub(crate) fn survival_robust_interior_time_anchor(age_exit: &Array1<f64>) -> Result<f64, String> {
     if age_exit.is_empty() {
         return Err(
@@ -1503,42 +1416,26 @@ pub(crate) fn survival_robust_interior_time_anchor(age_exit: &Array1<f64>) -> Re
     Ok(median.max(SURVIVAL_TIME_FLOOR))
 }
 
-/// The single definition of "this dataset is genuinely left-truncated".
+/// Whether the data are left-truncated: whether any row enters above `ENTRY_AT_ORIGIN_THRESHOLD`, the
+/// likelihoods' own idea of an entry at the origin.
 ///
-/// **Any** row entering above `ENTRY_AT_ORIGIN_THRESHOLD` makes the data
-/// left-truncated, not just the earliest one. Staggered entry — part of the
-/// cohort observed from the time origin, the rest joining at positive delayed
-/// entry times — is the ordinary shape of a real registry cohort, and it
-/// exhibits the #751/#1790 inflation just as fully-delayed entry does: the
-/// earliest-entry anchor is then `≈ 0`, the anchor row of a `log t` basis is
-/// evaluated at `SURVIVAL_TIME_FLOOR`, and every centered exit column is
-/// one-signed and large. Testing `min(entry) > threshold` instead would
-/// under-trigger on exactly that shape, which is why the two former copies of
-/// this predicate (`any` in the materializer, `min` inside the transformation
-/// resolver) had to be collapsed to one.
-///
-/// The threshold is the likelihood engines' own origin convention, so "this row
-/// has a delayed-entry interval" and "this dataset is left-truncated" cannot
-/// drift apart.
+/// Not whether the earliest one does. In most registry cohorts some are observed from the origin and
+/// the others join later. The earliest entry is then about zero, the anchor row of a `log t` basis is
+/// read at `SURVIVAL_TIME_FLOOR`, and every centred exit column is as large and one-signed as with
+/// late entries only (#751, #1790).
 pub(crate) fn survival_data_is_left_truncated(age_entry: &Array1<f64>) -> bool {
     age_entry
         .iter()
         .any(|&entry| entry > crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD)
 }
 
-/// **The** survival time-basis anchor rule. Every front end calls this and
-/// nothing else.
+/// The anchor of a fit's time basis. A marginal slope takes the median exit, because its monotone
+/// cone is seeded at `γ = 0` (#751), and so does every other likelihood on left-truncated data. With
+/// right-censored data only it is the earliest entry, about the origin of time.
 ///
-/// * Marginal-slope always takes the robust interior anchor: its `γ = 0`
-///   monotone-cone seed needs it (#751).
-/// * Every other likelihood with a time basis takes it **iff the data is
-///   genuinely left-truncated**. Ordinary right-censored data keeps the
-///   earliest-entry anchor, which is `≈` the time origin.
-///
-/// Re-centering is an exact affine reparameterization of the baseline offset, so
-/// this choice does not change the model being fitted — only the frame the
-/// smoothing selection sees it in, and the frame the saved
-/// `survival_time_anchor` must replay in.
+/// Another anchor is an exact affine change of the baseline's offset. It doesn't change the model,
+/// only the coordinates in which the smoothing is selected and in which `survival_time_anchor` has to
+/// be read.
 pub fn resolve_survival_time_anchor_for_mode(
     survival_mode: SurvivalLikelihoodMode,
     age_entry: &Array1<f64>,
@@ -1582,27 +1479,11 @@ pub fn evaluate_survival_time_basis_row(
                         .to_string(),
                 );
             }
-            // The anchor is the ORIGIN of the baseline reparameterization, not
-            // a prediction: `center_survival_time_designs_at_anchor` subtracts
-            // this row from every entry and exit design row, and the fit is
-            // invariant to it up to the baseline offset. So it has to be a time
-            // the baseline is IDENTIFIED at.
-            //
-            // The default anchor for ordinary right-censored data is the
-            // earliest entry, which is the time origin, which
-            // `evaluate_survival_time_basis_row` floors to
-            // `SURVIVAL_TIME_FLOOR = 1e-9` so `ln` stays finite — i.e. `−20.7`
-            // in the basis's own coordinate, far below the first knot and a
-            // readout of the floor rather than of the data. Under the saturating
-            // convention that was invisible, because every time at or below the
-            // first knot maps to the anchored ZERO row. Under the linear tails
-            // the baseline now carries (gam#2705) it would instead re-center
-            // every design column by a large constant — which is exactly the
-            // #751 inflation the anchor rule exists to avoid.
-            //
-            // Clamping the anchor into the modelling interval says the thing
-            // that is actually meant, and is numerically identical to what
-            // shipped for every anchor at or below the first knot.
+            // The anchor is subtracted from every design row, so it has to be a time at which the
+            // baseline is identified. The earliest entry is often the origin, which is read at
+            // `SURVIVAL_TIME_FLOOR`, about `−20.7` in log time and far below the first knot. With the
+            // linear tails of the baseline (gam#2705) every column would be centred by a large
+            // constant, as in #751. So the anchor is moved into the interval of the knots.
             let interval = ispline_modelling_interval(knots.view(), *degree)
                 .map_err(|e| format!("failed to resolve ispline modelling interval: {e}"))?;
             let anchor_log_age = match interval {
@@ -1954,11 +1835,10 @@ impl ProbitBaselinePoint {
 
 /// `(H(t), h(t))` of a Weibull baseline.
 ///
-/// `H = (t/scale)^shape` where the ratio is a normal f64. It rounds once in the ratio and once in
-/// the power; `exp(shape·(ln t − ln scale))` turns the exponent's absolute error into a relative one
-/// of `H` and is about 13 times worse at the entry floor, where the probit chart's partials cancel
-/// 15 to 26 fold. The log form serves the members whose ratio overflows or is subnormal while `H`
-/// is of order one (#2969).
+/// `H = (t/scale)^shape` where the ratio is a normal f64: it rounds once in the ratio and once in the
+/// power. `exp(shape·(ln t − ln scale))` is about 13 times worse at the entry floor, where the
+/// partials of the probit chart cancel 15 to 26 fold. It serves where the ratio overflows or is
+/// subnormal while `H` is of order one (#2969).
 #[inline]
 fn weibull_hazard_components(age: f64, scale: f64, shape: f64) -> (f64, f64) {
     let ratio = age / scale;
@@ -1970,13 +1850,10 @@ fn weibull_hazard_components(age: f64, scale: f64, shape: f64) -> (f64, f64) {
     (cumulative_hazard, shape * cumulative_hazard / age)
 }
 
-/// Shared Gompertz hazard components `(H_G(t), h_G(t))`, with
-/// `H_G = (rate/shape)·(e^{shape·t} − 1)` and `h_G = rate·e^{shape·t}`.
+/// The Gompertz parts `H_G = (rate/shape)·(e^{shape·t} − 1)` and `h_G = rate·e^{shape·t}`.
 ///
-/// `H_G` is evaluated as `rate·t·expm1(x)/x` with `x = shape·t`: a quotient of two
-/// values each correct to rounding, so it carries no cancellation at any `x ≠ 0`
-/// and needs no small-shape series. Its removable singularity at `x = 0` takes the
-/// limit `rate·t`.
+/// `H_G` is `rate·t·expm1(x)/x` with `x = shape·t`, which cancels nothing at any `x ≠ 0`, and its limit
+/// `rate·t` at `x = 0`.
 #[inline]
 fn gompertz_hazard_components(age: f64, rate: f64, shape: f64) -> (f64, f64) {
     let x = shape * age;
@@ -1984,46 +1861,37 @@ fn gompertz_hazard_components(age: f64, rate: f64, shape: f64) -> (f64, f64) {
     (rate * age * expm1_ratio, rate * x.exp())
 }
 
-/// `|x|` below which the three-term series of `(x·eˣ − expm1(x))/x²` is the more
-/// accurate route to `∂H_G/∂shape = rate·t²·(x·eˣ − expm1(x))/x²`.
+/// `|x|` below which the series of `(x·eˣ − expm1(x))/x²` is the more accurate route to
+/// `∂H_G/∂shape = rate·t²·(x·eˣ − expm1(x))/x²`.
 ///
-/// The closed form `age·eˣ·shape − expm1(x)` subtracts two terms of size `|x|` from
-/// a result `≈ x²/2`. They carry five roundings of `u` between them: `exp`, the two
-/// products, `expm1`, and the rounding of `x = shape·age`, which `expm1` sees but the
-/// unrounded product `age·shape` does not. That is a relative error of
-/// `10u/|x| = 5ε/|x|`. The series `1/2 + x/3 + x²/8` drops `x³/30` of `1/2`, a
-/// relative `x³/15`. The two cross at `x⁴ = 75ε`, about `3.6e-4`, where both err by
-/// about `3e-12`.
+/// The closed form subtracts two terms of size `|x|`, with five roundings of `u` between them (`exp`,
+/// two products, `expm1`, and `x` itself), from a result `≈ x²/2`: a relative error of
+/// `10u/|x| = 5ε/|x|`. The series `1/2 + x/3 + x²/8` drops a relative `x³/15`. They cross at
+/// `x⁴ = 75ε`, about `3.6e-4`, where both err by about `3e-12`.
 fn gompertz_first_shape_series_switch() -> f64 {
     // Derived (#2469): the error crossing `(75ε)^{1/4}` stated above.
     (75.0 * f64::EPSILON).sqrt().sqrt()
 }
 
-/// `|x|` below which the series of `gompertz_shape_derivatives` is the more
-/// accurate route.
+/// `|x|` below which the series of `gompertz_shape_derivatives` is the more accurate route.
 ///
-/// Its worst output is `∂η/∂shape = −1/shape + t·eˣ/expm1(x) = t·(1/2 + x/12 −
-/// x³/720 + …)`. The closed form subtracts two terms of size `t/|x|` from a result
-/// `≈ t/2`. They carry six roundings of `u` between them: `1/shape`, `exp`, `expm1`,
-/// the product and the quotient, and the rounding of `x`, which the second term sees
-/// through `1/x` and the first does not. That is a relative error of
-/// `12u/|x| = 6ε/|x|`. The series `1/2 + x/12` drops `x³/720` of `1/2`, a relative
-/// `x³/360`. The two cross at `x⁴ = 2160ε`, about `8.3e-4`, where both err by about
-/// `1.6e-12`. There the other outputs err by no more. `∂log(o_D)/∂shape` carries four
-/// roundings, `4ε/|x|` against the same `x³/360`, and `o_D` carries no cancellation.
+/// The worst of its values is `∂η/∂shape = −1/shape + t·eˣ/expm1(x) = t·(1/2 + x/12 − x³/720 + …)`. The
+/// closed form subtracts two terms of size `t/|x|`, with six roundings of `u` between them, from a
+/// result `≈ t/2`: a relative error of `12u/|x| = 6ε/|x|`. The series `1/2 + x/12` drops a relative
+/// `x³/360`. They cross at `x⁴ = 2160ε`, about `8.3e-4`, where both err by about `1.6e-12`. The other
+/// values err by no more there: `∂log(o_D)/∂shape` by `4ε/|x|`, and `o_D` cancels nothing.
 fn gompertz_offset_shape_series_switch() -> f64 {
     // Derived (#2469): the error crossing `(2160ε)^{1/4}` stated above.
     (2160.0 * f64::EPSILON).sqrt().sqrt()
 }
 
-/// `|x|` below which the three-term series of `∂²H_G/∂shape² = rate·t³·φ(x)`,
-/// `φ(x) = 1/3 + x/4 + x²/10 + x³/36 + …`, is the more accurate route.
+/// `|x|` below which the series of `∂²H_G/∂shape² = rate·t³·(1/3 + x/4 + x²/10 + x³/36 + …)` is the
+/// more accurate route.
 ///
-/// The closed form `t²·eˣ/shape − 2·(x·eˣ − expm1(x))/shape³` subtracts two terms of
-/// size `t³/|x|`. The second carries the first derivative's numerator, whose rounding
-/// of about `3u·|x|` is divided by `x³`, so the difference `≈ t³/3` errs by a relative
-/// `18u/x² = 9ε/x²`. The series drops `x³/36` of `1/3`, a relative `x³/12`. The two
-/// cross at `x⁵ = 108ε`, about `1.9e-3`, where both err by about `6e-10`.
+/// The closed form `t²·eˣ/shape − 2·(x·eˣ − expm1(x))/shape³` subtracts two terms of size `t³/|x|`. The
+/// rounding of the second's numerator, about `3u·|x|`, is divided by `x³`, so the result `≈ t³/3` errs by
+/// a relative `18u/x² = 9ε/x²`. Three terms of the series drop a relative `x³/12`. They cross at
+/// `x⁵ = 108ε`, about `1.9e-3`, where both err by about `6e-10`.
 fn gompertz_second_shape_series_switch() -> f64 {
     // Derived (#2469): the error crossing `(108ε)^{1/5}` stated above.
     (108.0 * f64::EPSILON).powf(0.2)
@@ -2908,12 +2776,8 @@ pub fn build_survival_timewiggle_from_baseline(
             "baseline-timewiggle requires matching entry/exit/derivative lengths".to_string(),
         );
     }
-    // Guard: if baseline offsets are all zero (linear baseline), the timewiggle
-    // construction is degenerate — it adds only a constant, not time-varying structure.
-    // "All zero" is the LINEAR baseline, whose offsets are exact zeros: that
-    // baseline contributes `η = 0` and `∂η/∂t = 0` at every row by construction,
-    // not by cancellation. An offset that is nonzero at all is time-varying
-    // structure the warp can index, so the test is exact.
+    // The offsets of the linear baseline are exact zeros and nothing else is, so this comparison is
+    // exact. Without a baseline that varies in time a wiggle of it would add only a constant.
     let all_zero = eta_entry
         .iter()
         .chain(eta_exit.iter())
@@ -3132,16 +2996,9 @@ pub(crate) fn replay_time_varying_survival_covariate_template(
     time_margin_template(age_entry, age_exit, time_basis.degree, knots, block_name)
 }
 
-/// The slope block's follow-up margin evaluated at arbitrary times
-/// (gam#2765, gam#2767).
-///
-/// The margin is a B-spline in `log t` on the fit's own knots. At fit time the
-/// knots are placed by quantile and the design is a by-product of that build; at
-/// prediction time the knots are read back from the saved model and the SAME
-/// spec is re-evaluated, so a prediction sample can never move the basis. This
-/// is the only B-spline evaluation on the slope time axis, so the batch
-/// replay below and the per-`(row, t)` survival-curve replay cannot disagree
-/// about which basis they are asking for.
+/// The follow-up margin of a slope at any times (gam#2765, gam#2767): a B-spline in `log t` on the
+/// knots of the fit, which a prediction reads from the saved model, so that its sample does not move
+/// them. It is the only evaluation of that basis.
 pub(crate) struct SlopeTimeMarginRows {
     pub value: Array2<f64>,
     pub derivative: Array2<f64>,
@@ -3160,15 +3017,10 @@ pub(crate) fn slope_time_margin_rows(
     Ok(SlopeTimeMarginRows { value, derivative })
 }
 
-/// All three follow-up channels of a slope block, replayed from the saved
-/// margin (gam#2765, gam#2767).
-///
-/// The row program reads the slope at three places — the row's entry time, its
-/// exit time, and the exit-time rate — because the likelihood is
-/// `log S(t₁) − log S(t₀)` and an event row also carries `log η′(t₁)`. Any
-/// consumer that re-evaluates that program off a saved model (the leave-one-out
-/// replay, above all) needs all three; handing it the exit design alone would
-/// silently evaluate a time-CONSTANT slope, which is a different model.
+/// The three designs in which a row reads a slope that varies along follow-up (gam#2765, gam#2767): at
+/// its entry, at its exit, and the rate at its exit. The likelihood is `log S(t₁) − log S(t₀)` and an
+/// event adds `log η′(t₁)`. The exit design alone would be a slope that is constant in time, another
+/// model.
 pub struct SlopeFollowUpReplayDesigns {
     pub entry: DesignMatrix,
     pub exit: DesignMatrix,
@@ -3269,14 +3121,10 @@ fn time_margin_template(
         time_degree,
         &format!("failed to evaluate {block_name} time-margin derivative at exit"),
     )?;
-    // The roughness `∫ f″(u)² du` the basis builder ships leaves `{1, u}`
-    // unpenalized (`u = log t`), so a linear drift of the block along follow-up
-    // is never shrunk and no smoothing parameter can take the block back to one
-    // that does not move along follow-up (SPEC rules 12, 14). `∫ f′(u)² du` over
-    // the same modeling interval is the functional whose null space is exactly
-    // the constants: beside the roughness, the joint null is the time-constant
-    // block, and its constant stays unpenalized. Frobenius-normalized, as the
-    // builder normalizes the roughness (#1365).
+    // The basis builder's roughness `∫ f″(u)² du`, `u = log t`, leaves `{1, u}` free, so that no
+    // smoothing parameter could make the block constant along follow-up (SPEC rules 12, 14). Only the
+    // constants are free of `∫ f′(u)² du`. With both penalties the block that remains free is the
+    // constant one. Normalized as the roughness is (#1365).
     let mut drift = bspline_derivative_penalty_matrix(knots.view(), time_degree, 1)
         .map_err(|e| format!("failed to build {block_name} time-margin drift penalty: {e}"))?;
     let drift_norm = drift.iter().map(|value| value * value).sum::<f64>().sqrt();

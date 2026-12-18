@@ -1,12 +1,8 @@
-//! Shared analytic kernel for latent-variable families with lognormal structure.
+//! The kernel `K_{k,m}(μ, σ) := E[exp(k·U − m·exp(U))]`, `U ~ N(μ, σ²)`: the one special function of the
+//! families with a lognormal frailty.
 //!
-//! The kernel object `K_{k,m}(μ, σ) := E[exp(k·U − m·exp(U))]`, where
-//! `U ~ N(μ, σ²)`, is the only special function required by all latent families.
-//!
-//! It satisfies exact μ-recurrences and the corresponding heat-equation
-//! σ-identities, so every derivative of a row is a signed sum over kernel
-//! bundles at the row's own arguments; the latent survival row program forms
-//! those sums from the bundles this module evaluates.
+//! Its derivatives in `μ` and, by the heat equation, in `σ` are kernels again, so every derivative of
+//! a row is a signed sum over the kernels at the row's own arguments.
 
 use crate::model_types::EstimationError;
 use crate::quadrature::{
@@ -53,19 +49,12 @@ pub enum HazardLoading {
     LoadedVsUnloaded,
 }
 
-/// Frailty modifier specification at the family level.
+/// The frailty of a family. The two kinds are different models:
 ///
-/// Two structurally different exact modifiers exist:
-///
-/// 1. **GaussianShift**: additive Gaussian on the final transformation index.
-///    Exact for probit families — the existing sextic microcell kernel survives
-///    unchanged (just scale denested cell coefficients by 1/√(1+σ²)).
-///
-/// 2. **HazardMultiplier**: lognormal multiplier on the loaded cumulative hazard.
-///    Exact for PH/cloglog families — row likelihoods are finite sums of
-///    K_{k,m}(μ, σ) kernel terms.
-///
-/// These are mathematically distinct families.  Do not mix them.
+/// 1. **GaussianShift**: Gaussian noise on the final index. Exact for probit families, whose cell
+///    coefficients it scales by `1/√(1+σ²)`.
+/// 2. **HazardMultiplier**: a lognormal factor on the loaded cumulative hazard. Exact for families of
+///    proportional hazards, whose rows are finite sums of the kernels `K_{k,m}(μ, σ)`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "scale_kind", rename_all = "kebab-case")]
 pub enum FrailtyScale {
@@ -95,14 +84,9 @@ impl FrailtyScale {
         }
     }
 
-    /// Exact log-sigma coordinate and its derived finite domain for a learned
-    /// scale. Fixed scales have no optimizer coordinate.
-    ///
-    /// The domain is `ln(1/√ε)` e-folds either side of the seed, the gradient
-    /// resolution every derived ρ-domain edge sits at
-    /// (`gam_problem::log_gradient_resolution`, #2812). It replaces a
-    /// hand-supplied `[-12, 6]` box that was not centred on the seed
-    /// (SPEC rule 20).
+    /// The logarithm of a learned scale and the range it is searched in, `ln(1/√ε)` e-folds either side
+    /// of its seed, like every other outer coordinate (`gam_problem::log_gradient_resolution`, #2812).
+    /// `None` for a fixed scale.
     pub(crate) fn learned_log_sigma_coordinate(self) -> Option<(f64, f64, f64)> {
         match self {
             Self::Fixed { .. } => None,
@@ -181,17 +165,9 @@ impl FrailtySpec {
         scale.validate(kind)
     }
 
-    /// Validate that this frailty spec is compatible with score_warp/linkwiggle
-    /// cubic marginal-slope families.
-    ///
-    /// - `GaussianShift` is exact: the sextic microcell kernel is preserved
-    ///   (probit scaling by 1/τ, τ = √(1+σ²)).
-    /// - `HazardMultiplier` is exact only for PH/cloglog rowwise families.
-    ///   It is NOT finite-state exact with score_warp/linkwiggle cubic
-    ///   marginal-slope, because the multiplicative frailty breaks the
-    ///   polynomial kernel closure that the cubic cell derivatives require.
-    ///
-    /// Returns an error if the combination is not exactly integrable.
+    /// Refuse a frailty that a marginal slope with a score warp or a link wiggle can't integrate
+    /// exactly. A `GaussianShift` only scales the probit by `1/√(1+σ²)`. A `HazardMultiplier` is exact
+    /// for proportional hazards alone: it takes the cubic cells out of their polynomial kernels.
     pub fn validate_for_marginal_slope(&self) -> Result<(), String> {
         self.validate_for_marginal_slope_typed()
             .map_err(|e| e.to_string())
@@ -256,15 +232,12 @@ pub(crate) enum FrailtyIdentification {
     Undecided { surface: usize },
 }
 
-/// The resolved rank of a column-equilibrated `rows × cols` design from its
-/// singular values in descending order, with the error bar of the computed
-/// projector onto its column space; `None` where the rank boundary is not
-/// separated from the decomposition's backward error.
+/// The rank of a column-equilibrated `rows × cols` design from its descending singular values, and the
+/// error bar of the projector onto its column space. `None` where the gap at the rank is within the
+/// decomposition's backward error.
 ///
-/// The rank counts the singular values above
-/// [`gam_linalg::roundoff::factor_singular_band`], and the projector's error is
-/// [`gam_linalg::decision::projector_error_bar`] at the gap between the last kept
-/// and the first dropped singular value, with that band as the backward error.
+/// Singular values above [`gam_linalg::roundoff::factor_singular_band`] count, and the error bar is
+/// [`gam_linalg::decision::projector_error_bar`] at the gap, with that band as the backward error.
 pub(crate) fn resolved_span_error_bar(
     singular_values: &[f64],
     rows: usize,
@@ -282,27 +255,18 @@ pub(crate) fn resolved_span_error_bar(
     bar.is_finite().then_some((rank, bar))
 }
 
-/// Decide whether the slope's fixed offset identifies a Gaussian-shift frailty σ
-/// (gam#2938, gam#3059).
+/// Whether the slope's fixed offset identifies the `σ` of a Gaussian shift (gam#2938, gam#3059).
 ///
-/// Every marginal-slope row program reads σ only as the observed slope `s(σ)·g`:
-/// the Gaussian-decoupling identity `E_U Φ(η + U) = Φ(s(σ)·η)`,
-/// `s(σ) = 1/√(1+σ²)`, rescales the slope while the marginal index enters
-/// unscaled. On a slope surface `g = o + Xβ`, with `o` the fixed offset (the
-/// caller's offset, the design's affine offset and the pilot's constant), a move
-/// `σ ↦ σ′` is undone by any `β′` with `o + Xβ′ = c·(o + Xβ)`, `c = s(σ)/s(σ′)`,
-/// and one exists exactly when `o` lies in the span of `X`; the slope penalty
-/// follows under `λ ↦ λ/c²`. So σ is identified exactly when `o` leaves the span of
-/// some surface it feeds (`surfaces`, one design per surface the offset is added
-/// to).
+/// Every row of a marginal slope reads `σ` only through the observed slope `s(σ)·g`,
+/// `s(σ) = 1/√(1+σ²)`, from `E_U Φ(η + U) = Φ(s(σ)·η)`. On a slope surface `g = o + Xβ`, with `o` the
+/// fixed offset, a move `σ ↦ σ′` is undone by a `β′` with `o + Xβ′ = c·(o + Xβ)`, `c = s(σ)/s(σ′)`, and
+/// by `λ ↦ λ/c²`. Such a `β′` exists exactly when `o` lies in the span of `X`. So `σ` is identified when
+/// `o` leaves the span of one of the `surfaces` it is added to.
 ///
-/// Each surface's span is taken on its column-equilibrated design, so the decision
-/// does not depend on its columns' units, through its thin SVD
-/// ([`resolved_span_error_bar`]). With `õ = o/‖o‖` and `U_r` the resolved left
-/// singular vectors, the distance `d = ‖õ − U_r U_rᵀ õ‖` is compared with a band
-/// that adds the projector's error bar to the rounding of forming `d`:
-/// `(√r + 1)·γ_n + √r·γ_r + 2u`. A distance within the band cannot certify that `o`
-/// leaves the span, so σ is not identified there.
+/// Each span is that of the column-equilibrated design, which has no units, by its thin SVD
+/// ([`resolved_span_error_bar`]). With `õ = o/‖o‖` and the `r` resolved left singular vectors `U_r` the
+/// distance `‖õ − U_r U_rᵀ õ‖` has to exceed the projector's error bar plus the rounding of forming it,
+/// `(√r + 1)·γ_n + √r·γ_r + 2u`. Within that band `σ` counts as not identified.
 pub(crate) fn frailty_identification(
     surfaces: &[ndarray::ArrayView2<'_, f64>],
     offset: ndarray::ArrayView1<'_, f64>,
@@ -481,27 +445,19 @@ impl LogLognormalKernelBundle<'_> {
         })
     }
 
-    /// `σ^j · ∂_a^j K_0` from `j = 0`, where `a = μ + ln m` is the single
-    /// location the `k = 0` kernel depends on (#2610), or `None` at `m = 0`,
-    /// where the rungs are closed forms.
+    /// `σ^j · ∂_a^j K_0` from `j = 0`, `a = μ + ln m` (#2610), or `None` at `m = 0`, where the rungs have
+    /// closed forms.
     ///
-    /// `K_0(m,μ,σ) = S(μ + ln m, σ)` because `m` and `μ` enter only through the
-    /// product `m·e^U`. That makes `∂_a` the one derivative the rungs are built
-    /// out of:
+    /// `m` and `μ` enter `K_0` only through `m·e^U`, so it depends on `a` alone, and
     ///
     /// ```text
-    /// m^k K_k = (−1)^k · ∂_a(∂_a − 1)···(∂_a − k + 1) K_0,
+    /// m^k K_k = (−1)^k · ∂_a(∂_a − 1)···(∂_a − k + 1) K_0.
     /// ```
     ///
-    /// so a term list over the `K_k` and one over the `∂_a^j K_0` carry the same
-    /// information, but not the same conditioning. Reaching `∂_a^4 K_0` through
-    /// the rungs means evaluating `−mK_1 + 7m²K_2 − 6m³K_3 + m⁴K_4`, whose
-    /// summands are `O(1/σ)` while the sum is `O(1/σ^5)`; here it is one integral.
-    /// The scaling by `σ^j` keeps every entry inside the representable range:
-    /// `∂_a^4 K_0` itself is `~1e-17` at `log σ = 7`.
-    ///
-    /// Entry `j = 0` is `log K_0` verbatim, so a term list that only
-    /// reaches `k = 0` evaluates bit-identically either way.
+    /// Sums over the `K_k` and over these carry the same information, but not the same accuracy:
+    /// `∂_a^4 K_0` is `−mK_1 + 7m²K_2 − 6m³K_3 + m⁴K_4`, whose summands are `O(1/σ)` and whose sum is
+    /// `O(1/σ^5)`. Here it is one integral. The factor `σ^j` keeps it in range: `∂_a^4 K_0` is `~1e-17` at
+    /// `log σ = 7`. Entry `0` is `log K_0`.
     pub fn a_derivatives(&self) -> Option<&LogSurvivalJet> {
         let KernelPoint { m, mu, sigma, .. } = *self.point;
         self.point
@@ -574,13 +530,11 @@ const KEPT_POINTS_PER_ROW: usize = 6;
 /// One row's latest kernel points, the most recently read first.
 type KeptKernels = Mutex<Vec<Arc<KernelPoint>>>;
 
-/// The kernels of a latent family's rows, kept for each row's last coefficient
-/// points.
+/// The kernels of a latent family's rows at each row's last coefficient points.
 ///
-/// A joint-Newton cycle lifts every row along many directions at one `β`, and a
-/// line search goes back and forth between the incumbent and its trial: all of them
-/// read the integrals of the same `(m, μ, σ)`. A point is found by the exact bits of
-/// its key, so what a row reads never depends on what was kept.
+/// One cycle of the joint Newton lifts every row along many directions at one `β`, and a line search
+/// goes back and forth between two. A point is found by the exact bits of its key, so what a row reads
+/// does not depend on what was kept.
 pub(crate) struct KernelStore {
     quadctx: QuadratureContext,
     /// The rows' points and the memory they are charged to, or `None` when the
@@ -679,20 +633,11 @@ impl fmt::Display for LatentSurvivalEventType {
     }
 }
 
-/// Row-level sufficient statistics for one latent survival observation.
+/// What a row of a latent survival fit or prediction knows of its data.
 ///
-/// This is the canonical row representation used by both fitted-family
-/// evaluation and saved-model prediction.
-///
-/// For the full-loading model (frailty multiplies entire hazard):
-///   mass_loaded = total cumulative hazard mass
-///   mass_unloaded = 0
-///
-/// For the loaded-vs-unloaded model (Gompertz-Makeham):
-///   mass_loaded = integrated disease hazard component
-///   mass_unloaded = integrated background hazard component (not frailty-modified)
-///
-/// The unloaded mass contributes a simple exp(-M_U) prefactor.
+/// `mass_loaded` is the cumulative hazard that the frailty multiplies and `mass_unloaded` the
+/// background it does not, which gives a factor `exp(-M_U)`. The background is zero unless the baseline
+/// is split, as a Gompertz-Makeham one can be.
 #[derive(Clone, Copy, Debug)]
 pub struct LatentSurvivalRow {
     pub event_type: LatentSurvivalEventType,
