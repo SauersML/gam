@@ -27,11 +27,11 @@ pub(crate) enum InnerFailure {
     LikelihoodFailure(String),
     /// Pre-fit cross-block identifiability audit refused the fit. The
     /// joint design across `ParameterBlockSpec`s carries a rank
-    /// deficiency. Held as a structured failure (not `Other`) so the
-    /// continuation driver and `StartupStats` can distinguish "the
-    /// solver couldn't classify this" from "the design is provably
-    /// unfittable in its current shape". No rho-anneal recovers this;
-    /// the structural fix is to reparameterise the aliased block.
+    /// deficiency. Held as a structured failure (not `Other`) so
+    /// `StartupStats` can distinguish "the solver couldn't classify this"
+    /// from "the design is provably unfittable in its current shape". No
+    /// smoothing strength recovers this; the structural fix is to
+    /// reparameterise the aliased block.
     IdentifiabilityFailure { message: String },
     /// Catch-all for strings that do not match any of the structured sentinels
     /// above. These are still rejected; the outer cascade just cannot classify

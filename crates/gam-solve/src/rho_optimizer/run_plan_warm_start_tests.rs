@@ -1,47 +1,8 @@
-//! Warm starts of the outer search: which start a prior fit's inner mode and
-//! curvature bind to, and when they are installed.
+//! Warm starts of the outer search: which start a prior fit's inner mode binds
+//! to, and when it is installed.
 
 use super::*;
 use ndarray::array;
-
-#[test]
-fn transferred_hessian_requires_current_analytic_capability_2253() {
-    let hessian = array![[2.0_f64, 0.0], [0.0, 3.0]];
-    assert!(
-        eligible_transferred_outer_hessian(
-            Some(&hessian),
-            DeclaredHessianForm::Unavailable,
-            2,
-        )
-        .is_none()
-    );
-    assert!(
-        eligible_transferred_outer_hessian(Some(&hessian), DeclaredHessianForm::Dense, 2)
-            .is_some()
-    );
-}
-
-#[test]
-fn continuation_curvature_binds_only_at_its_own_start() {
-    // The #784 corrected continuation declares no outer Hessian, so the
-    // transferred-metric gate refuses; the Laplace optimum's exact Hessian
-    // still seeds its BFGS metric, but only at the optimum it was measured at.
-    let theta = array![30.82, -1.25];
-    let bound = BoundOuterCurvature {
-        theta: theta.clone(),
-        hessian: array![[2.0_f64, 0.5], [0.5, 3.0]],
-    };
-    assert!(bound_initial_curvature(Some(&bound), &theta, 2).is_some());
-    let moved = array![30.82, -1.25 + f64::EPSILON];
-    assert!(bound_initial_curvature(Some(&bound), &moved, 2).is_none());
-    assert!(bound_initial_curvature(Some(&bound), &theta, 3).is_none());
-    assert!(bound_initial_curvature(None, &theta, 2).is_none());
-    let non_finite = BoundOuterCurvature {
-        theta: theta.clone(),
-        hessian: array![[f64::NAN, 0.0], [0.0, 1.0]],
-    };
-    assert!(bound_initial_curvature(Some(&non_finite), &theta, 2).is_none());
-}
 
 #[test]
 fn cached_beta_binds_only_to_its_bitwise_matching_generated_seed() {

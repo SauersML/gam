@@ -167,78 +167,6 @@ macro_rules! array1_f64_newtype {
 array1_f64_newtype!(Coefficients);
 array1_f64_newtype!(LinearPredictor);
 
-/// Index into `TermCollectionSpec::smooth_terms` (and the parallel
-/// `TermCollectionDesign::smooth.terms` slice produced from it).
-///
-/// This is **not** a penalty/ρ index, **not** a column index, and **not** a
-/// coefficient-offset index. Keeping it behind a `#[repr(transparent)]`
-/// newtype makes those confusables a compile error: a `SmoothTermIdx` cannot
-/// be silently used to index `rho`, `beta`, or a design column.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct SmoothTermIdx(usize);
-
-impl SmoothTermIdx {
-    #[inline]
-    pub const fn new(idx: usize) -> Self {
-        Self(idx)
-    }
-
-    /// Sentinel used by transient builders that must allocate a coord config
-    /// before the smooth term it references has been positioned in the spec.
-    /// Every code path that constructs a sentinel must overwrite it before
-    /// the value escapes the builder.
-    #[inline]
-    pub const fn placeholder() -> Self {
-        Self(usize::MAX)
-    }
-
-    #[inline]
-    pub const fn get(self) -> usize {
-        self.0
-    }
-
-}
-
-impl std::fmt::Display for SmoothTermIdx {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Index into the user-facing design matrix `data: Array2<f64>` — i.e. the
-/// position of a covariate column in the raw input frame, *before* any
-/// per-family basis expansion or intercept/parametric layout is applied.
-///
-/// Distinct from:
-///   * [`SmoothTermIdx`] — position in `TermCollectionSpec::smooth_terms`.
-///   * A coefficient-vector offset `β[i]` — spans the combined design after
-///     expansion, which is much wider than the user-facing data matrix.
-///
-/// Keeping this as its own `#[repr(transparent)]` newtype rules out the easy
-/// confusion of indexing the raw data frame with an expanded-column offset.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ColIdx(usize);
-
-impl ColIdx {
-    #[inline]
-    pub const fn new(idx: usize) -> Self {
-        Self(idx)
-    }
-
-    #[inline]
-    pub const fn get(self) -> usize {
-        self.0
-    }
-}
-
-impl std::fmt::Display for ColIdx {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct LogSmoothingParamsView<'a>(ArrayView1<'a, f64>);
@@ -271,14 +199,6 @@ impl<'a> Deref for LogSmoothingParamsView<'a> {
 mod newtype_tests {
     use super::*;
     use ndarray::array;
-
-    #[test]
-    fn smooth_term_idx_ordering() {
-        let a = SmoothTermIdx::new(1);
-        let b = SmoothTermIdx::new(2);
-        assert!(a < b);
-        assert_eq!(a, SmoothTermIdx::new(1));
-    }
 
     #[test]
     fn coefficients_zeros_and_deref() {

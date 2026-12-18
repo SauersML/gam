@@ -56,15 +56,6 @@ impl SeedRejection {
             failure: classify_estimation_error(error, error.to_string()),
         }
     }
-
-    /// Record a rejection that reaches startup accounting only as prose.
-    pub(crate) fn from_message(seed_idx: usize, phase: &'static str, message: String) -> Self {
-        Self {
-            seed_idx,
-            phase,
-            failure: classify_inner_error(message),
-        }
-    }
 }
 
 /// Per-category counters built from a collection of [`SeedRejection`].
@@ -293,6 +284,17 @@ pub(crate) fn format_no_seeds_passed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl SeedRejection {
+        /// A rejection known only by its prose.
+        fn from_message(seed_idx: usize, phase: &'static str, message: String) -> Self {
+            Self {
+                seed_idx,
+                phase,
+                failure: classify_inner_error(message),
+            }
+        }
+    }
 
     /// The refusal names its counters, the category and every start's own reason.
     #[test]

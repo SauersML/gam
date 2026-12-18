@@ -3,7 +3,7 @@ use super::family::{
     resolve_deviation_operator_orders,
 };
 use super::*;
-use gam_identifiability::residual::directions_beyond_anchors;
+use gam_custom_family::identifiability::residual::directions_beyond_anchors;
 
 /// Outcome of [`install_bms_flex_block_on_total_jacobian`].
 ///

@@ -4,7 +4,6 @@ pub mod active_set;
 pub mod constrained_gaussian_reml;
 pub mod constrained_posterior;
 pub mod cone_reduction;
-pub mod continuation_path;
 pub mod estimate;
 pub mod evidence;
 pub mod exact_jet_objective;

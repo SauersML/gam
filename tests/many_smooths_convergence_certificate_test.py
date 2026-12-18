@@ -23,7 +23,7 @@ import pytest
 
 import gamfit
 
-_STATIONARITY_KINDS = {"analytic_gradient", "fixed_point", "asymptote_rail"}
+_STATIONARITY_KINDS = {"analytic_gradient", "asymptote_rail"}
 _N_SMOOTHS = 20
 
 

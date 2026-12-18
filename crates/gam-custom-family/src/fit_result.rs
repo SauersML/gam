@@ -8,7 +8,7 @@ use super::*;
 /// `eta = design · beta` is invariant under the transform, so the
 /// reduced-space `eta` field carries through unchanged.
 pub(crate) fn lift_block_states_to_raw(
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     reduced: Vec<ParameterBlockState>,
 ) -> Vec<ParameterBlockState> {
     let theta_blocks: Vec<Array1<f64>> = reduced.iter().map(|s| s.beta.clone()).collect();
@@ -28,7 +28,7 @@ pub(crate) fn lift_block_states_to_raw(
 fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     family: &F,
     raw_specs: &[ParameterBlockSpec],
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     reduced_states: &[ParameterBlockState],
 ) -> Result<(), CustomFamilyError> {
     let raw_states = lift_block_states_to_raw(canonical, reduced_states.to_vec());
@@ -42,7 +42,7 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
         return Ok(());
     };
     let beta = flatten_state_betas(&raw_states, raw_specs);
-    gam_identifiability::canonical::check_converged_identifiability(
+    crate::identifiability::canonical::check_converged_identifiability(
         raw_specs,
         canonical,
         &raw_joint_penalties(family)?,
@@ -71,7 +71,7 @@ pub(crate) struct CertifiedOuter<'a> {
 pub(crate) struct FitAtMode<'a> {
     pub(crate) route: &'static str,
     pub(crate) raw_specs: &'a [ParameterBlockSpec],
-    pub(crate) canonical: &'a gam_identifiability::canonical::CanonicalSpecs,
+    pub(crate) canonical: &'a crate::identifiability::canonical::CanonicalSpecs,
     pub(crate) specs: &'a [ParameterBlockSpec],
     pub(crate) options: &'a BlockwiseFitOptions,
     /// One log strength per per-block penalty.
@@ -202,10 +202,24 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         likelihood,
     } = compute_joint_posterior(family, specs, &inner, options)
     .map_err(|error| refused("terminal posterior", error.to_string()))?;
+    // A family's own curvature may have a term with the sign of the residuals, which can take away
+    // from what the penalties give. A penalty then spends more than its rank, also where no bound
+    // is active. The curvature that the criterion reads instead has no such term (gam#2748), and
+    // the corrected degrees of freedom read that one too.
+    let counted = likelihood.criterion_gram.as_ref().map(|gram| {
+        let mut precision = gram.clone();
+        crate::covariance::add_joint_penalty_to_matrix(
+            &mut precision,
+            &block_param_ranges(specs),
+            inner.penalties.s_lambdas(),
+            joint_penalties,
+        );
+        precision
+    });
     // The trace is invariant under the gauge, so it is taken in the reduced frame, where
     // the Hessian has full rank.
     let edf = custom_family_blockwise_edf(
-        geometry.penalized_hessian.as_array(),
+        counted.as_ref().unwrap_or(geometry.penalized_hessian.as_array()),
         &canonical.reduced_specs,
         &lambdas.view(),
         joint_penalties,
