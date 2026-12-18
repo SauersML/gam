@@ -105,7 +105,7 @@ fn frobenius(m: &Array2<f64>) -> f64 {
 
 fn chart_amplification(data: ArrayView2<'_, f64>, spec: &DuchonBasisSpec) -> f64 {
     let centers = fixture_centers(spec);
-    let order = duchon_effective_nullspace_order(centers.view(), spec.nullspace_order);
+    let order = spec.nullspace_order;
     let p_order = duchon_p_from_nullspace_order(order);
     let s_order = spec.hybrid_s_order().expect("integer hybrid power");
     let length_scale = spec
@@ -182,7 +182,7 @@ fn mass_reconstruction(
     centers: &Array2<f64>,
     spec: &DuchonBasisSpec,
 ) -> (Array2<f64>, Array2<f64>) {
-    let order = duchon_effective_nullspace_order(centers.view(), spec.nullspace_order);
+    let order = spec.nullspace_order;
     let p_order = duchon_p_from_nullspace_order(order);
     let s_order = spec.hybrid_s_order().expect("integer hybrid power");
     let ell = spec
@@ -300,7 +300,7 @@ fn operator_penalty_gaps(
             )
             .expect("forward collocation blocks without the radial chart");
             {
-                let order = duchon_effective_nullspace_order(centers.view(), spec.nullspace_order);
+                let order = spec.nullspace_order;
                 let p_order = duchon_p_from_nullspace_order(order);
                 let s_order = spec.hybrid_s_order().expect("integer hybrid power");
                 let ell = spec

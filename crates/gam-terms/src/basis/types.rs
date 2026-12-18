@@ -102,14 +102,13 @@ pub enum KnotSource<'a> {
         num_internal_knots: usize,
     },
 }
-/// Thin-plate regression spline basis and penalty (order m=2).
+/// Thin-plate regression spline basis and penalty.
 ///
 /// The returned basis has columns `[K_c | P]` where:
 /// - `K_c` is the constrained radial basis block (`K * Z`) with
 ///   `P(knots)^T * α = 0` enforced via nullspace projection
-/// - `P` is the TPS polynomial null-space block containing all monomials of
-///   total degree `< m`, where `m = thin_plate_penalty_order(d)` (so `P` is
-///   just `[1, x_1, ..., x_d]` for `d <= 3`)
+/// - `P` is the polynomial null-space block of the spline's [`ThinPlateOrder`]
+///   (`[1, x_1, ..., x_d]` for `d <= 3` and more than `d + 1` centers)
 ///
 /// The returned penalty matrix is block-diagonal with:
 /// - upper-left `Omega_c = Z^T Omega Z` for the constrained radial block
@@ -1048,6 +1047,17 @@ pub enum DuchonNullspaceOrder {
     Degree(usize),
 }
 
+impl DuchonNullspaceOrder {
+    /// How many polynomials of `dimension` covariates the order leaves free.
+    pub fn polynomials(self, dimension: usize) -> usize {
+        match self {
+            Self::Zero => 1,
+            Self::Linear => dimension + 1,
+            Self::Degree(degree) => duchon_nullspace_dimension(dimension, degree),
+        }
+    }
+}
+
 /// Explicit low-rank spectral construction for a Duchon kernel.
 ///
 /// `rank` is the total retained spline dimension, including the polynomial
@@ -1305,15 +1315,6 @@ impl DuchonOperatorPenaltySpec {
             tension: gate(1.0),
             stiffness: gate(2.0),
         }
-    }
-}
-
-pub(crate) fn duchon_previous_nullspace_order(order: DuchonNullspaceOrder) -> DuchonNullspaceOrder {
-    match order {
-        DuchonNullspaceOrder::Zero => DuchonNullspaceOrder::Zero,
-        DuchonNullspaceOrder::Linear => DuchonNullspaceOrder::Zero,
-        DuchonNullspaceOrder::Degree(2) => DuchonNullspaceOrder::Linear,
-        DuchonNullspaceOrder::Degree(k) => DuchonNullspaceOrder::Degree(k - 1),
     }
 }
 

@@ -422,15 +422,8 @@ fn build_duchon_basis_uncached(
     // `(nullspace_order, power)` it is handed, so both Duchon spectral powers —
     // `s = 0` (thin-plate kernel) and `s = (d−1)/2` (fractional cubic) — are
     // reachable through this one construction.
-    //
-    // Auto-degrade the requested null-space order to Zero when the selected
-    // centers cannot span the requested polynomial block. Every downstream
-    // consumer of `spec.nullspace_order` in this function MUST use the
-    // effective order, otherwise the penalty/nullspace is built with a
-    // different order than the basis.
-    let effective_nullspace_order =
-        duchon_effective_nullspace_order(centers.view(), spec.nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_nullspace_order);
+    ensure_centers_beyond_polynomials(centers.view(), spec.nullspace_order)?;
+    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
     // Anisotropy is a literal model coordinate, including zero. The optimizer
     // crosses the isotropic subspace; replacing zero by a knot-cloud seed
     // makes the value discontinuous there and invalidates its analytic jets.
@@ -452,7 +445,7 @@ fn build_duchon_basis_uncached(
     // validator refuses a fractional hybrid power rather than building some
     // other order (#3541; gh#750 was one such request).
     validate_duchon_kernel_orders(hybrid_length_scale, p_order, spec.power, data.ncols())?;
-    let poly_cols = polynomial_block_from_order(data, effective_nullspace_order).ncols();
+    let poly_cols = polynomial_block_from_order(data, spec.nullspace_order).ncols();
     let spectral_basis = center_strategy_spectral_basis(&spec.center_strategy);
     if let Some(spectral) = spectral_basis {
         let rank = spectral.rank();
@@ -509,7 +502,7 @@ fn build_duchon_basis_uncached(
                 centers.view(),
                 hybrid_length_scale,
                 spec.power,
-                effective_nullspace_order,
+                spec.nullspace_order,
                 aniso.as_deref(),
                 rank,
             )?,
@@ -527,7 +520,7 @@ fn build_duchon_basis_uncached(
     } else {
         kernel_constraint_nullspace(
             centers.view(),
-            effective_nullspace_order,
+            spec.nullspace_order,
             &mut workspace.cache,
         )?
     };
@@ -563,7 +556,7 @@ fn build_duchon_basis_uncached(
         );
         let d = data.ncols();
         let shared_data = shared_owned_data_matrix(data, &workspace.cache);
-        let p_order = duchon_p_from_nullspace_order(effective_nullspace_order);
+        let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
         let s_order: f64 = spec.power;
         let length_scale = hybrid_length_scale;
         let s_order_int = length_scale
@@ -606,7 +599,7 @@ fn build_duchon_basis_uncached(
             data_centered.column_mut(c).mapv_inplace(|v| v - mu);
         }
         let poly_block =
-            polynomial_block_from_order(data_centered.view(), effective_nullspace_order);
+            polynomial_block_from_order(data_centered.view(), spec.nullspace_order);
         let kernel_amp = duchon_kernel_amplification(
             centers.view(),
             length_scale,
@@ -684,7 +677,7 @@ fn build_duchon_basis_uncached(
                 centers.view(),
                 hybrid_length_scale,
                 spec.power,
-                effective_nullspace_order,
+                spec.nullspace_order,
                 aniso.as_deref(),
                 &kernel_transform,
             )?;
@@ -765,7 +758,6 @@ fn build_duchon_basis_uncached(
                 data,
                 centers.view(),
                 spec,
-                effective_nullspace_order,
                 aniso.as_deref(),
                 &kernel_transform,
                 workspace,
@@ -784,7 +776,7 @@ fn build_duchon_basis_uncached(
                 centers.view(),
                 hybrid_length_scale,
                 spec.power,
-                effective_nullspace_order,
+                spec.nullspace_order,
                 aniso.as_deref(),
                 frozen_radial_reparam.as_ref(),
                 realized_spectral_basis
@@ -841,7 +833,7 @@ fn build_duchon_basis_uncached(
         centers.view(),
         hybrid_length_scale,
         spec.power,
-        effective_nullspace_order,
+        spec.nullspace_order,
         aniso.as_deref(),
         &kernel_transform,
         identifiability_transform.as_ref(),
@@ -854,7 +846,7 @@ fn build_duchon_basis_uncached(
             &spec.operator_penalties,
             hybrid_length_scale,
             spec.power,
-            effective_nullspace_order,
+            spec.nullspace_order,
             aniso.is_some(),
             identifiability_transform.as_ref(),
             frozen_radial_reparam.as_ref(),
@@ -877,7 +869,7 @@ fn build_duchon_basis_uncached(
             length_scale: hybrid_length_scale.map(crate::OriginalUnits::new),
             periodic: spec.periodic.clone(),
             power: spec.power,
-            nullspace_order: effective_nullspace_order,
+            nullspace_order: spec.nullspace_order,
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: aniso,
@@ -961,14 +953,10 @@ pub(crate) fn duchon_penalty_set_at_length_scale(
     length_scale: Option<f64>,
     workspace: &mut BasisWorkspace,
 ) -> Result<FilteredPenalties, BasisError> {
-    // Recompute the effective order + auto-seeded anisotropy exactly as the cold
-    // build does (duchon_thinplate.rs:151/159). Both are pure functions of the
-    // frozen centers + spec, so the κ trial replays the SAME structural choices.
-    let effective_nullspace_order = duchon_effective_nullspace_order(centers, nullspace_order);
     let aniso = centered_aniso_contrasts(aniso_log_scales);
     // n-free kernel-constraint nullspace (from centers; cached on the workspace).
     let mut kernel_transform =
-        kernel_constraint_nullspace(centers, effective_nullspace_order, &mut workspace.cache)?;
+        kernel_constraint_nullspace(centers, nullspace_order, &mut workspace.cache)?;
     // #1355: fold the frozen data-metric reparam `Z' = Z·V` so the κ-trial
     // penalty `Z'ᵀ K_CC(ψ) Z' = diag(μ(ψ))` matches the rotated design.
     if let Some(v) = radial_reparam {
@@ -985,7 +973,7 @@ pub(crate) fn duchon_penalty_set_at_length_scale(
         centers,
         length_scale,
         power,
-        effective_nullspace_order,
+        nullspace_order,
         aniso.as_deref(),
         &kernel_transform,
         identifiability_transform,
@@ -997,7 +985,7 @@ pub(crate) fn duchon_penalty_set_at_length_scale(
             operator_penalties,
             length_scale,
             power,
-            effective_nullspace_order,
+            nullspace_order,
             aniso.is_some(),
             identifiability_transform,
             radial_reparam,
@@ -1375,19 +1363,6 @@ pub(crate) fn monomial_basis_block(
     block
 }
 
-#[inline(always)]
-pub(crate) fn thin_plate_polynomial_degree(dimension: usize) -> usize {
-    thin_plate_penalty_order(dimension).saturating_sub(1)
-}
-
-pub(crate) fn thin_plate_polynomial_block(points: ArrayView2<'_, f64>) -> Array2<f64> {
-    monomial_basis_block(points, thin_plate_polynomial_degree(points.ncols()))
-}
-
-pub(crate) fn thin_plate_polynomial_basis_dimension(dimension: usize) -> usize {
-    monomial_exponents(dimension, thin_plate_polynomial_degree(dimension)).len()
-}
-
 /// Row-order-canonical realized design Gram `symmetrize(KᵀK)` for the data-metric
 /// radial reparam (#1347/#1355).
 ///
@@ -1681,7 +1656,6 @@ pub(crate) fn duchon_resolve_radial_chart(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
-    effective_nullspace_order: DuchonNullspaceOrder,
     aniso: Option<&[f64]>,
     kernel_transform: &Array2<f64>,
     workspace: &mut BasisWorkspace,
@@ -1695,7 +1669,7 @@ pub(crate) fn duchon_resolve_radial_chart(
         centers,
         hybrid_length_scale,
         spec.power,
-        effective_nullspace_order,
+        spec.nullspace_order,
         aniso,
         None,
         None,
@@ -1716,7 +1690,7 @@ pub(crate) fn duchon_resolve_radial_chart(
         centers,
         hybrid_length_scale,
         spec.power,
-        effective_nullspace_order,
+        spec.nullspace_order,
         aniso,
         kernel_transform,
     )?;
@@ -1745,10 +1719,10 @@ pub(crate) fn duchon_resolve_radial_chart(
 pub(crate) fn thin_plate_radial_reparam_from_centers(
     centers: ArrayView2<'_, f64>,
     length_scale: f64,
+    kernel: ThinPlateKernel,
     kernel_transform: &Array2<f64>,
 ) -> Result<(Array2<f64>, Array1<f64>), BasisError> {
-    let omega =
-        ThinPlateKernel::new(centers.ncols()).center_matrix(centers, length_scale)?;
+    let omega = kernel.center_matrix(centers, length_scale)?;
     let kernel_gauge = gam_problem::Gauge::from_block_transforms(&[kernel_transform.clone()]);
     let omega_constrained = symmetrize_penalty(&kernel_gauge.restrict_penalty(&omega));
     thin_plate_radial_reparam_from_constrained_penalty(&omega_constrained)
@@ -2201,34 +2175,22 @@ fn select_thin_plate_knot_rows(
     Ok((selected, profile_builds))
 }
 
-/// The canonical thin-plate kernel of one dimension, as a function of squared
-/// distance. Everything that depends on the dimension alone is evaluated when it
-/// is built, not once per pair of points.
-#[derive(Clone, Copy)]
-pub(crate) enum ThinPlateKernel {
-    /// `r³`, dimension 1.
+/// The kernel of a thin plate as a function of squared distance. Everything that
+/// depends on the dimension alone is evaluated when it is built, not once per pair
+/// of points.
+#[derive(Clone, Copy, Debug)]
+pub enum ThinPlateKernel {
+    /// `r³`, one covariate.
     Cubic,
-    /// `r² ln r`, dimension 2.
+    /// `r² ln r`, two covariates.
     LogQuadratic,
-    /// `−r`, dimension 3.
+    /// `−r`, three covariates, or only the constants free.
     Linear,
     /// The polyharmonic kernel of the smallest order `m` with `2m > d`.
     Polyharmonic(PolyharmonicBlockCoeff),
 }
 
 impl ThinPlateKernel {
-    pub(crate) fn new(dimension: usize) -> Self {
-        match dimension {
-            1 => Self::Cubic,
-            2 => Self::LogQuadratic,
-            3 => Self::Linear,
-            _ => Self::Polyharmonic(PolyharmonicBlockCoeff::new(
-                thin_plate_penalty_order(dimension) as f64,
-                dimension,
-            )),
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn eval(&self, dist2: f64) -> Result<f64, BasisError> {
         if !dist2.is_finite() || dist2 < 0.0 {
@@ -2245,6 +2207,60 @@ impl ThinPlateKernel {
             Self::Linear => -dist2.sqrt(),
             Self::Polyharmonic(block) => block.eval(dist2.sqrt()),
         })
+    }
+
+    /// `α` of the kernel `c·r^α` or `c·r^α ln r`, and whether it has the logarithm.
+    pub(crate) fn exponent_and_log(&self) -> (f64, bool) {
+        match self {
+            Self::Cubic => (3.0, false),
+            Self::LogQuadratic => (2.0, true),
+            Self::Linear => (1.0, false),
+            Self::Polyharmonic(block) => (block.power, block.is_log_case),
+        }
+    }
+
+    /// The kernel and its first two derivatives at the distance `r`, all three zero at
+    /// a center.
+    #[inline(always)]
+    pub(crate) fn triplet(&self, r: f64) -> Result<(f64, f64, f64), BasisError> {
+        if !r.is_finite() || r < 0.0 {
+            crate::bail_invalid_basis!("thin-plate scaled distance must be finite and non-negative");
+        }
+        if r == 0.0 {
+            return Ok((0.0, 0.0, 0.0));
+        }
+        Ok(match self {
+            Self::Cubic => (r.powi(3), 3.0 * r.powi(2), 6.0 * r),
+            Self::LogQuadratic => {
+                let log_r = r.ln();
+                (r.powi(2) * log_r, 2.0 * r * log_r + r, 2.0 * log_r + 3.0)
+            }
+            Self::Linear => (-r, -1.0, 0.0),
+            Self::Polyharmonic(block) => {
+                let [value, first, second] = block.derivatives::<3>(r)?;
+                (value, first, second)
+            }
+        })
+    }
+
+    /// The kernel at a distance in units of `length_scale`, and its first two
+    /// derivatives with respect to `ψ = −ln(length_scale)`.
+    ///
+    /// The scaled distance is `r = ‖x − c‖·e^ψ`, so `dr/dψ = r`, and
+    /// `dφ/dψ = φ'(r)·r` and `d²φ/dψ² = φ''(r)·r² + φ'(r)·r`.
+    #[inline(always)]
+    pub(crate) fn psi_triplet(
+        &self,
+        distance: f64,
+        length_scale: f64,
+    ) -> Result<(f64, f64, f64), BasisError> {
+        if !length_scale.is_finite() || length_scale <= 0.0 {
+            crate::bail_invalid_basis!("thin-plate length_scale must be finite and positive");
+        }
+        let r = distance / length_scale;
+        let (value, first, second) = self.triplet(r)?;
+        let psi = first * r;
+        Ok((value, psi, second * r * r + psi))
     }
 
     /// The symmetric matrix of kernel values between `centers`, with distances
@@ -2276,198 +2292,79 @@ pub(crate) fn thin_plate_penalty_order(dimension: usize) -> usize {
     }
 }
 
-/// True when canonical TPS is mathematically infeasible at this (d, k) — the
-/// polynomial nullspace P(C) has more columns than centers, so the side
-/// constraint `P(C)^T α = 0` is overdetermined and the basis collapses.
-#[inline(always)]
-pub(crate) fn d_canonical_tps_infeasible(dimension: usize, num_centers: usize) -> bool {
-    num_centers < thin_plate_polynomial_basis_dimension(dimension)
-}
-
-/// Whether canonical thin-plate splines are infeasible at THESE specific
-/// centers — the single governing feasibility test for the auto-promotion gate.
+/// Which polynomials a thin plate leaves free, and the kernel that goes with them.
 ///
-/// Canonical TPS requires the polynomial nullspace block `P(C)` (`k × M(d)`) to
-/// have full column rank `M(d)`; otherwise the side constraint `P(C)ᵀα = 0` is
-/// overdetermined (count-short) or rank-deficient (degenerate geometry), and
-/// `thin_plate_kernel_constraint_nullspace` hard-errors. There are two failure
-/// modes and rank subsumes both:
-///   * too few centers — `k < M(d)` (the cheap count short-circuit, which also
-///     avoids materialising an oversized `k × M(d)` block when `M(d)` explodes
-///     in high dimension, e.g. `M(16) = 735_471`); and
-///   * enough centers but geometrically DEGENERATE — the selected centers are
-///     affinely/polynomially dependent, so `rank P(C) < M(d)` even though
-///     `k ≥ M(d)` (e.g. coplanar points in 3-D).
-///
-/// The prior gate tested only the count, so a degenerate-but-sufficient center
-/// set slipped past it into canonical TPS and hard-errored instead of promoting
-/// to the Duchon generalisation (which handles a rank-deficient nullspace
-/// gracefully — it takes the RRQR nullspace at the *actual* rank and downgrades
-/// the effective nullspace order). Making rank the test keeps the promotion gate
-/// from drifting out of sync with the linear-algebra feasibility the builder
-/// enforces downstream.
-pub(crate) fn thin_plate_canonical_infeasible_at_centers(centers: ArrayView2<'_, f64>) -> bool {
-    let dimension = centers.ncols();
-    // Cheap count short-circuit; also guards high `d`, where forming the
-    // `k × M(d)` polynomial block is itself intractable.
-    if d_canonical_tps_infeasible(dimension, centers.nrows()) {
-        return true;
-    }
-    // Enough centers by count (`M(d) ≤ k`), so the block is small enough to
-    // form: check the ACTUAL rank so a degenerate center geometry promotes to
-    // Duchon rather than hard-erroring in canonical TPS.
-    // Probe the same mean-centered frame the builder factors
-    // (`thin_plate_kernel_constraint_nullspace`), so a large coordinate offset
-    // cannot make the gate and the builder disagree about the rank.
-    let centered = mean_centered_centers(centers);
-    let poly_block = thin_plate_polynomial_block(centered.view());
-    let poly_cols = poly_block.ncols();
-    match rrqr_nullspace_basis(&poly_block) {
-        Ok((_, rank)) => rank < poly_cols,
-        // If the rank probe itself fails, defer to the canonical path, which
-        // surfaces a precise error rather than silently promoting.
-        Err(_) => false,
-    }
-}
-
-/// Pick Duchon parameters for the TPS auto-promotion at infeasible (d, k).
-/// Returns `Some((nullspace_order, power))` when a hybrid-Duchon spec exists
-/// satisfying the collocation gate `2(p + s) > d + max_op` for max_op = 2
-/// (default operator penalties: mass + tension + stiffness). The hybrid
-/// kernel (Matern-blended) sidesteps the pure-Duchon `2s < d` gate, leaving
-/// only the collocation/spectral-existence condition.
-///
-/// Strategy: prefer Linear nullspace (M' = d+1) so the polynomial trend
-/// retains the affine span; fall back to Zero (M' = 1) when k < d+1. The
-/// smallest admissible s in each case gives the most TPS-like behavior
-/// (largest spectral roughness for a given polynomial nullspace).
-pub(crate) fn duchon_thin_plate_fallback_params(
+/// The thin plate of `d` covariates leaves every polynomial of degree below `M` free
+/// ([`thin_plate_penalty_order`]): 3 of them for two covariates, 84 for six. Its centers
+/// have to determine all of these and leave something over for the kernel. The kernel
+/// asks for less than that. `r² ln r` and `r³` are positive on the coefficients that
+/// are orthogonal to the lines, and `−r` already on those orthogonal to the constants
+/// (Micchelli 1986). So a thin plate with fewer centers, or with centers that do not
+/// determine the higher polynomials, such as those of a yes/no covariate and its square,
+/// has the same kernel with only the lines free. On at most `d + 1` centers, or on centers
+/// in a plane, it has the kernel `−r` with only the constant free. None of these has a
+/// length scale to choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ThinPlateOrder {
     dimension: usize,
-    num_centers: usize,
-) -> Option<(DuchonNullspaceOrder, usize)> {
-    let d = dimension;
-    let max_op = 2usize; // mass + tension + stiffness collocation
-    for (order, p, m_poly) in [
-        (DuchonNullspaceOrder::Linear, 2usize, d + 1),
-        (DuchonNullspaceOrder::Zero, 1usize, 1usize),
-    ] {
-        if num_centers < m_poly {
-            continue;
-        }
-        // Smallest integer s with 2(p + s) > d + max_op.
-        let target = d + max_op;
-        let s_min = if 2 * p > target {
-            0
-        } else {
-            (target - 2 * p) / 2 + 1
-        };
-        return Some((order, s_min));
-    }
-    None
+    /// The polynomials of degree below this are free.
+    order: usize,
 }
 
-/// Length scale at which the auto-promoted hybrid-Duchon kernel is well
-/// conditioned: the typical separation between centers.
-///
-/// The hybrid spectrum `||w||^(2p)·(kappa²+||w||²)^s` produces real-space
-/// partial-fraction coefficients that scale as `length_scale^(2(p+s-n))`
-/// (`duchon_partial_fraction_coeffs`). To keep every block O(1), `kappa·r`
-/// must be O(1) at the center separations the kernel actually evaluates on,
-/// i.e. `length_scale ≈ typical center distance`. We use the geometric mean
-/// of the min and max pairwise center distances — robust to a few clustered
-/// or far-flung centers and exactly the scale where the kernel's smooth and
-/// Matern-tail parts are both resolved. Falls back to the requested length
-/// scale when fewer than two distinct centers exist (no pairwise distance).
-pub(crate) fn hybrid_duchon_promotion_length_scale(
-    centers: ArrayView2<'_, f64>,
-    requested_length_scale: f64,
-) -> f64 {
-    match pairwise_distance_bounds_sampled(centers) {
-        Some((r_min, r_max)) => {
-            // Geometric mean keeps the scale between the tightest and widest
-            // center pairs; both are positive and finite by construction.
-            (r_min * r_max).sqrt()
-        }
-        None => {
-            if requested_length_scale.is_finite() && requested_length_scale > 0.0 {
-                requested_length_scale
-            } else {
-                1.0
-            }
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn thin_plate_kernel_triplet_from_scaled_distance(
-    scaled_distance: f64,
-    dimension: usize,
-) -> Result<(f64, f64, f64), BasisError> {
-    if !scaled_distance.is_finite() || scaled_distance < 0.0 {
-        crate::bail_invalid_basis!("thin-plate scaled distance must be finite and non-negative");
-    }
-    if scaled_distance == 0.0 {
-        return Ok((0.0, 0.0, 0.0));
+impl ThinPlateOrder {
+    /// The order with all polynomials of the thin plate of `dimension` covariates.
+    pub(crate) fn full(dimension: usize) -> Self {
+        Self { dimension, order: thin_plate_penalty_order(dimension) }
     }
 
-    match dimension {
-        1 => {
-            let value = scaled_distance.powi(3);
-            let first = 3.0 * scaled_distance.powi(2);
-            let second = 6.0 * scaled_distance;
-            Ok((value, first, second))
-        }
-        2 => {
-            // `scaled_distance == 0` returned the exact limit above.
-            let log_r = scaled_distance.ln();
-            let value = scaled_distance.powi(2) * log_r;
-            let first = 2.0 * scaled_distance * log_r + scaled_distance;
-            let second = 2.0 * log_r + 3.0;
-            Ok((value, first, second))
-        }
-        3 => Ok((-scaled_distance, -1.0, 0.0)),
-        _ => polyharmonic_kernel_triplet(
-            scaled_distance,
-            thin_plate_penalty_order(dimension) as f64,
-            dimension,
-        ),
-    }
-}
-
-#[inline(always)]
-pub(crate) fn thin_plate_kernel_psi_triplet_from_distance(
-    distance: f64,
-    length_scale: f64,
-    dimension: usize,
-) -> Result<(f64, f64, f64), BasisError> {
-    if !distance.is_finite() || distance < 0.0 {
-        crate::bail_invalid_basis!("thin-plate kernel distance must be finite and non-negative");
-    }
-    if !length_scale.is_finite() || length_scale <= 0.0 {
-        crate::bail_invalid_basis!("thin-plate length_scale must be finite and positive");
+    /// The orders a thin plate can have, the one with the most polynomials first.
+    pub(crate) fn candidates(dimension: usize) -> impl Iterator<Item = Self> {
+        let full = Self::full(dimension);
+        let fewer = (1..full.order.min(3)).rev().map(move |order| Self { dimension, order });
+        std::iter::once(full).chain(fewer)
     }
 
-    // ThinPlate psi-derivative convention:
-    // the optimizer uses psi = log(kappa) = -log(length_scale), so the scaled
-    // radial argument is
-    //   r(psi) = ||x - c|| / length_scale = ||x - c|| * exp(psi).
-    //
-    // Therefore
-    //   dr/dpsi     = r
-    //   d²r/dpsi²   = r
-    //
-    // and for any TPS radial kernel phi(r),
-    //   d phi / dpsi       = phi_r(r) * r
-    //   d²phi / dpsi²      = phi_rr(r) * r² + phi_r(r) * r.
-    //
-    // This is exactly the chain rule requested by the math spec, translated to
-    // the code's stored inverse-length-scale parameterization.
-    let scaled_distance = distance / length_scale;
-    let (value, radial_first, radial_second) =
-        thin_plate_kernel_triplet_from_scaled_distance(scaled_distance, dimension)?;
-    let psi = radial_first * scaled_distance;
-    let psi_psi = radial_second * scaled_distance * scaled_distance + psi;
-    Ok((value, psi, psi_psi))
+    /// The order on `centers` centers in general position.
+    pub(crate) fn on_centers(dimension: usize, centers: usize) -> Self {
+        Self::candidates(dimension)
+            .find(|order| order.polynomials() < centers)
+            .unwrap_or(Self { dimension, order: 1 })
+    }
+
+    /// How many polynomials are free: `C(d + m − 1, d)`, or `usize::MAX` where that is
+    /// not a `usize`.
+    pub(crate) fn polynomials(self) -> usize {
+        (1..self.order)
+            .try_fold(1_usize, |count, degree| {
+                count.checked_mul(self.dimension + degree).map(|product| product / degree)
+            })
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The free polynomials at `points`, one a column.
+    pub(crate) fn polynomial_block(self, points: ArrayView2<'_, f64>) -> Array2<f64> {
+        monomial_basis_block(points, self.order - 1)
+    }
+
+    pub(crate) fn kernel(self) -> ThinPlateKernel {
+        match (self.order, self.dimension) {
+            (1, _) | (_, 3) => ThinPlateKernel::Linear,
+            (_, 1) => ThinPlateKernel::Cubic,
+            (_, 2) => ThinPlateKernel::LogQuadratic,
+            (_, dimension) => ThinPlateKernel::Polyharmonic(PolyharmonicBlockCoeff::new(
+                thin_plate_penalty_order(dimension) as f64,
+                dimension,
+            )),
+        }
+    }
+
+    /// The null space and the power `s` of the Duchon spline with this kernel and these
+    /// polynomials: `r^(2(m + s) − d)`.
+    pub(crate) fn duchon(self) -> (DuchonNullspaceOrder, f64) {
+        let (exponent, _) = self.kernel().exponent_and_log();
+        let power = 0.5 * (exponent + self.dimension as f64) - self.order as f64;
+        (duchon_nullspace_order_from_m(self.order), power)
+    }
 }
 
 pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
@@ -2489,16 +2386,6 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
             "thin-plate spline dimension mismatch: data has {} columns, knots have {} columns",
             d,
             knots.ncols()
-        );
-    }
-    let poly_cols = thin_plate_polynomial_basis_dimension(d);
-    if k < poly_cols {
-        crate::bail_invalid_basis!(
-            "thin-plate spline requires at least {} knots to span the degree-{} polynomial null space in dimension {}; got {}",
-            poly_cols,
-            thin_plate_polynomial_degree(d),
-            d,
-            k
         );
     }
     if data.iter().any(|v| !v.is_finite()) || knots.iter().any(|v| !v.is_finite()) {
@@ -2533,21 +2420,22 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         data_centered.column_mut(c).mapv_inplace(|v| v - mu);
         knots_centered.column_mut(c).mapv_inplace(|v| v - mu);
     }
-    // `thin_plate_kernel_constraint_nullspace` mean-centers internally with
-    // this same knot mean; hand it the RAW knots so this builder and every
-    // metadata consumer (which only ever see the raw frozen centers) factor
-    // bit-identical inputs and share one cache entry.
-    let knots_raw = knots;
+    // `thin_plate_side_conditions` mean-centers internally with this same knot
+    // mean; hand it the RAW knots so this builder and every metadata consumer
+    // (which only ever see the raw frozen centers) factor bit-identical inputs
+    // and share one cache entry.
+    let (order, z) = thin_plate_side_conditions(knots, &mut workspace.cache)?;
+    let poly_cols = order.polynomials();
     let data = data_centered.view();
     let knots = knots_centered.view();
 
-    let kernel = ThinPlateKernel::new(d);
+    let kernel = order.kernel();
     // [K | P]: radial basis evaluations data -> knots, then all TPS null-space
     // monomials of total degree < m.
     let mut basis = Array2::<f64>::zeros((n, k + poly_cols));
     basis
         .slice_mut(s![.., k..])
-        .assign(&thin_plate_polynomial_block(data));
+        .assign(&order.polynomial_block(data));
     let kernel_result: Result<(), BasisError> = basis
         .axis_iter_mut(Axis(0))
         .into_par_iter()
@@ -2570,7 +2458,6 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
 
     // Enforce TPS side-constraint P(knots)^T α = 0 by projecting onto
     // the nullspace of P(knots)^T.
-    let z = thin_plate_kernel_constraint_nullspace(knots_raw, &mut workspace.cache)?;
     basis = transform_leading_columns(basis, &z)?;
     let omega_constrained = {
         let zt_o = fast_atb(&z, &omega);
@@ -2656,7 +2543,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     } else {
         fast_ab(&fast_ab(&omega, &z), &radial_reparam)
     };
-    let center_poly = thin_plate_polynomial_block(knots);
+    let center_poly = order.polynomial_block(knots);
     let mut center_design = Array2::<f64>::zeros((k, total_cols));
     center_design
         .slice_mut(s![.., 0..kernel_cols])
@@ -2714,9 +2601,10 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
     // We need d/dψ S_final and d²/dψ² S_final, applied in the same composition
     // order as the build path so the analytic derivative is of the exact
     // materialized penalty surface.
-    let z_kernel = thin_plate_kernel_constraint_nullspace(centers, &mut workspace.cache)?;
+    let (order, z_kernel) = thin_plate_side_conditions(centers, &mut workspace.cache)?;
+    let kernel = order.kernel();
     let constrained_kernel_cols = z_kernel.ncols();
-    let poly_cols = thin_plate_polynomial_basis_dimension(centers.ncols());
+    let poly_cols = order.polynomials();
     let k = centers.nrows();
     let d = centers.ncols();
 
@@ -2754,11 +2642,8 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
                         let delta = centers[[i, axis]] - centers[[j, axis]];
                         dist2 += delta * delta;
                     }
-                    let (phi, phi_psi, phi_psi_psi) = thin_plate_kernel_psi_triplet_from_distance(
-                        dist2.sqrt(),
-                        spec.length_scale,
-                        d,
-                    )?;
+                    let (phi, phi_psi, phi_psi_psi) =
+                        kernel.psi_triplet(dist2.sqrt(), spec.length_scale)?;
                     entries.push(ThinPlatePsiTileEntry {
                         i,
                         j,
@@ -2941,7 +2826,7 @@ pub fn build_thin_plate_penalty_psi_derivativeswithworkspace(
         let mean = center_mean[axis];
         centered.column_mut(axis).mapv_inplace(|value| value - mean);
     }
-    let center_poly = thin_plate_polynomial_block(centered.view());
+    let center_poly = order.polynomial_block(centered.view());
     let mut center_design = Array2::<f64>::zeros((k, total_cols));
     let mut center_design_psi = Array2::<f64>::zeros((k, total_cols));
     let mut center_design_pp = Array2::<f64>::zeros((k, total_cols));
@@ -3010,7 +2895,7 @@ pub(crate) fn build_thin_plate_scalar_design_psi_derivatives(
     identifiability_transform: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
 ) -> Result<ImplicitDesignPsiDerivative, BasisError> {
-    let z_kernel = thin_plate_kernel_constraint_nullspace(centers, &mut workspace.cache)?;
+    let (order, z_kernel) = thin_plate_side_conditions(centers, &mut workspace.cache)?;
     let constrained_kernel_cols = z_kernel.ncols();
     let kernel_transform = if let Some(v) = spec.radial_reparam.as_ref() {
         if v.nrows() != constrained_kernel_cols {
@@ -3030,10 +2915,10 @@ pub(crate) fn build_thin_plate_scalar_design_psi_derivatives(
         None,
         Some(kernel_transform),
         identifiability_transform.cloned(),
-        thin_plate_polynomial_basis_dimension(data.ncols()),
+        order.polynomials(),
         RadialScalarKind::ThinPlate {
             length_scale: spec.length_scale,
-            dim: data.ncols(),
+            kernel: order.kernel(),
         },
         0.0,
         DesignKernelChart::IDENTITY,
@@ -3061,7 +2946,8 @@ pub(crate) fn build_thin_plate_basis_log_kappa_derivativeswithworkspace(
             radial_reparam,
             ..
         } => (
-            centers.clone(),
+            // The metadata keeps one image of each center, the basis has them all.
+            expand_periodic_centers(centers, spec.periodic.as_deref())?,
             identifiability_transform.clone(),
             radial_reparam.clone(),
         ),
@@ -3941,11 +3827,11 @@ mod gc_spectrum_diag_1757_tests {
     // the Gc spectrum for the #1757/#1689 repro sizes so CI can grep the shard
     // log. It uses the PRODUCTION knot selector (`select_thin_plate_knots`,
     // farthest-point) and the PRODUCTION thin-plate kernel
-    // (`ThinPlateKernel`), so the spectrum matches what the real
+    // (`ThinPlateOrder::kernel`), so the spectrum matches what the real
     // basis builder forms (the polynomial-null constraint Z removes only 3 dims
     // and cannot create or erase a spectral cliff, so the raw KᵀK Gram answers
     // the redundancy-tail question).
-    use super::{ThinPlateKernel, select_thin_plate_knots};
+    use super::{ThinPlateOrder, select_thin_plate_knots};
     use crate::basis::default_num_centers;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
@@ -3981,13 +3867,14 @@ mod gc_spectrum_diag_1757_tests {
         let knots = select_thin_plate_knots(x.view(), k).expect("knot selection");
         let kk = knots.nrows();
         // Design K (n x kk): K[i,c] = phi(||x_i - knot_c||^2), thin-plate d=2.
+        let kernel = ThinPlateOrder::full(2).kernel();
         let mut kdes = Array2::<f64>::zeros((n, kk));
         for i in 0..n {
             for c in 0..kk {
                 let dx = x[[i, 0]] - knots[[c, 0]];
                 let dy = x[[i, 1]] - knots[[c, 1]];
                 let d2 = dx * dx + dy * dy;
-                kdes[[i, c]] = ThinPlateKernel::new(2).eval(d2).expect("kernel");
+                kdes[[i, c]] = kernel.eval(d2).expect("kernel");
             }
         }
         let gc = kdes.t().dot(&kdes); // kk x kk design Gram

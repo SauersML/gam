@@ -4894,6 +4894,14 @@ mod root_cause_tests {
             firth_bias_reduction: false,
             initial_lm_lambda: None,
         };
+        // The Gram belongs to a given start, and only a solve that begins there reads it.
+        let start = Coefficients::new(start_coefficients(
+            &DesignMatrix::from(x.clone()),
+            &config.likelihood.spec.response,
+            &config.link_kind,
+            y.view(),
+            w.view(),
+        ));
         let path = |log_stiffness: f64, first_gram: Option<&Array2<f64>>| {
             let rho = array![0.0, log_stiffness];
             let (result, trace) = capture_pirls_penalized_deviance(|| {
@@ -4916,7 +4924,7 @@ mod root_cause_tests {
                         linear_constraints_original: None,
                     },
                     &config,
-                    None,
+                    Some(&start),
                 )
             });
             result.expect("logistic fit");

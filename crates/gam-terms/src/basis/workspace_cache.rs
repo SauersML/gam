@@ -24,6 +24,18 @@ pub(crate) struct ConstraintNullspaceCache {
 
 pub(crate) const CONSTRAINT_NULLSPACE_CACHE_MAX_ENTRIES: usize = 32;
 
+impl ConstraintNullspaceCache {
+    /// Keep a frame, and drop the oldest where there are too many.
+    fn insert(&mut self, key: ConstraintNullspaceCacheKey, frame: Arc<Array2<f64>>) {
+        self.map.insert(key, frame);
+        self.order.push(key);
+        while self.map.len() > CONSTRAINT_NULLSPACE_CACHE_MAX_ENTRIES && !self.order.is_empty() {
+            let oldest = self.order.remove(0);
+            self.map.remove(&oldest);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct OwnedDataCacheKey {
     pub(crate) rows: usize,
@@ -179,39 +191,21 @@ pub(crate) fn kernel_constraint_nullspace(
     order: DuchonNullspaceOrder,
     cache: &mut BasisCacheContext,
 ) -> Result<Array2<f64>, BasisError> {
-    let effective_order = duchon_effective_nullspace_order(centers, order);
     let centers_centered = mean_centered_centers(centers);
     let centers = centers_centered.view();
     let key = ConstraintNullspaceCacheKey {
         centersrows: centers.nrows(),
         centers_cols: centers.ncols(),
         centers_hash: hash_arrayview2(centers),
-        order: ConstraintNullspaceOrderKey::Duchon(effective_order),
+        order: ConstraintNullspaceOrderKey::Duchon(order),
     };
 
     if let Some(hit) = cache.constraint_nullspace.map.get(&key) {
         return Ok((**hit).clone());
     }
 
-    let z = Arc::new(duchon_constraint_nullspace_of_centered(
-        centers,
-        order,
-        effective_order,
-    )?);
-
-    if let Some(hit) = cache.constraint_nullspace.map.get(&key) {
-        return Ok((**hit).clone());
-    }
-    cache.constraint_nullspace.map.insert(key, z.clone());
-    cache.constraint_nullspace.order.push(key);
-    while cache.constraint_nullspace.map.len() > CONSTRAINT_NULLSPACE_CACHE_MAX_ENTRIES {
-        if cache.constraint_nullspace.order.is_empty() {
-            break;
-        }
-        let oldkey = cache.constraint_nullspace.order.remove(0);
-        cache.constraint_nullspace.map.remove(&oldkey);
-    }
-
+    let z = Arc::new(duchon_constraint_nullspace_of_centered(centers, order)?);
+    cache.constraint_nullspace.insert(key, z.clone());
     Ok((*z).clone())
 }
 
@@ -241,34 +235,35 @@ pub(crate) fn mean_centered_centers(centers: ArrayView2<'_, f64>) -> Array2<f64>
     centers_centered
 }
 
-/// Factor `Z = null(P(centers)ᵀ)` for centers that are ALREADY mean-centered,
-/// wrapping a degradation context around the failure when the effective order
-/// was auto-degraded below the requested one.
+/// Refuse centers that the polynomials of `order` use up. The coefficients of the kernel
+/// are orthogonal to the polynomials at the centers, so with no more centers than
+/// polynomials the spline has no function that bends.
+pub(crate) fn ensure_centers_beyond_polynomials(
+    centers: ArrayView2<'_, f64>,
+    order: DuchonNullspaceOrder,
+) -> Result<(), BasisError> {
+    let (count, dimension) = centers.dim();
+    let polynomials = order.polynomials(dimension);
+    if count <= polynomials {
+        crate::bail_invalid_basis!(
+            "a Duchon spline of {dimension} covariates with the null space {order:?} has \
+             {polynomials} polynomials and needs more centers than that, got {count}"
+        );
+    }
+    Ok(())
+}
+
+/// Factor `Z = null(P(centers)ᵀ)` for centers that are ALREADY mean-centered.
 fn duchon_constraint_nullspace_of_centered(
     centers: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
-    effective_order: DuchonNullspaceOrder,
 ) -> Result<Array2<f64>, BasisError> {
-    let degraded = effective_order != order;
-    let p_k = polynomial_block_from_order(centers, effective_order);
-    kernel_constraint_nullspace_from_matrix(p_k.view()).map_err(|err| {
-        if degraded {
-            BasisError::InvalidInput(format!(
-                "Duchon degraded from order={:?} to order={:?} due to insufficient centers ({} in dim={}); order={:?} construction then failed: {err}",
-                order,
-                effective_order,
-                centers.nrows(),
-                centers.ncols(),
-                effective_order,
-            ))
-        } else {
-            err
-        }
-    })
+    ensure_centers_beyond_polynomials(centers, order)?;
+    kernel_constraint_nullspace_from_matrix(polynomial_block_from_order(centers, order).view())
 }
 
 /// Cache-free canonical Duchon kernel-constraint null space: the SAME
-/// degrade → mean-center → RRQR construction the cached design path uses.
+/// mean-center → RRQR construction the cached design path uses.
 /// Every consumer of a Duchon `Z` outside the workspace-cached design builder
 /// (e.g. the FFI derivative jets, which must be the exact column-for-column
 /// derivative of the forward design) must route through this one construction;
@@ -279,12 +274,15 @@ pub fn duchon_kernel_constraint_nullspace(
     centers: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
 ) -> Result<Array2<f64>, BasisError> {
-    let effective_order = duchon_effective_nullspace_order(centers, order);
-    let centers_centered = mean_centered_centers(centers);
-    duchon_constraint_nullspace_of_centered(centers_centered.view(), order, effective_order)
+    duchon_constraint_nullspace_of_centered(mean_centered_centers(centers).view(), order)
 }
 
-/// Canonical thin-plate side-condition frame `Z = null(P(centers)ᵀ)`.
+/// The order of the thin plate on `centers` and the frame `Z = null(P(centers)ᵀ)` of its
+/// side conditions, where `P` holds the polynomials that order leaves free.
+///
+/// The order is the one with the most polynomials that the centers determine and that are
+/// fewer than the centers ([`ThinPlateOrder`]). It depends on the centers alone, so a
+/// saved smooth finds it again.
 ///
 /// Mean-centers the centers before the RRQR, exactly like the Duchon
 /// [`kernel_constraint_nullspace`] (#1375). The dense thin-plate builder factors
@@ -296,58 +294,37 @@ pub fn duchon_kernel_constraint_nullspace(
 /// rotated orthonormal basis `Z_raw = Z_centered·W` of the same null space and
 /// apply the frozen `V` in the wrong frame (`Vᵀ Wᵀ Ω W V ≠ Vᵀ Ω V`).
 /// Centering here makes a raw and an already-centered caller agree.
-pub(crate) fn thin_plate_kernel_constraint_nullspace(
+pub(crate) fn thin_plate_side_conditions(
     centers: ArrayView2<'_, f64>,
     cache: &mut BasisCacheContext,
-) -> Result<Array2<f64>, BasisError> {
+) -> Result<(ThinPlateOrder, Array2<f64>), BasisError> {
+    let (k, dimension) = centers.dim();
     let centers_centered = mean_centered_centers(centers);
     let centers = centers_centered.view();
     let key = ConstraintNullspaceCacheKey {
-        centersrows: centers.nrows(),
-        centers_cols: centers.ncols(),
+        centersrows: k,
+        centers_cols: dimension,
         centers_hash: hash_arrayview2(centers),
         order: ConstraintNullspaceOrderKey::ThinPlate,
     };
-
-    if let Some(hit) = cache.constraint_nullspace.map.get(&key) {
-        return Ok((**hit).clone());
+    let held = cache.constraint_nullspace.map.get(&key).and_then(|z| {
+        // No two orders have equally many polynomials.
+        ThinPlateOrder::candidates(dimension)
+            .find(|order| order.polynomials() == k - z.ncols())
+            .map(|order| (order, (**z).clone()))
+    });
+    if let Some(held) = held {
+        return Ok(held);
     }
-
-    let p_k = thin_plate_polynomial_block(centers);
-    if centers.nrows() < p_k.ncols() {
-        crate::bail_invalid_basis!(
-            "thin-plate spline requires at least {} centers to span the degree-{} polynomial null space in dimension {}; got {}",
-            p_k.ncols(),
-            thin_plate_polynomial_degree(centers.ncols()),
-            centers.ncols(),
-            centers.nrows()
-        );
-    }
-    let (z, rank) = rrqr_nullspace_basis(&p_k).map_err(BasisError::LinalgError)?;
-    if rank != p_k.ncols() {
-        crate::bail_invalid_basis!(
-            "thin-plate spline polynomial block is rank deficient at the selected centers: expected rank {}, got {}; choose geometrically independent centers for dimension {}",
-            p_k.ncols(),
-            rank,
-            centers.ncols()
-        );
-    }
-    let z = Arc::new(z);
-
-    if let Some(hit) = cache.constraint_nullspace.map.get(&key) {
-        return Ok((**hit).clone());
-    }
-    cache.constraint_nullspace.map.insert(key, z.clone());
-    cache.constraint_nullspace.order.push(key);
-    while cache.constraint_nullspace.map.len() > CONSTRAINT_NULLSPACE_CACHE_MAX_ENTRIES {
-        if cache.constraint_nullspace.order.is_empty() {
-            break;
+    for order in ThinPlateOrder::candidates(dimension).filter(|order| order.polynomials() < k) {
+        let (z, rank) =
+            rrqr_nullspace_basis(&order.polynomial_block(centers)).map_err(BasisError::LinalgError)?;
+        if rank == order.polynomials() {
+            cache.constraint_nullspace.insert(key, Arc::new(z.clone()));
+            return Ok((order, z));
         }
-        let oldkey = cache.constraint_nullspace.order.remove(0);
-        cache.constraint_nullspace.map.remove(&oldkey);
     }
-
-    Ok((*z).clone())
+    crate::bail_invalid_basis!("a thin-plate spline needs at least 2 centers, got {k}")
 }
 
 pub(crate) fn matern_identifiability_transform(
@@ -362,13 +339,15 @@ pub(crate) fn matern_identifiability_transform(
             Ok(Some(kernel_constraint_nullspace_from_matrix(q.view())?))
         }
         MaternIdentifiability::CenterLinearOrthogonal => {
-            // Mirror the Duchon path: auto-degrade to Zero (constant-only) when
-            // there aren't enough centers to affinely span [1, x_1, ..., x_d].
-            // kernel_constraint_nullspace_from_matrix would otherwise hard-error
-            // via rrqr_nullspace_basis when centers.nrows() < d + 1.
-            let effective_order =
-                duchon_effective_nullspace_order(centers, DuchonNullspaceOrder::Linear);
-            let q = polynomial_block_from_order(centers, effective_order);
+            let dimension = centers.ncols();
+            if k <= dimension + 1 {
+                crate::bail_invalid_basis!(
+                    "a Matérn smooth of {dimension} covariates without its linear part needs at \
+                     least {} centers, got {k}",
+                    dimension + 2
+                );
+            }
+            let q = polynomial_block_from_order(centers, DuchonNullspaceOrder::Linear);
             Ok(Some(kernel_constraint_nullspace_from_matrix(q.view())?))
         }
         MaternIdentifiability::FrozenTransform { transform, .. } => {

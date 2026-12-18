@@ -329,9 +329,12 @@ fn standardized_covariates(
 /// The basis depends on its centers alone: a data-metric chart would make the
 /// enrichment's dimension depend on the rows it is evaluated at, and the
 /// reference d.f. of a test may not depend on that.
+///
+/// With no more centers than the constant and the linear functions there is no such spline.
+/// The smooths under test have those functions already.
 fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<Array2<f64>> {
     let dimension = covariates.ncols();
-    if dimension == 0 || centers < 2 {
+    if dimension == 0 || centers < dimension + 2 {
         return None;
     }
     let strategy = CenterStrategy::EqualMass {

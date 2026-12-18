@@ -96,31 +96,28 @@ impl FixedDuchonBasis {
             return Ok(Self::assemble(centers, closed, m, kernel, z));
         }
 
-        let requested = duchon_nullspace_order_from_m(m);
-        let effective = duchon_effective_nullspace_order(centers, requested);
-        let order = duchon_p_from_nullspace_order(effective);
         let power = power.unwrap_or_else(|| {
             let odd = duchon_cubic_default(dim).1;
             match length_scale {
                 None => odd,
-                Some(_) if order == 1 => odd.ceil(),
+                Some(_) if m == 1 => odd.ceil(),
                 Some(_) => odd.floor(),
             }
         });
-        validate_duchon_kernel_orders(length_scale, order, power, dim)?;
+        validate_duchon_kernel_orders(length_scale, m, power, dim)?;
         let kernel = match length_scale {
             Some(length_scale) => {
                 // The blended kernel refuses a fractional power (#3541).
                 let power = duchon_hybrid_s_order(power)?;
                 let kappa = duchon_inverse_length_scale(length_scale, "Duchon basis")?;
-                let coefficients = duchon_partial_fraction_coeffs(order, power, kappa);
+                let coefficients = duchon_partial_fraction_coeffs(m, power, kappa);
                 Kernel::Blended {
                     length_scale,
                     power,
                     amplification: duchon_kernel_amplification(
                         centers,
                         Some(length_scale),
-                        order,
+                        m,
                         power,
                         dim,
                         None,
@@ -132,13 +129,13 @@ impl FixedDuchonBasis {
             }
             None => {
                 let kernel =
-                    PolyharmonicBlockCoeff::new(pure_duchon_block_order(order, power), dim);
+                    PolyharmonicBlockCoeff::new(pure_duchon_block_order(m, power), dim);
                 Kernel::Power {
                     power,
                     amplification: duchon_kernel_amplification(
                         centers,
                         None,
-                        order,
+                        m,
                         duchon_power_to_usize(power),
                         dim,
                         None,
@@ -149,8 +146,8 @@ impl FixedDuchonBasis {
                 }
             }
         };
-        let z = duchon_kernel_constraint_nullspace(centers, effective)?;
-        Ok(Self::assemble(centers.to_owned(), closed, order, kernel, z))
+        let z = duchon_kernel_constraint_nullspace(centers, duchon_nullspace_order_from_m(m))?;
+        Ok(Self::assemble(centers.to_owned(), closed, m, kernel, z))
     }
 
     fn assemble(

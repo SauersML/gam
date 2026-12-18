@@ -785,7 +785,8 @@ impl Smooth<'_> {
         Ok(SmoothBasisSpec::ThinPlate {
             feature_cols: self.cols.to_vec(),
             spec: ThinPlateBasisSpec {
-                center_strategy: self.centers(default, 1)?,
+                // The constant and one function that bends.
+                center_strategy: self.centers(default, 2)?,
                 periodic: None,
                 // Zero is replaced by a scale of the data before the fit.
                 length_scale: self.length_scale()?.unwrap_or(0.0),
@@ -1025,13 +1026,7 @@ impl Smooth<'_> {
             }
             Some(power) => power,
         };
-        let polynomials = match nullspace_order {
-            DuchonNullspaceOrder::Zero => 1,
-            DuchonNullspaceOrder::Linear => dim + 1,
-            DuchonNullspaceOrder::Degree(degree) => {
-                crate::basis::duchon_nullspace_dimension(dim, degree)
-            }
-        };
+        let polynomials = nullspace_order.polynomials(dim);
         // `rank=` keeps the leading eigenvectors of the kernel on a set of landmarks.
         let rank = option_usize(options, "rank")?;
         let default = match rank {
