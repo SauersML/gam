@@ -3677,10 +3677,7 @@ pub(crate) fn run_outer(
         // restores no weights, factors or link. The reset makes it a real installation instead of a
         // stored value. An objective outside `terminal_state_is_reset` keeps the state its
         // evaluation depends on.
-        if terminal_state_is_reset(obj) {
-            obj.reset();
-        }
-        obj.finalize_outer_result(&result.rho, &result.plan_used)?;
+        install_terminal_state(obj, &result.rho, &result.plan_used)?;
         certify_outer_optimality(obj, config, context, result)
     };
     // Where the certificate refuses and says where to start again ([`OuterResult::reseed`]), the
