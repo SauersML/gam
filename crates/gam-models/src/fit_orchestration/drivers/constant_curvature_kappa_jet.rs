@@ -149,6 +149,7 @@ fn profiled_gaussian_reml_psi_jet(
     response: ArrayView1<'_, f64>,
 ) -> Result<ProfiledRemlPsiJet, EstimationError> {
     use faer::Side;
+    use gam_linalg::dense::trace_product;
     use gam_linalg::faer_ndarray::FaerCholesky;
     use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 
@@ -262,12 +263,6 @@ fn profiled_gaussian_reml_psi_jet(
         2.0 * diag.iter().map(|value| value.ln()).sum::<f64>()
     };
     let trace = |m: &Array2<f64>| -> f64 { (0..m.nrows()).map(|i| m[(i, i)]).sum::<f64>() };
-    let trace_product = |left: &Array2<f64>, right: &Array2<f64>| -> f64 {
-        left.iter()
-            .zip(right.t().iter())
-            .map(|(&a, &b)| a * b)
-            .sum::<f64>()
-    };
     let g1: Vec<Array2<f64>> = (0..2).map(|a| chol.solve_mat(&h1[a])).collect();
     let g2: Vec<Array2<f64>> = (0..3).map(|s| chol.solve_mat(&h2[s])).collect();
     let logdet_h_1: Vec<f64> = (0..2).map(|a| trace(&g1[a])).collect();

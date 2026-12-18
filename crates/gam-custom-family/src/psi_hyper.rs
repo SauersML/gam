@@ -525,7 +525,7 @@ mod mode_selection_value_tests {
     /// verdict and the outer Hessian, and at nothing else.
     fn requested_payload(
         gradient: Array1<f64>,
-        outer_hessian: gam_problem::HessianValue,
+        outer_hessian: Option<Array2<f64>>,
         inner_converged: bool,
     ) -> OuterObjectiveEvalResult {
         OuterObjectiveEvalResult {
@@ -562,17 +562,16 @@ mod mode_selection_value_tests {
     #[test]
     fn a_payload_the_mode_cannot_produce_here_refuses_the_trial_not_the_fit_3173() {
         use EvalMode::{ValueAndGradient, ValueGradientHessian};
-        use gam_problem::HessianValue::{Dense, Unavailable};
-        let square = |order: usize| Dense(Array2::from_elem((order, order), 1.0));
+        let square = |order: usize| Some(Array2::from_elem((order, order), 1.0));
         // `None` is a payload the caller can use, `Some(true)` a refused trial.
         for (gradient, hessian, inner_converged, eval_mode, refused) in [
             // A mode with indefinite curvature has no analytic outer Hessian here.
-            (vec![0.25], Unavailable, true, ValueGradientHessian, Some(true)),
+            (vec![0.25], None, true, ValueGradientHessian, Some(true)),
             (vec![0.25], square(1), false, ValueAndGradient, Some(true)),
             (vec![f64::NAN], square(1), true, ValueAndGradient, Some(true)),
             (vec![0.25, 0.5], square(1), true, ValueAndGradient, Some(false)),
             (vec![0.25], square(2), true, ValueGradientHessian, Some(false)),
-            (vec![0.25], Unavailable, true, ValueAndGradient, None),
+            (vec![0.25], None, true, ValueAndGradient, None),
             (vec![0.25], square(1), true, ValueGradientHessian, None),
         ] {
             let payload = requested_payload(Array1::from_vec(gradient), hessian, inner_converged);
@@ -624,8 +623,7 @@ fn validate_requested_best_mode_derivatives(
     };
     let dense = result
         .outer_hessian
-        .materialize_dense()
-        .map_err(|error| refused(format!("could not be formed: {error}")))?
+        .as_ref()
         .ok_or_else(|| refused("is not analytic at this trial point".to_string()))?;
     if dense.dim() != (expected_theta_dim, expected_theta_dim) {
         return Err(CustomFamilyError::DimensionMismatch {

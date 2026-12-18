@@ -31,10 +31,7 @@ pub fn reduced_factor(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, E
             "coefficient gauge Gram matrix is not positive definite: {error:?}"
         ))
     })?;
-    Ok(gam_linalg::triangular::cholesky_solve_matrix(
-        factor.lower_triangular().view(),
-        t.t().dot(raw).view(),
-    ))
+    Ok(factor.solve_mat(&t.t().dot(raw)))
 }
 
 /// A covariance of saved coefficients in the active coordinates `gauge` lifts them from, whose lift

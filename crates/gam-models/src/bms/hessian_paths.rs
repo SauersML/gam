@@ -280,9 +280,8 @@ impl BernoulliBlockHessianAccumulator {
 #[derive(Clone)]
 pub(super) struct BernoulliMarginalSlopeRowExactContext {
     pub(super) intercept: f64,
-    /// `P′(a)` at the root in the row's calibration unit: `P′/N` with
-    /// `N = Φ(−|q|)` on a finite-law row (`latent_anchor::CalibrationUnit`,
-    /// gam#3639), `P′` itself on the standard-normal cells route.
+    /// `P′(a)/N` at the root, in the calibration's unit `N = Φ(−|q|)`
+    /// (`latent_anchor::CalibrationUnit`, gam#3639).
     pub(super) m_a: f64,
 }
 

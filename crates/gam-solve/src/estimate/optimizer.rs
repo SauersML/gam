@@ -443,44 +443,9 @@ pub(crate) fn optimize_external_design_with_specs(
     // to the fitted one.
     let mut likelihood = accepted.likelihood.clone();
     likelihood.spec.link = cfg.link_kind.clone();
-    // At `σ̂² = 0` there is no normalized density, and the profiled criterion's
-    // `½ν·log(D_p/ν)` diverges: the fit declines both, and so does everything
-    // that ranks fits by them (#2595).
-    let (log_likelihood, log_likelihood_normalization) = if dispersion.is_zero {
-        (0.0, LogLikelihoodNormalization::UserProvided)
-    } else {
-        // The kernel reads a concrete `φ`, which a profiled Gaussian's metadata
-        // does not carry (#2096). The fit still publishes it as profiled.
-        let mut reporting = likelihood.clone();
-        if matches!(reporting.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
-            reporting.scale = LikelihoodScaleMetadata::FixedDispersion {
-                phi: standard_deviation * standard_deviation,
-            };
-        }
-        let value = pirls::evaluate_full_log_likelihood_from_eta(
-            y,
-            eta.view(),
-            &reporting,
-            w,
-        )?;
-        (value.total(), LogLikelihoodNormalization::Full)
-    };
-    let fitted_link = match cfg.link_kind.clone() {
-        InverseLink::Mixture(state) => FittedLinkState::Mixture {
-            state,
-            covariance: None,
-        },
-        InverseLink::LatentCLogLog(state) => FittedLinkState::LatentCLogLog { state },
-        InverseLink::Sas(state) => FittedLinkState::Sas {
-            state,
-            covariance: None,
-        },
-        InverseLink::BetaLogistic(state) => FittedLinkState::BetaLogistic {
-            state,
-            covariance: None,
-        },
-        InverseLink::Standard(_) => FittedLinkState::Standard(None),
-    };
+    let (log_likelihood, log_likelihood_normalization) =
+        pirls::fitted_log_likelihood(y, eta.view(), &likelihood, standard_deviation, w)?;
+    let fitted_link = FittedLinkState::from(cfg.link_kind.clone());
     let mut result = ExternalOptimResult {
         log_lambdas: rho,
         lambdas,
@@ -513,6 +478,7 @@ pub(crate) fn optimize_external_design_with_specs(
         inference,
         covariance_conditional: covariance.conditional,
         covariance_corrected: covariance.corrected,
+        // At `σ̂² = 0` the profiled criterion's `½ν·log(D_p/ν)` diverges (#2595).
         reml_score: (!dispersion.is_zero)
             .then(|| outer.final_value + conditioning.criterion_shift()),
         artifacts: FitArtifacts {

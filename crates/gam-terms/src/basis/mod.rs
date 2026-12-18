@@ -36,8 +36,11 @@ mod duchon_psi_derivatives;
 mod duchon_radial_profile;
 mod duchon_thinplate;
 mod fixed;
+mod closed_duchon;
 mod fixed_duchon;
+mod fixed_row_space;
 mod implicit_psi_derivative;
+mod radial_pairs;
 pub mod ispline_boundary;
 pub mod ispline_ramp;
 mod internal;
@@ -73,7 +76,7 @@ pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
 };
 
-pub(crate) use cyclic::{cyclic_uniform_knot_vector, wrap_to_period};
+pub(crate) use cyclic::cyclic_uniform_knot_vector;
 
 // Concern modules: flatten each onto `basis::` so external paths are unchanged.
 pub use bspline_build::*;
@@ -92,8 +95,11 @@ pub(crate) use duchon_pair_kernel::DuchonPairKernel;
 pub use duchon_psi_derivatives::*;
 pub use duchon_thinplate::*;
 pub use fixed::FixedBasis;
+pub(crate) use closed_duchon::*;
 pub use fixed_duchon::FixedDuchonBasis;
+pub use fixed_row_space::*;
 pub use implicit_psi_derivative::*;
+pub(crate) use radial_pairs::*;
 pub use ispline_boundary::*;
 pub use ispline_ramp::*;
 pub use matern_kernel::*;

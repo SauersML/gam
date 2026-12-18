@@ -3,12 +3,13 @@
 
 A question is the ref refs/ask/questions/NAME, which only somebody who may push here can write: a commit with the
 files `question.sh`, `sha` (the commit it asks about), `minutes` (its time limit) and `order` (0: a release waits
-for it, 1: main is broken, 2: the rest; the oldest first among equals). Its answer is the ref refs/ask/answers/NAME: `state.json`, `log`, and what the
+for it, 1: main is broken, 2: the rest). Its answer is the ref refs/ask/answers/NAME: `state.json`, `log`, and what the
 question left in $OUT. While a question is being answered, its answer says "started", so a second runner takes
 another one. Refs outside refs/heads and refs/tags start no workflow and no clone fetches them. Whoever asked
 deletes the answer once it is read; what nobody fetched goes after two days.
 
-Each question finds exactly its commit's files, and compiles only what differs from the last one's. It runs as
+Each question finds exactly its commit's files, and compiles only what differs from the last one's. While none
+waits, the runner builds the usual tests of the newest main, and drops that when a question comes. A question runs as
 the user QUESTIONS_AS, who may not use sudo and can't look into this process: the token, which comes in on
 standard input, stays with the git that talks to refs/ask. Two rules on top: a question installs nothing from
 outside Cargo.lock, and no file that is published gets built here; both belong to other workflows. In a question, `tests ARGS` is
@@ -44,6 +45,10 @@ PRELUDE = r"""tests() {
 """
 
 
+USUAL = """for target in "gam-terms --lib" "gam-solve --lib" "gam-models --lib" "gam-predict --lib" "gam --test suite"
+do cargo test --locked --no-run -p $target; done"""
+
+
 def asker(*args, **env):
     """The command that runs ARGS as the user questions run as, with a small environment."""
     env = {k: os.environ[k] for k in KEPT if k in os.environ} | env
@@ -73,20 +78,23 @@ def state(name, **facts):
 
 
 def look():
-    """The questions nobody is answering, oldest first: (name, its commit, the answer to replace)."""
+    """The questions nobody is answering, the next one first: (name, its commit, the answer to replace)."""
     p = mail("fetch", "-q", "--prune", "--no-tags", ORIGIN, "+refs/ask/questions/*:refs/ask/questions/*")
     if p.returncode: print("fetch:", p.stderr.strip(), flush=True); return []
     taken = dict(reversed(l.split("\t")) for l in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines())
-    found = []
+    found, elsewhere = [], set()
     for line in mail("for-each-ref", "--sort=creatordate", "--format=%(objectname) %(refname)", "refs/ask/questions").stdout.splitlines():
         oid, ref = line.split(); name = ref[len("refs/ask/questions/"):]; old = taken.get("refs/ask/answers/" + name, "")
         if old:  # someone is at it, unless that runner has died
             mail("fetch", "-q", "--no-tags", ORIGIN, old)
             try: s = json.loads(mail("show", old + ":state.json").stdout); alive = s["state"] == "started" and time.time() < s["time"] + 60 * s["minutes"] + 600
             except (ValueError, KeyError): alive = False
-            if alive: continue
+            if alive: elsewhere.add(s["sha"]); continue
         found.append((name, oid, old))
-    return sorted(found, key=lambda x: mail("show", x[1] + ":order").stdout.strip() or "2")
+    def turn(question):  # among equals first what is built here, last what another runner is building; else the oldest
+        sha = mail("show", question[1] + ":sha").stdout.strip()
+        return mail("show", question[1] + ":order").stdout.strip() or "2", 0 if sha == here else 2 if sha in elsewhere else 1
+    return sorted(found, key=turn)
 
 
 def sweep():
@@ -113,7 +121,28 @@ def checkout(sha):
         if left and left != "target/": subprocess.run(asker("python3", "-I", "-c", REMOVE, left.rstrip("/")))
 
 
+def end(p, grace):
+    """Ends the process and whatever else the questions' user still runs."""
+    for s, wait in (("TERM", grace), ("KILL", 1)):
+        if AS: subprocess.run(["sudo", "-n", "pkill", "-" + s, "-u", AS])
+        else:
+            try: os.killpg(p.pid, getattr(signal, "SIG" + s))
+            except (ProcessLookupError, PermissionError): pass  # nothing is left
+        time.sleep(wait)
+    p.wait()
+
+
+def ahead():
+    """Starts the usual test builds at the newest main, unless they are there; the process, if one is needed."""
+    global built, here
+    main = mail("ls-remote", ORIGIN, "refs/heads/main").stdout[:40]
+    if not main or main == built or checkout(main): return None
+    built = here = main; print(f"builds main {main} ahead", flush=True)
+    return subprocess.Popen(asker("bash", "-c", USUAL), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
 def answer(name, oid, old):
+    global here
     part = lambda f: mail("show", f"{oid}:{f}").stdout
     sha, minutes, asked = part("sha").strip(), min(int(part("minutes") or 15), 15), int(mail("show", "-s", "--format=%ct", oid).stdout)
     facts = {"sha": sha, "minutes": minutes, "waited": int(time.time()) - asked}
@@ -122,6 +151,7 @@ def answer(name, oid, old):
     began = time.time(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
     folder = state(name, state="answered", **facts); out = TEMP + "/out"; tmp = TEMP + "/tmp"
     for d in (out, tmp): shutil.rmtree(d, ignore_errors=True); os.makedirs(d); own(d, AS)
+    here = sha
     trouble = checkout(sha) if re.fullmatch("[0-9a-f]{40}", sha) else "not a full commit number"
     with open(folder + "/log", "w") as log:
         if trouble: log.write(f"the commit can't be checked out: {trouble}"); code = 128
@@ -132,13 +162,7 @@ def answer(name, oid, old):
                                  stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
             try: code = p.wait(60 * minutes)
             except subprocess.TimeoutExpired: code = "cut off"
-            for s in ("TERM", "KILL"):  # also what it left running
-                if AS: subprocess.run(["sudo", "-n", "pkill", "-" + s, "-u", AS])
-                else:
-                    try: os.killpg(p.pid, getattr(signal, "SIG" + s))
-                    except (ProcessLookupError, PermissionError): pass  # nothing is left
-                time.sleep(1 if code != "cut off" or s == "KILL" else 10)
-            p.wait()
+            end(p, 10 if code == "cut off" else 1)
     for d in (out, tmp): own(d, "")
     text = open(folder + "/log", errors="replace").read()
     if len(text) > 4e6: text = text[:1_000_000] + "\n[... cut ...]\n" + text[-3_000_000:]; open(folder + "/log", "w").write(text)
@@ -160,9 +184,13 @@ def answer(name, oid, old):
 
 
 subprocess.run(["git", "init", "-q", "--bare", MAIL], check=True)
-sweep(); last = time.time()
+sweep(); last, here, built, build = time.time(), "", "", None
 while time.time() - last < IDLE and time.time() - START < LONGEST and shutil.disk_usage(".").free > ROOM:
     waiting = look()
-    if waiting: answer(*waiting[0]); last = time.time()
-    else: time.sleep(15)
+    if waiting:
+        if build: end(build, 1); built = built if build.returncode == 0 else ""; build = None
+        answer(*waiting[0]); last = time.time()
+        continue
+    if not build or build.poll() is not None: build = ahead()
+    time.sleep(15)
 print(f"ends after {(time.time() - START) / 60:.0f} min, {shutil.disk_usage('.').free / 1e9:.1f} GB free")

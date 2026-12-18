@@ -7,7 +7,7 @@
 struct EvalMemo {
     theta: Option<Array1<f64>>,
     cost: f64,
-    derivatives: Option<(Array1<f64>, gam_problem::HessianValue)>,
+    derivatives: Option<(Array1<f64>, Option<Array2<f64>>)>,
 }
 
 impl EvalMemo {
@@ -26,13 +26,13 @@ impl EvalMemo {
         &self,
         theta: &Array1<f64>,
         order: gam_solve::rho_optimizer::OuterEvalOrder,
-    ) -> Option<(f64, Array1<f64>, gam_problem::HessianValue)> {
+    ) -> Option<(f64, Array1<f64>, Option<Array2<f64>>)> {
         if gam_solve::estimate::outer_eval_capture::certificate_parts_capture_enabled() {
             return None;
         }
         let cost = self.cost(theta)?;
         let (gradient, hessian) = self.derivatives.as_ref()?;
-        let answers = hessian.is_analytic()
+        let answers = hessian.is_some()
             || !matches!(order, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian);
         answers.then(|| (cost, gradient.clone(), hessian.clone()))
     }
@@ -44,7 +44,7 @@ impl EvalMemo {
     fn store_eval(
         &mut self,
         theta: &Array1<f64>,
-        (cost, gradient, hessian): (f64, Array1<f64>, gam_problem::HessianValue),
+        (cost, gradient, hessian): (f64, Array1<f64>, Option<Array2<f64>>),
     ) {
         *self = Self { theta: Some(theta.clone()), cost, derivatives: Some((gradient, hessian)) };
     }

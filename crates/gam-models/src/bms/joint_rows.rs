@@ -1,5 +1,5 @@
 //! Sums over the rows at one coefficient point: the log-likelihood, the score, the
-//! joint Hessian, its derivatives, its products and its diagonal.
+//! joint Hessian and its derivatives.
 //!
 //! A flexible row enters through its derivatives in the primaries
 //! `(q, slope, score warp, link deviation)`. The first two pull back through the
@@ -285,80 +285,6 @@ impl BernoulliMarginalSlopeFamily {
                 })
                 .collect(),
         })
-    }
-
-    /// `H·v` for a flexible fit's joint Hessian, in one row pass.
-    pub(super) fn joint_hessian_product(
-        &self,
-        direction: &Array1<f64>,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Array1<f64>, String> {
-        let (slices, r) = (&cache.slices, cache.primary.total);
-        fold_rows(
-            self.y.len(),
-            1,
-            || Array1::<f64>::zeros(slices.total),
-            |rows, product| {
-                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
-                let (mut primary, mut action) = (Array1::<f64>::zeros(r), Array1::<f64>::zeros(r));
-                for row in rows {
-                    let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
-                    self.row_primary_direction_into(row, slices, direction.view(), &mut primary);
-                    ndarray::linalg::general_mat_vec_mul(
-                        1.0,
-                        &state.hessian,
-                        &primary,
-                        0.0,
-                        &mut action,
-                    );
-                    self.pullback_primary_vector_add_into(
-                        row,
-                        slices,
-                        action.view(),
-                        &mut product.view_mut(),
-                    )?;
-                }
-                Ok(())
-            },
-            |left, right| *left += &right,
-        )
-    }
-
-    /// The diagonal of a flexible fit's joint Hessian.
-    pub(super) fn joint_hessian_diagonal(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Array1<f64>, String> {
-        let slices = &cache.slices;
-        fold_rows(
-            self.y.len(),
-            1,
-            || Array1::<f64>::zeros(slices.total),
-            |rows, diagonal| {
-                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
-                for row in rows {
-                    let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
-                    let curvature = state.hessian.diag();
-                    self.marginal_design.squared_axpy_row_into(
-                        row,
-                        curvature[0],
-                        &mut diagonal.slice_mut(s![slices.marginal.clone()]),
-                    )?;
-                    self.slope_design.squared_axpy_row_into(
-                        row,
-                        curvature[1],
-                        &mut diagonal.slice_mut(s![slices.slope.clone()]),
-                    )?;
-                    diagonal
-                        .slice_mut(s![slices.deviations()])
-                        .scaled_add(1.0, &curvature.slice(s![2..]));
-                }
-                Ok(())
-            },
-            |left, right| *left += &right,
-        )
     }
 
     fn row_primary_directions(

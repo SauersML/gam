@@ -370,7 +370,7 @@ fn project_onto_tangent(
     for ((i, j), value) in hessian.indexed_iter_mut() {
         *value *= root[i] * root[j];
     }
-    symmetrize_dense_in_place(hessian);
+    symmetrize_in_place(hessian);
 
     let whitened = &*rhs / root;
     let tangent = &whitened - &q.dot(&q.t().dot(&whitened));

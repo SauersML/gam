@@ -1,8 +1,8 @@
 //! Binomial location-scale family concern, decomposed into genuine sub-concern
 //! modules.
 //!
-//! This was historically a single ~9k-line file. The numeric kernel, the two
-//! families, and their exact-Newton Hessian workspaces share one tightly-coupled
+//! This was historically a single ~9k-line file. The numeric kernel and the two
+//! families share one tightly-coupled
 //! namespace, so each sub-concern module opens with `use super::*;` and this root
 //! forwards the parent gamlss flat namespace down via `pub(crate) use super::*;`
 //! and re-exports each sub-concern flat via `pub use <module>::*`. Item
@@ -16,9 +16,6 @@
 //! - [`location_scale`]          — the `BinomialLocationScaleFamily`: its inherent
 //!                                 math impl and the `CustomFamily`
 //!                                 implementation.
-//! - [`location_scale_workspace`]— the `BinomialLocationScaleHessianWorkspace`
-//!                                 (direction keys/eta/coeff carriers and the
-//!                                 exact-Newton joint-Hessian workspace impl).
 //! - [`wiggle`]                  — the `BinomialLocationScaleWiggleFamily` variant:
 //!                                 the struct, its likelihood and information
 //!                                 rows, and its inherent impls.
@@ -35,9 +32,6 @@ pub(crate) use kernel::*;
 
 mod location_scale;
 pub use location_scale::BinomialLocationScaleFamily;
-
-mod location_scale_workspace;
-pub(crate) use location_scale_workspace::*;
 
 mod wiggle;
 pub use wiggle::*;

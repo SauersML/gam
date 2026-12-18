@@ -287,7 +287,7 @@ impl<'a> RemlState<'a> {
         rho_dim: usize,
         hyper_dirs: &[DirectionalHyperParam],
         order: crate::rho_optimizer::OuterEvalOrder,
-    ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+    ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
         let t_outer_start = std::time::Instant::now();
         let rho = theta.slice(s![..rho_dim]).to_owned();
 
@@ -326,7 +326,7 @@ impl<'a> RemlState<'a> {
                 if requested_hessian {
                     result.hessian
                 } else {
-                    gam_problem::HessianValue::Unavailable
+                    None
                 },
             ))
         } else {

@@ -69,11 +69,13 @@ impl Fixture {
             response: self.response.clone(),
             criterion_gram: None,
         };
+        let roots = BlockPenaltyRoots::new(&self.specs, &self.per_block, None)?;
+        let (strengths, penalties) =
+            strengths_with_penalties(&self.specs, &roots, &self.strength_of, &self.rho)?;
         let outer = OuterOptimum {
-            specs: &self.specs,
-            penalties: &BlockPenaltyRoots::new(&self.specs, &self.per_block, None)?,
-            strength_of: &self.strength_of,
-            rho: &self.rho,
+            strengths,
+            penalties,
+            searched: self.rho.len(),
             psi_scores,
             hessian,
             gradient: &Array1::zeros(0),
@@ -467,10 +469,9 @@ fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
     };
     let psi_scores = array![[1.0]];
     let outer = OuterOptimum {
-        specs: &[],
-        penalties: &BlockPenaltyRoots::default(),
-        strength_of: &[],
-        rho: &Array1::zeros(0),
+        strengths: Array1::zeros(0),
+        penalties: Vec::new(),
+        searched: 0,
         psi_scores: Some(&psi_scores),
         hessian: &array![[2.0]],
         gradient: &Array1::zeros(0),

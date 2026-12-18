@@ -347,8 +347,6 @@ fn the_outer_hessian_needs_both_psi_partials_of_the_completion_2945() {
 
     let hessian = evaluate(&theta, EvalMode::ValueGradientHessian)
         .outer_hessian
-        .materialize_dense()
-        .expect("the outer Hessian materializes")
         .expect("the criterion publishes an outer Hessian");
     let distance = (&hessian - &reference).mapv(f64::abs) / &bar;
     assert!(

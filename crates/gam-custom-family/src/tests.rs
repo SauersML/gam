@@ -2114,7 +2114,7 @@ pub(crate) fn certified_test_outer(
     let gradient_center = theta.clone();
     let problem = gam_solve::rho_optimizer::OuterProblem::new(dimension)
         .with_gradient(gam_problem::Derivative::Analytic)
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_disable_fixed_point(true)
         .with_fallback_policy(gam_solve::rho_optimizer::FallbackPolicy::Disabled)
         .with_initial_rho(theta);
@@ -2129,7 +2129,7 @@ pub(crate) fn certified_test_outer(
             Ok(gam_problem::OuterEval {
                 cost: objective + displacement.dot(&displacement),
                 gradient: displacement.mapv(|value| 2.0 * value),
-                hessian: gam_problem::HessianValue::Dense(Array2::from_shape_fn(
+                hessian: Some(Array2::from_shape_fn(
                     (dimension, dimension),
                     |(row, column)| if row == column { 2.0 } else { 0.0 },
                 )),
@@ -2586,7 +2586,7 @@ fn active_jeffreys_calculus<F: CustomFamily + Clone + Send + Sync + 'static>(
 
 /// The outer Hessian of a criterion of one strength.
 fn outer_curvature(result: &CustomFamilyJointHyperResult) -> f64 {
-    let gam_problem::HessianValue::Dense(hessian) = &result.outer_hessian else {
+    let Some(hessian) = &result.outer_hessian else {
         panic!("the criterion exposes an analytic outer Hessian");
     };
     assert_eq!(hessian.dim(), (1, 1));

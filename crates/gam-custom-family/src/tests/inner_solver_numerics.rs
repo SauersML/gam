@@ -979,7 +979,7 @@ fn a_joint_hessian_with_unequal_triangles_is_priced_by_their_mean_1854() {
     let mode = PseudoLogdetMode::Smooth;
     let raw = array![[1.0e10, 0.0, 0.0], [2.0e5, 5.0, 0.0], [0.0, 0.0, 2.0]];
     let mut symmetric = raw.clone();
-    symmetrize_dense_in_place(&mut symmetric);
+    symmetrize_in_place(&mut symmetric);
     let reference = DenseSpectralOperator::from_symmetric_with_mode(&symmetric, mode)
         .expect("the spectrum of the mean");
     let assembled =

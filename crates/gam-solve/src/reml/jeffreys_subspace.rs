@@ -18,37 +18,11 @@ mod drift;
 mod spectral;
 pub use drift::{JeffreysDirectionFrame, JeffreysHphiDriftBase, JeffreysRotatedAxes};
 use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::matrix::symmetrize_in_place;
 use gam_problem::custom_family::jeffreys_symmetric_basis_contraction;
 use ndarray::{Array1, Array2, ArrayView2};
 use spectral::DividedDifferences;
 use std::sync::Arc;
-
-/// Replace both triangles of a dense square matrix by their arithmetic mean.
-///
-/// Every caller supplies an owned `Array2` created by ndarray or a dense matrix
-/// product, hence standard contiguous row-major storage is part of the local
-/// contract. Working on that storage directly keeps the ubiquitous spectral
-/// symmetrization pass linear and lets the compiler eliminate per-entry
-/// dimension/stride checks.
-fn symmetrize_contiguous(matrix: &mut Array2<f64>) {
-    let (rows, columns) = matrix.dim();
-    assert_eq!(
-        rows, columns,
-        "spectral symmetrization requires a square matrix"
-    );
-    let values = matrix
-        .as_slice_mut()
-        .expect("owned dense spectral matrix is contiguous");
-    for row in 0..rows {
-        for column in (row + 1)..columns {
-            let upper = row * columns + column;
-            let lower = column * columns + row;
-            let average = 0.5 * (values[upper] + values[lower]);
-            values[upper] = average;
-            values[lower] = average;
-        }
-    }
-}
 
 /// One observation's information: what a unit design entry at a Gaussian unit weight gives. A
 /// direction with less is not identified by the data.
@@ -84,7 +58,7 @@ pub fn jeffreys_subspace_from_penalty(
         return Ok(Array2::eye(p));
     }
     let mut symmetric = aggregate_penalty.to_owned();
-    symmetrize_contiguous(&mut symmetric);
+    symmetrize_in_place(&mut symmetric);
     let (eigenvalues, eigenvectors) = symmetric.eigh(Side::Lower).map_err(|e| {
         format!("jeffreys_subspace: aggregate-penalty eigendecomposition failed: {e}")
     })?;
@@ -161,7 +135,7 @@ pub fn under_identified_subspace_in_metric(
         return Ok(Array2::zeros((0, 0)));
     }
     let mut metric = g.to_owned();
-    symmetrize_contiguous(&mut metric);
+    symmetrize_in_place(&mut metric);
     let metric = DenseCholeskyOperator::from_positive_definite(&metric).map_err(|e| {
         format!(
             "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a \
@@ -169,10 +143,10 @@ pub fn under_identified_subspace_in_metric(
         )
     })?;
     let mut symmetric = a.to_owned();
-    symmetrize_contiguous(&mut symmetric);
+    symmetrize_in_place(&mut symmetric);
     // `W = L⁻¹ A L⁻ᵀ` for the metric `L Lᵀ`.
     let mut whitened = metric.inverse_root.projected(&symmetric);
-    symmetrize_contiguous(&mut whitened);
+    symmetrize_in_place(&mut whitened);
     let (eigenvalues, eigenvectors) = whitened.eigh(Side::Lower).map_err(|e| {
         format!("under_identified_subspace_in_metric: whitened eigendecomposition failed: {e}")
     })?;
@@ -489,7 +463,7 @@ impl JointJeffreysPlan {
             .collect();
         let mut curvature = gam_linalg::faer_ndarray::fast_abt(&weighted, rows);
         curvature *= -0.5;
-        symmetrize_contiguous(&mut curvature);
+        symmetrize_in_place(&mut curvature);
         Ok(JointJeffreysTerm {
             value: self.value(),
             gradient,
@@ -530,7 +504,7 @@ impl JointJeffreysPlan {
             };
             completion.scaled_add(-0.5 * self.differences.slopes()[i], &moved);
         }
-        symmetrize_contiguous(&mut completion);
+        symmetrize_in_place(&mut completion);
         Ok(Some(completion))
     }
 

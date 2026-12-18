@@ -9,7 +9,7 @@ use crate::custom_family::{
     BlockwiseFitOptions, CustomFamilyHyperLayout, evaluate_custom_family_joint_hyper_best_mode_shared,
 };
 use crate::survival::construction::{
-    LatentSurvivalFrozenOffsetChart, SurvivalBaselineTarget, build_survival_baseline_offsets,
+    SurvivalBaselineOffsetChart, SurvivalBaselineTarget, build_survival_baseline_offsets,
 };
 use gam_problem::{EvalMode, PenaltyMatrix};
 
@@ -22,7 +22,7 @@ struct Problem {
     time: TimeBlockInput,
     prepared: PreparedLatentTimeBlock,
     blocks: Vec<ParameterBlockSpec>,
-    chart: LatentSurvivalFrozenOffsetChart,
+    chart: SurvivalBaselineOffsetChart,
 }
 
 const FIRST_EXIT: f64 = 0.6;
@@ -67,7 +67,7 @@ fn problem() -> Problem {
     let seed = weibull();
     let (offset_entry, offset_exit, derivative_offset_exit) =
         build_survival_baseline_offsets(&entry, &exit, &seed).expect("seed offsets");
-    let chart = LatentSurvivalFrozenOffsetChart::new(
+    let chart = SurvivalBaselineOffsetChart::new(
         &entry,
         &exit,
         None,
@@ -151,8 +151,6 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
     let base = evaluate(&theta, EvalMode::ValueGradientHessian);
     let hessian = base
         .outer_hessian
-        .materialize_dense()
-        .expect("dense outer Hessian")
         .expect("the chart axes carry an exact outer Hessian");
     let h = 1e-3;
     for axis in 0..theta.len() {

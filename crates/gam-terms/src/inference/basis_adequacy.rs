@@ -84,7 +84,7 @@ use gam_linalg::faer_ndarray::{
     FaerCholesky, fast_ab, fast_ata, fast_atb, fast_atv, fast_av, fast_xt_diag_x, fast_xt_diag_y,
     strict_symmetric_eigh,
 };
-use gam_linalg::matrix::{DesignMatrix, LinearOperator, SparseDesignMatrix};
+use gam_linalg::matrix::{DesignMatrix, LinearOperator, SparseDesignMatrix, symmetrize};
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::triangular::forward_substitution_lower_matrix;
 use gam_math::probability::{chi_square_sf, fisher_snedecor_sf};
@@ -441,7 +441,7 @@ fn conditional_law(
 
     let rank = score.len() as f64;
     let covariance = Array2::<f64>::eye(score.len()) - 0.5 * excess;
-    let factor = symmetric_part(&covariance).cholesky(Side::Lower).ok()?;
+    let factor = symmetrize(&covariance).cholesky(Side::Lower).ok()?;
     let centered = score + &(0.5 * fast_atv(rows, &skewed));
     let statistic = centered.dot(&factor.solvevec(&centered));
     let scale = 1.0 + kurtosis / (2.0 * rank);
@@ -666,11 +666,7 @@ fn inverse_root(matrix: &Array2<f64>) -> Option<Array2<f64>> {
 }
 
 fn eigen(matrix: &Array2<f64>) -> Option<(Array1<f64>, Array2<f64>)> {
-    strict_symmetric_eigh(&symmetric_part(matrix), SymmetricAssembly::Mirrored, Side::Lower).ok()
-}
-
-fn symmetric_part(matrix: &Array2<f64>) -> Array2<f64> {
-    0.5 * (matrix + &matrix.t())
+    strict_symmetric_eigh(&symmetrize(matrix), SymmetricAssembly::Mirrored, Side::Lower).ok()
 }
 
 /// The rows `rows`, in increasing order, of a design in any storage. The design is read once

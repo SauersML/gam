@@ -388,7 +388,7 @@ impl<'a> SurvivalFitSearch<'a> {
                 // no curvature exists there: the point is infeasible, and an infinite
                 // objective makes the search step back instead of ending the fit (gam#979).
                 let infeasible = matches!(mode, EvalMode::ValueGradientHessian)
-                    && !selection.result.outer_hessian.is_analytic();
+                    && selection.result.outer_hessian.is_none();
                 log::debug!(
                     "[survival-marginal-slope/outer-eval] objective={:.6e} mode={requested_mode:?} infeasible={infeasible} elapsed={:.3}s",
                     selection.result.objective,

@@ -1,6 +1,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
+pub(crate) use gam_linalg::matrix::symmetrize as sym;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -408,16 +409,6 @@ pub(crate) fn identity(n: usize) -> Array2<f64> {
 pub(crate) fn wrap_angle(theta: f64) -> f64 {
     let two_pi = std::f64::consts::PI * 2.0;
     (theta + std::f64::consts::PI).rem_euclid(two_pi) - std::f64::consts::PI
-}
-
-pub(crate) fn sym(a: &Array2<f64>) -> Array2<f64> {
-    let mut out = a.clone();
-    for i in 0..a.nrows() {
-        for j in 0..a.ncols() {
-            out[[i, j]] = 0.5 * (a[[i, j]] + a[[j, i]]);
-        }
-    }
-    out
 }
 
 pub(crate) fn from_flat(
@@ -993,75 +984,12 @@ pub(crate) fn matrix_det(a: &Array2<f64>) -> f64 {
     det
 }
 
-/// Cholesky factor `L` of a symmetric positive-definite matrix (`A = L Lᵀ`).
-///
-/// This is a *positive-definiteness* test, not a conditioning test: a genuine
-/// SPD matrix of any scale (e.g. `[[1e-16]]`, or `diag(1, 1e-13)`) must factor
-/// successfully. A pivot `a_jj − Σ_{k<j} l_jk²` is one rounded square and one
-/// subtraction per eliminated term, so it rounds by at most
-/// `γ_{2j+1}·(|a_jj| + Σ_{k<j} l_jk²)`. A pivot is rejected when it is
-/// non-finite or lies inside that band: a zero, negative, or roundoff pivot is
-/// an indefinite or singular direction, while a pivot that is merely small
-/// relative to the rest of the matrix is resolved and factors.
-///
-/// Callers needing a *conditioning* margin (a lower bound on the smallest
-/// eigenvalue) must check that separately. No current caller (only
-/// `SpdManifold::matrix`, which validates SPD membership) depends on a
-/// conditioning margin here.
-pub(crate) fn cholesky_spd(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
-    let n = a.nrows();
-    if n != a.ncols() {
-        return Err(GeometryError::InvalidPoint(
-            "Cholesky requires square input",
-        ));
-    }
-    let mut l = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[[i, j]];
-            let mut magnitude = sum.abs();
-            for k in 0..j {
-                let term = l[[i, k]] * l[[j, k]];
-                sum -= term;
-                magnitude += term.abs();
-            }
-            if i == j {
-                let pivot_band = gam_linalg::roundoff::accumulation_growth(2 * j + 1) * magnitude;
-                if !sum.is_finite() || sum <= pivot_band {
-                    return Err(GeometryError::InvalidPoint(
-                        "matrix is not positive definite",
-                    ));
-                }
-                l[[i, j]] = sum.sqrt();
-            } else {
-                l[[i, j]] = sum / l[[j, j]];
-            }
-        }
-    }
-    Ok(l)
-}
-
 #[cfg(test)]
 mod matrix_tests {
     use super::{
-        GeometryError, cholesky_spd, matrix_exp, orthonormal_completion, skew_log_orthogonal,
-        symmetric_eigen,
+        GeometryError, matrix_exp, orthonormal_completion, skew_log_orthogonal, symmetric_eigen,
     };
     use ndarray::{Array2, arr1, array, s};
-
-    /// Whether a matrix is positive definite does not depend on its size.
-    #[test]
-    fn cholesky_factors_the_positive_definite_matrices_and_no_other() {
-        for a in [array![[1.0e-16_f64]], array![[4.0, 2.0], [2.0, 3.0]]] {
-            let l = cholesky_spd(&a).expect("positive definite");
-            let bound = 1.0e-12 * a[[0, 0]].min(1.0);
-            assert!((&l.dot(&l.t()) - &a).iter().all(|gap| gap.abs() <= bound), "{a} from {l}");
-        }
-        for a in [array![[0.0_f64]], array![[1.0, 2.0], [2.0, 1.0]]] {
-            let refused = cholesky_spd(&a);
-            assert!(matches!(refused, Err(GeometryError::InvalidPoint(_))), "{refused:?}");
-        }
-    }
 
     /// One plane turns by more than `π/2`, where the sine alone gives another angle.
     #[test]

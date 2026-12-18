@@ -51,8 +51,7 @@ fn dispersion_order3_tower_matches_order2_through_second_order() {
 /// predictor directions, on every family arm.
 #[test]
 fn dispersion_order3_third_channels_match_finite_difference() {
-    use super::dispersion_family::dispersion_row_observed_hessian_weights;
-    use super::test_support::dispersion_eta_nll_order3;
+    use super::test_support::{dispersion_eta_nll_order3, dispersion_row_observed_hessian_weights};
     let cases = [
         (DispersionFamilyKind::NegativeBinomial, 6.0, 2.0, 3.0, 1.3),
         (DispersionFamilyKind::Gamma, 9.0, 1.7, 2.0, 1.1),
@@ -239,7 +238,7 @@ fn richardson_difference(samples: [f64; 4], h: f64) -> (f64, f64) {
 /// third surface `DW[u]` along `v`, within the difference's own error bar.
 #[test]
 fn dispersion_fourth_surface_matches_the_difference_of_the_third() {
-    use super::dispersion_family::{
+    use super::test_support::{
         dispersion_row_observed_hessian_directional,
         dispersion_row_observed_hessian_second_directional,
     };

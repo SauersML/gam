@@ -335,10 +335,9 @@ pub(crate) struct OuterConfig {
 ///
 /// Every outer route now ends a stalled search on a progress certificate rather
 /// than a count (#2817):
-/// - The dense ARC and matrix-free trust-region bridges, and the host BFGS
-///   stuck-stall escapes, license another filled cost-stall window only after
-///   resolved descent or a smaller incumbent residual
-///   (`opt::StallMonitor::license_continuation`).
+/// - The ARC bridge and the host BFGS stuck-stall escapes license another filled
+///   cost-stall window only after resolved descent or a smaller incumbent
+///   residual (`opt::StallMonitor::license_continuation`).
 /// - The per-atom walk carries `FixedPointProgress`, which stops at an
 ///   evaluation that buys neither a resolved improvement nor a contraction of its
 ///   step (#3176).
@@ -393,7 +392,7 @@ impl Default for OuterConfig {
 pub struct OuterProblem {
     n_params: usize,
     gradient: Derivative,
-    hessian: DeclaredHessianForm,
+    hessian: Derivative,
     prefer_gradient_only: bool,
     disable_fixed_point: bool,
     psi_dim: usize,
@@ -432,7 +431,7 @@ impl OuterProblem {
         Self {
             n_params,
             gradient: Derivative::Unavailable,
-            hessian: DeclaredHessianForm::Unavailable,
+            hessian: Derivative::Unavailable,
             // Closed-form/test objectives preserve explicit ARC availability;
             // production family-ladder entry points opt into #2359's
             // optimize-3/certify-4 protocol with
@@ -474,7 +473,7 @@ impl OuterProblem {
         self.gradient = d;
         self
     }
-    pub fn with_hessian(mut self, form: DeclaredHessianForm) -> Self {
+    pub fn with_hessian(mut self, form: Derivative) -> Self {
         self.hessian = form;
         self
     }
@@ -1110,9 +1109,6 @@ pub enum OuterResultOrigin {
     /// projected gradient. The search was stopped at its best feasible iterate
     /// (#2817).
     ArcUnprogressingStallCheckpoint,
-    /// The same unprogressing stop on the matrix-free trust-region route, which
-    /// has no stall stop of its own (#2817).
-    OperatorUnprogressingStallCheckpoint,
     /// ARC was stopped at a point its own terminal certificate accepts: the
     /// Newton decrement ½gᵀH⁻¹g of the rail-projected gradient sat at or below
     /// the criterion's resolution under a PSD reduced Hessian (#2817), or a
@@ -1154,12 +1150,6 @@ pub struct OuterResult {
     termination: OuterTermination,
     /// Which plan was actually used (may differ from initial if fallback fired).
     pub plan_used: OuterPlan,
-    /// Why the internal operator trust-region solver stopped.
-    ///
-    /// Derived from `Self::termination` in
-    /// `bridges::solution_into_outer_result`; do not set it independently
-    /// or the two can disagree.
-    pub operator_stop_reason: Option<OperatorTrustRegionStopReason>,
     /// Which test the underlying `opt` solver stopped on, and the
     /// quantity it was decided against.
     ///
@@ -1170,13 +1160,7 @@ pub struct OuterResult {
     /// on a satisfied gradient test and still fail certification, or
     /// exhaust its budget and be certified by a later re-measurement.
     ///
-    /// Carried from the solver rather than reconstructed here. Before
-    /// `opt` reported this, `operator_stop_reason` was hand-populated on
-    /// the matrix-free branch alone by matching the coarse
-    /// `OptimizationStatus`, so every other route left it `None` — and
-    /// `None` rendered identically to "there was nothing to say", which
-    /// made #2547's "WHY it stopped is unrecorded" unanswerable without a
-    /// new probe.
+    /// Carried from the solver rather than reconstructed here (#2547).
     ///
     /// `None` here means no `opt` solver produced this result at all (a
     /// cache short-circuit, a synthesized checkpoint, the per-atom
@@ -1329,7 +1313,6 @@ impl OuterResult {
             final_parts: Vec::new(),
             termination: OuterTermination::from_solver_claim(solver_claimed_convergence),
             plan_used,
-            operator_stop_reason: None,
             solver_termination: None,
             criterion_certificate: None,
             line_search_failure: None,
@@ -2360,24 +2343,22 @@ pub(super) fn outer_nonconvergence_error(
     // iteration(s)" — and the 7 is the whole mystery. `converged` distinguishes
     // a solver that CLAIMED convergence (a tolerance desync, and the only case
     // the #2273/#2374 resume will retry) from one that ran out of budget;
-    // `operator_stop_reason` separates a trust-region reject floor from a
-    // flat-valley cost stall from an iteration budget. All three are already on
-    // the result and cost nothing to print.
+    // `solver_termination` separates a trust-region reject floor from a
+    // flat-valley cost stall from an iteration budget.
     let reason = format!(
-        "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}{}",
+        "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}",
         // #2465 at a fifth site. `termination=<no opt solver produced this
         // result>` says an `opt` solver did not decide this, and stops there;
         // `origin` says WHICH lane did. Both are already on the result.
         result.origin,
         result.plan_used,
         result.solver_claimed_convergence(),
-        // #2547: `stop_reason` is the coarse projection. `termination` is
-        // the test the solver actually applied plus the quantity it was
-        // judged against, so a reader gets "the L-infinity window fired at
-        // a threshold of 8.9e-1" rather than "it stopped". A stop that
-        // made no stationarity claim at all (an iteration budget, a
-        // collapsed trust region) says so, instead of leaving that to be
-        // inferred from a bare gradient norm nothing compared it to.
+        // #2547: `termination` is the test the solver actually applied plus the
+        // quantity it was judged against, so a reader gets "the L-infinity window
+        // fired at a threshold of 8.9e-1" rather than "it stopped". A stop that
+        // made no stationarity claim at all (an iteration budget, a collapsed
+        // trust region) says so, instead of leaving that to be inferred from a
+        // bare gradient norm nothing compared it to.
         result
             .solver_termination
             .map(|t| {
@@ -2391,10 +2372,6 @@ pub(super) fn outer_nonconvergence_error(
                 format!(", termination={t}{evidence}")
             })
             .unwrap_or_else(|| ", termination=<no opt solver produced this result>".to_string()),
-        result
-            .operator_stop_reason
-            .map(|stop| format!(", stop_reason={stop:?}"))
-            .unwrap_or_default(),
         result
             .converged_via()
             .map(|via| format!(", converged_via={via:?}"))
@@ -3024,34 +3001,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     let band_at_point = outer_certificate_band_at(config, &projected_gradient, &terminal_evidence);
     let solver_bound = band_at_point.bound;
     let mut bound_source = band_at_point.source;
-    // #2458: this used to open with a rung gated on
-    // `operator_stop_reason == CostStallFlatValley` that installed the guard's
-    // score-relative term — `1e-3·(1 + |score|)` capped at `1.0`, deleted with the
-    // guard's own copy by #2817. Two things were wrong with it, and they compound.
-    //
-    // First, the gate is an EXIT REASON and the bound is a pure function of the
-    // criterion value. The same point, with the same criterion, the same
-    // gradient and the same curvature, was judged against two different
-    // standards depending on which stop reason the operator happened to record.
-    // That is this issue's thesis in its purest form: a predicate answering
-    // "how did the loop stop?" consumed where a property of the objective is
-    // needed.
-    //
-    // Second, and worse, the constant overruled the measurement taken in the same
-    // regime exactly where that measurement had declined: the certificate
-    // substituted a number that was never measured.
-    //
-    // #2817 then deleted the measurement's own rung. A cost-stall exit used to
-    // carry the guard's `σ̂/Δ` here as a widening (#2241), but that ratio bounds
-    // the gradient only along the directions the window's steps spanned, and
-    // the directional version needs a Hessian no route publishing a guard claim
-    // holds. Census on #2817 and #2241: every fit the rung certified certifies
-    // through curvature resolvability instead.
-    //
-    // What remains in the ladder below is, in every rung: the configured band,
-    // a measurement (gradient reproducibility), or a derivation
-    // (`|Pg|·√(τ/Δpred)`). No rung is a magic relative constant, and none is
-    // selected by how the search exited.
+    // Every rung of the ladder below is the configured band, a measurement
+    // (gradient reproducibility) or a derivation (`|Pg|·√(τ/Δpred)`). How the
+    // search stopped selects none of them: the bound is a property of the
+    // criterion at this point, and the same point must meet the same standard
+    // whichever way it was reached (#2458). A stalled window's `σ̂/Δ` is no rung
+    // either: it bounds the gradient only along the directions the window's steps
+    // spanned (#2817).
     let mut stationarity_bound = solver_bound;
     audit_outer_value_agreement(
         context,
@@ -3121,8 +3077,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         // only means this rung is unavailable, which is exactly the state the
         // pass was already in. Fall through to the un-widened comparison.
         match obj.eval_with_order(&result.rho, OuterEvalOrder::ValueGradientHessian) {
-            Ok(escalated) => match escalated.hessian.materialize_dense() {
-                Ok(Some(hessian))
+            Ok(escalated) => match escalated.hessian {
+                Some(hessian)
                     if layout
                         .validate_hessian_shape(&hessian, "outer certificate Hessian")
                         .is_ok()
@@ -3151,8 +3107,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     };
 
     let analytic_hessian = if wants_analytic_hessian {
-        match evaluation.hessian.materialize_dense() {
-            Ok(Some(hessian)) => {
+        match evaluation.hessian {
+            Some(hessian) => {
                 layout
                     .validate_hessian_shape(&hessian, "outer certificate Hessian")
                     .map_err(|err| {
@@ -3175,19 +3131,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 }
                 Some(hessian)
             }
-            Ok(None) => {
+            None => {
                 return Err(outer_nonconvergence_error(
                     context,
                     "the objective declared analytic curvature but returned none at the final point",
-                    result,
-                    Some(projected_grad_norm),
-                    StationarityBound::from_ladder(stationarity_bound, bound_source),
-                ));
-            }
-            Err(err) => {
-                return Err(outer_nonconvergence_error(
-                    context,
-                    &format!("analytic final Hessian could not be certified: {err}"),
                     result,
                     Some(projected_grad_norm),
                     StationarityBound::from_ladder(stationarity_bound, bound_source),
@@ -3203,7 +3150,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     //
     // The block above closes a gap between two FIDELITIES of one route. The
     // remaining gap is between two ROUTES: a route declaring
-    // `DeclaredHessianForm::Unavailable` has no order-four ladder to spend at
+    // `Derivative::Unavailable` has no order-four ladder to spend at
     // either fidelity, so it can never reach the curvature-resolvability rung
     // and is held to the raw reproducibility band -- the strictest tier in the
     // subsystem, awarded to the route that knows the least. Measured across six
@@ -3223,7 +3170,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // analytic Hessian should acquire one, not have one estimated on its behalf
     // by the code judging it. The named producer -- the constant-curvature outer
     // problem, a ONE-parameter profiled Gaussian REML -- now derives its single
-    // second derivative in closed form and declares `DeclaredHessianForm::Dense`
+    // second derivative in closed form and declares `Derivative::Analytic`
     // (`gam-models/src/fit_orchestration/drivers/spatial_optimization.rs`), so it
     // reaches `CurvatureResolvability` by the ordinary path with the family's own
     // exact curvature. A route that still declares `Unavailable` is held to the
@@ -4300,7 +4247,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             //
             // The second splits again, and one branch is a CONFIGURATION
             // CONTRADICTION rather than anything the optimizer did: a caller can
-            // declare `DeclaredHessianForm::Unavailable` (e.g. a lane that
+            // declare `Derivative::Unavailable` (e.g. a lane that
             // deliberately avoids realizing an O(n) second-order slab) while the
             // same outer problem sets `require_measured_psd`. That combination
             // can never be satisfied by any amount of optimizer work, so say so
@@ -5199,46 +5146,6 @@ fn build_and_assess_rail_coordinate(
         "k={native}: no settled tail window ({last_reason}); probes {}",
         rail_probe_rows(side, &probes)
     )))
-}
-
-/// Why the operator trust-region outer loop stopped.
-///
-/// The inhabitants of this enum are exactly the image of
-/// `bridges::stop_reason_from`, which is its ONE producer: a value only ever
-/// reaches a `RhoOptimizerResult` by mapping an `opt::TerminationReason`.
-/// Adding a variant that map cannot emit adds a label, not a state — that is
-/// how `RoutingMismatch` ("family returned a non-operator Hessian mid-flight")
-/// came to sit here unreachable, and it was deleted for it (#2670).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OperatorTrustRegionStopReason {
-    Converged,
-    RejectFloor,
-    IterationBudget,
-    /// The objective stopped changing on a criterion-flat surface. The
-    /// in-loop guard may already have certified the score-relative residual or
-    /// may have returned a non-stationary floor; either way the final analytic
-    /// certificate needs this provenance to reproduce the guard's derived
-    /// stationarity band exactly.
-    CostStallFlatValley,
-    /// The solver stopped because something failed, not because a test it
-    /// stands behind was satisfied: the line search gave up, an objective
-    /// evaluation failed, or the arithmetic went non-finite.
-    ///
-    /// These used to map to [`Self::Converged`], on the stated premise that
-    /// they are "a hard failure the caller sees through the `Err` arm". That
-    /// premise is false for the line-search case on the path it actually
-    /// takes: `run_plan` turns a `BfgsError::LineSearchFailed` whose last
-    /// iterate is finite into `Ok(non-converged)`, because that iterate is a
-    /// usable checkpoint. The caller therefore sees no `Err`, and the coarse
-    /// reason it does see said `Converged` — which is how a binomial/logit
-    /// REML fit that never accepted a single step came to report
-    /// `stop_reason=Converged after 1 outer iteration(s)` (#2614).
-    ///
-    /// Reporting-only today: no consumer branches on `Converged`, so this
-    /// splits a label without moving a decision. Kept separate from
-    /// [`Self::IterationBudget`] because "ran out of budget" and "could not
-    /// take a step" call for different repairs.
-    SolverFailure,
 }
 
 /// Roundoff-relative scale below which a drop in the certified objective between
@@ -6261,9 +6168,9 @@ pub(crate) fn outer_search_bounds_template(
 /// It is never a resolution by itself. Every test of the decrease left combines it
 /// with the band of the values it judges, through
 /// [`outer_resolution`](super::decrement_bands::outer_resolution) (#3286): the ARC
-/// online stop and the matrix-free model decrement, the curvature-resolvability
-/// rung, the asymptote-rail and large-step flatness certificates, and the
-/// negative-curvature adjudication's falsifiable range. One
+/// online stop, the curvature-resolvability rung, the asymptote-rail and
+/// large-step flatness certificates, and the negative-curvature adjudication's
+/// falsifiable range. One
 /// step's decrease is not the decrease left: the cost-stall guard's
 /// resolved-descent test charges each value its resolution
 /// ([`sample_resolution`](super::bridges::sample_resolution)), and the per-atom

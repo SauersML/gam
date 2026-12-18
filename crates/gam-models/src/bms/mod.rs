@@ -1,4 +1,3 @@
-use crate::cubic_cell_kernel as exact_kernel;
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
     CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
@@ -16,10 +15,9 @@ use crate::fit_orchestration::drivers::{
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
-    build_denested_partition_cells as shared_denested_partition_cells,
     first_parameter_directional_order2_terms, first_parameter_order2_terms,
     parameter_block_specs_match_rows, probit_frailty_scale,
-    psi_derivative_location, scale_coeff4, second_parameter_order2_terms,
+    psi_derivative_location, second_parameter_order2_terms,
 };
 use crate::model_types::UnifiedFitResult;
 use crate::parameter_block::ParameterBlockInput;
@@ -1222,7 +1220,7 @@ impl EmpiricalZGrid {
     /// Construct a grid whose node/weight invariants (equal length ≥ 2, finite
     /// ascending nodes, finite positive weights, weights summing to 1 within
     /// `empirical_weight_sum_band`) are enforced up-front. Sorted order is part of the input contract
-    /// so hot denested-cell kernels can consume contiguous buckets without a
+    /// so row kernels can walk its cells in order without a
     /// constructor-side reorder or allocation. Prefer this over building the
     /// struct literally; every code path that goes through `new` satisfies the
     /// same contract that `validate_empirical_z_grid` checks on read.

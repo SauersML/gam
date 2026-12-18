@@ -1365,7 +1365,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
     // Gram IS a uniform multiple, and `L`, `Λ` drop out — measured at 16-D
     // order 0 as a 1e-6 match with and without them; at 16-D `Linear` the
     // mass jet was 7× off without them.)
-    let (chart_first, chart_second) = match design_chart_jets(
+    let (chart_first, chart_second) = design_chart_jets(
         kernel_chart.design_chart(),
         centers,
         None,
@@ -1378,10 +1378,8 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
         },
         false,
         duchon_scaling_exponent(p_order, s_order, dim),
-    )? {
-        Some(jets) => (jets.first[0], jets.second[[0, 0]]),
-        None => (0.0, 0.0),
-    };
+    )?;
+    let (chart_first, chart_second) = (chart_first[0], chart_second[[0, 0]]);
     // #1355: assemble the operator-penalty ψ-derivatives in the SAME rotated
     // radial basis (`K·Z·V`) the forward build's operator collocation matrices
     // use (`duchon_operator_penalty_candidates` threads `radial_reparam` into
@@ -2258,65 +2256,6 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
     Ok(out)
 }
 
-/// Collapse duplicate periodic Duchon centers, honoring an explicit
-/// domain-wrap `period`.
-///
-/// The period is the circumference of the circle the smooth lives on, NOT the
-/// span of the supplied centers. On a half-open lattice — e.g.
-/// `linspace(0, 1, K, endpoint=false)` with `period = 1.0` — the centers cover
-/// only `period − one_spacing`, so deriving the period from the center span
-/// (`right − left`) undershoots the true wrap. That undersized period made the
-/// Bernoulli Green's-function kernel evaluate at the wrong argument and the
-/// resulting Gram was no longer the operator's true reproducing-norm matrix
-/// (gam#580). When `explicit_period` is `Some(P)` we use `P` as the wrap and
-/// require every center to fit inside one period (`span ≤ P`); when `None` we
-/// fall back to the legacy center-span period (the closed lattice the formula
-/// DSL builds, where the endpoints span exactly one period).
-pub(crate) fn prepare_periodic_duchon_centers_1d_with_period(
-    centers: Array2<f64>,
-    explicit_period: Option<f64>,
-) -> Result<(Array2<f64>, f64, f64), BasisError> {
-    if centers.ncols() != 1 {
-        crate::bail_invalid_basis!(
-            "periodic Duchon smooths currently require exactly one covariate"
-        );
-    }
-    let left = centers
-        .column(0)
-        .iter()
-        .fold(f64::INFINITY, |a, &b| a.min(b));
-    let right = centers
-        .column(0)
-        .iter()
-        .fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-    if !left.is_finite() || !right.is_finite() || left >= right {
-        return Err(BasisError::InvalidRange(left, right));
-    }
-    let span = right - left;
-    let period = match explicit_period {
-        Some(p) => {
-            if !p.is_finite() || p <= 0.0 {
-                crate::bail_invalid_basis!(
-                    "periodic Duchon period must be finite and positive; got {p}"
-                );
-            }
-            // Every center must lie inside a single period; the wrap may be
-            // larger than the center span (half-open lattice) but never
-            // smaller (that would fold distinct centers onto each other).
-            if p < span - 1.0e-10 * span.max(1.0) {
-                crate::bail_invalid_basis!(
-                    "periodic Duchon period ({p}) is smaller than the center span ({span}); \
-                     every center must lie within a single period"
-                );
-            }
-            p
-        }
-        None => span,
-    };
-    let centers = collapse_periodic_endpoint(centers, left, period);
-    Ok((centers, left, period))
-}
-
 pub(crate) fn build_matern_design_psi_derivatives(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -2326,15 +2265,15 @@ pub(crate) fn build_matern_design_psi_derivatives(
     z_opt: Option<&Array2<f64>>,
     aniso_log_scales: Option<&[f64]>,
 ) -> Result<ImplicitDesignPsiDerivative, BasisError> {
-    build_scalar_design_psi_derivatives_shared(
+    build_design_psi_derivatives(
         data,
         centers,
         aniso_log_scales,
+        false,
         z_opt.cloned(),
         None,
         usize::from(include_intercept),
-        RadialScalarKind::Matern { length_scale, nu },
-        0.0,
+        &RadialScalarKind::Matern { length_scale, nu },
         DesignKernelChart::IDENTITY,
     )
 }
@@ -2392,19 +2331,14 @@ pub(crate) fn build_matern_design_psi_aniso_derivatives(
     include_intercept: bool,
     z_opt: Option<&Array2<f64>>,
 ) -> Result<AnisoBasisPsiDerivatives, BasisError> {
-    let k = centers.nrows();
-    let p_constrained = z_opt.map(|z| z.ncols()).unwrap_or(k);
-    let n_poly = usize::from(include_intercept);
-    let p_smooth = p_constrained + n_poly;
-    build_aniso_design_psi_derivatives_shared(
+    build_aniso_design_psi_derivatives(
         data,
         centers,
         eta,
-        p_smooth,
         z_opt.cloned(),
         None,
-        n_poly,
-        RadialScalarKind::Matern { length_scale, nu },
+        usize::from(include_intercept),
+        &RadialScalarKind::Matern { length_scale, nu },
         DesignKernelChart::IDENTITY,
     )
 }

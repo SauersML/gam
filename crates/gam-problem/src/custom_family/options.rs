@@ -214,8 +214,8 @@ pub(crate) fn assert_hyper_layout_matches_specs(
 ///
 /// * [`order_for_evaluation`](Self::order_for_evaluation) — clamp a requested
 ///   evaluation order against the policy gate.
-/// * [`declared_hessian_form`](Self::declared_hessian_form) — what shape the
-///   outer-strategy planner should declare to its plan ladder.
+/// * [`declared_hessian`](Self::declared_hessian) — whether the family has an
+///   exact outer Hessian for the outer search.
 #[derive(Clone, Copy, Debug)]
 pub struct OuterDerivativePolicy {
     /// What exact calculus the family advertises in principle.
@@ -226,8 +226,8 @@ impl OuterDerivativePolicy {
     /// Clamp a requested evaluation order against the policy gate.
     ///
     /// Returns the highest order this policy permits for the requested order:
-    /// * `ValueGradientHessian` requested → keep only if `declared_hessian_form`
-    ///   is something other than `Unavailable`.
+    /// * `ValueGradientHessian` requested → keep only if the family declares a
+    ///   Hessian.
     /// * `ValueAndGradient` requested → always permitted (gradient-only is
     ///   universal).
     pub fn order_for_evaluation(&self, requested: crate::OuterEvalOrder) -> crate::OuterEvalOrder {
@@ -238,28 +238,22 @@ impl OuterDerivativePolicy {
             OuterEvalOrder::Value => OuterEvalOrder::Value,
             OuterEvalOrder::ValueAndGradient => OuterEvalOrder::ValueAndGradient,
             OuterEvalOrder::ValueGradientHessian => {
-                if matches!(
-                    self.declared_hessian_form(),
-                    crate::DeclaredHessianForm::Unavailable
-                ) {
-                    OuterEvalOrder::ValueAndGradient
-                } else {
+                if self.declared_hessian().is_analytic() {
                     OuterEvalOrder::ValueGradientHessian
+                } else {
+                    OuterEvalOrder::ValueAndGradient
                 }
             }
         }
     }
 
     /// Outer Hessian declaration for the outer-strategy planner.
-    ///
-    /// `Either` ⇔ capability has Hessian. Representation routing happens later
-    /// and must not erase analytic second-order capability from the planner.
-    pub fn declared_hessian_form(&self) -> crate::DeclaredHessianForm {
-        use crate::DeclaredHessianForm;
-        if !self.capability.has_hessian() {
-            return DeclaredHessianForm::Unavailable;
+    pub fn declared_hessian(&self) -> crate::Derivative {
+        if self.capability.has_hessian() {
+            crate::Derivative::Analytic
+        } else {
+            crate::Derivative::Unavailable
         }
-        DeclaredHessianForm::Either
     }
 }
 
@@ -456,11 +450,10 @@ pub const DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES: usize = 1200;
 /// not converged is refused — which is a statement about the budget, not about
 /// the problem. Each route now ends a stalled search on its own certificate:
 ///
-/// * the dense ARC and matrix-free trust-region bridges, and the host BFGS
-///   stuck-stall escapes, license another filled cost-stall window only after
-///   resolved descent or a smaller incumbent residual
-///   (`CostStallGuard::license_continuation`);
-/// * the fixed-point and per-atom walks carry `FixedPointProgress`, which stops
+/// * the ARC bridge and the host BFGS stuck-stall escapes license another
+///   filled cost-stall window only after resolved descent or a smaller incumbent
+///   residual (`CostStallGuard::license_continuation`);
+/// * the per-atom walk carries `FixedPointProgress`, which stops
 ///   at an evaluation buying neither a resolved improvement nor a contraction of
 ///   its step (#3176);
 /// * the device BFGS walk carries opt's native cost stall.

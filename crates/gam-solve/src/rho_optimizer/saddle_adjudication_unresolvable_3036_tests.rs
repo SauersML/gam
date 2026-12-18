@@ -52,7 +52,7 @@ impl OuterObjective for RefusingCriterion {
     fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: Derivative::Analytic,
-            hessian: DeclaredHessianForm::Dense,
+            hessian: Derivative::Analytic,
             n_params: 2,
             psi_dim: 0,
             fixed_point_available: false,
@@ -67,8 +67,8 @@ impl OuterObjective for RefusingCriterion {
         Ok(OuterEval {
             cost: self.value(theta)?,
             gradient: theta.clone(),
-            hessian: self.claimed.map_or(HessianValue::Unavailable, |claimed| {
-                HessianValue::Dense(array![[claimed, 0.0], [0.0, 1.0]])
+            hessian: self.claimed.map_or(None, |claimed| {
+                Some(array![[claimed, 0.0], [0.0, 1.0]])
             }),
             inner_beta_hint: None,
         })
@@ -83,7 +83,7 @@ impl OuterObjective for RefusingCriterion {
             OuterEvalOrder::Value => OuterEval {
                 cost: full.cost,
                 gradient: Array1::<f64>::zeros(theta.len()),
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             },
             OuterEvalOrder::ValueAndGradient | OuterEvalOrder::ValueGradientHessian => full,

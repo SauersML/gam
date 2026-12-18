@@ -177,7 +177,7 @@ pub struct SurvivalLocationScaleTermSpec {
     /// time block's offsets are the chart's realization at the baseline θ,
     /// which the outer optimizer selects together with ρ; `time_block`'s own
     /// offsets are the seed realization. `None` for a linear baseline.
-    pub baseline_chart: Option<crate::survival::construction::SurvivalLocationScaleBaselineChart>,
+    pub baseline_chart: Option<crate::survival::construction::SurvivalBaselineOffsetChart>,
 }
 
 pub(crate) const DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD: f64 = 1e-6;

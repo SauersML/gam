@@ -159,7 +159,7 @@ fn survival_marginal_slope_advertises_outer_hvp_at_large_psi_dim() {
         ExactOuterDerivativeOrder::Second
     );
     assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
+    assert_eq!(hessian, gam_problem::Derivative::Analytic);
 }
 
 #[test]
@@ -620,13 +620,13 @@ fn second_correction_traces_match_the_formed_matrices() {
         let traces = composition
             .second_correction_traces(&factor, &modes, &directions, &pairs)
             .expect("second correction traces");
-        for (i, &(a, b)) in pairs.iter().enumerate() {
-            let [mode, x, y] =
-                [modes.column(i), directions.column(a), directions.column(b)].map(|v| v.to_owned());
-            let first = composition
-                .axis_terms(JointAxis::Coefficients(&mode))
-                .expect("D_beta H")
-                .expect("a coefficient axis moves the rows");
+        let columns: Vec<_> = modes.columns().into_iter().map(|mode| mode.to_owned()).collect();
+        let firsts = composition
+            .terms(&columns.iter().map(JointAxis::Coefficients).collect::<Vec<_>>())
+            .expect("D_beta H along every mode")
+            .expect("a coefficient axis moves the rows");
+        for ((i, &(a, b)), first) in pairs.iter().enumerate().zip(&firsts) {
+            let [x, y] = [a, b].map(|column| directions.column(column).to_owned());
             let second = composition
                 .pair_terms([&x, &y].map(JointAxis::Coefficients))
                 .expect("D2_beta H")

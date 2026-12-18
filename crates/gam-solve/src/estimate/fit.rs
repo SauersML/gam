@@ -160,7 +160,7 @@ fn fit_penalized_design(
 ///
 /// A link option on a family that declares another link is refused: it would
 /// change the model the caller asked for.
-fn with_link_state(
+pub fn with_link_state(
     family: LikelihoodSpec,
     opts: &FitOptions,
 ) -> Result<LikelihoodSpec, EstimationError> {

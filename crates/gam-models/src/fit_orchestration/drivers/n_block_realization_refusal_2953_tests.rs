@@ -93,11 +93,11 @@ mod n_block_realization_refusal_2953_tests {
                     objective: 0.5 * step.dot(&step),
                     hessian: match eval_mode {
                         gam_problem::EvalMode::ValueGradientHessian => {
-                            gam_problem::HessianValue::Dense(Array2::eye(theta.len()))
+                            Some(Array2::eye(theta.len()))
                         }
                         gam_problem::EvalMode::ValueOnly
                         | gam_problem::EvalMode::ValueAndGradient => {
-                            gam_problem::HessianValue::Unavailable
+                            None
                         }
                     },
                     gradient: step,

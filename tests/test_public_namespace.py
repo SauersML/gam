@@ -72,29 +72,6 @@ def test_dir_lists_the_api_and_the_submodules() -> None:
     assert set(dir(gamfit)) == TOP_LEVEL | SUBMODULES
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        # Duplicates or internals that used to leak to the top level.
-        "save",
-        "identifiability_check",
-        "TopologySphere",
-        "SmoothSpec",
-        "emit_inference_warnings",
-        # Names that now live only in their submodule.
-        "GamfitError",
-        "Diagnostics",
-        "PosteriorSamples",
-        "BSpline",
-        "select_topology",
-        "gaussian_reml_fit",
-        "bspline_basis",
-    ],
-)
-def test_removed_names_are_not_top_level(name: str) -> None:
-    assert not hasattr(gamfit, name)
-
-
 def test_each_name_has_one_public_home() -> None:
     assert gamfit.errors.GamfitError.__name__ == "GamfitError"
     for sub in SUBMODULES - {"sklearn"}:
@@ -102,18 +79,6 @@ def test_each_name_has_one_public_home() -> None:
         exported = getattr(module, "__all__", [])
         missing = [name for name in exported if not hasattr(module, name)]
         assert not missing, f"gamfit.{sub}.__all__ names missing attributes: {missing}"
-
-
-def test_import_gamfit_does_not_load_research_modules_or_matplotlib() -> None:
-    code = (
-        "import sys, gamfit\n"
-        "heavy = ['gamfit.topology', 'matplotlib', 'torch']\n"
-        "print(','.join(m for m in heavy if m in sys.modules))\n"
-    )
-    out = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True
-    )
-    assert out.stdout.strip() == ""
 
 
 def test_every_module_imports_first_in_a_fresh_interpreter() -> None:

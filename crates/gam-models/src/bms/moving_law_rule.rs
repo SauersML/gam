@@ -692,102 +692,6 @@ impl MovingLawRowLaw {
         }
     }
 
-    /// `(ln P, ln(1 − P))` of an anchor whose probit index is the de-nested,
-    /// piecewise-cubic `η(u)`: node by node through `eta` on a finite law, and on
-    /// a Gaussian law the exact integral over `cells`, the partition of the score
-    /// axis `η` is cubic on ([`gaussian_cell_anchor_log_probabilities`]). Only the
-    /// branch the law takes is evaluated.
-    pub(crate) fn denested_anchor_log_probabilities(
-        &self,
-        eta: impl FnMut(f64) -> Result<f64, MovingLawError>,
-        cells: impl FnOnce() -> Result<Vec<exact_kernel::DenestedCubicCell>, MovingLawError>,
-    ) -> Result<(f64, f64), MovingLawError> {
-        match *self {
-            Self::Finite(ref law) => log_grid_anchor_probabilities(law, eta),
-            Self::Gaussian { mean, sd } => {
-                gaussian_cell_anchor_log_probabilities(cells()?, mean, sd)
-            }
-        }
-    }
-}
-
-/// `(ln P, ln(1 − P))` for `P = E[Φ(η(U))]`, `U ~ N(μ, σ²)`, with `η` given by its
-/// cubic cells on the score axis (gam#4028). With `u = μ + σ·t` a cell is the
-/// same cubic on the standard axis, on `[(left − μ)/σ, (right − μ)/σ]` with
-///
-/// ```text
-/// d0 = c0 + c1·μ + c2·μ² + c3·μ³,   d1 = σ·(c1 + 2·c2·μ + 3·c3·μ²),
-/// d2 = σ²·(c2 + 3·c3·μ),            d3 = σ³·c3,
-/// ```
-///
-/// so `P = Σ_cells ∫ φ(t)·Φ(d(t)) dt`, the cell integral the fit anchors a
-/// Gaussian law with ([`exact_kernel::evaluate_cell_moments`]): a bivariate normal
-/// probability on an affine cell and the kernel's Gauss–Legendre rule on a finite
-/// cubic one. A zero coefficient stays exactly zero, so an affine tail stays
-/// affine. `1 − P` is summed over the negated cells, from positive terms, and the
-/// larger probability is one less the smaller, as in [`log_anchor_probabilities`].
-/// An index affine on the whole line is the one exact term of
-/// [`MovingLawRowLaw::affine_anchor_log_probabilities`], taken in log space.
-///
-/// A cell whose ends round to one point of the standard axis is narrower than
-/// one unit in the last place of `t`, so its mass is below `φ(t)` times that unit
-/// and it carries no term.
-pub(crate) fn gaussian_cell_anchor_log_probabilities(
-    cells: impl IntoIterator<Item = exact_kernel::DenestedCubicCell>,
-    mean: f64,
-    sd: f64,
-) -> Result<(f64, f64), MovingLawError> {
-    if !(mean.is_finite() && sd.is_finite() && sd > 0.0) {
-        return Err(MovingLawError::Law {
-            what: "Gaussian arm",
-            reason: format!("N({mean}, {sd}²) is not a Gaussian law"),
-        });
-    }
-    let standard: Vec<exact_kernel::DenestedCubicCell> = cells
-        .into_iter()
-        .map(|cell| exact_kernel::DenestedCubicCell {
-            left: (cell.left - mean) / sd,
-            right: (cell.right - mean) / sd,
-            c0: cell.c0 + mean * (cell.c1 + mean * (cell.c2 + mean * cell.c3)),
-            c1: sd * (cell.c1 + mean * (2.0 * cell.c2 + 3.0 * mean * cell.c3)),
-            c2: sd * sd * (cell.c2 + 3.0 * mean * cell.c3),
-            c3: sd * sd * sd * cell.c3,
-        })
-        .filter(|cell| cell.left < cell.right)
-        .collect();
-    if let [cell] = standard[..]
-        && cell.left == f64::NEG_INFINITY
-        && cell.right == f64::INFINITY
-        && cell.c2 == 0.0
-        && cell.c3 == 0.0
-    {
-        return log_anchor_probabilities(std::iter::once(Ok((
-            0.0,
-            cell.c0 / cell.c1.hypot(1.0),
-        ))));
-    }
-    let value = |cell: exact_kernel::DenestedCubicCell| {
-        exact_kernel::evaluate_cell_moments(cell, 0)
-            .map(|state| state.value)
-            .map_err(|reason| MovingLawError::AnchorProgram { reason })
-    };
-    let (mut event, mut complement) = (0.0, 0.0);
-    for &cell in &standard {
-        event += value(cell)?;
-        complement += value(cell.negated())?;
-    }
-    if !(event >= 0.0 && complement >= 0.0 && event + complement > 0.0) {
-        return Err(MovingLawError::AnchorProgram {
-            reason: format!(
-                "a Gaussian arm's cell masses are no probability: P = {event}, 1 − P = {complement}"
-            ),
-        });
-    }
-    Ok(if event <= complement {
-        (event.ln(), (-event).ln_1p())
-    } else {
-        ((-complement).ln_1p(), complement.ln())
-    })
 }
 
 /// One anchor of one row in the certificate pass: `(ln P, ln(1 − P))` of its
@@ -1313,7 +1217,7 @@ impl MovingLawCandidates {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A row's fold follows its own data: reversing the table reverses the folds
@@ -1650,8 +1554,8 @@ mod tests {
     /// `(left, right, [c0, c1, c2, c3])`, by composite 16-point Gauss–Legendre in
     /// `u` on panels of width `σ/256` over each piece cut to `μ ± 12σ`, outside
     /// which the law's mass is below `4e-33`. It shares nothing with the closed
-    /// form or the cell kernel: every node is a plain `φ·Φ`.
-    fn reference_gaussian_anchor(pieces: &[(f64, f64, [f64; 4])], mean: f64, sd: f64) -> (f64, f64) {
+    /// form or the certified rule: every node is a plain `φ·Φ`.
+    pub(in crate::bms) fn reference_gaussian_anchor(pieces: &[(f64, f64, [f64; 4])], mean: f64, sd: f64) -> (f64, f64) {
         let (nodes, weights) = gam_math::special::gauss_legendre(16);
         let (mut event, mut complement) = (0.0, 0.0);
         for &(left, right, c) in pieces {
@@ -1681,12 +1585,8 @@ mod tests {
     /// fixed-node rule. On `U ~ N(0.3, 0.8²)` at slopes 5, 10 and 20, with the
     /// intercept that puts the exact `P` at `Φ(q)` for `q ∈ {−2, −1, 0, 0.5, 1, 2}`:
     ///
-    /// - the affine closed form `Φ((a + bμ)/√(1 + b²σ²))`, the same index cut into
-    ///   three affine cells, and a piecewise-cubic index through the cell kernel on
-    ///   the standard axis all match the independent reference in both `P` and
-    ///   `1 − P`, to `1e-12` relative. The reference itself meets the closed form
-    ///   to `1.3e-15` on these fixtures; the rest of the tolerance is the kernel's
-    ///   bivariate-normal bound and the rounding of the moved coefficients;
+    /// - the affine closed form `Φ((a + bμ)/√(1 + b²σ²))` matches the independent
+    ///   reference in both `P` and `1 − P`, to `1e-12` relative;
     /// - the 64-node Gauss–Hermite rule the arms were scored on before misses the
     ///   same reference in `1 − P` by `7.4e-5`, `2.0e-2` and `8.8e-2`: the defect
     ///   this pins shut.
@@ -1698,10 +1598,6 @@ mod tests {
         let hermite = gam_math::quadrature::standard_normal_gauss_hermite_rule(64)
             .expect("the 64-node Gauss-Hermite rule");
         let relative = |got: f64, want: f64| (got / want - 1.0).abs();
-        let unused = |_: f64| -> Result<f64, MovingLawError> {
-            unreachable!("a Gaussian law is scored on its cells, never node by node")
-        };
-        let (k1, k2, k3) = (-0.4, 0.9, 0.2);
         for (slope, hermite_floor) in [(5.0, 5e-5), (10.0, 1e-2), (20.0, 5e-2)] {
             let mut hermite_error = 0.0_f64;
             for q in [-2.0, -1.0, 0.0, 0.5, 1.0, 2.0] {
@@ -1729,65 +1625,6 @@ mod tests {
                         .expect("closed form"),
                     (want_event, want_complement),
                 );
-                let affine_cell = |left: f64, right: f64| exact_kernel::DenestedCubicCell {
-                    left,
-                    right,
-                    c0: intercept,
-                    c1: slope,
-                    c2: 0.0,
-                    c3: 0.0,
-                };
-                check(
-                    "affine cells",
-                    law.denested_anchor_log_probabilities(unused, || {
-                        Ok(vec![
-                            affine_cell(f64::NEG_INFINITY, k1),
-                            affine_cell(k1, k2),
-                            affine_cell(k2, f64::INFINITY),
-                        ])
-                    })
-                    .expect("affine cells"),
-                    (want_event, want_complement),
-                );
-
-                // `η(u) = a + b·u + γ·(u − k1)(u − k2)(u − k3)` on `[k1, k2]`, affine
-                // outside it and continuous at both knots.
-                let gamma = 0.6 * slope;
-                let cubic = [
-                    intercept - gamma * k1 * k2 * k3,
-                    slope + gamma * (k1 * k2 + k1 * k3 + k2 * k3),
-                    -gamma * (k1 + k2 + k3),
-                    gamma,
-                ];
-                let cubic_cell = exact_kernel::DenestedCubicCell {
-                    left: k1,
-                    right: k2,
-                    c0: cubic[0],
-                    c1: cubic[1],
-                    c2: cubic[2],
-                    c3: cubic[3],
-                };
-                check(
-                    "cubic cells",
-                    law.denested_anchor_log_probabilities(unused, || {
-                        Ok(vec![
-                            affine_cell(f64::NEG_INFINITY, k1),
-                            cubic_cell,
-                            affine_cell(k2, f64::INFINITY),
-                        ])
-                    })
-                    .expect("cubic cells"),
-                    reference_gaussian_anchor(
-                        &[
-                            (f64::NEG_INFINITY, k1, affine),
-                            (k1, k2, cubic),
-                            (k2, f64::INFINITY, affine),
-                        ],
-                        mean,
-                        sd,
-                    ),
-                );
-
                 let hermite_complement: f64 = hermite
                     .iter()
                     .map(|&(x, w)| w * normal_cdf(-(intercept + slope * (mean + sd * x))))

@@ -1341,7 +1341,7 @@ impl GlmFullConformalSubstrate {
         row: &TestRow<'_>,
         z: f64,
     ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        use gam_problem::{Derivative, HessianValue, OuterEval};
+        use gam_problem::{Derivative, OuterEval};
         use gam_solve::estimate::EstimationError;
         use gam_solve::estimate::rho_domain::{
             penalty_range_gammas_from_gram, resolvability_domain_from_gram_blocks,
@@ -1396,7 +1396,7 @@ impl GlmFullConformalSubstrate {
         let problem = OuterProblem::new(reselection.units.len())
             .with_problem_size(self.n() + 1, p)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+            .with_hessian(gam_problem::Derivative::Analytic)
             .with_bounds(lower, upper);
         let mut objective = problem.build_objective(
             Array1::<f64>::zeros(p),
@@ -1406,7 +1406,7 @@ impl GlmFullConformalSubstrate {
                 Ok(OuterEval {
                     cost: jet.value,
                     gradient: jet.gradient,
-                    hessian: HessianValue::Dense(jet.hessian),
+                    hessian: Some(jet.hessian),
                     inner_beta_hint: None,
                 })
             },

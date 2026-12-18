@@ -686,7 +686,7 @@ mod constant_curvature_kappa_range_identification_tests {
                 Ok(gam_problem::OuterEval {
                     cost,
                     gradient: Array1::from_vec(vec![derivative]),
-                    hessian: gam_problem::HessianValue::Dense(Array2::from_elem((1, 1), curvature)),
+                    hessian: Some(Array2::from_elem((1, 1), curvature)),
                     inner_beta_hint: None,
                 })
             },

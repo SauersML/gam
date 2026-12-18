@@ -154,9 +154,9 @@ macro_rules! latent_family_hooks {
                 block_index == Self::BLOCK_TIME,
                 &guarded_by_time(
                     &self.event_target,
-                    geometry.derivative_offset_exit_theta.column(axis),
-                    geometry.offset_exit_theta.column(axis),
-                    geometry.offset_right_theta.column(axis),
+                    geometry.derivative_offset_exit_theta_first.column(axis),
+                    geometry.offset_exit_theta_first.column(axis),
+                    geometry.offset_right_theta_first.column(axis),
                 ),
             )
         }
@@ -179,9 +179,9 @@ macro_rules! latent_family_hooks {
                 block_index == Self::BLOCK_TIME,
                 &guarded_by_time(
                     &self.event_target,
-                    geometry.derivative_offset_exit_theta_theta.slice(s![.., axis_i, axis_j]),
-                    geometry.offset_exit_theta_theta.slice(s![.., axis_i, axis_j]),
-                    geometry.offset_right_theta_theta.slice(s![.., axis_i, axis_j]),
+                    geometry.derivative_offset_exit_theta_second.slice(s![.., axis_i, axis_j]),
+                    geometry.offset_exit_theta_second.slice(s![.., axis_i, axis_j]),
+                    geometry.offset_right_theta_second.slice(s![.., axis_i, axis_j]),
                 ),
             )
         }

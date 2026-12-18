@@ -144,10 +144,7 @@ pub(crate) const ARC_INFEASIBLE_STALL_SENTINEL: &str = "OUTER_ARC_INFEASIBLE_STA
 /// p=93, K=11 fit the band was `7.451e-4` while the certificate accepted at
 /// `2.173e-2` — 29× wider — so no seed could ever stop itself and all six runs
 /// burned their 200-iteration budget for a last-100 improvement of `4e-4` in a
-/// criterion of `5.3e4`. The matrix-free route was given the decrement stop in
-/// `a85b88535` (`MatrixFreeTrustRegion::with_model_decrement_tolerance`); the
-/// dense route, which is the one a low-dimensional ρ⊕η spatial or multinomial
-/// fit takes, had no equivalent and kept the defect.
+/// criterion of `5.3e4`.
 ///
 /// The runner maps this sentinel to a CONVERGED result. Unlike
 /// [`ARC_INFEASIBLE_STALL_SENTINEL`] the bridge holds a synchronized analytic
@@ -170,10 +167,6 @@ pub(crate) const ARC_CURVATURE_STATIONARY_SENTINEL: &str = "OUTER_ARC_CURVATURE_
 /// The runner maps this sentinel to a NON-converged checkpoint: the point is
 /// the trajectory's best feasible iterate, and whether it is stationary is the
 /// terminal certificate's question, answered from a fresh evaluation.
-///
-/// The matrix-free route stops through the same guard and returns the same
-/// sentinel. opt drops the message there, so that runner reads
-/// [`OuterOperatorBridge::unprogressing_stop`] instead.
 pub(crate) const ARC_UNPROGRESSING_STALL_SENTINEL: &str = "OUTER_ARC_UNPROGRESSING_STALL";
 
 /// What the certificate's own test, applied to a point ARC has just accepted, says about going on.
@@ -2370,8 +2363,7 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
         );
         // The reason is the whole content of a refused trial: without it a trust
         // region that raises its regularization on silent refusals leaves a trail
-        // of eval starts with no end and names no domain (#3430), as the operator
-        // bridge already records.
+        // of eval starts with no end and names no domain (#3430).
         let log_refusal = |err: &ObjectiveEvalError| {
             log::debug!(
                 "[STAGE] outer eval end order=ValueGradientHessian elapsed={:.3}s outcome={} theta={} reason={}",
@@ -2418,10 +2410,7 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
                 .collect::<Vec<_>>()
                 .join(","),
         );
-        let hessian = build_bridge_hessian_for_source(
-            self.hessian_source,
-            eval.hessian,
-        )?;
+        let hessian = hessian_for_source(self.hessian_source, eval.hessian)?;
         // Rail-relaxed box here too (#2412). The strict-activity test inside
         // `reduced_hessian_psd_at_point` uses a 1e-10 proximity, which a bound
         // that is only ever approached in the limit can never satisfy — so a
@@ -2506,18 +2495,11 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
     }
 }
 
-// `OuterOperatorBridge` is the bridge that implements
-// `opt::OperatorObjective` for `gam`'s outer objective — parallel to
-// `OuterSecondOrderBridge` but produces `OperatorSample` whose
-// Hessian is `HessianValue::Operator(_)` (or `Dense(_)` when the
-// operator declares an exact materialization route).
-
 /// `opt::OptimizerObserver` that increments
 /// `InnerProgressFeedback.accepted_iter` on every accepted outer
-/// step. Replaces the bridge-side `eval_count / 2` heuristic on
-/// routes that see trial-and-rejection probing (ARC dense,
-/// matrix-free TR). Consumers read `accepted_iter` from the feedback
-/// channel instead of inferring it from raw eval counts.
+/// step. ARC probes trials it then rejects, so consumers read
+/// `accepted_iter` from the feedback channel instead of inferring it from raw
+/// eval counts.
 pub(crate) struct OuterAcceptObserver {
     /// Inner-PIRLS progress channel. `None` on routes that carry no inner
     /// progress feedback; the observer is still installed
@@ -2851,19 +2833,19 @@ pub(crate) fn evaluate_with_certificate_evidence<T>(
     )
 }
 
-/// The one evaluated trial a trust-region-type solver has not yet accepted or
-/// rejected, held until `opt` says which it was (#3017).
+/// The one evaluated trial the solver has not yet accepted or rejected, held
+/// until `opt` says which it was (#3017).
 ///
-/// `opt::Arc` and `opt::MatrixFreeTrustRegion` evaluate the objective (value,
-/// gradient, curvature) at every TRIAL `x_k + s`, and only then run the ratio
-/// test that decides whether `x_{k+1} = x_k + s` or `x_{k+1} = x_k`. The
-/// observer reports that decision after the evaluation and before the next
-/// one. Each iteration evaluates at most one finite trial (ARC's antipode is
-/// evaluated only when the primary trial raised an error), so the pending
-/// trial is exactly the one the next accept or reject is about. The accepted
-/// iterates are therefore identified by structure, not reconstructed from
-/// `StepInfo`'s scalars the way the first-order bridge's line-search trials
-/// must be ([`OuterFirstOrderBridge::drain_accepted_steps`]).
+/// `opt::Arc` evaluates the objective (value, gradient, curvature) at every
+/// TRIAL `x_k + s`, and only then runs the ratio test that decides whether
+/// `x_{k+1} = x_k + s` or `x_{k+1} = x_k`. The observer reports that decision
+/// after the evaluation and before the next one. Each iteration evaluates at
+/// most one finite trial (ARC's antipode is evaluated only when the primary
+/// trial raised an error), so the pending trial is exactly the one the next
+/// accept or reject is about. The accepted iterates are therefore identified by
+/// structure, not reconstructed from `StepInfo`'s scalars the way the
+/// first-order bridge's line-search trials must be
+/// ([`OuterFirstOrderBridge::drain_accepted_steps`]).
 ///
 /// Folding every evaluated trial as an iterate is the defect this exists to
 /// end: a run of ratio-test rejections while ARC raises σ toward the Hessian's
@@ -3016,236 +2998,6 @@ pub(crate) const PENDING_FIRST_ORDER_CAPACITY: usize = 256;
 /// enough to sit inside eight ulps of each other are the same point for every
 /// purpose the guard has.
 pub(crate) const ACCEPTED_STEP_COST_MATCH_ULPS: f64 = 8.0;
-
-/// Bridge that exposes gam's outer objective as an
-/// `opt::OperatorObjective`. Used on the matrix-free trust-region
-/// route; the dense-Hessian / first-order routes still use
-/// `OuterSecondOrderBridge` / `OuterFirstOrderBridge`.
-pub(crate) struct OuterOperatorBridge<'a> {
-    pub(crate) obj: &'a mut dyn OuterObjective,
-    pub(crate) layout: OuterThetaLayout,
-    /// Inner-PIRLS progress channel, mirroring the BFGS / ARC bridges.
-    pub(crate) inner_progress: Option<InnerProgressFeedback>,
-    /// Counts gradient/Hessian evaluations for progress logs.
-    pub(crate) eval_count: usize,
-    /// Most recent derivative-evaluation point, used to log value-probe
-    /// displacement in line-search STAGE traces.
-    pub(crate) last_value_grad_rho: Option<Array1<f64>>,
-    /// The progress certificate that ends a stalled search on this route
-    /// (#2817). opt's matrix-free trust region has no stall stop of its own,
-    /// so without it a boundary-limited crawl buying sub-resolution descent
-    /// ended only when its iteration count ran out.
-    pub(crate) cost_stall: Option<CostStallGuard>,
-    /// The box the guard's projected residual is measured against.
-    pub(crate) cost_stall_bounds: Option<(Array1<f64>, Array1<f64>)>,
-    /// Where an unprogressing stop publishes its incumbent. opt reports an
-    /// objective failure without its message, so this slot, written only when
-    /// the guard stops the run, is how the runner tells that stop from a
-    /// genuine evaluation failure.
-    pub(crate) unprogressing_stop: Arc<Mutex<Option<CostStallExit>>>,
-    /// The last evaluated trial, held until the trust region's ratio test
-    /// decides it, and the ledger the run's [`OuterAcceptObserver`] reports
-    /// that decision through (#3017).
-    pub(crate) accepted_trials: AcceptedTrialGate<PendingOuterEval>,
-}
-
-impl OuterOperatorBridge<'_> {
-    /// Act on the trust region's decision about the pending trial (#3017):
-    /// fold an accepted one as the new iterate, record a rejected one as a
-    /// trial that did not move it, and judge a refused one by its step's model
-    /// decrease (#3018). See [`OuterSecondOrderBridge::settle_pending_trial`].
-    pub(crate) fn settle_pending_trial(&mut self) -> Option<ObjectiveEvalError> {
-        match self.accepted_trials.decide()? {
-            TrialDecision::Accepted(trial, predicted_decrease) => {
-                self.observe_unprogressing_stall(&trial, predicted_decrease)
-            }
-            TrialDecision::Rejected(trial) => {
-                self.cost_stall
-                    .as_mut()?
-                    .observe_rejected_trial(&trial.rho);
-                None
-            }
-            TrialDecision::Refused(point, predicted_decrease) => {
-                let verdict = self
-                    .cost_stall
-                    .as_mut()?
-                    .observe_infeasible(&point, predicted_decrease);
-                self.act_on_stall(verdict)
-            }
-        }
-    }
-
-    /// Fold one accepted iterate, reached by a step whose quadratic model
-    /// predicted `predicted_decrease` (#3018), into the stall guard, and stop
-    /// the run when a stall has bought nothing since the previous one (#2817).
-    ///
-    /// A stall is handled as the dense route handles a deferred one: continuing
-    /// needs [`opt::StallMonitor::license_continuation`]. This route holds only a
-    /// Hessian operator at the bridge, so there is no second-order adjudication
-    /// to run first; the terminal certificate judges whatever point this stops
-    /// at.
-    fn observe_unprogressing_stall(
-        &mut self,
-        trial: &PendingOuterEval,
-        predicted_decrease: f64,
-    ) -> Option<ObjectiveEvalError> {
-        let guard = self.cost_stall.as_mut()?;
-        let sample = StallSample {
-            point: &trial.rho,
-            value: trial.cost,
-            resolution: trial.resolution,
-            grad_norm: trial.projected_grad_norm,
-            trusted: trial.inner_converged,
-            curvature_psd: None,
-        };
-        let verdict = guard.observe(sample, predicted_decrease);
-        self.act_on_stall(verdict)
-    }
-
-    /// Act on the guard's verdict on an accepted iterate or a refused trial:
-    /// continue, or stop at the incumbent when the stall has bought nothing
-    /// since the previous one (#2817).
-    fn act_on_stall(&mut self, verdict: CostStallVerdict) -> Option<ObjectiveEvalError> {
-        let guard = self.cost_stall.as_mut()?;
-        match verdict {
-            CostStallVerdict::Continue => return None,
-            CostStallVerdict::StuckKeepDescending { .. } => {}
-            CostStallVerdict::Converged | CostStallVerdict::FlatValleyStall { .. } => {
-                guard.defer_finite_second_order_stall();
-            }
-        }
-        let stop = guard.unprogressing_stop()?;
-        if let Ok(mut slot) = self.unprogressing_stop.lock() {
-            *slot = Some(stop);
-        }
-        Some(ObjectiveEvalError::fatal(
-            ARC_UNPROGRESSING_STALL_SENTINEL.to_string(),
-        ))
-    }
-}
-
-impl ZerothOrderObjective for OuterOperatorBridge<'_> {
-    fn eval_cost(&mut self, x: &Array1<f64>) -> Result<f64, ObjectiveEvalError> {
-        self.layout
-            .validate_point_len(x, "outer eval_cost failed")?;
-        let trial_rho_distance = trial_rho_distance(self.last_value_grad_rho.as_ref(), x);
-        let stage_start = std::time::Instant::now();
-        log::debug!(
-            "[STAGE] outer eval start order=Value dim={} trial_rho_distance={:.3e} (operator bridge)",
-            x.len(),
-            trial_rho_distance
-        );
-        let eval = self
-            .obj
-            .eval_with_order(x, OuterEvalOrder::Value)
-            .map_err(|err| into_objective_error("outer eval_cost failed", err))?;
-        let cost = finite_cost_or_error("outer eval_cost failed", eval.cost)?;
-        log::debug!(
-            "[STAGE] outer eval end order=Value elapsed={:.3}s cost={:.6e} trial_rho_distance={:.3e} (operator bridge)",
-            stage_start.elapsed().as_secs_f64(),
-            cost,
-            trial_rho_distance
-        );
-        Ok(cost)
-    }
-}
-
-impl FirstOrderObjective for OuterOperatorBridge<'_> {
-    fn eval_grad(&mut self, x: &Array1<f64>) -> Result<FirstOrderSample, ObjectiveEvalError> {
-        self.layout.validate_point_len(x, "outer eval failed")?;
-        let eval = self
-            .obj
-            .eval_with_order(x, OuterEvalOrder::ValueAndGradient)
-            .map_err(|err| into_objective_error("outer eval failed", err))?;
-        let eval = finite_outer_first_order_eval_or_error("outer eval failed", self.layout, eval)?;
-        self.last_value_grad_rho = Some(x.clone());
-        Ok(FirstOrderSample {
-            value: eval.cost,
-            gradient: eval.gradient,
-        })
-    }
-}
-
-impl OperatorObjective for OuterOperatorBridge<'_> {
-    fn eval_value_grad_op(
-        &mut self,
-        x: &Array1<f64>,
-    ) -> Result<OperatorSample, ObjectiveEvalError> {
-        self.layout.validate_point_len(x, "outer eval failed")?;
-        if let Some(stop) = self.settle_pending_trial() {
-            return Err(stop);
-        }
-        let stage_start = std::time::Instant::now();
-        log::debug!(
-            "[STAGE] outer eval start order=ValueGradientHessian dim={} (operator bridge)",
-            x.len(),
-        );
-        let (evaluated, evidence) = evaluate_with_certificate_evidence(
-            self.cost_stall.is_some(),
-            || self.obj.eval_with_order(x, OuterEvalOrder::ValueGradientHessian),
-        );
-        let eval = match evaluated
-            .map_err(|err| into_objective_error("outer eval failed", err))
-            .and_then(|eval| finite_outer_eval_or_error("outer eval failed", self.layout, eval))
-        {
-            Ok(eval) => eval,
-            Err(err) => {
-                // The reason is the whole content of a refused trial: without it
-                // a trust region that halves its radius on silent refusals leaves
-                // a trail of eval starts with no end and names no domain (#3430).
-                log::debug!(
-                    "[STAGE] outer eval end elapsed={:.3}s outcome={} (operator bridge) theta={} reason={}",
-                    stage_start.elapsed().as_secs_f64(),
-                    if err.is_recoverable() { "recoverable" } else { "fatal" },
-                    format_outer_theta(x),
-                    err,
-                );
-                // A refused trial is judged by its step's model decrease once
-                // the trust region reports it, before the next evaluation
-                // (#3018).
-                if err.is_recoverable() && self.cost_stall.is_some() {
-                    self.accepted_trials.stage_refusal(x.clone(), err.message());
-                }
-                return Err(err);
-            }
-        };
-        self.eval_count += 1;
-        let g_norm = eval.gradient.iter().map(|v| v * v).sum::<f64>().sqrt();
-        self.last_value_grad_rho = Some(x.clone());
-        // Hold this trial until the ratio test decides it (#3017).
-        if let Some(guard) = self.cost_stall.as_ref() {
-            let resolution = guard.value_resolution(eval.cost, &evidence);
-            self.accepted_trials.stage(PendingOuterEval {
-                rho: x.clone(),
-                cost: eval.cost,
-                resolution,
-                gradient: eval.gradient.clone(),
-                projected_grad_norm: rail_projected_gradient_norm(
-                    x,
-                    &eval.gradient,
-                    self.cost_stall_bounds.as_ref(),
-                ),
-                inner_converged: inner_solve_converged(self.inner_progress.as_ref()),
-            });
-        }
-        log::debug!(
-            "[STAGE] outer eval end elapsed={:.3}s cost={:.6e} |g|={:.3e} (operator bridge)",
-            stage_start.elapsed().as_secs_f64(),
-            eval.cost,
-            g_norm,
-        );
-        Ok(OperatorSample {
-            value: eval.cost,
-            gradient: eval.gradient,
-            hessian: eval.hessian,
-        })
-    }
-}
-
-// Helpers preserved across the Phase 6 rewrite. Both were previously
-// shared with `run_operator_trust_region` (now deleted in favor of
-// `opt::MatrixFreeTrustRegion`), but they remain in use by the dense
-// ARC and BFGS arms of the seed loop.
 
 /// Euclidean norm of the bound-PROJECTED gradient at `x` under box bounds
 /// `(lower, upper)` — the KKT residual of a box-constrained minimization.
@@ -3597,50 +3349,21 @@ pub(crate) fn project_to_bounds(
     }
 }
 
-/// Translate an `OuterEval`'s Hessian into the `Option<Array2<f64>>`
-/// shape expected by `opt::SecondOrderSample`, enforcing the contract
-/// implied by the planner's `HessianSource`.
+/// The Hessian the plan's solver works on.
 ///
-/// For `HessianSource::Analytic` (the exact second-order route) a missing
-/// or non-materializable Hessian is FATAL. opt refuses `None` too, but with a
-/// generic missing-Hessian message; refusing here names the planner/runtime
-/// mismatch that produced it, so the seed loop can either retry, demote the
-/// plan, or fail the seed on the route's own diagnosis.
-///
-/// Operator Hessians that `operator_hessian_densifies` admits are converted to
-/// dense in place so dense ARC can run an exact factorization. The seed loop
-/// applies the same predicate and sends every other
-/// operator Hessian to `opt::MatrixFreeTrustRegion` before a bridge
-/// exists, so reaching this branch with one on the analytic route means
-/// the runtime contradicted the seed-time decision, which is the same
-/// kind of mismatch we treat as fatal.
-///
-/// For `HessianSource::BfgsApprox` this returns `None`: BFGS builds its own
-/// curvature from gradients.
-pub(crate) fn build_bridge_hessian_for_source(
+/// On `HessianSource::Analytic` a missing Hessian is FATAL. opt refuses `None`
+/// too, but with a generic message; refusing here names the mismatch between the
+/// declaration and the evaluation that produced it. `HessianSource::BfgsApprox`
+/// takes none: BFGS builds its own curvature from gradients.
+pub(crate) fn hessian_for_source(
     source: HessianSource,
-    hessian: HessianValue,
+    hessian: Option<Array2<f64>>,
 ) -> Result<Option<Array2<f64>>, ObjectiveEvalError> {
     match source {
-        HessianSource::Analytic => match hessian {
-            HessianValue::Dense(h) => Ok(Some(h)),
-            HessianValue::Operator(op) if operator_hessian_densifies(op.as_ref()) => {
-                op.materialize_dense()
-                    .map(Some)
-                    .map_err(|error| ObjectiveEvalError::fatal(format!("outer Hessian operator materialization failed: {error}")))
-            }
-            HessianValue::Operator(op) => Err(ObjectiveEvalError::fatal(format!(
-                    "outer plan declared HessianSource::Analytic but the runtime returned a \
-                     non-materializable Hessian operator (dim={}, materialization={:?}); \
-                     the analytic route requires an explicit Hessian",
-                    op.dim(),
-                    op.materialization(),
-                ))),
-            HessianValue::Unavailable => Err(ObjectiveEvalError::fatal("outer plan declared HessianSource::Analytic but the runtime returned \
-                          HessianValue::Unavailable; the analytic route requires an explicit \
-                          Hessian"
-                    .to_string())),
-        },
+        HessianSource::Analytic if hessian.is_none() => Err(ObjectiveEvalError::fatal(
+            "the objective declared an analytic outer Hessian and returned none".to_string(),
+        )),
+        HessianSource::Analytic => Ok(hessian),
         HessianSource::BfgsApprox => Ok(None),
     }
 }
@@ -3731,80 +3454,10 @@ pub(crate) fn solution_into_outer_result(
     result.final_measurement = final_measurement;
     result.final_hessian = solution.final_hessian;
     // #2547: carry the solver's own verdict instead of reconstructing one.
-    // Every route that produces an `opt::Solution` funnels through here,
-    // so populating the stop reason at this single site is what makes it
-    // present on the BFGS / ARC / Newton routes at all — it
-    // used to be hand-set on the matrix-free branch only, leaving `None`
-    // everywhere else and making "why did it stop" unanswerable.
-    result.operator_stop_reason = Some(stop_reason_from(solution.termination));
+    // Every route that produces an `opt::Solution` funnels through here, so
+    // this one site gives all of them their stop reason.
     result.solver_termination = Some(solution.termination);
     result
-}
-
-/// Project `opt`'s [`TerminationReason`] onto gam's coarser
-/// [`OperatorTrustRegionStopReason`].
-///
-/// A lossy projection kept for the retry orchestrator, which dispatches
-/// on the coarse category. Consumers that need the test that actually
-/// fired — and the quantity it was judged against — read
-/// `OuterResult::termination`; that is the point of carrying it.
-pub(crate) fn stop_reason_from(reason: TerminationReason) -> OperatorTrustRegionStopReason {
-    match reason {
-        // A cost stall whose best-iterate projected gradient cleared the
-        // outer tolerance is a KKT-stationary success, and the retry
-        // orchestrator has always treated it as `Converged`. Preserved
-        // exactly rather than unified with the floor case, because
-        // changing it would change which fits certify.
-        //
-        // Worth flagging while touching this: `CostStallFlatValley`'s own
-        // doc says the final analytic certificate needs that provenance in
-        // BOTH cases — "the in-loop guard may already have certified the
-        // score-relative residual OR may have returned a non-stationary
-        // floor; either way the final analytic certificate needs this
-        // provenance". Mapping the certified half to `Converged` discards
-        // it. Real question, separate change; `OuterResult::termination`
-        // now carries the undiscarded fact either way.
-        TerminationReason::CostStallStationary { .. } => OperatorTrustRegionStopReason::Converged,
-        TerminationReason::CostStallFloor { .. } => {
-            OperatorTrustRegionStopReason::CostStallFlatValley
-        }
-        TerminationReason::TrustRegionRejectFloor { .. } => {
-            OperatorTrustRegionStopReason::RejectFloor
-        }
-        TerminationReason::IterationBudget { .. } => OperatorTrustRegionStopReason::IterationBudget,
-        // A stop the solver stands behind: it applied a test and the test
-        // passed. Not a trust-region event, so it reports as converged.
-        TerminationReason::GradientTolerance { .. }
-        | TerminationReason::SmallStepFlatObjective { .. }
-        | TerminationReason::RelativeStationarityWindow { .. }
-        | TerminationReason::ModelNoiseFloor { .. }
-        // The caller's own resolution rung: the solver stopped because the
-        // model's interior Newton decrement fell below the tolerance THIS
-        // crate handed it — the certificate's own test, applied online.
-        | TerminationReason::ModelDecrementTolerance { .. } => {
-            OperatorTrustRegionStopReason::Converged
-        }
-        // A failure. These used to join the arm above, on the premise that
-        // they are "a hard failure the caller sees through the `Err` arm" --
-        // which is false for `LineSearchFailed` on the path it actually
-        // takes: `run_plan` returns `Ok(non-converged)` whenever the last
-        // iterate is finite, because that iterate is a usable checkpoint. So
-        // the caller sees no `Err`, and the coarse reason it does see said
-        // `Converged`. A binomial/logit REML fit that never accepted a single
-        // step reported `stop_reason=Converged after 1 outer iteration(s)`
-        // (#2614). The comment immediately below already argues that
-        // defaulting an unknown stop to `Converged` would be wrong; three
-        // KNOWN failures were doing exactly that.
-        TerminationReason::LineSearchFailed { .. }
-        | TerminationReason::ObjectiveFailed
-        | TerminationReason::NumericalFailure => OperatorTrustRegionStopReason::SolverFailure,
-        // `TerminationReason` is `#[non_exhaustive]`: a variant added
-        // upstream lands here rather than breaking the build. Treating an
-        // unknown stop as `Converged` would be the wrong default, so it
-        // maps to the budget category, which the orchestrator already
-        // handles as "did not certify".
-        _ => OperatorTrustRegionStopReason::IterationBudget,
-    }
 }
 
 pub(crate) fn outer_result_with_gradient_norm(
@@ -3860,8 +3513,7 @@ pub(crate) fn bfgs_line_search_failure_message(
 mod termination_provenance_tests {
     use super::*;
 
-    /// #2547: the stop reason must be present on EVERY route, not only
-    /// the matrix-free branch that used to hand-set it. Every route funnels
+    /// #2547: the stop reason must be present on EVERY route. Every route funnels
     /// through `solution_into_outer_result`, so exercising that funnel is
     /// what proves the coverage.
     #[test]
@@ -3895,94 +3547,6 @@ mod termination_provenance_tests {
             .stationarity_evidence()
             .expect("a gradient-tolerance stop was decided against a threshold");
         assert!(evidence.measured <= evidence.threshold);
-        assert_eq!(
-            result.operator_stop_reason,
-            Some(OperatorTrustRegionStopReason::Converged)
-        );
-    }
-
-    /// A stop that made no stationarity claim must not present one. An
-    /// iteration budget knows a gradient norm but never compared it to
-    /// anything, and reporting it as evidence is the defect #2465 names.
-    #[test]
-    fn a_budget_exhaustion_reports_no_stationarity_evidence() {
-        let reason = TerminationReason::IterationBudget {
-            iterations: 200,
-            grad_norm: 1.58e2,
-            threshold: 1.0e-3,
-        };
-        assert!(reason.stationarity_evidence().is_none());
-        assert!(reason.grad_norm().is_some());
-        assert!(!reason.is_stationary_claim());
-        assert_eq!(
-            stop_reason_from(reason),
-            OperatorTrustRegionStopReason::IterationBudget
-        );
-    }
-
-    /// The weak exit and the strong one both succeed, and the projection
-    /// to gam's coarse enum cannot tell them apart — which is exactly why
-    /// `termination` is carried alongside it rather than replaced by it.
-    #[test]
-    fn the_relative_window_exit_is_distinguishable_only_through_termination() {
-        let strong = TerminationReason::GradientTolerance {
-            grad_norm: 1.0e-9,
-            threshold: 1.0e-8,
-        };
-        let weak = TerminationReason::RelativeStationarityWindow {
-            grad_inf: 6.984e-2,
-            threshold: 1.0e-3 * (1.0 + 30.0),
-            window: 3,
-        };
-        assert_eq!(stop_reason_from(strong), stop_reason_from(weak));
-        let s = strong.stationarity_evidence().unwrap();
-        let w = weak.stationarity_evidence().unwrap();
-        assert_eq!(s.scaling, opt::StationarityScaling::Absolute);
-        assert_eq!(w.scaling, opt::StationarityScaling::RelativeToIterate);
-        assert!(w.threshold > s.threshold);
-    }
-
-    /// A stop that FAILED must not project onto the same coarse reason as a
-    /// stop that passed a test.
-    ///
-    /// `LineSearchFailed` reached this projection reporting `Converged`, and
-    /// the path that produces it is not hypothetical: `run_plan` returns
-    /// `Ok(non-converged)` whenever the failed search's last iterate is
-    /// finite, so the caller sees no `Err` and reads only this label. A
-    /// binomial/logit REML fit that accepted no step at all reported
-    /// `stop_reason=Converged after 1 outer iteration(s)` (#2614). The three
-    /// failure variants are asserted together because they entered the
-    /// defect together, in one `|` chain.
-    #[test]
-    fn a_failed_stop_does_not_project_onto_converged() {
-        let passed = TerminationReason::GradientTolerance {
-            grad_norm: 1.0e-9,
-            threshold: 1.0e-8,
-        };
-        assert_eq!(
-            stop_reason_from(passed),
-            OperatorTrustRegionStopReason::Converged,
-            "a satisfied gradient test is still a convergence"
-        );
-        for failed in [
-            TerminationReason::LineSearchFailed {
-                grad_norm: 1.484_825,
-            },
-            TerminationReason::ObjectiveFailed,
-            TerminationReason::NumericalFailure,
-        ] {
-            let projected = stop_reason_from(failed);
-            assert_eq!(
-                projected,
-                OperatorTrustRegionStopReason::SolverFailure,
-                "{failed:?} is a failure, not a convergence; it projected to {projected:?}"
-            );
-            assert!(
-                failed.stationarity_evidence().is_none(),
-                "{failed:?} compared nothing to anything, so it has no stationarity evidence to \
-                 report -- if it grows one, this projection needs revisiting"
-            );
-        }
     }
 }
 

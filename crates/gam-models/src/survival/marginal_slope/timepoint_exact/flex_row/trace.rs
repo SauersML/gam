@@ -10,9 +10,6 @@
 
 use super::*;
 
-/// How many pairs of directions one [`Pairs`] carries.
-pub(crate) const LANES: usize = 8;
-
 /// `value + ε₁·x + ε₂·y + ε₁ε₂·xy` with `ε₁² = ε₂² = 0`, for every lane's pair of directions.
 #[derive(Clone, Copy)]
 pub(crate) struct Pairs {

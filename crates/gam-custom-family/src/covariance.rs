@@ -298,13 +298,13 @@ pub(crate) struct JointPosteriorAssembly {
 /// `G = −∇²(ℓ + Φ)` and `r = Gβ̂ + ∇(ℓ + Φ)`. They come from the likelihood and are not what the
 /// penalties leave of the precision, where a strength at its limit would cost digits.
 #[derive(Clone, Debug)]
-pub(crate) struct LikelihoodQuadratic {
-    pub(crate) mode: Array1<f64>,
-    pub(crate) gram: Array2<f64>,
-    pub(crate) response: Array1<f64>,
+pub struct LikelihoodQuadratic {
+    pub mode: Array1<f64>,
+    pub gram: Array2<f64>,
+    pub response: Array1<f64>,
     /// The curvature the criterion reads, where the family has another for it
     /// ([`CustomFamily::criterion_curvature_family`]).
-    pub(crate) criterion_gram: Option<Array2<f64>>,
+    pub criterion_gram: Option<Array2<f64>>,
 }
 
 /// Whether a certified mode without a Jeffreys term has an improper Laplace posterior on
@@ -421,14 +421,14 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         inner.penalties.s_lambdas(),
         options.joint_penalties.as_deref(),
     );
-    symmetrize_dense_in_place(&mut penalty);
+    symmetrize_in_place(&mut penalty);
     let mut gram = certified.likelihood.clone();
     if let Some(jeffreys) = certified.jeffreys.as_ref() {
         gram += jeffreys;
-        symmetrize_dense_in_place(&mut gram);
+        symmetrize_in_place(&mut gram);
     }
     let mut precision = &gram + &penalty;
-    symmetrize_dense_in_place(&mut precision);
+    symmetrize_in_place(&mut precision);
     let penalty_gradient = joint_penalty_gradient(
         &ranges,
         inner.penalties.s_lambdas(),
@@ -673,75 +673,79 @@ pub struct SmoothingCorrected {
 
 /// A certified optimum over the outer coordinates `θ = [ρ | ψ]`: the log strengths, and the
 /// family's own hyperparameters.
-pub(crate) struct OuterOptimum<'a> {
-    pub(crate) specs: &'a [ParameterBlockSpec],
-    pub(crate) penalties: &'a BlockPenaltyRoots,
-    /// The coordinate of `rho` that is the strength of each penalty, in the order of
-    /// [`BlockPenaltyRoots::terms`]. `None`, or no entry, for one that is fixed.
-    pub(crate) strength_of: &'a [Option<usize>],
-    pub(crate) rho: &'a Array1<f64>,
+pub struct OuterOptimum<'a> {
+    /// The strength of each of the `penalties`: the coordinates of `ρ` first, then the fixed ones.
+    pub strengths: Array1<f64>,
+    pub penalties: Vec<CanonicalPenalty>,
+    /// How many of the strengths are coordinates of `ρ`.
+    pub searched: usize,
     /// `∂_ψ∇_βF` at fixed `β̂`, one column for every hyperparameter (#2677).
-    pub(crate) psi_scores: Option<&'a Array2<f64>>,
-    pub(crate) hessian: &'a Array2<f64>,
+    pub psi_scores: Option<&'a Array2<f64>>,
+    pub hessian: &'a Array2<f64>,
     /// Empty where the search measured none.
-    pub(crate) gradient: &'a Array1<f64>,
+    pub gradient: &'a Array1<f64>,
     /// The coordinates at a rail, which have no finite variance (#2337 Thm 2.3).
-    pub(crate) excluded: &'a [usize],
+    pub excluded: &'a [usize],
 }
 
-impl OuterOptimum<'_> {
-    /// Every strength with its penalty, and the fixed strengths with theirs after them. Penalties
-    /// tied to one strength are one penalty.
-    fn penalties(&self) -> Result<(Array1<f64>, Vec<CanonicalPenalty>), CustomFamilyError> {
-        let ranges = block_param_ranges(self.specs);
-        let total = ranges.last().map_or(0, |range| range.1);
-        let mut strengths =
-            exact_lambdas_from_log_strengths(self.rho, "smoothing correction")?.to_vec();
-        let mut tied = vec![Vec::new(); self.rho.len()];
-        for (slot, term) in self.penalties.terms().iter().enumerate() {
-            let start = term.block.map_or(0, |block| ranges[block].0);
-            let columns = start + term.columns.start..start + term.columns.end;
-            match self.strength_of.get(slot).copied().flatten() {
-                Some(strength) => tied[strength].push((columns, &term.root)),
-                None => {
-                    strengths.push(term.lambda);
-                    tied.push(vec![(columns, &term.root)]);
-                }
+/// Every searched strength with its penalty, and the fixed strengths with theirs after them.
+/// Penalties tied to one strength are one penalty.
+///
+/// `strength_of` is the coordinate of `rho` that is the strength of each penalty, in the order of
+/// [`BlockPenaltyRoots::terms`]. `None`, or no entry, for one that is fixed.
+pub(crate) fn strengths_with_penalties(
+    specs: &[ParameterBlockSpec],
+    roots: &BlockPenaltyRoots,
+    strength_of: &[Option<usize>],
+    rho: &Array1<f64>,
+) -> Result<(Array1<f64>, Vec<CanonicalPenalty>), CustomFamilyError> {
+    let ranges = block_param_ranges(specs);
+    let total = ranges.last().map_or(0, |range| range.1);
+    let mut strengths = exact_lambdas_from_log_strengths(rho, "smoothing correction")?.to_vec();
+    let mut tied = vec![Vec::new(); rho.len()];
+    for (slot, term) in roots.terms().iter().enumerate() {
+        let start = term.block.map_or(0, |block| ranges[block].0);
+        let columns = start + term.columns.start..start + term.columns.end;
+        match strength_of.get(slot).copied().flatten() {
+            Some(strength) => tied[strength].push((columns, &term.root)),
+            None => {
+                strengths.push(term.lambda);
+                tied.push(vec![(columns, &term.root)]);
             }
         }
-        let penalty = |terms: &Vec<(std::ops::Range<usize>, &Arc<Array2<f64>>)>| {
-            let start = terms.iter().map(|(columns, _)| columns.start).min().unwrap_or(0);
-            let end = terms.iter().map(|(columns, _)| columns.end).max().unwrap_or(0);
-            let rows = terms.iter().map(|(_, root)| root.nrows()).sum();
-            let mut stacked = Array2::<f64>::zeros((rows, end - start));
-            let mut first = 0;
-            for (columns, root) in terms {
-                let last = first + root.nrows();
-                stacked
-                    .slice_mut(s![first..last, columns.start - start..columns.end - start])
-                    .assign(root.as_ref());
-                first = last;
-            }
-            // Roots on the same columns share directions, and an average needs a row for each once.
-            let root = if terms.len() > 1 {
-                let sum = stacked.t().dot(&stacked);
-                gam_problem::structural_penalty_root(&sum, None, 0.0)
-                    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?
-            } else {
-                stacked
-            };
-            Ok::<_, CustomFamilyError>(CanonicalPenalty {
-                local: root.t().dot(&root).into_shared(),
-                col_range: start..end,
-                total_dim: total,
-                nullity: end - start - root.nrows(),
-                root: root.into_shared(),
-                positive_eigenvalues: Vec::new(),
-            })
-        };
-        let penalties = tied.iter().map(penalty).collect::<Result<_, _>>()?;
-        Ok((strengths.into(), penalties))
     }
+    let penalty = |terms: &Vec<(std::ops::Range<usize>, &Arc<Array2<f64>>)>| {
+        let start = terms.iter().map(|(columns, _)| columns.start).min().unwrap_or(0);
+        let end = terms.iter().map(|(columns, _)| columns.end).max().unwrap_or(0);
+        let rows = terms.iter().map(|(_, root)| root.nrows()).sum();
+        let mut stacked = Array2::<f64>::zeros((rows, end - start));
+        let mut first = 0;
+        for (columns, root) in terms {
+            let last = first + root.nrows();
+            stacked
+                .slice_mut(s![first..last, columns.start - start..columns.end - start])
+                .assign(root.as_ref());
+            first = last;
+        }
+        // Roots on the same columns share directions, and an average needs a row for each once.
+        let root = if terms.len() > 1 {
+            let sum = stacked.t().dot(&stacked);
+            gam_problem::structural_penalty_root(&sum, None, 0.0)
+                .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?
+        } else {
+            stacked
+        };
+        Ok::<_, CustomFamilyError>(CanonicalPenalty {
+            local: root.t().dot(&root).into_shared(),
+            col_range: start..end,
+            total_dim: total,
+            nullity: end - start - root.nrows(),
+            root: root.into_shared(),
+            positive_eigenvalues: Vec::new(),
+        })
+    };
+    let penalties = tied.iter().map(penalty).collect::<Result<_, _>>()?;
+    Ok((strengths.into(), penalties))
 }
 
 /// Correct a fit's covariance for the uncertainty of its outer coordinates.
@@ -755,7 +759,7 @@ impl OuterOptimum<'_> {
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
 /// covariance is not: that one is already truncated, and both the coefficients' response and the
 /// corrected law are those of the Gaussian before the truncation.
-pub(crate) fn smoothing_corrected(
+pub fn smoothing_corrected(
     geometry: &FitGeometry,
     covariance_conditional: &Array2<f64>,
     likelihood: LikelihoodQuadratic,
@@ -781,8 +785,8 @@ pub(crate) fn smoothing_corrected(
         }
     };
     let LikelihoodQuadratic { mode, gram, response, criterion_gram } = likelihood;
-    let (strengths, penalties) = outer.penalties()?;
-    let (p, count) = (mode.len(), outer.rho.len());
+    let OuterOptimum { strengths, penalties, .. } = outer;
+    let (p, count) = (mode.len(), outer.searched);
     let no_scores = Array2::<f64>::zeros((p, 0));
     let psi_scores = outer.psi_scores.unwrap_or(&no_scores);
     let dimension = count + psi_scores.ncols();
@@ -818,7 +822,7 @@ pub(crate) fn smoothing_corrected(
     scores.slice_mut(s![.., count..]).assign(psi_scores);
     let slopes = -ambient.dot(&scores);
     let mut first_order = slopes.dot(&theta_covariance).dot(&slopes.t());
-    symmetrize_dense_in_place(&mut first_order);
+    symmetrize_in_place(&mut first_order);
     let criterion_trace = criterion_gram
         .map(|gram| {
             gam_solve::inference::information_criteria::wps_correction_term(
@@ -862,8 +866,8 @@ pub(crate) fn smoothing_corrected(
         QuadraticFit {
             gram: &gram,
             response: &response,
-            penalties: &penalties,
-            strengths: &strengths,
+            penalties,
+            strengths,
             noise: NoiseVariance::Known(1.0),
         }
         .averaged_correction(&inverse_root, &rho_covariance, &slopes, walls)
@@ -883,7 +887,7 @@ pub(crate) fn smoothing_corrected(
             (first_order, method, None)
         }
     };
-    symmetrize_dense_in_place(&mut correction);
+    symmetrize_in_place(&mut correction);
 
     let truncated = match posterior {
         Some(posterior) => posterior

@@ -4,10 +4,10 @@
 
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
+use crate::gamlss::SharedDesign;
 use crate::gamlss::channel_rows::ChannelRow;
 use crate::gamlss::design_motion;
 use crate::gamlss::likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows};
-use crate::outer_subsample::OuterScoreSubsample;
 use gam_runtime::resource::ResourcePolicy;
 
 /// The exit and the entry channel of the location and of log σ.
@@ -220,16 +220,15 @@ impl SurvivalLocationScaleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
-        subsample: Option<Arc<OuterScoreSubsample>>,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
         let policy = &self.policy;
         if self.x_link_wiggle.is_some() {
             design_motion::workspace::<SLS_WIGGLE_K, _>(
-                self, policy, block_states, specs, hyper_layout, subsample,
+                self, policy, block_states, specs, hyper_layout,
             )
         } else {
             design_motion::workspace::<SLS_ROW_K, _>(
-                self, policy, block_states, specs, hyper_layout, subsample,
+                self, policy, block_states, specs, hyper_layout,
             )
         }
     }
@@ -253,7 +252,7 @@ impl SurvivalLocationScaleFamily {
             .into_iter()
             .enumerate()
             .map(|(copy, design)| ChannelDesign {
-                design: Arc::new(design),
+                design: SharedDesign::new(design),
                 block: Self::BLOCK_TIME,
                 copy,
                 copies: 3,
@@ -278,6 +277,7 @@ impl SurvivalLocationScaleFamily {
                         .try_to_dense_arc_with_policy("survival location-scale channel", policy)?,
                     None => Arc::new(Array2::zeros((self.n, 0))),
                 };
+                let design = SharedDesign::new(design);
                 designs.push(ChannelDesign { design, block, copy, copies });
             }
         }
@@ -366,7 +366,7 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         let exit = b_u1.into_iter().take(EXIT_ORDERS);
         Ok(LikelihoodRows {
             rows,
-            basis: exit.chain(b_u0.into_iter().take(ENTRY_ORDERS)).collect(),
+            basis: exit.chain(b_u0.into_iter().take(ENTRY_ORDERS)).map(Arc::new).collect(),
         })
     }
 }

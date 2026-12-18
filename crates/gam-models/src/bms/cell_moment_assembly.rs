@@ -1,7 +1,8 @@
 use super::exact_eval_cache::*;
 
 use super::family::*;
-use super::flex_index::FlexIndex;
+use super::flex_index::{FlexIndex, ScoreLaw};
+use super::flex_row::TERMS;
 use super::flex_row_program::{
     BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
 };
@@ -16,9 +17,8 @@ use super::*;
 
 use crate::fnv1a::Fnv1a;
 use crate::latent_anchor::{
-    AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_taylor_in_slot,
-    linear_cell_tail_is_representable, smaller_tail_log_target, solve_anchor, solve_anchor_in_slot,
-    solve_log_tail_root, sum_denested_cells_in_log_space,
+    AnchorGridOwned, AnchorTaylor, CalibrationUnit, anchor_taylor_in_slot, smaller_tail_log_target,
+    solve_anchor, solve_anchor_in_slot, solve_log_tail_root,
 };
 
 /// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
@@ -84,7 +84,7 @@ fn shared_exact_cache_store() -> &'static Mutex<SharedExactCacheStore> {
 }
 
 /// The exact-cache store `family` reuses from: its own search's in a parallel
-/// multistart (gnomon#2359), else the process-wide one.
+/// multistart, else the process-wide one.
 fn exact_cache_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedExactCacheStore> {
     match family.search.as_deref() {
         Some(member) => &member.exact_caches,
@@ -205,7 +205,7 @@ impl BernoulliMarginalSlopeFamily {
     /// ```
     ///
     /// The marginal target enters only through the link derivatives
-    /// `μ'(m) = marginal.mu1`, `μ''(m) = marginal.mu2`, so this stays correct
+    /// `μ'(m)` and `μ''(m)`, so this stays correct
     /// for any marginal link, not just probit. The observed index is
     /// `η = a + s·g·z`, hence `η_m = a_m`, `η_g = a_g + s·z`, and the
     /// second-order observed derivatives equal the intercept's (`s·g·z` is
@@ -250,7 +250,7 @@ impl BernoulliMarginalSlopeFamily {
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` to the order-`n−1` identity and
     /// solving for the top term `D·a_{(i,j)}` (`D = G_a`). The needed CDF
     /// derivatives are `Φ' = φ`, `Φ'' = −η·φ`, `Φ''' = (η²−1)·φ`. The marginal
-    /// link enters only as `μ', μ'', μ'''` (`marginal.mu1/mu2/mu3`), so this is
+    /// link enters only as `μ', μ'', μ'''`, so this is
     /// correct for any marginal link. The negative-log-likelihood chain reuses
     /// the standard-normal signed-probit scalar kernel (`u1=s·k1`, `u2=k2`,
     /// `u3=s·k3`).
@@ -286,8 +286,8 @@ impl BernoulliMarginalSlopeFamily {
     /// total operators `Dm(G_{p,r}) = G_{p+1,r}·a_m` and
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` and isolating `D·a_{(i,j)}`.
     /// Needed CDF derivatives: `Φ'=φ`, `Φ''=−ηφ`, `Φ'''=(η²−1)φ`,
-    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`
-    /// (`marginal.mu1..mu4`). The ℓ-chain uses the shared signed-probit kernel
+    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`.
+    /// The ℓ-chain uses the shared signed-probit kernel
     /// (`u1=s·k1, u2=k2, u3=s·k3, u4=k4`).
     pub(super) fn empirical_rigid_fourth_full_closed_form(
         &self,
@@ -572,52 +572,27 @@ impl BernoulliMarginalSlopeFamily {
         slope: f64,
         z: f64,
     ) -> Result<BmsFlexIndexProgram, String> {
-        let score_values = if let Some(range) = primary.h.as_ref() {
+        let mut score_values = vec![0.0; primary.h.as_ref().map_or(0, |range| range.len())];
+        if primary.h.is_some() {
             let runtime = self.score_warp.as_ref().ok_or_else(|| {
                 "empirical BMS score-warp primary range without runtime".to_string()
             })?;
-            let mut values = vec![0.0; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                z,
-                "empirical BMS score-warp plan",
-                |local, _, cubic| {
-                    values[local] = cubic.evaluate(z);
-                    Ok(())
-                },
-            )?;
-            values
-        } else {
-            Vec::new()
-        };
-
-        let link_stacks = if let Some(range) = primary.w.as_ref() {
+            runtime.for_each_basis_polynomial_at::<TERMS>(z, |basis, span| {
+                [score_values[basis]] = span.derivatives(z);
+                Ok(())
+            })?;
+        }
+        let mut link_stacks = vec![[0.0; 5]; primary.w.as_ref().map_or(0, |range| range.len())];
+        if primary.w.is_some() {
             let runtime = self.link_dev.as_ref().ok_or_else(|| {
                 "empirical BMS link-deviation primary range without runtime".to_string()
             })?;
             let u = intercept + slope * z;
-            let mut stacks = vec![[0.0; 5]; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                u,
-                "empirical BMS link-deviation plan",
-                |local, _, cubic| {
-                    stacks[local] = [
-                        cubic.evaluate(u),
-                        cubic.first_derivative(u),
-                        cubic.second_derivative(u),
-                        6.0 * cubic.c3,
-                        0.0,
-                    ];
-                    Ok(())
-                },
-            )?;
-            stacks
-        } else {
-            Vec::new()
-        };
+            runtime.for_each_basis_polynomial_at::<TERMS>(u, |basis, span| {
+                link_stacks[basis] = span.derivatives(u);
+                Ok(())
+            })?;
+        }
         Ok(BmsFlexIndexProgram {
             z,
             score_values,
@@ -692,7 +667,7 @@ impl BernoulliMarginalSlopeFamily {
             intercept_seed,
             survival_side,
             |a| {
-                flex.grid_tail(a, slope, grid, survival_side)
+                flex.tail(a, slope, ScoreLaw::Finite(grid), survival_side)?
                     .log_residual(survival_side, log_target)
             },
             "empirical BMS intercept",
@@ -704,7 +679,7 @@ impl BernoulliMarginalSlopeFamily {
         // stay of order `|q|` where `P′` and `φ(η)` themselves underflow.
         let unit = CalibrationUnit::new(marginal.q);
         let f_a = flex
-            .grid_tail(intercept_root, slope, grid, survival_side)
+            .tail(intercept_root, slope, ScoreLaw::Finite(grid), survival_side)?
             .density_in_unit(unit.log_unit());
         if !(f_a.is_finite() && f_a > 0.0) {
             return Err(format!(
@@ -1357,144 +1332,9 @@ impl BernoulliMarginalSlopeFamily {
         Ok(())
     }
 
-    pub(super) fn denested_partition_cells(
-        &self,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<Vec<exact_kernel::DenestedPartitionCell>, String> {
-        shared_denested_partition_cells(
-            a,
-            b,
-            self.score_warp.as_ref(),
-            beta_h,
-            self.link_dev.as_ref(),
-            beta_w,
-            self.probit_frailty_scale(),
-        )
-    }
-
-    #[inline]
-    pub(super) fn for_each_deviation_basis_cubic_at<F>(
-        runtime: &DeviationRuntime,
-        primary_range: &std::ops::Range<usize>,
-        value: f64,
-        label: &str,
-        mut visit: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(usize, usize, exact_kernel::LocalSpanCubic) -> Result<(), String>,
-    {
-        if primary_range.len() != runtime.basis_dim() {
-            return Err(format!(
-                "{label} primary range length {} does not match deviation basis dimension {}",
-                primary_range.len(),
-                runtime.basis_dim()
-            ));
-        }
-        runtime.for_each_basis_cubic_at(value, |local_idx, basis_span| {
-            visit(local_idx, primary_range.start + local_idx, basis_span)
-        })
-    }
-
-    /// The row calibration `P(a) = Σ_cells ∫φ(z)Φ(η(z)) dz` under the standard
-    /// normal latent law, read on its smaller tail (gam#3216, gam#3333).
-    ///
-    /// On the survival side each cell is evaluated with its index negated,
-    /// whose value is `∫φ(z)Φ(−η(z)) dz` directly. Its moments
-    /// `∫zᵏ·e^{−(z² + η²)/2}` are those of the cell itself, so they contract
-    /// with the cell's own `∂c/∂a` into `P′`. `P″` is not evaluated: a
-    /// degree-9 `P″` did not reduce calibration evaluations on the large-scale
-    /// FLEX repro and made each value-bearing cell slower, so the solve takes
-    /// Newton's step at degree-4 moments. Each cell's value is a sum of at most
-    /// the terminal Gauss–Legendre rule's terms.
-    ///
-    /// Where the linear sum no longer holds its value
-    /// ([`linear_cell_tail_is_representable`]: past `|q| ≈ 37` every cell is
-    /// below `f64::MIN_POSITIVE`), the same cells are summed in log units by
-    /// [`sum_denested_cells_in_log_space`] (gam#4504).
-    pub(super) fn evaluate_denested_calibration_tail(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        survival_side: bool,
-    ) -> Result<CalibrationTail, String> {
-        let cells = self.denested_partition_cells(a, slope, beta_h, beta_w)?;
-        let scale = self.probit_frailty_scale();
-        let mut tail = 0.0;
-        let mut density = 0.0;
-        let summands = cells.len() * exact_kernel::TERMINAL_GL_ORDER;
-        let mut tail_rounding = 0.0;
-        for partition_cell in cells {
-            let cell = partition_cell.cell;
-            let state = exact_kernel::evaluate_cell_moments(
-                if survival_side {
-                    cell.negated()
-                } else {
-                    cell
-                },
-                4,
-            )?;
-            tail += state.value;
-            tail_rounding += state.value_rounding;
-            let (dc_da_raw, _) = exact_kernel::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let dc_da = scale_coeff4(dc_da_raw, scale);
-            density += exact_kernel::cell_first_derivative_from_moments(&dc_da, &state.moments)?;
-        }
-        if linear_cell_tail_is_representable(tail, tail_rounding, summands) {
-            return Ok(CalibrationTail::from_linear(
-                tail,
-                density,
-                None,
-                summands,
-                tail_rounding,
-            ));
-        }
-        self.evaluate_denested_calibration_tail_in_log_space(a, slope, beta_h, beta_w, survival_side)
-    }
-
-    /// The log-space form of [`Self::evaluate_denested_calibration_tail`]
-    /// (gam#4504): the same cells and the same `∂c/∂a`, summed by
-    /// [`sum_denested_cells_in_log_space`] without `P″`.
-    pub(super) fn evaluate_denested_calibration_tail_in_log_space(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        survival_side: bool,
-    ) -> Result<CalibrationTail, String> {
-        let scale = self.probit_frailty_scale();
-        let cells = self.denested_partition_cells(a, slope, beta_h, beta_w)?;
-        sum_denested_cells_in_log_space(
-            survival_side,
-            false,
-            cells.into_iter().map(|partition_cell| {
-                let (dc_da_raw, _) = exact_kernel::denested_cell_coefficient_partials(
-                    partition_cell.score_span,
-                    partition_cell.link_span,
-                    a,
-                    slope,
-                );
-                (partition_cell.cell, scale_coeff4(dc_da_raw, scale), [0.0; 4])
-            }),
-        )
-    }
-
     /// The moving-law certificate's `(ln P, ln(1 − P))` of the row's anchor at
     /// intercept `a` under one arm's law of the score (gam#2926, gam#4028):
-    /// `P = E[Φ(η(U))]` for `η` the de-nested index, `Σ_k w_k Φ(η(u_k))` on a
-    /// finite law and the exact integral over the index's cubic cells on a
-    /// Gaussian law, through
-    /// [`super::moving_law_rule::MovingLawRowLaw::denested_anchor_log_probabilities`].
+    /// `P = E[Φ(η(U))]` for `η` the row's index.
     pub(super) fn moving_law_anchor_log_probabilities(
         &self,
         a: f64,
@@ -1503,21 +1343,14 @@ impl BernoulliMarginalSlopeFamily {
         beta_w: Option<&Array1<f64>>,
         law: &super::moving_law_rule::MovingLawRowLaw,
     ) -> Result<(f64, f64), super::moving_law_rule::MovingLawError> {
-        use super::moving_law_rule::MovingLawError;
-        let index = self
-            .flex_index(beta_h, beta_w)
-            .map_err(|reason| MovingLawError::AnchorProgram { reason })?;
-        law.denested_anchor_log_probabilities(
-            |node| Ok(index.at(a, slope, node)[0]),
-            || {
-                Ok(self
-                    .denested_partition_cells(a, slope, beta_h, beta_w)
-                    .map_err(|reason| MovingLawError::AnchorProgram { reason })?
-                    .into_iter()
-                    .map(|partition| partition.cell)
-                    .collect())
-            },
-        )
+        use super::moving_law_rule::{MovingLawError, MovingLawRowLaw};
+        let law = match *law {
+            MovingLawRowLaw::Finite(ref grid) => ScoreLaw::Finite(grid),
+            MovingLawRowLaw::Gaussian { mean, sd } => ScoreLaw::Gaussian { mean, sd },
+        };
+        self.flex_index(beta_h, beta_w)
+            .and_then(|index| index.log_probabilities(a, slope, law))
+            .map_err(|reason| MovingLawError::AnchorProgram { reason })
     }
 
     /// The anchoring residual `Σ_k w_k Φ(η_k) − μ` at intercept `a` under the
@@ -1561,7 +1394,7 @@ impl BernoulliMarginalSlopeFamily {
         self.score_warp.is_some() || self.link_dev.is_some()
     }
 
-    /// The denested exact path is active whenever either deviation runtime is
+    /// The flexible row is active whenever either deviation runtime is
     /// configured. Zero coefficient vectors still keep the flexible geometry
     /// live so derivatives with respect to those coefficients remain available.
     pub(super) fn effective_flex_active(
@@ -3473,92 +3306,21 @@ mod empirical_flex_jet_oracle_tests {
         }
     }
 
-    /// gam#3216 (a), from PR #3374: the de-nested calibration tail charges its
-    /// cell integrators' own error bounds (the bivariate-normal bound of an
-    /// affine cell, Wilkinson's γ over the cell's own rule for a curved one),
-    /// and a finite law, whose terms are each a positive probability to its own
-    /// relative accuracy, charges none. The kernel's bounds are pinned on one
-    /// affine and one curved cell.
-    #[test]
-    fn denested_tail_charges_its_cell_integrators_bounds_3216() {
-        use crate::cubic_cell_kernel::{
-            DenestedCubicCell, NON_AFFINE_VALUE_TERM_OPERATIONS, TERMINAL_GL_ORDER,
-            evaluate_cell_moments,
-        };
-        use gam_math::bivariate_normal::bivariate_normal_interval_probability;
-        use gam_math::roundoff::accumulation_growth;
-
-        let affine = DenestedCubicCell { left: -0.9, right: 0.8, c0: -6.5, c1: -0.35, c2: 0.0, c3: 0.0 };
-        let state = evaluate_cell_moments(affine, 2).expect("affine cell");
-        let s = affine.c1.hypot(1.0);
-        let expected = bivariate_normal_interval_probability(affine.c0 / s, affine.left, affine.right, -affine.c1 / s)
-            .expect("bivariate-normal interval");
-        assert_eq!(state.value.to_bits(), expected.value.to_bits());
-        assert!(state.value_rounding > 0.0 && state.value_rounding == expected.rounding);
-
-        let curved = DenestedCubicCell { left: -0.9, right: 0.8, c0: -2.5, c1: -0.35, c2: 0.2, c3: -0.05 };
-        let state = evaluate_cell_moments(curved, 2).expect("curved cell");
-        assert!(state.value > 0.0);
-        let bound = |nodes: usize| accumulation_growth(nodes + NON_AFFINE_VALUE_TERM_OPERATIONS) * state.value;
-        assert!(bound(0) < state.value_rounding && state.value_rounding <= bound(TERMINAL_GL_ORDER));
-
-        for is_score_warp in [true, false] {
-            let fx = make_fixture(is_score_warp);
-            let dev_range = if is_score_warp {
-                fx.primary.h.clone().unwrap()
-            } else {
-                fx.primary.w.clone().unwrap()
-            };
-            let beta: Array1<f64> = Array1::from_iter(dev_range.enumerate().map(|(k, _)| fx.beta_dev[k]));
-            let (beta_h, beta_w) = if is_score_warp {
-                (Some(&beta), None)
-            } else {
-                (None, Some(&beta))
-            };
-            for a in [-1.3, 0.0, 0.8] {
-                for side in [true, false] {
-                    let cells = fx
-                        .family
-                        .evaluate_denested_calibration_tail(a, 0.35, beta_h, beta_w, side)
-                        .expect("denested calibration tail");
-                    assert!(
-                        cells.log_tail.is_finite()
-                            && cells.tail_rounding_ratio > 0.0
-                            && cells.tail_rounding_ratio < 1.0,
-                        "kind={is_score_warp} a={a} side={side}: log tail {:e}, charged bound \
-                         relative to it {:e}",
-                        cells.log_tail,
-                        cells.tail_rounding_ratio
-                    );
-                    let grid = fx.family
-                        .flex_index(beta_h, beta_w)
-                        .expect("flex index")
-                        .grid_tail(a, 0.35, &fx.grid, side);
-                    assert_eq!(grid.tail_rounding_ratio, 0.0);
-                }
-            }
-        }
-    }
-
-    /// gam#4504: a standard-normal flex row past `|q| ≈ 37.5`. With its
-    /// deviation coefficients at zero the row is `η = a + b·z` on every cell of
-    /// its partition, so its tail is `Φ(h)` exactly, `h = ∓a/√(1 + b²)`, with
-    /// `P′/T = λ(h)/√(1 + b²)`. At `h = −40` and `h = −60` the linear cells sum
-    /// to below `f64::MIN_POSITIVE` (the control: they fail
-    /// [`linear_cell_tail_is_representable`]). The tail evaluator must then
-    /// return `log Φ(h)` and the exact ratio to its charged bound plus the
-    /// residual's rounding, on both sides and both deviation kinds, and leave
-    /// `P″` unread, as its linear route does.
+    /// gam#4504: a flexible row under the standard normal, deep in either tail. With its
+    /// deviation coefficients at zero the row is `η = a + b·z` on every cell between its
+    /// edges, so its tail is `Φ(h)` exactly, `h = ∓a/√(1 + b²)`, with `P′/T = λ(h)/s` and
+    /// `P″/T = ∓h·λ(h)/s²` (`λ = φ/Φ`, `s = √(1 + b²)`). The sum over nodes must return
+    /// all three to its charged bound plus the residual's rounding, on both sides of
+    /// `|h| ≈ 37.5`, where the tail itself leaves `f64`'s range.
     ///
-    /// With the fixture's curved deviations, where no closed form exists, the
-    /// log route must match the linear route where both hold (`h = −8`) to the
-    /// sum of their bands. At `h = −40` the log route must still return a
-    /// finite residual that the solve can read.
+    /// With the fixture's curved deviations, where no closed form exists, it must still
+    /// return a finite residual there that the solve can read.
     #[test]
-    fn denested_tail_is_exact_in_log_units_past_the_linear_floor_4504() {
-        use crate::latent_anchor::{anchor_residual_rounding, linear_cell_tail_is_representable};
+    fn standard_normal_tail_is_exact_on_both_sides_of_the_underflow_4504() {
+        use crate::latent_anchor::anchor_residual_rounding;
         use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 
+        let normal = ScoreLaw::declared(None);
         for is_score_warp in [true, false] {
             let fx = make_fixture(is_score_warp);
             assert_eq!(fx.family.probit_frailty_scale(), 1.0);
@@ -3570,61 +3332,26 @@ mod empirical_flex_jet_oracle_tests {
             let curved: Array1<f64> =
                 Array1::from_iter(dev_range.clone().enumerate().map(|(k, _)| fx.beta_dev[k]));
             let flat = Array1::<f64>::zeros(dev_range.len());
-            let coefficients = |beta: &Array1<f64>| {
-                if is_score_warp {
-                    (Some(beta.clone()), None)
+            let index = |beta| {
+                let (beta_h, beta_w) = if is_score_warp {
+                    (Some(beta), None)
                 } else {
-                    (None, Some(beta.clone()))
-                }
+                    (None, Some(beta))
+                };
+                fx.family.flex_index(beta_h, beta_w).expect("flex index")
             };
-            let (flat_h, flat_w) = coefficients(&flat);
-            let (curved_h, curved_w) = coefficients(&curved);
-            for b in [0.35_f64, 3.0] {
+            let (flat, curved) = (index(&flat), index(&curved));
+            for b in [0.35_f64, 3.0, -2.0] {
                 let s = b.hypot(1.0);
                 for survival_side in [false, true] {
                     // The complement side reads `Φ(a/s)`, the survival side `Φ(−a/s)`.
-                    let intercept = |h: f64| if survival_side { -h * s } else { h * s };
-                    for h in [-40.0_f64, -60.0] {
+                    let sign = if survival_side { -1.0 } else { 1.0 };
+                    for h in [-1.0_f64, -8.0, -20.0, -40.0, -60.0] {
                         let label =
                             format!("kind={is_score_warp} b={b} survival={survival_side} h={h}");
-                        let a = intercept(h);
+                        let a = sign * h * s;
                         let (log_reference, mills) = signed_probit_logcdf_and_mills_ratio(h);
-                        let cells = fx
-                            .family
-                            .denested_partition_cells(a, b, flat_h.as_ref(), flat_w.as_ref())
-                            .expect("partition cells");
-                        let summands = cells.len() * crate::cubic_cell_kernel::TERMINAL_GL_ORDER;
-                        let mut linear = 0.0;
-                        let mut linear_rounding = 0.0;
-                        for partition_cell in &cells {
-                            let cell = partition_cell.cell;
-                            assert!(cell.c2 == 0.0 && cell.c3 == 0.0, "{label}: flat row is affine");
-                            if let Ok(state) = crate::cubic_cell_kernel::evaluate_cell_moments(
-                                if survival_side { cell.negated() } else { cell },
-                                4,
-                            ) {
-                                linear += state.value;
-                                linear_rounding += state.value_rounding;
-                            } else {
-                                linear_rounding = f64::INFINITY;
-                            }
-                        }
-                        assert!(
-                            !linear_cell_tail_is_representable(linear, linear_rounding, summands),
-                            "{label}: control: the linear cells {linear:e} should have lost \
-                             log Φ(h) = {log_reference:e}"
-                        );
-
-                        let tail = fx
-                            .family
-                            .evaluate_denested_calibration_tail(
-                                a,
-                                b,
-                                flat_h.as_ref(),
-                                flat_w.as_ref(),
-                                survival_side,
-                            )
-                            .expect("denested calibration tail");
+                        let tail = flat.tail(a, b, normal, survival_side).expect("flat tail");
                         let band = tail.tail_rounding_ratio
                             + anchor_residual_rounding(log_reference, tail.summands);
                         assert!(
@@ -3633,27 +3360,20 @@ mod empirical_flex_jet_oracle_tests {
                              (band {band:e})",
                             tail.log_tail
                         );
-                        let density_reference = mills / s;
-                        assert!(
-                            (tail.density_ratio - density_reference).abs() <= band * density_reference,
-                            "{label}: P'/T {:+.17e} against λ(h)/s {density_reference:+.17e}",
-                            tail.density_ratio
-                        );
-                        assert!(tail.density_slope_ratio.is_none(), "{label}: P'' is not read");
-
-                        let deep = fx
-                            .family
-                            .evaluate_denested_calibration_tail(
-                                a,
-                                b,
-                                curved_h.as_ref(),
-                                curved_w.as_ref(),
-                                survival_side,
-                            )
-                            .expect("curved deep calibration tail");
-                        let residual = deep
-                            .log_residual(survival_side, log_reference)
-                            .expect("curved deep residual");
+                        let slope = tail.density_slope_ratio.expect("P''/T is read");
+                        for (name, got, want) in [
+                            ("P'/T", tail.density_ratio, mills / s),
+                            ("P''/T", slope, -sign * h * mills / (s * s)),
+                        ] {
+                            assert!(
+                                (got - want).abs() <= band * want.abs(),
+                                "{label}: {name} {got:+.17e} against {want:+.17e} (band {band:e})"
+                            );
+                        }
+                        let residual = curved
+                            .tail(a, b, normal, survival_side)
+                            .and_then(|tail| tail.log_residual(survival_side, log_reference))
+                            .expect("curved residual");
                         assert!(
                             residual.value.is_finite()
                                 && residual.first.is_finite()
@@ -3661,38 +3381,6 @@ mod empirical_flex_jet_oracle_tests {
                             "{label}: curved row: residual {residual:?}"
                         );
                     }
-
-                    let a = intercept(-8.0);
-                    let linear = fx
-                        .family
-                        .evaluate_denested_calibration_tail(
-                            a,
-                            b,
-                            curved_h.as_ref(),
-                            curved_w.as_ref(),
-                            survival_side,
-                        )
-                        .expect("curved linear tail");
-                    let log_space = fx
-                        .family
-                        .evaluate_denested_calibration_tail_in_log_space(
-                            a,
-                            b,
-                            curved_h.as_ref(),
-                            curved_w.as_ref(),
-                            survival_side,
-                        )
-                        .expect("curved log-space tail");
-                    let band = linear.tail_rounding_ratio
-                        + log_space.tail_rounding_ratio
-                        + anchor_residual_rounding(linear.log_tail, linear.summands);
-                    assert!(
-                        (linear.log_tail - log_space.log_tail).abs() <= band,
-                        "kind={is_score_warp} b={b} survival={survival_side}: curved row at h=-8: \
-                         linear log T {:+.17e} against log-space {:+.17e} (band {band:e})",
-                        linear.log_tail,
-                        log_space.log_tail
-                    );
                 }
             }
         }
@@ -3709,6 +3397,8 @@ mod empirical_flex_jet_oracle_tests {
     /// solved root.
     #[test]
     fn deep_tail_intercept_root_is_seed_independent_3333() {
+        use crate::latent_anchor::{CalibrationTail, anchor_residual_rounding};
+
         for is_score_warp in [true, false] {
             let fx = make_fixture(is_score_warp);
             let dev_range = if is_score_warp {
@@ -3725,24 +3415,14 @@ mod empirical_flex_jet_oracle_tests {
             let b = 0.35;
             let scale = fx.family.probit_frailty_scale();
 
-            // Both tails of both evaluators come from positive sums that add
-            // to one.
+            // Both tails under both laws come from positive sums that add to one.
+            let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
             for a in [-1.3, 0.0, 0.8] {
-                let grid_tail = |side| {
-                    fx.family
-                        .flex_index(beta_h, beta_w)
-                        .expect("flex index")
-                        .grid_tail(a, b, &fx.grid, side)
-                };
-                let cell_tail = |side| {
-                    fx.family
-                        .evaluate_denested_calibration_tail(a, b, beta_h, beta_w, side)
-                        .expect("denested calibration tail")
-                };
-                for (label, survival, complement) in [
-                    ("grid", grid_tail(true), grid_tail(false)),
-                    ("cells", cell_tail(true), cell_tail(false)),
-                ] {
+                for (label, law) in
+                    [("grid", ScoreLaw::Finite(&fx.grid)), ("normal", ScoreLaw::declared(None))]
+                {
+                    let [survival, complement] =
+                        [true, false].map(|side| index.tail(a, b, law, side).expect("tail"));
                     let (survival_tail, complement_tail) =
                         (survival.log_tail.exp(), complement.log_tail.exp());
                     assert!(
@@ -3750,14 +3430,24 @@ mod empirical_flex_jet_oracle_tests {
                         "kind={is_score_warp} {label} a={a}: tails {survival_tail:e} + \
                          {complement_tail:e} != 1"
                     );
-                    // `P′` is one sum on both sides; each side returns it as
-                    // `(P′/T)·exp(log T)`, three roundings of which the
-                    // logarithm's carries `ε·|log T|` through the exponential,
-                    // so the two agree to `ε·(6 + |log T₊| + |log T₋|)`.
+                    // Under the finite law `P′` is one sum on both sides; each side
+                    // returns it as `(P′/T)·exp(log T)`, three roundings of which the
+                    // logarithm's carries `ε·|log T|` through the exponential, so the
+                    // two agree to `ε·(6 + |log T₊| + |log T₋|)`. Under the normal law
+                    // each side has nodes of its own, and so a rounding of its own.
+                    let own_nodes = |tail: &CalibrationTail| match law {
+                        ScoreLaw::Finite(_) => 0.0,
+                        ScoreLaw::Gaussian { .. } => {
+                            tail.tail_rounding_ratio
+                                + anchor_residual_rounding(tail.log_tail, tail.summands)
+                        }
+                    };
                     let (survival_density, complement_density) =
                         (survival.density_in_unit(0.0), complement.density_in_unit(0.0));
-                    let side_band = f64::EPSILON
+                    let side_band = (f64::EPSILON
                         * (6.0 + survival.log_tail.abs() + complement.log_tail.abs())
+                        + own_nodes(&survival)
+                        + own_nodes(&complement))
                         * survival_density.abs();
                     assert!(
                         (survival_density - complement_density).abs() <= side_band,
@@ -3767,13 +3457,12 @@ mod empirical_flex_jet_oracle_tests {
                 }
             }
 
-            let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
             let solve = |q: f64, seed: f64| -> (f64, CalibrationTail) {
                 let marginal = fx.family.marginal_link_map(q).expect("marginal link map");
                 let survival_side = marginal.q >= 0.0;
                 let log_target = smaller_tail_log_target(marginal.q);
                 let tail = |a: f64| {
-                    index.grid_tail(a, b, &fx.grid, survival_side)
+                    index.tail(a, b, ScoreLaw::Finite(&fx.grid), survival_side).expect("tail")
                 };
                 let (root, _) = solve_log_tail_root(
                     seed,

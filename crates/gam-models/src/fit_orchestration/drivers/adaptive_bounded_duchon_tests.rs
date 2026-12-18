@@ -1210,9 +1210,6 @@ mod adaptive_bounded_duchon_tests {
             likelihood: gam_problem::GlmLikelihoodSpec::canonical(
                 LikelihoodSpec::gaussian_identity(),
             ),
-            latent_cloglog_state: None,
-            mixture_link_state: None,
-            sas_link_state: None,
             jeffreys_armed: true,
             log_dispersion: None,
             y: y.clone(),
@@ -1307,9 +1304,6 @@ mod adaptive_bounded_duchon_tests {
         for (spec, y, prior) in cases {
             let family = BoundedLinearFamily {
                 likelihood: gam_problem::GlmLikelihoodSpec::canonical(spec),
-                latent_cloglog_state: None,
-                mixture_link_state: None,
-                sas_link_state: None,
                 jeffreys_armed: true,
                 log_dispersion: None,
                 y: y.clone(),
@@ -1381,9 +1375,6 @@ mod adaptive_bounded_duchon_tests {
             likelihood: gam_problem::GlmLikelihoodSpec::canonical(
                 LikelihoodSpec::gaussian_identity(),
             ),
-            latent_cloglog_state: None,
-            mixture_link_state: None,
-            sas_link_state: None,
             jeffreys_armed: true,
             log_dispersion: None,
             y: y.clone(),
@@ -1526,9 +1517,6 @@ mod adaptive_bounded_duchon_tests {
             |spec: LikelihoodSpec, y: Array1<f64>, prior: BoundedCoefficientPriorSpec| {
                 BoundedLinearFamily {
                     likelihood: gam_problem::GlmLikelihoodSpec::canonical(spec),
-                    latent_cloglog_state: None,
-                    mixture_link_state: None,
-                    sas_link_state: None,
                     jeffreys_armed: true,
                     log_dispersion: None,
                     weights: Array1::ones(y.len()),
