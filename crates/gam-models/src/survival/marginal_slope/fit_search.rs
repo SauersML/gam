@@ -322,7 +322,7 @@ impl<'a> SurvivalFitSearch<'a> {
                         fit_custom_family_fixed_log_lambdas_from_owned_mode(
                             &family,
                             &blocks,
-                            &crate::outer_subsample::exact_outer_options(self.options),
+                            self.options,
                             average_of_held_modes(&family, &blocks, modes, objective)?,
                             theta,
                             outer,
@@ -366,9 +366,8 @@ impl<'a> SurvivalFitSearch<'a> {
                         layout
                     }
                 };
-                let outer_options = crate::outer_subsample::exact_outer_options(
-                    &joint_hyper_options_for_outer_tolerance(self.options, self.kappa_options.rel_tol),
-                );
+                let outer_options =
+                    joint_hyper_options_for_outer_tolerance(self.options, self.kappa_options.rel_tol);
                 // The refusal travels typed: the outer startup restores the seed from its
                 // certificate and the arming lifecycle reads it (gam#2695, gam#3467).
                 let refuse = |error: gam_problem::CustomFamilyError| {

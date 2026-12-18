@@ -484,7 +484,6 @@ pub(crate) fn fit_transformation_normal(
                     "missing transformation exact geometry cache",
                 )
             })?;
-            let final_options = crate::outer_subsample::exact_outer_options(&options);
             let fit = match provenance {
                 SpatialFitProvenance::NoOuterOptimization => {
                     let warm_starts =
@@ -492,7 +491,7 @@ pub(crate) fn fit_transformation_normal(
                     let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
                         &geometry.family,
                         &geometry.blocks,
-                        &final_options,
+                        &options,
                         &rho,
                         Arc::clone(&geometry.hyper_layout),
                         &warm_starts,
@@ -507,7 +506,7 @@ pub(crate) fn fit_transformation_normal(
                     fit_custom_family_user_fixed_log_lambdas_from_mode_selection(
                         &geometry.family,
                         &geometry.blocks,
-                        &final_options,
+                        &options,
                         selection,
                     )
                 }
@@ -520,7 +519,7 @@ pub(crate) fn fit_transformation_normal(
                     fit_custom_family_fixed_log_lambdas_from_mode_selection(
                         &geometry.family,
                         &geometry.blocks,
-                        &final_options,
+                        &options,
                         selection,
                         theta,
                         outer,
@@ -556,9 +555,6 @@ pub(crate) fn fit_transformation_normal(
             let geometry = cache_ref
                 .as_mut()
                 .ok_or_else(|| "missing transformation exact geometry cache".to_string())?;
-            // Rebuild the family-facing options on every evaluation so no
-            // inherited pilot mask or automatic sample reaches the family.
-            let eval_options = crate::outer_subsample::exact_outer_options(&options);
             // When the driver asks for derivatives at the θ of a value-only
             // evaluation (a line search's accepted step), it hands over that
             // evaluation's converged mode. The mode already is the profile's
@@ -573,7 +569,7 @@ pub(crate) fn fit_transformation_normal(
                 upgrade_custom_family_joint_hyper_mode_shared(
                     &geometry.family,
                     &geometry.blocks,
-                    &eval_options,
+                    &options,
                     &rho,
                     Arc::clone(&geometry.hyper_layout),
                     value_selection,
@@ -600,7 +596,7 @@ pub(crate) fn fit_transformation_normal(
                 let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
                     &geometry.family,
                     &geometry.blocks,
-                    &eval_options,
+                    &options,
                     &rho,
                     Arc::clone(&geometry.hyper_layout),
                     &warm_starts,

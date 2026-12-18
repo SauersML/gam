@@ -1095,7 +1095,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                     fit_custom_family_arming_on_evidence(&family, &blocks, options)?
                 }
                 SpatialFitProvenance::Certified { outer, mode } => {
-                    let exact_options = crate::outer_subsample::exact_outer_options(options);
                     // The terminal evaluation published its mode by the gam#3173 rule, so the
                     // finalizer is the one that reads that rule: it requires an outer curvature
                     // certificate admitting a local minimum, not merely a stationary point. A
@@ -1103,7 +1102,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                     crate::custom_family::fit_custom_family_fixed_log_lambdas_from_mode_selection(
                         &family,
                         &blocks,
-                        &exact_options,
+                        options,
                         mode,
                         theta,
                         outer,
@@ -1124,7 +1123,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
             // The requested order is served as asked: the chart axes carry the exact
             // outer Hessian (see above), so a Hessian request is never demoted to a
             // gradient (#3321).
-            let eval_options = crate::outer_subsample::exact_outer_options(options);
             let (first_iterate, candidates) =
                 exact_mode_branch
                     .borrow_mut()
@@ -1144,7 +1142,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                 crate::custom_family::evaluate_custom_family_joint_hyper_best_mode_shared(
                     &family,
                     &blocks,
-                    &eval_options,
+                    options,
                     &rho,
                     hyper_layout,
                     &candidates,

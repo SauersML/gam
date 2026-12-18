@@ -162,11 +162,10 @@ fn fit_survival_location_scale_spec_authority(
         // and the baseline θ (#3413): the certificate is over those axes, and
         // the fit replays the owned mode it was measured at.
         SurvivalLocationScaleFitAuthority::Certified { theta, outer, mode } => {
-            let exact_options = crate::outer_subsample::exact_outer_options(&options);
             fit_custom_family_fixed_log_lambdas_from_owned_mode(
                 &prepared.family,
                 &prepared.blockspecs,
-                &exact_options,
+                &options,
                 mode,
                 theta,
                 outer,
@@ -973,9 +972,7 @@ pub(crate) fn fit_survival_location_scale_terms(
                 }
                 other => other,
             };
-            let eval_options = crate::outer_subsample::exact_outer_options(
-                &survival_blockwise_fit_options(),
-            );
+            let eval_options = survival_blockwise_fit_options();
             let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &prepared.family,
