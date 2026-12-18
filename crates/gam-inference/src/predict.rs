@@ -34,7 +34,7 @@ pub use covariance::reported_covariance;
 pub use expectile_curves::*;
 pub use crate::interval_reference::IntervalReference;
 pub use gam_models::inference::predict_io::{
-    BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput, PredictResult,
+    BernoulliMarginalSlopePredictor, PredictInput, PredictResult,
 };
 pub use gam_problem::dispersion_cov::se_from_covariance;
 pub use gam_solve::model_types::InferenceCovarianceMode;

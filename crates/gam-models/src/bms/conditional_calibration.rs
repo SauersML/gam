@@ -36,7 +36,7 @@ pub enum LatentMeasureCalibration {
 /// Two matched conditional moments do **not** make `ζ` standard normal (a two-point
 /// residual law survives the correction unchanged in shape), so `ζ` is anchored on
 /// its empirical law and never on the closed form (gam#2926). Persisted, so that
-/// prediction rebuilds `a(C)` from the marginal design and applies the same map.
+/// prediction rebuilds `a(C)` from the marginal surface it was fitted on and applies the same map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LatentZConditionalCalibration {
     /// Coefficients for the conditional mean `m(C) = β_m·[1 | a(C)]` over the

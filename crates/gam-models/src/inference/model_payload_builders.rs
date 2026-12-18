@@ -614,6 +614,7 @@ pub(crate) fn payload_for_bernoulli_marginal_slope(
     payload.latent_measure = Some(result.latent_measure);
     payload.latent_law_consumed = Some(result.latent_law_consumed);
     payload.latent_z_conditional_calibration = result.latent_z_conditional_calibration;
+    payload.latent_conditioning_spec = result.latent_conditioning_spec;
     payload.marginal_baseline = Some(result.baseline_marginal);
     payload.baseline_slope = Some(result.baseline_slope);
     payload.link = Some(base_link);

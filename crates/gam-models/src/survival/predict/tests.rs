@@ -3,9 +3,7 @@ use super::*;
 use crate::bms::LatentMeasureKind;
 use crate::coefficient_law::{CoefficientLaw, FunctionalScale, Functionals};
 use crate::inference::model::SavedLatentZNormalization;
-use crate::inference::predict_io::{
-    BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
-};
+use crate::inference::predict_io::{BernoulliMarginalSlopePredictor, PredictInput};
 use crate::probability::{normal_cdf, normal_pdf};
 
 /// gam#4086: a functional that is constant over the nodes has zero posterior variance at any node
@@ -109,7 +107,6 @@ fn saved_marginal_slope_hazard_replay_differentiates_moving_slope_2767() {
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
         latent_z_conditional_calibration: None,
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
     };

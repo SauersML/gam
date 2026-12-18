@@ -171,9 +171,14 @@ pub struct BernoulliMarginalSlopeFitResult {
     /// its `E[z|C]`/`Var(z|C)` Rao test fired: the training z was then replaced
     /// in place by `ζ = (z − m(C))/√v(C)` (through the fitted latent score map,
     /// gam#3016) before any downstream consumer saw it, and the residual is
-    /// anchored on its empirical law. Persisted so prediction rebuilds `a(C)` from
-    /// the (reproducible) marginal design and applies the identical map.
+    /// anchored on its empirical law. Persisted, with [`Self::latent_conditioning_spec`]
+    /// for its `a(C)`, so prediction applies the identical map.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
+    /// The marginal surface at the length scales the fit started from, whose design is the
+    /// span `a(C)` of [`Self::latent_z_conditional_calibration`] and of a conditional covariance
+    /// in [`Self::residual_repair`]; `None` without either. The search moves
+    /// [`Self::marginalspec_resolved`] away from it.
+    pub latent_conditioning_spec: Option<TermCollectionSpec>,
     /// The latent score of each training row as the kernel consumed it: the raw
     /// score through the fitted score map (the saved normalisation, then the
     /// conditional calibration when one was minted). Under the conditional law

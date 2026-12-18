@@ -56,7 +56,7 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread. A file
 /// states each fact once, and an unknown field is refused.
-pub const MODEL_PAYLOAD_VERSION: u32 = 57;
+pub const MODEL_PAYLOAD_VERSION: u32 = 58;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -354,11 +354,17 @@ pub struct FittedModelPayload {
     /// (gam#2928); `None` otherwise.
     pub declared_latent_law_compression: Option<SavedDeclaredLawCompression>,
     /// Optional conditional location-scale calibration of the latent score
-    /// (#905, BMS family). When `Some`, the marginal-slope predictor replaces
-    /// the (normalized) input `z` by `ζ = (z − m(C))/√v(C)` — rebuilding the
-    /// conditioning span `a(C)` from the marginal prediction design — before
-    /// the closed-form standard-normal kernel, matching fit-time semantics.
+    /// (#905). When `Some`, the marginal-slope predictor replaces the
+    /// (normalized) input `z` by `ζ = (z − m(C))/√v(C)`, as the fit did. A
+    /// Bernoulli model rebuilds the span `a(C)` from
+    /// [`Self::latent_conditioning_spec`]; a survival model from
+    /// [`Self::resolved_termspec`], since a fit whose search moved that surface
+    /// is not saved.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
+    /// The marginal surface of a Bernoulli marginal-slope fit at the length scales it
+    /// started from, on whose design the law of the score, or the covariance of a residual
+    /// repair, was conditioned. `None` when neither is conditional.
+    pub latent_conditioning_spec: Option<TermCollectionSpec>,
     /// The residual genetic repair block (gam#2924, Bernoulli marginal-slope):
     /// column names, the pooled joint `(z, r)` covariance, the conditional
     /// model when the pairwise gate escalated, and the centring p-values. The
@@ -626,6 +632,7 @@ impl FittedModelPayload {
             declared_latent_law: None,
             declared_latent_law_compression: None,
             latent_z_conditional_calibration: None,
+            latent_conditioning_spec: None,
             residual_repair: None,
             latent_law_consumed: None,
             marginal_baseline: None,
@@ -995,8 +1002,7 @@ pub struct SavedPredictionRuntime {
     /// Conditional location-scale latent-z calibration (#905) carried into the
     /// predictor build. `None` for non-BMS models and for BMS fits whose Auto
     /// path did not detect a conditional `E[z|C]`/`Var(z|C)` shift. When
-    /// `Some`, the predictor replaces the normalized `z` by `ζ = (z−m(C))/√v(C)`
-    /// using the marginal prediction design as the conditioning span.
+    /// `Some`, the predictor replaces the normalized `z` by `ζ = (z−m(C))/√v(C)`.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
     /// The residual genetic repair geometry (gam#2924) carried into the
     /// Bernoulli marginal-slope predictor build. `None` for every other model
@@ -2546,6 +2552,7 @@ impl FittedModel {
         for (spec, label) in [
             (&self.resolved_termspec, "resolved_termspec"),
             (&self.resolved_termspec_noise, "resolved_termspec_noise"),
+            (&self.latent_conditioning_spec, "latent_conditioning_spec"),
         ] {
             if let Some(spec) = spec {
                 validate_frozen_term_collectionspec(spec, label)?;
@@ -2570,6 +2577,13 @@ impl FittedModel {
             FittedFamily::MarginalSlope { frailty, .. } => {
                 self.validate_marginal_slope_state("marginal-slope model", frailty)?;
                 require(self.marginal_baseline.is_some(), "marginal_baseline")?;
+                let residual = self.residual_repair.as_ref();
+                let conditional = self.latent_z_conditional_calibration.is_some()
+                    || residual.is_some_and(|geometry| geometry.conditional_covariance.is_some());
+                require(
+                    !conditional || self.latent_conditioning_spec.is_some(),
+                    "latent_conditioning_spec",
+                )?;
             }
             FittedFamily::Survival { survival_likelihood, frailty, .. } => {
                 match survival_likelihood.as_deref() {
