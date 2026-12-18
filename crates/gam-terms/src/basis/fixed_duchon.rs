@@ -10,7 +10,6 @@ use rayon::prelude::*;
 
 pub struct FixedDuchonBasis {
     centers: Array2<f64>,
-    closed: Vec<bool>,
     /// The spline order `m`: the polynomials of degree below it are free.
     order: usize,
     kernel: Kernel,
@@ -24,11 +23,7 @@ pub struct FixedDuchonBasis {
 }
 
 enum Kernel {
-    /// A sum of one kernel per axis. `lengths` is read on closed axes, `bounds` on open ones.
-    PerAxis {
-        lengths: Vec<f64>,
-        bounds: Vec<(f64, f64)>,
-    },
+    PerAxis(AxisSumKernel),
     /// `α·r^(2(m + power) − d)`, with a logarithm where that exponent is an even whole number.
     Power {
         power: f64,
@@ -62,17 +57,9 @@ impl FixedDuchonBasis {
         if centers.is_empty() || centers.iter().any(|value| !value.is_finite()) {
             crate::bail_invalid_basis!("Duchon centers must be a non-empty array of finite values");
         }
-        if periods.len() != dim {
-            crate::bail_dim_basis!(
-                "Duchon periods need one entry per axis: got {} for {dim} axes",
-                periods.len()
-            );
-        }
+        check_periods(periods, dim)?;
         if m == 0 {
             crate::bail_invalid_basis!("the Duchon order m must be at least 1");
-        }
-        if let Some(period) = periods.iter().flatten().find(|p| !(p.is_finite() && **p > 0.0)) {
-            crate::bail_invalid_basis!("a Duchon period must be finite and positive; got {period}");
         }
         let closed: Vec<bool> = periods.iter().map(Option::is_some).collect();
         if closed.contains(&true) {
@@ -81,19 +68,14 @@ impl FixedDuchonBasis {
                     "a Duchon basis with a closed axis takes neither length_scale nor power"
                 );
             }
-            // The two ends of a closed grid on one circle are one center.
-            let centers = if dim == 1 {
-                prepare_periodic_duchon_centers_1d_with_period(centers.to_owned(), periods[0])?.0
-            } else {
-                centers.to_owned()
+            let centers = match periods {
+                [Some(length)] => distinct_on_circle(centers, *length)?,
+                _ => centers.to_owned(),
             };
-            let polynomials = mixed_periodicity_nullspace_poly_block(centers.view(), m, &closed);
+            let polynomials = free_polynomials(centers.view(), &closed, m);
             let z = kernel_constraint_nullspace_from_matrix(polynomials.view())?;
-            let kernel = Kernel::PerAxis {
-                lengths: periods.iter().map(|period| period.unwrap_or(1.0)).collect(),
-                bounds: mixed_periodicity_axis_bounds(centers.view(), &closed),
-            };
-            return Ok(Self::assemble(centers, closed, m, kernel, z));
+            let kernel = Kernel::PerAxis(AxisSumKernel::new(centers.view(), m, periods)?);
+            return Ok(Self::assemble(centers, &closed, m, kernel, z));
         }
 
         let power = power.unwrap_or_else(|| {
@@ -147,47 +129,35 @@ impl FixedDuchonBasis {
             }
         };
         let z = duchon_kernel_constraint_nullspace(centers, duchon_nullspace_order_from_m(m))?;
-        Ok(Self::assemble(centers.to_owned(), closed, m, kernel, z))
+        Ok(Self::assemble(centers.to_owned(), &closed, m, kernel, z))
     }
 
     fn assemble(
         centers: Array2<f64>,
-        closed: Vec<bool>,
+        closed: &[bool],
         order: usize,
         kernel: Kernel,
         z: Array2<f64>,
     ) -> Self {
-        let open: Vec<usize> = (0..closed.len()).filter(|&axis| !closed[axis]).collect();
-        let monomials = monomial_exponents(open.len(), order - 1)
-            .into_iter()
-            .map(|exponents| {
-                let mut on_all_axes = vec![0; closed.len()];
-                for (&axis, exponent) in open.iter().zip(exponents) {
-                    on_all_axes[axis] = exponent;
-                }
-                on_all_axes
-            })
-            .collect();
         let origin = match kernel {
-            Kernel::PerAxis { .. } => Array1::zeros(closed.len()),
+            Kernel::PerAxis(_) => Array1::zeros(closed.len()),
             Kernel::Power { .. } | Kernel::Blended { .. } => {
                 centers.sum_axis(Axis(0)) / centers.nrows() as f64
             }
         };
         Self {
             centers,
-            closed,
             order,
             kernel,
             z,
-            monomials,
+            monomials: free_monomials(closed, order),
             origin,
         }
     }
 
     /// How many coordinates a point has.
     pub fn dim(&self) -> usize {
-        self.closed.len()
+        self.centers.ncols()
     }
 
     /// How many columns the design has.
@@ -200,7 +170,7 @@ impl FixedDuchonBasis {
     pub fn is_differentiable(&self) -> bool {
         let exponent = |power: f64| 2.0 * (self.order as f64 + power) - self.dim() as f64;
         match &self.kernel {
-            Kernel::PerAxis { .. } => self.order > 1,
+            Kernel::PerAxis(_) => self.order > 1,
             Kernel::Power { power, .. } => exponent(*power) > 1.0,
             Kernel::Blended { power, .. } => exponent(*power as f64) > 1.0,
         }
@@ -210,22 +180,13 @@ impl FixedDuchonBasis {
     /// which the polynomials are free. In one dimension without a `power` it is `∫ (f⁽ᵐ⁾)²`.
     pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {
         let bending = match &self.kernel {
-            Kernel::PerAxis { lengths, bounds } => {
+            Kernel::PerAxis(axes) => {
                 let count = self.centers.nrows();
                 let mut kernel = Array2::<f64>::zeros((count, count));
                 fill_symmetric_from_row_kernel(&mut kernel, |i, j| {
-                    mixed_periodicity_additive_kernel(
-                        self.centers.row(i),
-                        self.centers.row(j),
-                        self.order,
-                        &self.closed,
-                        lengths,
-                        bounds,
-                    )
+                    Ok(axes.value(self.centers.row(i), self.centers.row(j)))
                 })?;
-                if let [length] = lengths[..] {
-                    // The Green's function of the seminorm on a circle of length `L` is
-                    // `L^(2m − 1)/(2m)!` times the Bernoulli polynomial of the kernel.
+                if let Some(length) = axes.circle() {
                     let degree = 2 * self.order;
                     kernel *= factorial_f64(degree) / length.powi(degree as i32 - 1);
                 }
@@ -273,7 +234,7 @@ impl FixedDuchonBasis {
         t: ArrayView2<'_, f64>,
         order: usize,
     ) -> Result<Array3<f64>, BasisError> {
-        let dim = self.closed.len();
+        let dim = self.dim();
         if t.ncols() != dim {
             crate::bail_dim_basis!(
                 "Duchon points have {} coordinates, the centers {dim}",
@@ -344,7 +305,6 @@ impl FixedDuchonBasis {
         axes: &[Vec<usize>],
         mut out: ArrayViewMut1<'_, f64>,
     ) -> Result<(), BasisError> {
-        let dim = self.closed.len();
         let r = point
             .iter()
             .zip(center)
@@ -352,21 +312,12 @@ impl FixedDuchonBasis {
             .sum::<f64>()
             .sqrt();
         let (amplification, (value, slope, bend)) = match &self.kernel {
-            Kernel::PerAxis { lengths, bounds } => {
-                let (value, slope, bend) = mixed_periodicity_additive_kernel_jet(
-                    point,
-                    center,
-                    self.order,
-                    &self.closed,
-                    lengths,
-                    bounds,
-                )?;
+            Kernel::PerAxis(kernel) => {
                 for (axes, partial) in axes.iter().zip(&mut out) {
                     *partial = match axes[..] {
-                        [] => value,
-                        [a] => slope[a],
-                        [a, c] if a == c => bend[a],
-                        _ => 0.0,
+                        [] => kernel.value(point, center),
+                        [a, c] if a != c => 0.0,
+                        [a, ..] => kernel.derivative(axes.len(), a, point[a], center[a]),
                     };
                 }
                 return Ok(());
@@ -385,8 +336,14 @@ impl FixedDuchonBasis {
                 coefficients,
                 amplification,
             } => {
-                let jets =
-                    duchon_radial_jets(r, *length_scale, self.order, *power, dim, coefficients)?;
+                let jets = duchon_radial_jets(
+                    r,
+                    *length_scale,
+                    self.order,
+                    *power,
+                    self.dim(),
+                    coefficients,
+                )?;
                 (*amplification, (jets.phi, jets.phi_r, jets.phi_rr))
             }
         };
