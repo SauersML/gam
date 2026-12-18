@@ -1849,7 +1849,6 @@ impl TermCollectionDesign {
 #[derive(Clone)]
 pub struct SpatialPsiDerivative {
     // These are derivatives with respect to psi = log(kappa), not log(length_scale).
-    pub penalty_index: usize,
     pub penalty_indices: Vec<usize>,
     pub global_range: Range<usize>,
     pub total_p: usize,

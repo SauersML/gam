@@ -111,6 +111,7 @@ pub use gam_problem::{
     ParameterBlockSpec,
     ParameterBlockState,
     PenaltyMatrix,
+    PenaltyRate,
     PsiDerivative,
     SharedCustomFamilyHyperLayout,
 };

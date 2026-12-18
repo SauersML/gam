@@ -770,23 +770,6 @@ pub(crate) fn build_survival_covariate_block_psi_derivatives(
     }
 }
 
-pub(crate) fn survival_psi_derivatives_support_exact_joint_hessian(
-    derivs: &[CustomFamilyBlockPsiDerivative],
-) -> bool {
-    let psi_dim = derivs.len();
-    derivs.iter().all(|deriv| {
-        let penalty_ok = deriv
-            .s_psi_psi_components
-            .as_ref()
-            .is_some_and(|rows| rows.len() == psi_dim)
-            || deriv
-                .s_psi_psi
-                .as_ref()
-                .is_some_and(|rows| rows.len() == psi_dim);
-        deriv.implicit_operator.is_some() && penalty_ok
-    })
-}
-
 pub(crate) fn build_survival_two_block_exact_joint_setup(
     data: ndarray::ArrayView2<'_, f64>,
     thresholdspec: &TermCollectionSpec,

@@ -291,7 +291,6 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
     let mut hyper_dirs = Vec::with_capacity(log_kappa_dim);
     for (i, info) in info_list.into_iter().enumerate() {
         let SpatialPsiDerivative {
-            penalty_index: _,
             penalty_indices,
             global_range,
             total_p,

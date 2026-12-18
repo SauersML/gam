@@ -148,7 +148,7 @@ pub use log_strength::{
 pub use penalty_coordinate::{
     PenaltyCoordinate, ProjectedBlockRoot, project_block_root_out_of_null_directions,
 };
-pub use penalty_matrix::{PenaltyMatrix, PenaltyPsiDerivative};
+pub use penalty_matrix::{PenaltyMatrix, PenaltyPsiDerivative, PenaltyRate};
 pub use penalty_null_basis::{
     PenaltyNullBasis, PenaltyNullBasisError, pulled_back_declared_nullity,
 };
