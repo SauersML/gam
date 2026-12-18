@@ -268,11 +268,10 @@ fn matern_penalties_have_mixed_derivatives_for_two_axes() {
         aniso_log_scales: Some(vec![0.1, -0.1]),
     };
     let width = build_matern_basis(data.view(), &spec).expect("a basis").design.ncols();
-    let derivatives = build_matern_basis_log_kappa_aniso_derivatives(data.view(), &spec)
+    let derivatives = build_matern_basis_log_kappa_derivatives(data.view(), &spec, true)
         .expect("the derivatives");
-    assert_eq!(derivatives.penalties_cross_pairs, vec![(0, 1)]);
-    let mixed = derivatives.penalties_cross_provider.as_ref().expect("a source").evaluate(0, 1);
-    let mixed = mixed.expect("the mixed derivatives");
+    let mixed = derivatives.mixed_penalties.expect("a source");
+    let mixed = mixed(0, 1).expect("the mixed derivatives");
     assert!(!mixed.is_empty() && mixed.iter().all(|penalty| penalty.matrix.dim() == (width, width)));
 }
 
