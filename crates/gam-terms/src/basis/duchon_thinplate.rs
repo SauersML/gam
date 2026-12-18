@@ -2,57 +2,27 @@ use super::*;
 
 use super::invariant_tie_break::resolve_sorted_profile_tie;
 
-/// Cross-disease Duchon basis cache.
+/// The key of the process-wide memo of Duchon bases: a hash of the data, the spec and the storage
+/// mode.
 ///
-/// The biobank workload fits many models (e.g. 17 diseases) over the SAME base
-/// cohort: identical individuals, identical predictor columns (PC1..PC15, sex,
-/// ages, geography); only the response/PRS column changes per fit. The Duchon
-/// spatial basis — center/knot selection, the thin-plate kernel evaluation, the
-/// kernel-constraint nullspace reparameterisation, the identifiability
-/// transform, and the penalty Grams — is a PURE FUNCTION of `(data, spec)`: it
-/// never reads the response. Its dense-versus-lazy REPRESENTATION additionally
-/// depends on the workspace's storage-routing policy — but that is a property
-/// of how the same basis is carried, so it is checked against the cached entry
-/// on lookup rather than folded into the key (see [`route_matches_policy`]).
-/// Thus diseases sharing the same columns can reuse the complete
-/// [`BasisBuildResult`] without crossing a caller's materialization boundary.
-///
-/// This is a content-addressed, size-bounded, recomputable memo mirroring the
-/// FFI cross-disease column-encode cache (`encoded_column_cache` in
-/// `crates/gam-pyffi/src/manifold_and_posterior_ffi.rs`): the key is a 128-bit
-/// fingerprint of the data matrix CONTENT (shape + every element bit-pattern),
-/// the basis spec, and the caller's declared storage MODE. A different cohort
-/// or spec therefore MISSES; matching diseases HIT. A hit clones the cached `BasisBuildResult` (cheap
-/// `Arc`/ndarray clones vs. the kernel build + RRQR audit), so results are
-/// bit-identical to the miss path.
-/// Eviction (LRU under a byte budget) only ever forfeits the perf benefit, never
-/// correctness, since every value is exactly recomputable from its key.
+/// A basis does not read the response. Many models over the same rows and covariates, such as one
+/// for each outcome of a cohort, therefore share one, and building it is the expensive part. A hit
+/// returns the same numbers as a build.
 type DuchonBasisCacheKey = (u64, u64);
 
 #[derive(Clone)]
 struct CachedDuchonBasis {
     result: BasisBuildResult,
-    /// The storage route the *building* policy selected for this realized
-    /// shape — `true` for the streamed/operator design, `false` for the
-    /// materialized one.
+    /// Whether the policy it was built under streams a design of this shape.
     ///
-    /// This is how the memory policy participates in the memo WITHOUT
-    /// participating in the memo's KEY. The key is `(data, spec)`: it names
-    /// WHICH basis this is, and that is a question memory has no vote in. The
-    /// route names HOW that basis is carried, and a hit is served only when the
-    /// asking policy would pick the same route for the same shape
-    /// ([`route_matches_policy`]). Hashing the cap into the key instead — which
-    /// is what shipped before #2684 — spelled a routing preference as a
-    /// difference of identity, so two processes that would have built the very
-    /// same basis missed each other over a byte count neither of them chose.
+    /// This is not part of the key: a memory limit does not say which basis it is (#2684). A hit is
+    /// served where the asking policy takes the same route ([`route_matches_policy`]).
     route_lazy: bool,
 }
 
 impl gam_runtime::resource::ResidentBytes for CachedDuchonBasis {
     fn resident_bytes(&self) -> usize {
-        // Coarse charge: the dominant resident cost is the dense design columns
-        // and the penalty Grams. An estimate suffices — the byte budget only
-        // bounds the cache, it never affects correctness.
+        // An estimate is enough, since it bounds the cache and nothing else.
         let design_bytes = self
             .result
             .design
@@ -76,10 +46,7 @@ impl gam_runtime::resource::ResidentBytes for CachedDuchonBasis {
     }
 }
 
-/// Process-wide Duchon basis memo. 1 GiB matches the established large-scale
-/// densification ceiling used elsewhere; with ~17 diseases over one cohort the
-/// working set is a single `BasisBuildResult`, so even a modest budget retains
-/// the shared basis across the whole sweep.
+/// At most 1 GiB. A sweep over the outcomes of one cohort needs a single entry.
 fn duchon_basis_cache()
 -> &'static gam_runtime::resource::ByteLruCache<DuchonBasisCacheKey, CachedDuchonBasis> {
     static CACHE: std::sync::OnceLock<
@@ -88,27 +55,12 @@ fn duchon_basis_cache()
     CACHE.get_or_init(|| gam_runtime::resource::ByteLruCache::new(1 << 30))
 }
 
-/// 128-bit content fingerprint of `(data, spec)`. Two independent hashers (one
-/// unseeded, one seeded with a fixed golden-ratio constant) widen the key to
-/// 128 bits so accidental collisions across a batch are negligible. The data
-/// contribution hashes the shape plus EVERY element's IEEE-754 bit pattern, so
-/// any change of rows, columns, or values — i.e. a different cohort / subsample
-/// — produces a different key and misses. The spec is hashed via its serialized
-/// form (the spec carries `serde` derives), capturing center strategy, power,
-/// length scale, nullspace order, anisotropy, identifiability, and operator
-/// penalty dials. The storage MODE is hashed because it is an explicit caller
-/// choice — a caller that has committed to operator-only math is asking for a
-/// different artifact, not for a different copy of the same one.
+/// The key of `(data, spec)`: 128 bits from two hashers, over the shape, the bits of every value,
+/// the serialized spec and the storage mode.
 ///
-/// What is deliberately NOT hashed is the materialization CAP (#2684). A byte
-/// ceiling is a statement about the machine, not about the model: two processes
-/// handed the same `(data, spec)` must agree on which basis that is, whatever
-/// their ceilings say. Before this change the cap was hashed here, so the
-/// artifact's very identity moved with a number the caller never chose — and
-/// while that cap was read from FREE memory, four processes on one node
-/// computed four different fingerprints for identical inputs. The cap now
-/// enters at the only place it has standing: whether a cached result's storage
-/// route is the route this policy would pick ([`route_matches_policy`]).
+/// The mode is part of it because the caller chooses it: whoever asks for operators alone wants
+/// another artifact. The memory limit is not. Two processes with the same `(data, spec)` have the
+/// same basis, whatever their limits are (#2684).
 fn duchon_basis_fingerprint(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
@@ -117,7 +69,7 @@ fn duchon_basis_fingerprint(
     let spec_bytes = serde_json::to_vec(spec).ok()?;
     let mut lo = DefaultHasher::new();
     let mut hi = DefaultHasher::new();
-    // Seed `hi` so its stream is statistically independent of `lo`.
+    // Any constant: the two hashers have to differ.
     0x9E37_79B9_7F4A_7C15u64.hash(&mut hi);
 
     let (nrows, ncols) = data.dim();
@@ -125,9 +77,7 @@ fn duchon_basis_fingerprint(
         nrows.hash(h);
         ncols.hash(h);
     }
-    // Hash element bit-patterns in a fixed (row-major) order, independent of the
-    // view's underlying memory layout, so two views over the same logical matrix
-    // fingerprint identically.
+    // By rows, whatever the memory layout of the view.
     for row in data.rows() {
         for &v in row {
             let bits = v.to_bits();
@@ -147,16 +97,10 @@ fn duchon_basis_fingerprint(
     Some((lo.finish(), hi.finish()))
 }
 
-/// The storage route `policy` selects for a design of this realized shape.
+/// Whether `policy` streams a design of this shape.
 ///
-/// Evaluated on the FINAL design rather than on the pre-identifiability width
-/// the builder routed on, and evaluated by the same function at insert and at
-/// lookup. That is what makes the comparison in [`route_matches_policy`] exact
-/// and idempotent: whatever a build produces, storing `f(shape, building
-/// policy)` means a later lookup under that same policy recomputes the same
-/// answer and hits. A predicate that could disagree with itself on its own
-/// output would turn every lookup in the disagreement band into a silent
-/// permanent cache miss.
+/// Insertion and lookup both ask this about the finished design. The builder decided on the width
+/// before the identifiability transform, and a lookup that asked about that one could miss forever.
 fn realized_route_is_lazy(
     result: &BasisBuildResult,
     policy: &gam_runtime::resource::ResourcePolicy,
@@ -164,15 +108,10 @@ fn realized_route_is_lazy(
     should_use_lazy_spatial_design(result.design.nrows(), result.design.ncols(), policy)
 }
 
-/// Whether a cached basis may be served to a caller holding `policy`.
+/// Whether `policy` carries this basis as the cached one is carried.
 ///
-/// The question is NOT "is this policy as permissive as the one that built it"
-/// — that would make the answer depend on arrival order, so a permissive caller
-/// would get a dense or a streamed design according to who ran first. It is the
-/// symmetric one: do the two policies route this shape the same way? If they
-/// do, the cached artifact is the artifact this caller would have built. If
-/// they do not, the caller wanted a differently-carried copy of the same basis
-/// and gets one built for it.
+/// It does not ask whether `policy` is at least as permissive, for then a caller would get a dense
+/// or a streamed design according to who came first.
 fn route_matches_policy(
     cached: &CachedDuchonBasis,
     policy: &gam_runtime::resource::ResourcePolicy,
@@ -205,14 +144,11 @@ pub fn build_duchon_basiswithworkspace(
     build_duchon_basis_uncached(data, spec, workspace)
 }
 
-/// Dominant center-kernel eigenspace followed by the exact polynomial
-/// side-condition projection used by Duchon regression splines.
+/// A Duchon regression spline of low rank, as in mgcv: the `rank` eigenvectors of the center kernel
+/// with the largest eigenvalues by magnitude, and then the side conditions within their span.
 ///
-/// The center count controls Nyström resolution; `rank` independently controls
-/// the final spline width. This is the construction mgcv calls a low-rank
-/// Duchon spline: retain the `rank` eigenpairs of largest magnitude, then remove
-/// the polynomial component *inside that eigenspace*. Projecting the full
-/// center space first and truncating afterward is a different approximation.
+/// The number of centers sets how finely the kernel is resolved, `rank` how many columns the spline
+/// has. Side conditions first and truncation second would be another approximation.
 struct DuchonSpectralKernelChart {
     kernel_transform: Array2<f64>,
     bending_penalty: Array2<f64>,
@@ -382,36 +318,19 @@ fn build_duchon_basis_uncached(
     if periods.iter().any(Option::is_some) {
         return build_closed_duchon_basis(data, spec, centers, &periods);
     }
-    // `spec.power` is the LITERAL Duchon spectral power `s` at the basis layer.
-    // The kernel exponent is `2(p+s) − d`, so `power = 0` means `s = 0` — the
-    // integer-order Duchon kernel `r^{2(p)−d}` (its `r²·log r` log case in even
-    // `d`, which equals the thin-plate kernel) — and is honored verbatim, NOT
-    // read as "apply a default". The magic cubic default (no explicit power ⇒
-    // `s = (d−1)/2`, `φ(r)=r³`) is a REQUEST-LAYER choice the formula/CLI/pyffi
-    // front-ends resolve via `duchon_cubic_default`; the builder uses whatever
-    // `(nullspace_order, power)` it is handed, so both Duchon spectral powers —
-    // `s = 0` (thin-plate kernel) and `s = (d−1)/2` (fractional cubic) — are
-    // reachable through this one construction.
+    // `spec.power` is the spectral power `s` itself, and 0 is a power like any other: the kernel
+    // `r^(2p − d)` of a thin plate. A formula without a power has been given `(d − 1)/2`, which
+    // makes the kernel `r³`, before it comes here (`duchon_cubic_default`).
     ensure_centers_beyond_polynomials(centers.view(), spec.nullspace_order)?;
     let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
-    // Anisotropy is a literal model coordinate, including zero. The optimizer
-    // crosses the isotropic subspace; replacing zero by a knot-cloud seed
-    // makes the value discontinuous there and invalidates its analytic jets.
-    // Geometry initialization belongs before construction, outside this map.
+    // Contrasts of zero are taken as they are. The search crosses them, and starting values from
+    // the centers in their place would make the criterion jump there.
     let aniso = centered_aniso_contrasts(spec.aniso_log_scales.as_deref());
-    // The native reproducing-norm Gram penalty (`Primary`) is assembled from
-    // kernel VALUES at the center pairs (K_CC), so the build only requires the
-    // pointwise kernel to EXIST (`2(p+s) > d`). The penalties on slopes and
-    // second derivatives need more (`2(p+s) > d+1` / `> d+2`) and check it
-    // themselves; asking for it here would reject valid kernels — e.g. the
-    // `s=0` thin-plate `r²·log r` (`2(p+s)=d+2` in 2D).
+    // The kernel's own penalty needs its values alone, so `2(p + s) > d` is enough. The penalties
+    // on slopes and second derivatives need more and check it themselves: the thin plate's
+    // `r² ln r` in two dimensions has no second derivative at a center.
     //
-    // Validate the requested power itself. The scale-free native Gram
-    // (`length_scale=None`) evaluates the literal fractional `spec.power`; the
-    // hybrid Matérn-blended kernel (`length_scale=Some`) exists only for an
-    // integer `s` (the partial-fraction split of `(κ²+‖w‖²)^s`), so the
-    // validator refuses a fractional hybrid power rather than building some
-    // other order (#3541; gh#750 was one such request).
+    // A fractional power is refused with a length scale, not rounded (#3541, #750).
     validate_duchon_kernel_orders(hybrid_length_scale, p_order, spec.power, data.ncols())?;
     let poly_cols = polynomial_block_from_order(data, spec.nullspace_order).ncols();
     let spectral_basis = center_strategy_spectral_basis(&spec.center_strategy);
@@ -495,13 +414,9 @@ fn build_duchon_basis_uncached(
     let base_cols = kernel_transform.ncols() + poly_cols;
     let dense_bytes = dense_design_bytes(data.nrows(), base_cols);
     let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.policy());
-    // #1355: data-metric radial reparameterization `V`, frozen into metadata so
-    // predict / κ-trial rebuilds replay the exact fit-time rotated radial basis.
-    // A FROZEN `V` (predict / κ-trial / replay) is folded into the constrained
-    // kernel transform on EVERY path so the design stays consistent with the
-    // frozen penalty. A FRESH `V` is computed on every cold path: the dense
-    // builder obtains its realized Gram from the materialized kernel block,
-    // while the lazy builder streams the same Gram through the chunked operator.
+    // The rotation `V` of the kernel columns into the metric of the data (#1355). It is saved with
+    // the smooth, and a spec that carries one gets the same columns again, for a prediction or at
+    // another length scale.
     let mut frozen_radial_reparam: Option<Array2<f64>> = None;
     if let Some(v) = spec.radial_reparam.as_ref() {
         if v.nrows() != kernel_transform.ncols() {
@@ -532,9 +447,6 @@ fn build_duchon_basis_uncached(
             .transpose()?;
         let coeffs = length_scale
             .map(|ls| {
-                // Hybrid Matérn (length_scale = Some) uses the integer
-                // partial-fraction chain; assert at this boundary so the
-                // scale-free path stays fractional-clean.
                 duchon_inverse_length_scale(ls, "Duchon thin-plate basis").map(|kappa| {
                     duchon_partial_fraction_coeffs(
                         p_order,
@@ -552,12 +464,8 @@ fn build_duchon_basis_uncached(
         } else {
             None
         };
-        // Translation-invariant polynomial frame (#1375): build the explicit
-        // poly null-space columns at coordinates centered by the center-cloud
-        // per-axis mean, matching `build_duchon_basis_designwithworkspace` (dense
-        // path) and the side-condition `Z` (centered inside
-        // `kernel_constraint_nullspace`). The kernel block reads `data − centers`
-        // differences, so it is already translation-invariant and stays raw.
+        // The polynomials are centered at the mean of the centers, as in the dense path and in `Z`
+        // (#1375).
         let center_mean: Vec<f64> = (0..d)
             .map(|c| centers.column(c).sum() / (centers.nrows().max(1) as f64))
             .collect();
@@ -578,10 +486,7 @@ fn build_duchon_basis_uncached(
             coeffs.as_ref(),
             pure_poly_coeff.as_ref(),
         );
-        // Build the same kernel evaluator for the raw-Gram pass and the final
-        // operator.  The evaluator owns its anisotropic metric weights, so the
-        // two streamed passes share the exact function without sharing mutable
-        // state or materialising the n×p design.
+        // One kernel for the pass that sums the Gram matrix and one for the design.
         let make_kernel = || {
             let coeffs = coeffs.clone();
             let pure_poly_coeff = pure_poly_coeff;
@@ -617,12 +522,8 @@ fn build_duchon_basis_uncached(
                 raw * kernel_amp
             }) as Arc<dyn crate::chunked_kernel_design::SpatialKernelEvaluator>
         };
-        // The data-metric radial chart is a property of the represented kernel
-        // function, not of the isotropic special case.  Stream the raw
-        // constrained Gram for every cold lazy build, including anisotropic and
-        // operator-penalty configurations, then solve the same generalized
-        // eigenproblem as the dense path.  This keeps VᵀG_cV=I and
-        // VᵀΩ_cV=diag(μ) without ever allocating n×p.
+        // The same rotation as in the dense path, from a Gram matrix that is summed over blocks of
+        // rows.
         if spectral_basis.is_none() && frozen_radial_reparam.is_none() {
             let raw_gauge = Arc::new(gam_problem::Gauge::from_block_transforms(&[
                 kernel_transform.clone(),
@@ -681,37 +582,12 @@ fn build_duchon_basis_uncached(
         };
         (design, identifiability_transform)
     } else {
-        // #1355: dense path applies the data-metric radial reparameterization
-        // `V` (mirroring the thin-plate Wood-TPRS reparam) so the native
-        // penalty's cliff-less Mercer spectrum is replaced by the
-        // curvature-per-unit-data-variance spectrum (mgcv's cliff), removing the
-        // REML over-smoothing collapse to EDF = 1. `V` is frozen at the cold
-        // build and replayed verbatim from `spec.radial_reparam` on the
-        // predict / κ-trial paths.
-        // A FRESH `V` is computed only when no frozen reparam was supplied
-        // (`frozen_radial_reparam` already folded above on the replay paths). At
-        // that point `kernel_transform` is still the raw `Z`.
+        // A spec without a rotation gets one here ([`duchon_resolve_radial_chart`]), whatever
+        // penalties it has. Without it the penalty's spectrum falls smoothly to zero, and REML
+        // takes too many or too few degrees of freedom: 30 of 49 for a single bump in two
+        // dimensions, or a straight line (#1355).
         //
-        // The reparam is adopted for EVERY configuration, including the default
-        // all-on Hilbert scale (mass+tension active), whose blocks are assembled in
-        // the same `K·Z·V` frame as the design and the native `Primary` penalty.
-        // Skipping the reparam whenever operators were active (the old gate) left
-        // the default Duchon on the raw cliff-less Mercer spectrum, so REML
-        // over-selected EDF (a single 2-D bump fit to EDF≈30/49), which in turn
-        // made the fit a knife-edge unstable to ulp-level covariate rotation and
-        // unable to collapse toward the null on an irrelevant covariate. Restoring
-        // the cliff for the default is what makes those recoveries hold.
-        // When the fresh data-metric reparam is computed, its `raw` (un-rotated)
-        // design is built here from a full `n×k` kernel evaluation. That SAME
-        // realized design is the base of the final basis — rotating it by the
-        // adopted `V` gives the fit-time design without a second kernel pass —
-        // so carry it forward instead of rebuilding it below (#1718). This
-        // halves the cold-build kernel work for explicit native-only Duchon
-        // configurations (`all_disabled()`, no frozen reparam), closing their
-        // wall-time gap to `tps(x, z)` without changing default terms.
-        // The chart resolution itself lives in `duchon_resolve_radial_chart`, so
-        // the ψ-derivative context resolves the IDENTICAL frame from the same
-        // `(data, spec)` instead of assuming the raw `Z` (#2638).
+        // The design comes with it, so the kernel is evaluated once (#1718).
         let mut prebuilt_raw_basis: Option<Array2<f64>> = None;
         if spectral_basis.is_none()
             && frozen_radial_reparam.is_none()
@@ -762,9 +638,8 @@ fn build_duchon_basis_uncached(
             identifiability_transform,
         )
     };
-    // Each penalty has its own λ, so REML takes out what the data do not need: the norm of the
-    // kernel (`Primary`), the slopes of the polynomials (`DoublePenaltyNullspace`) and the lower
-    // orders.
+    // Each penalty has its own λ: the norm of the kernel (`Primary`), the slopes of the polynomials
+    // (`DoublePenaltyNullspace`) and the lower orders.
     let mut candidates = duchon_native_penalty_candidates_with_curvature(
         centers.view(),
         hybrid_length_scale,
@@ -797,11 +672,8 @@ fn build_duchon_basis_uncached(
         dropped_penalties: filtered.dropped,
         metadata: BasisMetadata::Duchon {
             centers,
-            // The builder standardizes nothing of its own — it emits
-            // `input_scale: ONE` — so the range it was handed IS this
-            // metadata's original-units range.  The term-collection wrapper
-            // that DID standardize replaces the scale and the range together
-            // (`term_specs.rs`), keeping the tag honest on both sides.
+            // The builder scales nothing, so this length scale is in the units it was given. A term
+            // that scaled its covariates replaces the scale and this together (`term_specs.rs`).
             length_scale: hybrid_length_scale.map(crate::OriginalUnits::new),
             periodic: spec.periodic.clone(),
             power: spec.power,
@@ -815,24 +687,11 @@ fn build_duchon_basis_uncached(
     })
 }
 
-/// Materialise the polynomial null-space block for a Duchon basis.
+/// All monomials of the degrees that `order` leaves free, at `points`: `C(d + r, r)` columns for
+/// the degree `r`.
 ///
-/// Returns an `(n, C(d+r, r))` matrix whose columns are all monomials of total
-/// degree `≤ r` evaluated at `points`, where `r` is the degree implied by
-/// `order` and `d = points.ncols()`.
-///
-/// | `order`        | columns        | content                      |
-/// |----------------|----------------|------------------------------|
-/// | `Zero`         | 1              | constant `1`                 |
-/// | `Linear`       | `d + 1`        | `[1, x₁, …, x_d]`           |
-/// | `Degree(k)`    | `C(d+k, k)`   | all monomials ≤ degree `k`   |
-///
-/// **Role in basis construction:**
-/// At *centers*, this block forms the side-condition matrix `Q` whose null
-/// space `null(Q^T)` is the kernel reparameterisation transform `Z`.  At
-/// *data rows*, the same block is appended as explicit unpenalized columns so
-/// the smooth can represent low-degree polynomial trends.  The column count
-/// equals `C(d + r, r)` by the stars-and-bars identity.
+/// At the centers they are the side conditions `Zᵀ P(C) = 0` on the kernel coefficients, at the
+/// rows they are the columns without a penalty of their kernel.
 pub(crate) fn polynomial_block_from_order(
     points: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
@@ -853,51 +712,29 @@ pub(crate) fn polynomial_block_from_order(
     }
 }
 
-/// How far the Duchon range floor sits above the spectral rank cutoff it is
-/// defined relative to: two decades.
-///
-/// The margin has to survive the later identifiability congruence `Tᵀ(·)T` and
-/// the Frobenius renormalization that happen between this floor and the point
-/// where the assembled block's rank is scored, while staying far below the
-/// statistical scale. It is a margin on the cutoff, never a magnitude of its
-/// own — hence a multiplier rather than a second literal.
+/// How many times the rank cutoff of a penalty the floor under a Duchon curvature is. The
+/// identifiability transform and the scaling to norm 1 come between this floor and the count of the
+/// rank, and two decades survive both.
 const RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF: f64 = 100.0;
 
-/// The eigenvalue [`duchon_curvature_factor`] lifts a spectrum's low
-/// modes to: [`RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF`] times the rank cutoff
-/// `analyze_penalty_block` scores the block with, at the embedded dimension.
+/// The value to which [`duchon_curvature_factor`] lifts smaller eigenvalues:
+/// [`RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF`] times the cutoff with which `analyze_penalty_block`
+/// counts the rank of the whole penalty, in which the curvature is a block.
 ///
-/// The value and its ψ-jet ([`duchon_range_floor_curvature_psi_jet`]) both read
-/// the floor here. The jet used to carry its own copy, `dim·1e-8·λ_max`, which
-/// was this floor while the cutoff was `dim·1e-10·λ_max`. `0f72c1e70e` (#2901)
-/// moved the cutoff to the eigensolver's band `dim·ε·λ_max` and the forward floor
-/// with it, and the jet kept `1e-8`: 4.5e5 times the floor the value applies. The
-/// jet then clamped every mode between the two, replacing its own `λ'` with the
-/// floor's, in a block whose value did not clamp it (gam#2735).
-///
-/// The cutoff is linear in `max|λ|`, so the floor is `c·max|λ|` with `c`
-/// constant in ψ, which is what the jet differentiates.
+/// The derivatives ([`duchon_range_floor_curvature_psi_jet`]) read it here too. A floor of their
+/// own that is larger replaces derivatives of eigenvalues that the penalty has not lifted
+/// (gam#2735). It is a constant times `max|λ|`, which is what they differentiate.
 pub(crate) fn duchon_range_floor(embedded_penalty_dim: usize, evals: &Array1<f64>) -> f64 {
     RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF
         * spectral_tolerance_for_dim(embedded_penalty_dim, evals)
 }
 
-/// First and second log-κ (ψ) derivatives of the range-floored curvature Gram.
+/// The curvature `Ω(ψ)` with its small eigenvalues lifted to the floor `φ = c·λ_max(Ω)`
+/// ([`duchon_range_floor`]), and its first and second derivative.
 ///
-/// The forward `duchon_native_penalty_candidates` ships the `Primary` block as
-/// `range_floor(Ω(ψ))`, where `range_floor` clamps every eigenvalue below
-/// `floor(ψ) = c·λ_max(Ω(ψ))` up to that floor (#1815), `c` read from
-/// [`duchon_range_floor`] so the value and this jet clamp the same modes.
-/// The clamp is a spectral function `Ω ↦ U max(Λ, φ) Uᵀ` whose threshold `φ`
-/// itself moves with ψ (through `λ_max`), so its ψ-derivative is NOT the plain
-/// `Ω'`: the near-null curvature modes — precisely the high-frequency modes with
-/// the *largest* `λ'` — are pinned to `φ(ψ)`, killing their own derivative and
-/// replacing it with `φ' = c·λ_max'`. Omitting this makes the analytic Primary
-/// log-κ gradient overstate the true (floored) penalty derivative by ~60% on a
-/// 1-D hybrid Duchon, desyncing the outer REML gradient from the cost it is
-/// built on. This helper differentiates the clamp exactly via the
-/// Daleckii–Krein calculus (first and second Fréchet derivatives of a spectral
-/// function) plus the explicit `φ(ψ)` dependence.
+/// It is `U max(Λ, φ) Uᵀ`, and `φ` moves with `ψ`. The lifted eigenvalues are those of the fast
+/// waves, whose own derivatives are the largest. They have `φ′` in place of them: `Ω′` alone would
+/// overstate the derivative of a one-dimensional spline by 60 % (#1815).
 pub(crate) struct RangeFloorPsiJet {
     pub value: Array2<f64>,
     pub first: Array2<f64>,
@@ -923,8 +760,6 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
         return Ok(passthrough());
     }
     let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
-    // Index of the eigenvalue of largest magnitude (mirrors `range_floor`'s
-    // `λ_max = max|λ|`; for the PSD curvature Gram this is the top eigenvalue).
     let mut imax = 0usize;
     let mut lam_max = 0.0_f64;
     for (i, &v) in evals.iter().enumerate() {
@@ -939,8 +774,7 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
     // The forward floor, and its ratio to `λ_max`: `φ(ψ) = c·λ_max(ψ)`.
     let floor = duchon_range_floor(embedded_penalty_dim.max(n), &evals);
     let c = floor / lam_max;
-    // No mode below the floor ⇒ the clamp is locally the identity, so the plain
-    // derivatives pass through unchanged (matches `range_floor`'s early return).
+    // Nothing is lifted.
     if !evals.iter().any(|&v| v.is_finite() && v < floor) {
         return Ok(passthrough());
     }
@@ -950,9 +784,8 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
     let a = u.t().dot(&sym_psi).dot(u);
     let a2 = u.t().dot(&sym_psi_psi).dot(u);
 
-    // Moving threshold φ(ψ) = c·λ_max(ψ). Hellmann–Feynman for the (assumed
-    // simple) extremal eigenvalue: λ_max' = sign·A_{imax,imax}; the standard
-    // second-order eigenvalue perturbation gives λ_max''.
+    // `φ = c·λ_max`, and the derivatives of a simple eigenvalue: `λ′ = uᵀΩ′u`, and for `λ″` the sum
+    // over the other eigenvectors.
     let sign = if evals[imax] >= 0.0 { 1.0 } else { -1.0 };
     let tol = 1e-9 * lam_max;
     let lam_max_prime = sign * a[[imax, imax]];
@@ -970,14 +803,13 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
     let floor_prime = c * lam_max_prime;
     let floor_pp = c * lam_max_pp;
 
-    // Scalar clamp g(λ) = max(λ, φ) and the indicator of the clamped subspace
-    // (∂g/∂φ = 1 on clamped modes, 0 otherwise).
+    // `g(λ) = max(λ, φ)`, and `∂g/∂φ`, which is 1 for a lifted eigenvalue.
     let g = |lam: f64| lam.max(floor);
     let gprime = |lam: f64| if lam > floor { 1.0 } else { 0.0 };
     let clamped = |lam: f64| if lam <= floor { 1.0 } else { 0.0 };
 
-    // First divided difference of g (Daleckii–Krein weight for the implicit
-    // Ω-dependence), and the same for the clamp indicator (∂Γ¹/∂φ).
+    // The first divided differences of `g` and of `∂g/∂φ`: the weights of the first derivative of a
+    // function of a matrix (Daleckii and Krein).
     let fdd = |la: f64, lb: f64| -> f64 {
         if (la - lb).abs() > tol {
             (g(la) - g(lb)) / (la - lb)
@@ -1003,8 +835,7 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
         }
     };
 
-    // Assemble the eigenbasis blocks, then rotate back with U (·) Uᵀ.
-    // Value: G = U diag(g(λ)) Uᵀ.
+    // All in the eigenbasis. The value is `U diag(g(λ)) Uᵀ`.
     let mut gam1 = Array2::<f64>::zeros((n, n)); // Γ¹ ⊙ · weight
     let mut gam_clamp = Array2::<f64>::zeros((n, n)); // ∂Γ¹/∂φ weight
     for i in 0..n {
@@ -1016,19 +847,13 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
     // Clamped-subspace projector in the eigenbasis (diagonal).
     let clamp_diag: Vec<f64> = evals.iter().map(|&l| clamped(l)).collect();
 
-    // First derivative in the eigenbasis:
-    //   B1 = Γ¹ ⊙ A            (implicit Ω-dependence, Daleckii–Krein)
-    //      + φ' · Π            (explicit moving-threshold dependence)
+    // `B₁ = Γ ⊙ A + φ′ Π`: what `Ω` moves, and what the floor moves.
     let mut b1 = &gam1 * &a;
     for i in 0..n {
         b1[[i, i]] += floor_prime * clamp_diag[i];
     }
 
-    // Second derivative in the eigenbasis:
-    //   B2 = Γ¹ ⊙ A2                                   (D_Ω h[Ω''])
-    //      + 2 · Σ_k sdd(λ_i,λ_k,λ_j) A_ik A_kj        (D²_Ω h[Ω',Ω'])
-    //      + 2 φ' · (∂Γ¹/∂φ ⊙ A)                        (cross Ω–φ term)
-    //      + φ'' · Π                                    (explicit φ'')
+    // `B₂ = Γ ⊙ A₂ + 2 Σ_k g[λ_i, λ_k, λ_j] A_ik A_kj + 2 φ′ (∂Γ/∂φ ⊙ A) + φ″ Π`.
     let mut b2 = &gam1 * &a2;
     // second Fréchet block
     for i in 0..n {
@@ -1116,24 +941,11 @@ pub(crate) fn monomial_basis_block(
     block
 }
 
-/// Row-order-canonical realized design Gram `symmetrize(KᵀK)` for the data-metric
-/// radial reparam (#1347/#1355).
+/// `KᵀK` for the rotation of a radial basis, with the rows added in the order of their values.
 ///
-/// `KᵀK = Σ_row (row)ᵀ(row)` is mathematically invariant to a pure row
-/// permutation of the training data, but `fast_atb` accumulates the outer
-/// products in the kernel block's stored (data) row order, so floating-point
-/// non-associativity lets a reordering perturb the Gram by an ulp. The reparam
-/// eigendecomposition fed by this Gram is near-degenerate (the thin-plate radial
-/// spectrum has a long low-curvature tail), so that ulp rotates its eigenvectors
-/// and makes the fitted `s(x, bs="tps")` basis — and hence the curve — depend on
-/// row order. That is the residual ~2e-7 row-permutation drift owed under
-/// gam#1378 that survives the value-anchored knot set and centroid seed (the
-/// local `bs="cr"/"ps"` bases never form this data-metric radial Gram, so they
-/// stayed bit-stable). Summing the rows in a canonical lexicographic (`total_cmp`)
-/// order gives the identical addition sequence for every permutation of the same
-/// unordered row set — the rows are a pure function of the data and genuinely
-/// equal rows contribute equal, order-free terms — so the Gram, its
-/// eigendecomposition, and the reparam become bit-identical across row order.
+/// The rotation has eigenvectors that nearly share an eigenvalue. In the order of the data the last
+/// bit of the sum depends on that order, the eigenvectors turn with it, and a fit changed by 2e-7
+/// when its rows were permuted (#1378).
 fn data_metric_design_gram(kernel_block: ArrayView2<'_, f64>) -> Array2<f64> {
     let n = kernel_block.nrows();
     let mut order: Vec<usize> = (0..n).collect();
@@ -1201,29 +1013,13 @@ pub(crate) fn transform_leading_columns(
         .map_err(|error| BasisError::InvalidInput(error.to_string()))
 }
 
-/// Selects which radial penalty eigenmodes to expose as basis columns.
+/// Which eigenvectors of the radial penalty `Ω` become columns: those above the rounding of its
+/// eigenvalues, `K·ε·λ_max`.
 ///
-/// The constrained radial penalty `Ω` is SPD in exact arithmetic — the
-/// polynomial null space `{1, x, …}` has already been removed by the gauge
-/// restriction, so every nonzero eigenvalue is a genuine bending direction
-/// and must be retained (this matches mgcv's thin-plate construction, which
-/// keeps all `k − M` radial modes and relies on REML, not basis truncation,
-/// to set the effective degrees of freedom). The only modes that are NOT
-/// real curvature directions are **roundoff dust**: eigenvalues at or below
-/// the LAPACK numerical-rank floor `K·ε·λ_max` (Golub & Van Loan, *Matrix
-/// Computations*, §2.5.6) are exact zeros polluted by floating-point error
-/// from the constraint restriction and carry no information.
-///
-/// The threshold is therefore the standard numerical-rank floor — derived,
-/// scale-free, and tuning-free. It deliberately does NOT prune low-but-real
-/// bending modes by magnitude: doing so was the #1271 hill-climb (a swept
-/// `max_eval·tol` cutoff) that over-pruned the nonlinear arms (lidar /
-/// by-factor truth recovery collapsed) while still missing the linear EDF
-/// bar. The genuine over-fit on near-linear data is a REML smoothing issue
-/// (the diagonalised radial penalty's wide eigenvalue spread under a single
-/// `λ` leaves a flat REML profile, so the outer optimiser terminates at an
-/// interior `λ` that under-smooths), not a basis-rank issue — pruning cannot
-/// fix it without destroying the bending capacity real data needs.
+/// The free polynomials are out of `Ω` already, so everything above it is a function that bends,
+/// and mgcv keeps all of those too. Leaving out small ones by a tolerance took curvature that real
+/// data need and did not cure what it was meant for, too many degrees of freedom on straight data
+/// (#1271).
 fn thin_plate_retained_radial_indices(evals: &Array1<f64>) -> Vec<usize> {
     let k = evals.len();
     if k == 0 {
@@ -1236,9 +1032,6 @@ fn thin_plate_retained_radial_indices(evals: &Array1<f64>) -> Vec<usize> {
     if !max_eval.is_finite() || max_eval <= 0.0 {
         return Vec::new();
     }
-    // Numerical-rank floor: anything at or below `K·ε·λ_max` is roundoff dust
-    // from the gauge restriction, not a real bending mode. Everything above it
-    // is genuine curvature and is kept.
     let num_floor = gam_linalg::roundoff::symmetric_spectrum_rounding_band(
         &evals.to_vec(),
     );
@@ -1273,35 +1066,20 @@ pub(crate) fn thin_plate_radial_reparam_from_constrained_penalty(
     Ok((evecs.select(Axis(1), &keep), evals.select(Axis(0), &keep)))
 }
 
-/// Thin-plate radial reparameterization in the **realized data metric** (#1347).
-///
-/// The penalty is the polyharmonic bending energy `Ω_c = Zᵀ K_CC Z` (the RKHS
-/// reproducing-norm Gram on the constrained kernel coefficients). gam's old
-/// reparam eigendecomposed `Ω_c` alone, laying its raw eigenvalues on the
-/// penalty diagonal. But the constraint `Z` has already quotiented out the
-/// `{1, x}` polynomial null space, so `Ω_c` is full-rank with a smooth Mercer
-/// tail and **no cliff** — its smallest eigenvalues are genuine low-curvature
-/// bending directions that nonetheless carry large variance over the data.
-/// Under a single REML `λ` those near-null modes cost almost nothing yet absorb
-/// EDF freely, over-fitting near-linear data (mean EDF ≈ 5.3 vs mgcv ≈ 2.1).
-///
-/// mgcv's TPRS instead penalizes bending energy **relative to the realized
-/// design metric** — equivalently it solves the generalized eigenproblem
+/// The rotation `V` of the kernel columns `K·Z` in which their penalty measures curvature per
+/// variance over the data (#1347). It solves
 ///
 /// ```text
-///   Ω_c v = μ G_c v ,   G_c = (K Z)ᵀ (K Z)
+/// Ω v = μ G v,   Ω = Zᵀ K_CC Z,   G = (K Z)ᵀ (K Z),
 /// ```
 ///
-/// where `G_c` is the Gram of the realized constrained kernel design columns.
-/// The eigenvalue `μ = (vᵀ Ω_c v)/(vᵀ G_c v)` is curvature per unit
-/// data-variance: it spreads the spectrum the way mgcv's does (top mode, a
-/// `0.77` second mode, then a clean geometric cliff to the tail), so a single
-/// `λ` can no longer buy near-free wiggle. The returned eigenvectors `V` are
-/// `G_c`-orthonormal (`Vᵀ G_c V = I`), so the rotated design `K Z V` has an
-/// identity Gram and the penalty is exactly `diag(μ) = Vᵀ Ω_c V` — which the
-/// frozen-replay / length-scale paths already recover via `diag(Vᵀ Ω_c V)`, so
-/// no downstream change is needed. The model space `span(K Z V) = span(K Z)` is
-/// unchanged (`V` is invertible), preserving full nonlinear capacity.
+/// and with `VᵀGV = I` the penalty is `diag(μ)`, `μ = VᵀΩV`. The columns span what they spanned
+/// before.
+///
+/// The eigenvalues of `Ω` alone fall smoothly to zero, since the free polynomials are out of it.
+/// Its last ones belong to functions that bend little and vary much over the data. They cost
+/// nothing under a single λ, and straight data got 5.3 degrees of freedom on average where mgcv
+/// gives them 2.1. The `μ` fall off a cliff after the second, as mgcv's do.
 pub(crate) fn thin_plate_radial_reparam_data_metric(
     omega_constrained: &Array2<f64>,
     design_gram: &Array2<f64>,
@@ -1317,8 +1095,8 @@ pub(crate) fn thin_plate_radial_reparam_data_metric(
     if k == 0 {
         return Ok((Array2::<f64>::zeros((0, 0)), Array1::<f64>::zeros(0)));
     }
-    // Whiten by G_c: G_c = U_g D_g U_gᵀ ; W = U_g D_g^{-1/2} (drop near-null G_c
-    // directions, which are design columns with no realized data support).
+    // `W = U_g D_g^(−1/2)` of `G = U_g D_g U_gᵀ`, without the directions in which the design has no
+    // data.
     let g_sym = symmetrize_penalty(design_gram);
     let (g_evals, g_evecs) =
         FaerEigh::eigh(&g_sym, Side::Lower).map_err(BasisError::LinalgError)?;
@@ -1360,51 +1138,22 @@ pub(crate) fn thin_plate_radial_reparam_data_metric(
     Ok((v_full.select(Axis(1), &keep), mu.select(Axis(0), &keep)))
 }
 
-/// The Duchon coefficient chart resolved against one `(data, spec)` pair: the
-/// adopted data-metric radial reparameterization `V` together with the realized
-/// pre-identifiability design expressed IN that chart.
-///
-/// See [`duchon_resolve_radial_chart`] for why this is a type rather than two
-/// inlined blocks.
+/// What [`duchon_resolve_radial_chart`] finds: the rotation of the kernel columns and the design in
+/// it.
 pub(crate) struct DuchonResolvedRadialChart {
-    /// The adopted reparam `V`, or `None` when none was adopted (degenerate
-    /// generalized eigenproblem, or no constrained kernel columns at all).
+    /// `V`, or `None` when no kernel column is left to rotate.
     pub(crate) reparam: Option<Array2<f64>>,
-    /// The realized pre-identifiability design in the resolved chart:
-    /// `[K·Z·V | P]` when `V` was adopted, `[K·Z | P]` otherwise.
+    /// `[K·Z·V | P]`, or `[K·Z | P]` without a `V`, before the identifiability transform.
     pub(crate) basis: Array2<f64>,
 }
 
-/// Resolve the Duchon coefficient chart for a spec that does not carry one.
+/// The rotation `V` ([`thin_plate_radial_reparam_data_metric`], #1355) for a spec that carries
+/// none, and the design in it.
 ///
-/// # Why this exists
-///
-/// `build_duchon_basis` ships every design column and every penalty in the
-/// `Z·V` frame, where `V` is the data-metric radial reparameterization (#1355)
-/// solving the generalized eigenproblem `Ω_c v = μ G_c v`. On a replay path
-/// (`spec.radial_reparam = Some(V)`) that chart is handed in. On a COLD path it
-/// is computed here — and until #2638 it was computed *only* here, inline in
-/// the forward builder, which meant every other consumer of the same spec
-/// silently assumed "no frozen reparam" ⇒ "no reparam", i.e. the raw `Z` frame.
-///
-/// That assumption is what broke the log-κ derivative surface. The ψ-jet
-/// builders fold `V` only `if let Some(v) = spec.radial_reparam`, so on a cold
-/// spec they assembled `dS/dψ` in the un-rotated `Z` frame — a right derivative
-/// of a matrix the forward never ships. Measured on the `_no_ident` fixture at
-/// ε = 1e-5: the returned Primary jet was 32× the true frozen-chart jet and the
-/// OperatorMass jet 242× too small, with the whole residual accounted for by
-/// chart motion (`|FD_cold − FD_frozen| = 2.49e-1` against a `|A − FD|` of
-/// 1.6e-5 once both sides sit in the same chart).
-///
-/// Routing both the forward and the derivative context through this one
-/// function makes the frame a property of `(data, spec)` rather than of which
-/// builder you happened to call.
-///
-/// # Cost
-///
-/// One `n×k` kernel materialization, which the caller gets back in
-/// [`DuchonResolvedRadialChart::basis`] — the rotated design is obtained as
-/// `(K·Z)·V = K·(Z·V)` rather than by a second kernel pass (#1718).
+/// Every column and every penalty of a Duchon spline is in the frame `Z·V`. A derivative in the
+/// frame `Z` belongs to a matrix that no fit uses, and it is wrong by a factor of up to 242
+/// (#2638). So whoever needs the frame of `(data, spec)` asks here. The kernel is evaluated once:
+/// the design is `(K·Z)·V` (#1718).
 pub(crate) fn duchon_resolve_radial_chart(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -1414,9 +1163,6 @@ pub(crate) fn duchon_resolve_radial_chart(
     workspace: &mut BasisWorkspace,
 ) -> Result<DuchonResolvedRadialChart, BasisError> {
     let hybrid_length_scale = spec.hybrid_length_scale()?;
-    // Build the un-rotated constrained kernel design once, take its realized
-    // Gram `G_c = (K·Z)ᵀ(K·Z)`, and solve `Ω_c v = μ G_c v` with
-    // `Ω_c = α²·ZᵀK_CC Z`.
     let raw = build_duchon_basis_designwithworkspace(
         data,
         centers,
@@ -1436,8 +1182,6 @@ pub(crate) fn duchon_resolve_radial_chart(
         });
     }
     let kernel_block = raw.slice(s![.., 0..kernel_cols]);
-    // Canonical row order so the realized Gram (and the near-degenerate reparam
-    // it feeds) is bit-identical under a pure row permutation (#1378).
     let design_gram = data_metric_design_gram(kernel_block);
     let omega_constrained = duchon_constrained_bending_penalty(
         centers,
@@ -1448,21 +1192,12 @@ pub(crate) fn duchon_resolve_radial_chart(
         kernel_transform,
     )?;
     let (v, _mu) = thin_plate_radial_reparam_data_metric(&omega_constrained, &design_gram)?;
-    // A degenerate reparam (no retained modes) would gut the basis; only adopt
-    // `V` when it preserves at least one radial column.
     if v.ncols() == 0 {
-        // No reparam adopted: `raw` already IS the fit-time design.
         return Ok(DuchonResolvedRadialChart {
             reparam: None,
             basis: raw,
         });
     }
-    // The fit-time design is `[K·Z·V | P] = [(K·Z)·V | P]`, where `K·Z` and `P`
-    // are exactly the kernel/poly blocks of `raw` (the reparam only
-    // right-multiplies the constrained kernel columns; the poly block is
-    // reparam-independent). So rotate `raw`'s kernel block by `V` in place
-    // rather than re-evaluating the kernel — the same model space the un-fused
-    // rebuild would produce.
     Ok(DuchonResolvedRadialChart {
         basis: transform_leading_columns(raw, &v)?,
         reparam: Some(v),
@@ -1489,26 +1224,16 @@ pub(crate) fn kernel_constraint_nullspace_from_matrix(
     if q == 0 {
         return Ok(Array2::<f64>::eye(k));
     }
-    // Constraint system Q^T alpha = 0. The trailing columns of the orthogonal
-    // factor in a column-pivoted QR of Q span null(Q^T).
     let (z, _) = rrqr_nullspace_basis(&constraint_matrix).map_err(BasisError::LinalgError)?;
     Ok(z)
 }
 
 
-/// Deterministically selects thin-plate knots via farthest-point sampling.
+/// Farthest-point sampling: every knot is the row farthest from those before it.
 ///
-/// This produces a space-filling subset without introducing RNG/state coupling.
-///
-/// Each step minimizes its composite key in extremum-then-refine order rather
-/// than by carrying a running incumbent: the two `O(1)` keys first, then — only
-/// over the rows that attain them, and only if there is more than one — the
-/// `O(n·d + n log n)` sorted support-distance profile. Lexicographic
-/// minimization is associative, so this is the same total preorder the incumbent
-/// scan applied; what changes is that the profile key is charged where it can
-/// still decide something instead of four times per outer iteration whether or
-/// not anything is tied. On data with no exact symmetry it is never built at all
-/// (#2420, Euclidean twin of the spherical selector's fix).
+/// Rows that tie are told apart by keys that neither a rotation nor another order of the rows
+/// changes. The last key, the sorted distances to all rows, costs `O(n·d + n log n)` and is made
+/// only for rows that still tie (#2420).
 pub fn select_thin_plate_knots(
     data: ArrayView2<f64>,
     num_knots: usize,
@@ -1614,14 +1339,8 @@ fn largest_of(values: &[f64]) -> f64 {
     lanes.iter().chain(rest).copied().fold(f64::NEG_INFINITY, f64::max)
 }
 
-/// [`select_thin_plate_knots`] as the row indices it selects, paired with the
-/// number of `O(n·d + n log n)` support-distance profiles the shared tie-break
-/// actually built getting there.
-///
-/// The count is a plain second return value rather than an observer callback:
-/// production ignores it, and tests read it to state the tie-break's cost
-/// contract in operation counts rather than in wall-clock noise — over the same
-/// production code path either way.
+/// The rows that [`select_thin_plate_knots`] takes, and how many sorted lists of distances it made
+/// for them. The tests hold the second against a bound.
 fn select_thin_plate_knot_rows(
     data: ArrayView2<f64>,
     num_knots: usize,
@@ -1649,42 +1368,14 @@ fn select_thin_plate_knot_rows(
         );
     }
 
-    // Rotation-equivariant maximin seed. The greedy farthest-point recursion
-    // below uses ONLY Euclidean distances, which are invariant under any rigid
-    // rotation of the covariates, so the only frame-dependent ingredients of
-    // the selected knot set are the seed point and the tie-break. A thin-plate
-    // spline is mathematically *exactly* rotation-invariant — its `r^{2m-d}`
-    // (log r) kernel depends only on the pairwise distance `r`, and its
-    // polynomial null space `span{1, x, …}` is mapped onto itself by any
-    // orthogonal map — so rotating the data must leave the fitted surface
-    // unchanged, which requires the knot SET to be rotation-invariant. The old
-    // lexicographically-smallest-coordinate seed broke exactly this: a rigid
-    // rotation changes which row is "lexicographically smallest", reseeding the
-    // recursion at a different physical point and selecting a genuinely
-    // different knot set — a 90° rotation about the centroid drifted the
-    // default `tps(x, z)` surface by ~2% of its range while a pure row
-    // permutation was bit-stable.
+    // The first knot is the row nearest to the mean. A thin plate does not change when its
+    // covariates are rotated, and all that follows reads distances alone, so the start must not
+    // depend on the axes either: with the smallest row in lexicographic order a quarter turn moved
+    // a surface by 2 % of its range.
     //
-    // Seed at the row nearest the data centroid instead. The centroid is
-    // rotation-EQUIVARIANT (it rotates rigidly with the data) and the
-    // nearest-row test is a Euclidean distance, so the SAME physical row is
-    // chosen in every rotated frame; both are pure functions of the unordered
-    // value set, so the seed also stays row-permutation invariant (gam#1378).
-    //
-    // The column sum is taken in CANONICAL (value-sorted) order rather than row
-    // order. A plain `for i in 0..n { s += data[[i, c]] }` accumulates in the
-    // data's ROW order, so floating-point round-off makes the result depend on
-    // that order: a pure row permutation re-sequences the additions and shifts
-    // the mean by an ulp. That ulp is enough to break the EXACT equidistance of
-    // points that are symmetric about the mean (the common 1-D case), so the
-    // `dist2_to_centroid` comparisons below stop reducing to the
-    // value-lexicographic tie-break and the seed — and hence the whole knot set
-    // — flips with row order. That is the residual ~1e-7 `s(x, bs="tps")`
-    // row-permutation drift owed under gam#1378 (value-anchored `bs="cr"/"ps"`
-    // stayed bit-stable because they never seed off this centroid). Sorting the
-    // column values yields the identical addition sequence for every permutation
-    // of the same data — all values are finite (guarded above), so `total_cmp`
-    // is a total order — restoring a bit-identical, order-independent centroid.
+    // The mean adds the values of a column in sorted order. In the order of the data its last bit
+    // depends on that order, which decides between two rows at the same distance, and with them all
+    // the knots (#1378).
     let centroid: Vec<f64> = (0..d)
         .map(|c| {
             let mut col: Vec<f64> = (0..n).map(|i| data[[i, c]]).collect();
@@ -1705,27 +1396,9 @@ fn select_thin_plate_knot_rows(
         })
         .collect();
 
-    // Rotation- and permutation-invariant tie-break on a candidate's distance
-    // profile to the whole support.  Lexicographic coordinate order is
-    // permutation-invariant, but it is NOT rotation-invariant: on symmetric
-    // clouds (regular grids, rings, centred designs) the centroid/fill-distance
-    // keys often tie exactly, and a rigid rotation can change which coordinate
-    // tuple is lexicographically smallest.  That reseeds the farthest-point
-    // recursion with a different physical row and breaks the isotropic Duchon /
-    // thin-plate equivariance contract.  The sorted multiset
-    // `{‖x_i - x_l‖² : l=1..n}` is a pure function of the unordered Euclidean
-    // geometry, so it survives both row permutations and rigid rotations.  Only
-    // A complete tie after this key is a nontrivial symmetry orbit. No
-    // permutation-equivariant rule can choose one distinct member of that
-    // orbit, so callers below retain the whole class atomically *when it fits the
-    // knot budget*; when a strict subset is unavoidable they cap it to the budget
-    // deterministically rather than refusing the fit (see the seed/loop notes).
-    // Only coincident rows are collapsed, because they generate the same kernel
-    // column.
-    // The profile's pairwise scalar: the squared Euclidean distance between two
-    // rows. It is a pure function of the unordered geometry, so the multiset it
-    // generates over the whole support survives both a rigid motion and a row
-    // permutation.
+    // Rows that tie are told apart by their sorted squared distances to all rows. On grids and
+    // rings the other keys often tie, and the order of the coordinates would change with a
+    // rotation. Rows that tie here as well are images of each other under a symmetry of the data.
     let pair_dist2 = |i: usize, j: usize| -> f64 {
         let mut distance2 = 0.0;
         for c in 0..d {
@@ -1740,10 +1413,7 @@ fn select_thin_plate_knot_rows(
             .find(|ordering| ordering.is_ne())
             .unwrap_or(std::cmp::Ordering::Equal)
     };
-    // Reduce an already-`O(1)`-tied candidate list to the rows attaining the
-    // lexicographically least sorted support-distance profile. The `O(n log n)`
-    // key is built once per distinct place among several, and not at all on data
-    // without an exact symmetry (see [`crate::basis::invariant_tie_break`]).
+    // The rows with the smallest list among `tied` ([`crate::basis::invariant_tie_break`]).
     let resolve_profile_tie = |tied: &[usize], builds: &mut usize| -> Vec<usize> {
         resolve_sorted_profile_tie(n, tied, &place_cmp, &pair_dist2, &mut |built: usize| *builds += built)
     };
@@ -1766,40 +1436,15 @@ fn select_thin_plate_knot_rows(
         distinct
     };
 
-    // Round-off-robust tie tolerance (#1818). The data's squared radius sets the
-    // scale of the maximin/centroid distances; a generic rigid rotation perturbs
-    // each of them by ~`ε·radius²`, so exact-equality tie-break gates let that
-    // round-off — rather than the intended rotation-invariant key — decide
-    // near-equidistant candidates, and a single flip cascades into a materially
-    // different knot set. `tie_tol` is the bound on that round-off itself, so
-    // near-ties are consistently resolved by the invariant support-distance
-    // profile in every rotated frame while genuine maximin gaps still decide.
+    // Distances that differ by no more than what a rotation of the data rounds count as equal.
+    // Otherwise the rounding decides between rows that tie, and one such choice changes all the
+    // knots after it (#1818).
     //
-    // The scale is the squared radius ITSELF, with no floor (gam#2750). It used
-    // to be `.max(1.0)`, which compares a squared LENGTH against the
-    // dimensionless number one and therefore turns the tolerance ABSOLUTE for
-    // every cloud smaller than unit radius — breaking both halves of the
-    // contract above at once. Measured on a 240-row 1-D chart scaled by `c`:
-    // at `c = 1e-3` the squared radius is `2.7e-7`, so the floor holds `tie_tol`
-    // at `1e-9` while the genuine maximin gap between neighbouring candidates is
-    // `~6e-10` — the tolerance is LARGER than the gap it was required to sit far
-    // below, every candidate ties, and the support-distance profile decides a
-    // selection it was only supposed to referee. The selected knots then stop
-    // being equivariant: the same configuration in metres and in millimetres
-    // yields different knots, and hence a different median nearest-node spacing,
-    // a different auto range, and a different basis.
-    //
-    // Without the floor every ingredient scales as `c²` — the squared distances,
-    // the squared radius, and the tolerance — so the comparisons are exactly
-    // invariant. A degenerate cloud (all rows coincident) gives `radius² = 0` and
-    // `tie_tol = 0`, which is the right test there: every squared distance is
-    // exactly zero, so exact equality already ties everything.
-    //
-    // The bound: a generic rotation re-expresses each coordinate through `d`
-    // rounded products, leaving at most `γ_d·max|x|` in it, and a squared distance
-    // of length at most `r` moves by at most `2·√d·r·2·√d·γ_d·max|x|` under such
-    // perturbations. It scales as `c²` with the data, like every distance it
-    // referees, and grows with the coordinates' offset exactly as the round-off does.
+    // A rotation leaves `γ_d·max|x|` in every coordinate, so a squared distance of length at most
+    // `r` moves by at most `2√d·r·2√d·γ_d·max|x|`. That scales with the square of the data, like
+    // the distances themselves, so the knots do not depend on the unit. A floor would undo that:
+    // with one of 1 on the squared radius, data a thousandth as wide had every candidate tied
+    // (gam#2750).
     let knot_scale2 = dist2_to_centroid.iter().copied().fold(0.0_f64, f64::max);
     let max_abs_coordinate = data.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
     let tie_tol = 4.0
@@ -1808,9 +1453,6 @@ fn select_thin_plate_knot_rows(
         * max_abs_coordinate
         * knot_scale2.sqrt();
 
-    // Seed = centroid-nearest row; near-equidistant rows (within `tie_tol`) are
-    // resolved by the invariant support-distance profile so the seed is a
-    // deterministic, rotation- and permutation-invariant function of the data.
     let seed_min = dist2_to_centroid
         .iter()
         .copied()
@@ -1819,20 +1461,10 @@ fn select_thin_plate_knot_rows(
         .filter(|&i| dist2_to_centroid[i] <= seed_min + tie_tol)
         .collect();
     let seed_class = resolve_profile_tie(&seed_tied, &mut profile_builds);
-    // When an indivisible symmetry orbit is larger than the entire knot budget,
-    // no rule can pick an *equivariant* strict subset of it — the orbit's members
-    // are interchangeable under the data's symmetry group (#2319). The previous
-    // behaviour refused the fit outright, which bricks the single most common
-    // gridded/lattice spatial input (an integer raster or designed grid has
-    // exactly-representable coordinates, so its corner/edge orbits tie exactly and
-    // exceed typical `k`). Refusing is strictly worse than a deterministic subset,
-    // so we cap the orbit to the budget by taking its lowest-row members. That
-    // choice is still rotation-equivariant — a rigid rotation preserves each row's
-    // identity, so the base and rotated fits select corresponding physical points
-    // and the knot set rotates with the data. Permutation-invariance is provably
-    // unattainable for a strict subset of an exact orbit, and is knowingly traded
-    // away only in that measure-zero case. Orbits that fit the budget are still
-    // taken atomically (whole), preserving both invariants exactly.
+    // Rows that are images of each other are taken all together, as no rule can prefer one of them.
+    // When they are more than the knots still wanted, the first of them in the data are taken: a
+    // grid is common and has to be fitted (#2319). The knots then still turn with the data, and
+    // depend on the order of its rows.
     let seed_orbit: Vec<usize> = distinct_orbit(&seed_class, &[])
         .into_iter()
         .take(num_knots)
@@ -1845,22 +1477,12 @@ fn select_thin_plate_knot_rows(
     nearest.add(&seed_orbit);
 
     while selected.len() < num_knots {
-        // Maximin: take the larger min-distance to the chosen set. Exact
-        // ties in it — common on regular grids and, under a generic
-        // rotation, wherever round-off perturbs two near-equidistant candidates —
-        // are resolved by a rotation-invariant key first (the larger distance to
-        // the centroid, which spreads knots outward and is a pure function of the
-        // unordered value set), and only by the invariant support-distance profile
-        // for points that also tie there. Both the maximin and the centroid keys
-        // use `tie_tol` (not exact equality) so sub-ulp coordinate perturbation
-        // can never decide the selection; this keeps the knot SET invariant under
-        // both rigid rotation and row permutation of the data.
+        // Farthest from the knots so far, then farthest from the mean, then the smallest list of
+        // distances.
         let max_val = nearest.largest();
         if !max_val.is_finite() {
             break;
         }
-        // Candidates within round-off tolerance of the maximin extremum, in
-        // canonical (ascending) row order.
         let mut candidates = nearest.rows_from(max_val - tie_tol);
         if candidates.is_empty() {
             break;
@@ -1871,17 +1493,8 @@ fn select_thin_plate_knot_rows(
             .map(|&i| dist2_to_centroid[i])
             .fold(f64::NEG_INFINITY, f64::max);
         candidates.retain(|&i| dist2_to_centroid[i] >= cand_max_centroid - tie_tol);
-        // Tertiary invariant key: smallest support-distance profile. A tie
-        // after every intrinsic key is an indivisible symmetry orbit. A single
-        // surviving candidate has already won every refinement of the keys it
-        // attained, so the profile is not built at all there.
         let candidates = resolve_profile_tie(&candidates, &mut profile_builds);
         let remaining = num_knots - selected.len();
-        // Cap an oversized indivisible orbit to the remaining budget rather than
-        // refusing the fit (see the seed-orbit note above): take its lowest-row
-        // members, which keeps the selection rotation-equivariant and always
-        // yields a fittable `num_knots`-center design. An orbit that fits is still
-        // completed atomically.
         let orbit: Vec<usize> = distinct_orbit(&candidates, &selected)
             .into_iter()
             .take(remaining)
@@ -1891,25 +1504,8 @@ fn select_thin_plate_knot_rows(
         selected.extend(orbit);
     }
 
-    // A request for more knots than the data has geometrically distinct points
-    // is not a malformed request — it is arithmetically unsatisfiable, and the
-    // largest satisfiable answer is every distinct point there is. Refusing here
-    // made a duplicate-heavy covariate a hard failure at BASIS CONSTRUCTION,
-    // before the rank-reduction machinery that exists precisely to handle it
-    // could see the design: `hard_fits_have_a_covariance_2718`
-    // asks for 60 centers from a fixture whose PC cloud is 4 points cycled over
-    // 160 rows, and its contract is that redundant centers are "rank-reduced
-    // before the joint audit" — its error arm explicitly excludes the joint
-    // audit's own `joint rank` / `dropped column` text.
-    //
-    // Clamping is what the surrounding code already assumes: `select_thin_plate_knots`
-    // sizes its returned matrix by `selected.len()`, never by `num_knots`. It is
-    // also the established convention for this family of libraries — mgcv reduces
-    // `k` to the number of unique covariate values and warns rather than erroring.
-    //
-    // The diagnostic is kept, as a warning: silently handing back a smaller basis
-    // than asked for would hide a genuine `centers=` typo, which is the one thing
-    // the old refusal was good at.
+    // Fewer distinct points than knots: every one of them is a knot, with a warning, as mgcv does
+    // it. The rest of the fit handles the smaller basis.
     if selected.is_empty() {
         crate::bail_invalid_basis!(
             "thin-plate knot selection found no geometrically distinct selectable points in {} rows",
@@ -1928,9 +1524,7 @@ fn select_thin_plate_knot_rows(
     Ok((selected, profile_builds))
 }
 
-/// The kernel of a thin plate as a function of squared distance. Everything that
-/// depends on the dimension alone is evaluated when it is built, not once per pair
-/// of points.
+/// The kernel of a thin plate as a function of the squared distance.
 #[derive(Clone, Copy, Debug)]
 pub enum ThinPlateKernel {
     /// `r³`, one covariate.
@@ -2104,21 +1698,9 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         crate::bail_invalid_basis!("thin-plate length_scale must be finite and positive");
     }
 
-    // Translation-invariant frame (#1269). The thin-plate kernel reads only
-    // coordinate *differences* `data − knots`, so it is already invariant to a
-    // covariate translation `x → x + c`; the polynomial null-space block
-    // `P = {1, x, x², …}` and the side-constraint nullspace `P(knots)ᵀα = 0`,
-    // however, are assembled at the *absolute* coordinate. When the covariate is
-    // offset (e.g. a centred-vs-raw "year", or this term's standardized axis
-    // carrying a large mean), the `{1, x}` columns become near-collinear, the
-    // design ill-conditions, and REML λ-selection lands in a slightly different
-    // basin — moving the fit by ~1% of signal range even though the model space
-    // is identical (`{1, x − x̄}` spans the same null space). Subtract the knot
-    // cloud's per-axis mean from both `data` and `knots` so the polynomial block
-    // is built in a location-standardized, well-conditioned frame. The knots are
-    // frozen (`UserProvided`) after fit, so this offset is identical at predict;
-    // and under `x → x + c` the knots (selected from the data) shift by the same
-    // `c`, so the centred coordinate — hence the whole basis — is invariant.
+    // Data and knots are taken from the mean of the knots. The kernel reads differences alone, but
+    // the polynomials do not: far from zero `1` and `x` are nearly parallel, and a shift of a
+    // covariate moved a fit by 1 % of its range (#1269).
     let knot_mean: Vec<f64> = (0..d)
         .map(|c| knots.column(c).sum() / (k.max(1) as f64))
         .collect();
@@ -2129,18 +1711,15 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         data_centered.column_mut(c).mapv_inplace(|v| v - mu);
         knots_centered.column_mut(c).mapv_inplace(|v| v - mu);
     }
-    // `thin_plate_side_conditions` mean-centers internally with this same knot
-    // mean; hand it the RAW knots so this builder and every metadata consumer
-    // (which only ever see the raw frozen centers) factor bit-identical inputs
-    // and share one cache entry.
+    // This centers the knots itself. It gets them as they are, like everybody who has only those a
+    // saved smooth holds, and shares one cache entry with them.
     let (order, z) = thin_plate_side_conditions(knots, &mut workspace.cache)?;
     let poly_cols = order.polynomials();
     let data = data_centered.view();
     let knots = knots_centered.view();
 
     let kernel = order.kernel();
-    // [K | P]: radial basis evaluations data -> knots, then all TPS null-space
-    // monomials of total degree < m.
+    // `[K | P]`: the kernel and the free polynomials.
     let mut basis = Array2::<f64>::zeros((n, k + poly_cols));
     basis
         .slice_mut(s![.., k..])
@@ -2162,11 +1741,8 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         });
     kernel_result?;
 
-    // Omega block on knots
     let omega = kernel.center_matrix(knots, length_scale)?;
 
-    // Enforce TPS side-constraint P(knots)^T α = 0 by projecting onto
-    // the nullspace of P(knots)^T.
     basis = transform_leading_columns(basis, &z)?;
     let omega_constrained = {
         let zt_o = fast_atb(&z, &omega);
@@ -2197,14 +1773,8 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
 
     let constrained_kernel_cols = z.ncols();
 
-    // Radial penalty eigenspace reparameterization. Eigendecompose
-    // Ω_constrained = V Λ V' and rotate the radial design columns into the
-    // same basis. This preserves the TPS model space while making the bending
-    // block diagonal. Numerically near-null radial directions are not part of
-    // the polynomial null space; keeping them as almost-free columns lets REML
-    // spend EDF on wiggle with effectively zero curvature cost (#1271). Drop
-    // them from the exposed basis so only genuinely penalized radial directions
-    // remain.
+    // The kernel columns are rotated so that the bending penalty is diagonal: by the `V` of the
+    // spec, or by one in the metric of these data.
     let (radial_reparam, radial_eigvals): (Array2<f64>, Array1<f64>) = if let Some(frozen) =
         frozen_radial_reparam
     {
@@ -2226,11 +1796,6 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     } else if constrained_kernel_cols == 0 {
         (Array2::<f64>::zeros((0, 0)), Array1::<f64>::zeros(0))
     } else {
-        // #1347: reparameterize in the realized data metric so the bending
-        // spectrum acquires mgcv's cliff (curvature per unit data-variance),
-        // rather than the cliff-less raw knot-Gram spectrum that lets REML buy
-        // near-free wiggle on near-linear data. G_c = (K Z)ᵀ (K Z).
-        // Canonical row order so the Gram is row-permutation invariant (#1378).
         let design_gram = data_metric_design_gram(basis.slice(s![.., ..constrained_kernel_cols]));
         thin_plate_radial_reparam_data_metric(&omega_constrained, &design_gram)?
     };
@@ -2243,10 +1808,8 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     for i in 0..kernel_cols {
         penalty_bending[[i, i]] = radial_eigvals[i];
     }
-    // Evaluate the active raw chart on its frozen knot support.  The resulting
-    // Gram is a compact domain quadrature for the represented function, so the
-    // double penalty measures the L2 size of the polynomial/null component
-    // instead of the arbitrary Euclidean size of its coefficient vector.
+    // The size of the free polynomials is measured on the function, by its values at the knots, and
+    // not on the coefficients.
     let center_kernel_rotated = if kernel_cols == 0 {
         Array2::<f64>::zeros((k, 0))
     } else {
@@ -2304,26 +1867,11 @@ pub(crate) fn constraint_nullspace(
     Ok(nullspace)
 }
 
-/// Compute Greville abscissae for a B-spline basis.
+/// The Greville abscissae `G_j = (t_{j+1} + … + t_{j+d}) / d` of a B-spline basis of degree `d`,
+/// one for each function.
 ///
-/// The Greville abscissa for basis function j is defined as:
-///   G_j = (1/d) × Σ_{k=1}^{d} t_{j+k}
-///
-/// These provide the "center" of support for each basis function and are used
-/// for geometric constraints that don't depend on observed data. A key property
-/// is that a linear function f(x) = a + bx has B-spline coefficients c_j = a + b·G_j,
-/// so constraining coefficients to be orthogonal to [1, G] removes linear functions
-/// from the representable space.
-///
-/// # Arguments
-/// * `knot_vector` - Full knot vector including boundary repetitions
-/// * `degree` - B-spline degree (typically 3 for cubic)
-///
-/// # Returns
-/// Array of Greville abscissae, one per basis function (length = n_knots - degree - 1)
-///
-/// # Errors
-/// Returns error if knot vector is too short or Greville abscissae are degenerate.
+/// `a + b·x` has the coefficients `a + b·G_j`, so coefficients orthogonal to `[1, G]` hold no
+/// straight line, whatever the data are.
 pub(crate) fn compute_greville_abscissae(
     knot_vector: &Array1<f64>,
     degree: usize,
@@ -2362,10 +1910,8 @@ pub(crate) fn compute_greville_abscissae(
         g[j] = sum * d_inv;
     }
 
-    // All Greville abscissae equal is a degenerate knot vector. Each abscissa is a
-    // sum of `degree` knots times the rounded 1/degree, so it carries the rounding
-    // of `degree + 1` operations over at most max|t|. A spread within twice that
-    // band cannot be told apart from zero, whatever the knots' units.
+    // Whether all are equal, up to the rounding of `degree + 1` operations on values of at most
+    // `max|t|`.
     let g_min = g.iter().cloned().fold(f64::INFINITY, f64::min);
     let g_max = g.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let knot_scale = knot_vector.iter().fold(0.0_f64, |acc, t| acc.max(t.abs()));
