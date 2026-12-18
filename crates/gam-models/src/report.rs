@@ -5,9 +5,10 @@ pub mod sparkline;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// Data structs: plain data only, no gam library types.
-// `gam_predict::model_report` computes every value.
+use gam_solve::model_types::{OuterCriterionCertificate, OuterStationarityCertificate};
+use gam_solve::rho_optimizer::asymptote_certificate::AsymptoteSide;
 
+/// What a report shows. `gam_predict::model_report` computes every value.
 pub struct ReportInput {
     pub model_path: String,
     pub family_name: String,
@@ -34,10 +35,8 @@ pub struct ReportInput {
     /// Final outer-objective gradient norm at the recorded solution, when the
     /// outer loop measured it (`None` for cache-hit / gradient-free exits).
     pub outer_gradient_norm: Option<f64>,
-    /// First-order optimality certificate (#934), when the fit recorded one.
-    /// Plain data so this crate stays free of gam library types; the caller maps
-    /// the fit's `OuterCriterionCertificate` into this row.
-    pub criterion_certificate: Option<CriterionCertificateRow>,
+    /// The fit's optimality certificate (#934), when it recorded one.
+    pub criterion_certificate: Option<OuterCriterionCertificate>,
     /// None when the canonical fit retained no total effective degrees of freedom.
     pub edf_total: Option<f64>,
     pub r_squared: Option<f64>,
@@ -80,106 +79,6 @@ pub struct EdfBlockRow {
     pub edf: f64,
     /// The fitted smoothing parameters of the block's penalties.
     pub lambdas: Vec<f64>,
-}
-
-/// First-order optimality evidence carried into a rendered report.
-pub enum CriterionStationarityRow {
-    AnalyticGradient {
-        grad_norm: f64,
-        projected_grad_norm: f64,
-        bound: f64,
-        /// Which standard produced `bound`, as `(label, derived_standard)`
-        /// (#2530). Beside the bound, because the bound alone spans nine orders
-        /// across the outer subsystem and names nothing on its own.
-        rung: (String, bool),
-    },
-    /// Stationary-at-asymptote (#2348): the interior (non-railed) coordinates
-    /// are gradient-stationary, and every railed coordinate is certified on a
-    /// confirmed exponential tail instead of a vanishing gradient.
-    /// `interior_projected_grad_norm` is compared against `bound`; `rails`
-    /// lists the coordinates certified by tail instead.
-    AsymptoteRail {
-        interior_projected_grad_norm: f64,
-        bound: f64,
-        /// Which standard produced `bound`, as `(label, derived_standard)`
-        /// (#2530). Beside the bound, because the bound alone spans nine orders
-        /// across the outer subsystem and names nothing on its own.
-        rung: (String, bool),
-        rails: Vec<AsymptoteRailRow>,
-    },
-}
-
-/// One outer coordinate certified stationary-at-asymptote rather than by a
-/// vanishing gradient (plain-data mirror of
-/// `gam_solve::model_types::RailCoordinate`, kept independent so this crate
-/// stays decoupled from the solver's internal types).
-pub struct AsymptoteRailRow {
-    pub index: usize,
-    /// `true` when railing toward `λ → ∞`, `false` toward `λ → 0`.
-    pub upper: bool,
-    pub tail_constant: f64,
-    pub value_gap: f64,
-    pub estimand_travel_bound: f64,
-}
-
-impl CriterionStationarityRow {
-    fn rendered_metrics(&self, stationary: bool) -> String {
-        let relation = if stationary { "\u{2264}" } else { ">" };
-        match self {
-            Self::AnalyticGradient {
-                grad_norm,
-                projected_grad_norm,
-                bound,
-                rung,
-            } => format!(
-                "|g|={grad_norm:.3e}, |Pg|={projected_grad_norm:.3e} {relation} bound={bound:.3e} (rung={}, derived_standard={})",
-                rung.0,
-                rung.1
-            ),
-            Self::AsymptoteRail {
-                interior_projected_grad_norm,
-                bound,
-                rung,
-                rails,
-            } => {
-                let rail_list = rails
-                    .iter()
-                    .map(|r| {
-                        let side = if r.upper {
-                            "\u{03bb}\u{2192}\u{221e}"
-                        } else {
-                            "\u{03bb}\u{2192}0"
-                        };
-                        format!("#{} ({side}, tail={:.3e})", r.index, r.tail_constant)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "stationary-at-asymptote: interior |Pg|={interior_projected_grad_norm:.3e} {relation} bound={bound:.3e}, rails=[{rail_list}] (rung={}, derived_standard={})",
-                    rung.0,
-                    rung.1
-                )
-            }
-        }
-    }
-}
-
-/// Optimality certificate row (#934, post-FD-purge): the fit's analytic KKT
-/// self-audit at the returned optimum, plus curvature-definiteness and λ-rail
-/// facts. `stationary` / `clean` are precomputed verdicts so the renderer never
-/// re-derives policy.
-pub struct CriterionCertificateRow {
-    pub stationarity: CriterionStationarityRow,
-    pub hessian_psd: Option<bool>,
-    pub lambdas_railed: Vec<usize>,
-    /// Per railed coordinate, the interval and margin it was judged against
-    /// (#2530): `(index, theta, lower, upper, margin)`. Empty when
-    /// nothing is railed. Rendered beside the indices so
-    /// the warning a user reads is checkable — an index alone cannot say which
-    /// box it met, and since #2462 the margin is per-coordinate.
-    pub railed_facts: Vec<(usize, f64, f64, f64, f64)>,
-    pub stationary: bool,
-    pub clean: bool,
 }
 
 pub struct CoefficientRow {
@@ -431,7 +330,7 @@ fn summary_section(input: &ReportInput) -> Section {
         pairs.push(("Outer Gradient Norm", format!("{g:.3e}")));
     }
     if let Some(certificate) = &input.criterion_certificate {
-        pairs.push(("Optimality Certificate", certificate.html()));
+        pairs.push(("Optimality Certificate", certificate_html(certificate)));
     }
     let items = lines(pairs.iter().map(|(label, value)| {
         format!(
@@ -450,41 +349,94 @@ fn summary_section(input: &ReportInput) -> Section {
     }
 }
 
-impl CriterionCertificateRow {
-    /// The verdict, with every fact that spoils a clean one.
-    fn html(&self) -> String {
-        if self.clean {
-            return format!(
-                "<span class=\"conv-ok\">stationary</span> ({})",
-                self.stationarity.rendered_metrics(true)
-            );
-        }
-        let mut flags = Vec::new();
-        if !self.stationary {
-            flags.push(format!("non-stationary ({})", self.stationarity.rendered_metrics(false)));
-        }
-        if self.hessian_psd == Some(false) {
-            flags.push("outer Hessian not positive semidefinite".to_string());
-        }
-        if !self.lambdas_railed.is_empty() {
-            let mut flag = format!("\u{03BB} railed at bound: {:?}", self.lambdas_railed);
-            if !self.railed_facts.is_empty() {
-                let facts: Vec<String> = self
-                    .railed_facts
-                    .iter()
-                    .map(|(index, theta, lower, upper, margin)| {
-                        format!(
-                            "#{index} \u{3B8}={theta:.4e} box=[{lower:.4e}, {upper:.4e}] \
-                             margin={margin:.2e}"
-                        )
-                    })
-                    .collect();
-                flag += &format!(" ({})", facts.join("; "));
-            }
-            flags.push(flag);
-        }
-        format!("<span class=\"conv-warn\">\u{26A0} {}</span>", esc(&flags.join("; ")))
+/// The verdict of a certificate, with every fact that spoils a clean one.
+fn certificate_html(certificate: &OuterCriterionCertificate) -> String {
+    if certificate.is_clean() {
+        return format!(
+            "<span class=\"conv-ok\">stationary</span> ({})",
+            stationarity_text(&certificate.stationarity, "\u{2264}")
+        );
     }
+    let mut flags = Vec::new();
+    if !certificate.is_stationary() {
+        flags.push(format!(
+            "non-stationary ({})",
+            stationarity_text(&certificate.stationarity, ">")
+        ));
+    }
+    if certificate.hessian_psd() == Some(false) {
+        flags.push("outer Hessian not positive semidefinite".to_string());
+    }
+    if !certificate.lambdas_railed.is_empty() {
+        let mut flag = format!("\u{03BB} railed at bound: {:?}", certificate.lambdas_railed);
+        if !certificate.railed_facts.is_empty() {
+            // The box and the margin make the warning checkable: both are the
+            // coordinate's own (#2462, #2530).
+            let facts: Vec<String> = certificate
+                .railed_facts
+                .iter()
+                .map(|fact| {
+                    format!(
+                        "#{} \u{3B8}={:.4e} box=[{:.4e}, {:.4e}] margin={:.2e}",
+                        fact.index, fact.theta, fact.lower, fact.upper, fact.margin
+                    )
+                })
+                .collect();
+            flag += &format!(" ({})", facts.join("; "));
+        }
+        flags.push(flag);
+    }
+    format!("<span class=\"conv-warn\">\u{26A0} {}</span>", esc(&flags.join("; ")))
+}
+
+/// The norms of a certificate, their `relation` to the bound, and the standard the
+/// bound comes from: the bound alone does not say which one that is (#2530).
+fn stationarity_text(stationarity: &OuterStationarityCertificate, relation: &str) -> String {
+    let (norms, rails, bound, rung) = match stationarity {
+        OuterStationarityCertificate::AnalyticGradient {
+            grad_norm,
+            projected_grad_norm,
+            bound,
+            rung,
+        } => (
+            format!("|g|={grad_norm:.3e}, |Pg|={projected_grad_norm:.3e}"),
+            String::new(),
+            bound,
+            rung,
+        ),
+        OuterStationarityCertificate::AsymptoteRail {
+            interior_projected_grad_norm,
+            bound,
+            rung,
+            rails,
+        } => {
+            let rails: Vec<String> = rails
+                .iter()
+                .map(|rail| {
+                    let limit = match rail.side {
+                        AsymptoteSide::Upper => "\u{221e}",
+                        AsymptoteSide::Lower => "0",
+                    };
+                    format!(
+                        "#{} (\u{03bb}\u{2192}{limit}, tail={:.3e})",
+                        rail.index, rail.tail_constant
+                    )
+                })
+                .collect();
+            (
+                format!(
+                    "stationary-at-asymptote: interior |Pg|={interior_projected_grad_norm:.3e}"
+                ),
+                format!(", rails=[{}]", rails.join(", ")),
+                bound,
+                rung,
+            )
+        }
+    };
+    format!(
+        "{norms} {relation} bound={bound:.3e}{rails} (rung={}, derived_standard={})",
+        rung.label, rung.derived_standard
+    )
 }
 
 fn coefficient_section(coefficients: &[CoefficientRow]) -> Section {
@@ -969,6 +921,9 @@ pub fn criterion_row(comparable: Option<f64>, raw: Option<f64>, fmt: impl Fn(f64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_solve::model_types::{
+        CertifiedRung, CurvatureEvidence, RailFaceKind, RailedCoordinateFact,
+    };
 
     // ── criterion words (#2627) ─────────────────────────────────────────────
 
@@ -1177,6 +1132,27 @@ mod tests {
         );
     }
 
+    fn stationary_certificate() -> OuterCriterionCertificate {
+        OuterCriterionCertificate {
+            stationarity: OuterStationarityCertificate::AnalyticGradient {
+                grad_norm: 2.0e-9,
+                projected_grad_norm: 1.0e-9,
+                bound: 1.0e-8,
+                rung: CertifiedRung {
+                    label: "solver-band".to_string(),
+                    derived_standard: false,
+                },
+            },
+            curvature: CurvatureEvidence::Measured { psd: true },
+            lambdas_railed: Vec::new(),
+            railed_facts: Vec::new(),
+            curvature_floor: None,
+            newton_polish: None,
+            criterion_error: None,
+            value_band: None,
+        }
+    }
+
     /// #2530 acceptance: a railed warning states the interval and margin each
     /// coordinate was judged against, not just its index.
     ///
@@ -1186,19 +1162,17 @@ mod tests {
     #[test]
     fn render_html_states_the_box_each_railed_coordinate_was_judged_against() {
         let mut input = minimal_input("y ~ s(x)");
-        input.criterion_certificate = Some(CriterionCertificateRow {
-            stationarity: CriterionStationarityRow::AnalyticGradient {
-                grad_norm: 2.0e-9,
-                projected_grad_norm: 1.0e-9,
-                bound: 1.0e-8,
-                rung: ("solver-band".to_string(), false),
-            },
-            hessian_psd: Some(true),
-            lambdas_railed: vec![3],
-            railed_facts: vec![(3, 29.994, -30.0, 30.0, 0.5)],
-            stationary: true,
-            clean: false,
-        });
+        let mut railed = stationary_certificate();
+        railed.lambdas_railed = vec![3];
+        railed.railed_facts = vec![RailedCoordinateFact {
+            index: 3,
+            theta: 29.994,
+            lower: -30.0,
+            upper: 30.0,
+            margin: 0.5,
+            face: RailFaceKind::Representability,
+        }];
+        input.criterion_certificate = Some(railed);
         let html = render_html(&input).unwrap();
         assert!(
             html.contains("railed at bound"),
@@ -1215,19 +1189,7 @@ mod tests {
     #[test]
     fn render_html_names_analytic_gradient_certificate_as_gradient() {
         let mut input = minimal_input("y ~ s(x)");
-        input.criterion_certificate = Some(CriterionCertificateRow {
-            stationarity: CriterionStationarityRow::AnalyticGradient {
-                grad_norm: 2.0e-9,
-                projected_grad_norm: 1.0e-9,
-                bound: 1.0e-8,
-                rung: ("solver-band".to_string(), false),
-            },
-            hessian_psd: Some(true),
-            lambdas_railed: Vec::new(),
-            railed_facts: Vec::new(),
-            stationary: true,
-            clean: true,
-        });
+        input.criterion_certificate = Some(stationary_certificate());
         let html = render_html(&input).unwrap();
         assert!(html.contains("|g|=2.000e-9"));
     }
