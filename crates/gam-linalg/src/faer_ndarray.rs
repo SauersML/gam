@@ -1288,15 +1288,6 @@ pub fn strict_symmetric_eigh<S: Data<Elem = f64>>(
     side: Side,
 ) -> Result<(Array1<f64>, Array2<f64>), FaerLinalgError> {
     let owned = matrix.to_owned();
-    if owned.nrows() == 0 || owned.nrows() != owned.ncols() {
-        return Err(FaerLinalgError::StrictSelfAdjointEigenInvalidInput {
-            reason: format!(
-                "expected non-empty square matrix, got {}x{}",
-                owned.nrows(),
-                owned.ncols()
-            ),
-        });
-    }
     crate::utils::validate_finite_symmetric_matrix(
         &owned,
         assembly,
