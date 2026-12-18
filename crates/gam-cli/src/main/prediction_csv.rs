@@ -11,19 +11,20 @@ pub(crate) struct IdColumn {
 impl IdColumn {
     /// Reads the column as text ([`gam::data::load_column_text`]): the numeric encoder would turn
     /// `00123` into `123` and round int64 keys above 2^53 onto their neighbours.
-    pub(crate) fn read(path: &Path, name: Option<&str>, rows: usize) -> Result<Option<Self>, String> {
+    pub(crate) fn read(path: &Path, name: Option<&str>, rows: usize) -> CliResult<Option<Self>> {
         let Some(name) = name else {
             return Ok(None);
         };
         if name.trim().is_empty() {
-            return Err("--id-column must be a non-empty column name".to_string());
+            return Err("--id-column must be a non-empty column name".into());
         }
-        let values = gam::data::load_column_text(path, name).map_err(|e| e.to_string())?;
+        let values = gam::data::load_column_text(path, name)?;
         if values.len() != rows {
             return Err(format!(
                 "id column '{name}' row count {} does not match prediction row count {rows}",
                 values.len()
-            ));
+            )
+            .into());
         }
         Ok(Some(Self {
             name: name.to_string(),
