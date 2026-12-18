@@ -45,6 +45,8 @@ mod bernoulli_log_jet_3317_tests;
 #[cfg(test)]
 mod gaussian_row_log_free_tests;
 #[cfg(test)]
+mod likelihood_rows_tests;
+#[cfg(test)]
 mod negative_curvature_saddle_3318_tests;
 #[cfg(test)]
 mod residuals_tests;
@@ -62,7 +64,7 @@ mod tests;
 // named re-exports so their exact visibility — and crate-facing `pub` API — is
 // preserved; globbing them too would double-import every name listed there.
 pub(crate) use curvature::*;
-pub use curvature::row_likelihood_derivatives;
+pub use curvature::{LikelihoodRows, likelihood_rows};
 pub use deviance::*;
 pub(crate) use dispersion::*;
 pub(crate) use family_state::*;

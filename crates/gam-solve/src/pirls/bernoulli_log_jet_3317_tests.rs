@@ -52,13 +52,13 @@ const REFERENCE: [(StandardLink, f64, [f64; 6], [f64; 6]); 32] = [
 ];
 
 /// Whether a side's jet is accurate to rounding whatever that side's probability. Logit's two
-/// sides are both `−log(1+e^{∓η})`, cloglog's complement is `−e^η` and loglog's mean is
-/// `−e^{−η}`.
-fn side_keeps_relative_accuracy(link: StandardLink, mean_side: bool) -> bool {
+/// sides are both `−log(1+e^{∓η})`, cloglog's complement is `−e^η`, loglog's mean is
+/// `−e^{−η}`, and the other side of the last two has a series while it is below a hundredth.
+fn side_keeps_relative_accuracy(link: StandardLink, eta: f64, mean_side: bool) -> bool {
     match link {
         StandardLink::Logit => true,
-        StandardLink::CLogLog => !mean_side,
-        StandardLink::LogLog => mean_side,
+        StandardLink::CLogLog => !mean_side || eta.exp() <= 0.01,
+        StandardLink::LogLog => mean_side || (-eta).exp() <= 0.01,
         _ => false,
     }
 }
@@ -87,7 +87,7 @@ fn bernoulli_log_jets_match_a_400_digit_reference_3317() {
             // absolute, `~ε·ρ^m`. Everywhere else it is relative to rounding: measured worst
             // `7e-14` (cloglog η = 5.26, the mean side, `u·ε` conditioning of `1 − e^{−u}`).
             let rho = 1.0 + want[0].abs();
-            let own_tail = probability < 0.5 && !side_keeps_relative_accuracy(link, mean_side);
+            let own_tail = probability < 0.5 && !side_keeps_relative_accuracy(link, eta, mean_side);
             for order in 0..6 {
                 let cancellation = if own_tail {
                     64.0 * f64::EPSILON * rho.powi(order as i32 + 1)
