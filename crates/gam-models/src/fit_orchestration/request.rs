@@ -458,7 +458,6 @@ pub struct FitConfig {
     pub frozen_ctn: Option<crate::inference::ctn::FrozenCtn>,
 
     // Fitting options
-    pub scale_dimensions: bool,
     /// Spatial length-scale/anisotropy optimization policy shared by every
     /// formula family. Front ends must set model-wide spatial knobs here rather
     /// than mutating a request after materialization.
@@ -552,7 +551,6 @@ impl Default for FitConfig {
             expectile_tau: None,
             ctn_stage1: None,
             frozen_ctn: None,
-            scale_dimensions: false,
             spatial_optimization: SpatialLengthScaleOptimizationOptions::default(),
             firth: false,
             gpu_policy: gam_gpu::GpuPolicy::Auto,

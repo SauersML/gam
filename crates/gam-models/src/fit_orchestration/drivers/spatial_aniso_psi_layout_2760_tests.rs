@@ -48,7 +48,7 @@ mod spatial_aniso_psi_layout_2760_tests {
                         power: 2.0,
                         nullspace_order: DuchonNullspaceOrder::Linear,
                         identifiability: SpatialIdentifiability::default(),
-                        // The `--scale-dimensions` request: one log-scale per axis.
+                        // What `scale_dims=true` asks for: one log-scale per axis.
                         aniso_log_scales: Some(vec![0.0; AXES]),
                         operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                         boundary: OneDimensionalBoundary::Open,

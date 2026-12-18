@@ -263,7 +263,6 @@ pub(crate) fn fit_chain(formula: String, dataset: &EncodedDataset, config: &FitC
             family: Some("transformation-normal".to_string()),
             transformation_normal_config: Some(recipe.config.clone()),
             weight_column: recipe.weight_column.clone(), offset_column: recipe.offset_column.clone(),
-            scale_dimensions: config.scale_dimensions,
             spatial_optimization: config.spatial_optimization.clone(),
             ..FitConfig::default() };
         let stage_formula =

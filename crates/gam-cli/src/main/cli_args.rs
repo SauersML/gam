@@ -192,7 +192,6 @@ pub(crate) struct FitArgs {
             "threshold_time_k",
             "sigma_time_k",
             "slope_time_k",
-            "scale_dimensions",
         ]
     )]
     pub(crate) request: Option<PathBuf>,
@@ -318,10 +317,6 @@ pub(crate) struct FitArgs {
     /// Omitted = a slope that is constant within a person.
     #[arg(long = "slope-time-k", value_parser = parse_positive_usize_cli)]
     pub(crate) slope_time_k: Option<usize>,
-    /// Learn how much each axis matters in every `matern(...)` and `duchon(...)` term.
-    /// `scale_dims=true` or `scale_dims=false` on a term overrides this.
-    #[arg(long = "scale-dimensions", default_value_t = false)]
-    pub(crate) scale_dimensions: bool,
     /// The manifold that the response lies on: `sphere`, `simplex`, `spd`, `grassmann(k=2)`,
     /// `stiefel(k=2)`, `poincare` or `constant_curvature(curvature=0.5)`. The left side of the
     /// formula is then only a label. Of the other settings, only `--weights-column` applies.

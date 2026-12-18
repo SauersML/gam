@@ -212,9 +212,6 @@ pub(crate) fn resolve_fit_request_config(
         fit_config.frozen_ctn = Some(crate::inference::ctn::FrozenCtn(Box::new(model.payload().clone())));
     }
     fit_config.link = json_config.link;
-    if let Some(flag) = json_config.scale_dimensions {
-        fit_config.scale_dimensions = flag;
-    }
     if let Some(formula) = json_config.noise_formula {
         fit_config.noise_formula = Some(formula);
     }
@@ -559,20 +556,18 @@ mod tests {
                 }),
             },
             ParityCase {
-                name: "noise formula slope z column and scale dimensions",
+                name: "noise formula slope and z column",
                 cli: {
                     let mut input = base_cli();
                     input.noise_formula = Some("~ s(age) + treatment".to_string());
                     input.slope_formula = Some("~ s(dose)".to_string());
                     input.z_column = Some("dose".to_string());
-                    input.scale_dimensions = true;
                     input
                 },
                 json: json!({
                     "noise_formula": "~ s(age) + treatment",
                     "slope_formula": "~ s(dose)",
-                    "z_column": "dose",
-                    "scale_dimensions": true
+                    "z_column": "dose"
                 }),
             },
             ParityCase {

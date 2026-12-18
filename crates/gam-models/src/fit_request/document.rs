@@ -132,8 +132,6 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision_hyperpriors: Option<BTreeMap<String, PrecisionHyperpriorDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scale_dimensions: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub slope_time_degree: Option<usize>,
     /// Number of B-spline basis functions on the `log t` margin of the
     /// survival marginal-slope slope block (gam#2765, gam#2767). Omitted =

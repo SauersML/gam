@@ -121,7 +121,7 @@ one, the score behaves differently there.
   `noise_offset=` does the same for a known part of the slope.
 - **Extra genetic features**: `residual_columns=[...]` adds columns that the score
   left out, all shrunk together. Each must have mean zero given the covariates.
-- **Several principal components**: use `matern(pc1, pc2, pc3)` in both formulas
-  with `scale_dimensions=True`.
+- **Several principal components**: use `matern(pc1, pc2, pc3, scale_dims=true)`
+  in both formulas.
 - **Frailty** (survival): `frailty_kind="gaussian-shift"` with a fixed
   `frailty_sd`.

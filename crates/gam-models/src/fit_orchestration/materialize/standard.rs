@@ -43,7 +43,6 @@ pub(crate) fn materialize_standard<'a>(
         data,
         col_map,
         &mut inference_notes,
-        config.scale_dimensions,
         &config.smooths,
         config
             .adaptive_resolution

@@ -3455,7 +3455,7 @@ fn spatial_kappa_incumbent(
     };
     // Sync knot-cloud-derived aniso contrasts from the built bases back
     // into the spec so the optimizer starts from the geometry-informed η values
-    // rather than the zero sentinel from --scale-dimensions.
+    // rather than the zeros that `scale_dims=true` writes.
     sync_aniso_contrasts(&mut resolvedspec, &best.design.smooth);
     if spatial_terms.is_empty() {
         return refit_term_collection_at_fitted_strengths(

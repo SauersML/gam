@@ -67,10 +67,10 @@ def hard(row: dict[str, str]) -> tuple[str, Model]:
         "default duchon": (f"s({x}, bs=duchon, centers={k})", ""),  # mgcv has no such kernel
     }[basis]
     if slope:
-        options = {"family": "bernoulli-marginal-slope", "z_column": "x1", "slope_formula": gam}
         if kind.endswith("one range per axis"):
-            options["scale_dimensions"] = True
-        elif kind.endswith("pooled score law"):
+            gam = gam.removesuffix(")") + ", scale_dims=true)"
+        options = {"family": "bernoulli-marginal-slope", "z_column": "x1", "slope_formula": gam}
+        if kind.endswith("pooled score law"):
             options["config"] = {"latent_measure": "global-empirical"}
     elif kind:
         gam += f" + link(type={kind})"

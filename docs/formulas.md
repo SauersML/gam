@@ -238,9 +238,9 @@ and its slope meet at 0 and 24. `origin=` moves the start. See
 
 - **Length scale.** `matern` learns its length scale. A number, such as
   `length_scale=0.5`, fixes it.
-- **Different relevance per axis.** `scale_dims=true` on `matern` or `duchon`
-  learns how much each axis matters. `scale_dimensions=True` in `gamfit.fit`
-  turns it on for every such term.
+- **Different relevance per axis.** `scale_dims=true` on `matern`, `duchon` or
+  `tps` learns how much each axis matters. A thin plate then has a slope penalty
+  for each axis, and takes neither `length_scale=` nor `double_penalty=`.
 - **More centres** (`k`) capture finer detail and take longer.
 
 ```python
