@@ -480,9 +480,15 @@ pub(super) fn dense(design: Array2<f64>) -> DesignMatrix {
     DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design))
 }
 
-/// The solver's spec has the first copy of a stacked design.
+/// A spec's `design` has one row per observation, so of a stacked design it has the first copy, and
+/// the whole one is what the solver forms η with.
 fn spec(design: &Array2<f64>) -> ParameterBlockSpec {
-    spec_from_dense("block", design.slice(s![..N, ..]).to_owned())
+    let stacked = design.nrows() > N;
+    ParameterBlockSpec {
+        stacked_design: stacked.then(|| dense(design.clone())),
+        stacked_offset: stacked.then(|| Array1::zeros(design.nrows())),
+        ..spec_from_dense("block", design.slice(s![..N, ..]).to_owned())
+    }
 }
 
 pub(super) fn block(design: &Array2<f64>, beta: ArrayView1<'_, f64>) -> ParameterBlockState {
