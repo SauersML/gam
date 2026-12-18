@@ -205,8 +205,9 @@ where
 /// row kernel. The test decides this, because library code must not depend on how it was built.
 ///
 /// `scripts/speed_gates.py` finds the gates by their call of `SpeedGate::open` in a `#[test]`, runs
-/// exactly those, and refuses a run in which one didn't execute. A gate that is dropped unfinished,
-/// or finished without a cell, has verified nothing and panics.
+/// exactly those, and refuses a run in which one didn't execute. No workflow starts it on its own,
+/// so a comment at each gate has the last times with their date and processor. A gate that is
+/// dropped unfinished, or finished without a cell, has verified nothing and panics.
 pub struct SpeedGate {
     token: &'static str,
     cells: usize,
