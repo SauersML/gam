@@ -198,16 +198,9 @@ mod tests {
                 let event = f64::from(u8::from(failure <= censoring && !(g && without_events)));
                 let weight = f64::from(1 + i % 2);
                 [entry, exit, event, x, weight, mean_offset, noise_offset, f64::from(u8::from(g))]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec()
-                    .into()
             });
             let headers = ["entry", "exit", "event", "x", "w", "o", "on", "g"];
-            let data = gam_data::encode_recordswith_inferred_schema(
-                headers.map(str::to_string).to_vec(),
-                rows.collect(),
-            )
-            .expect("encoded rows");
+            let data = gam_data::EncodedDataset::from_rows(headers, rows);
             let config = FitConfig {
                 survival_likelihood: Some("location-scale".to_string()),
                 survival_distribution: "gaussian".to_string(),

@@ -153,16 +153,9 @@ mod tests {
                     uniform(0.754_877_666_25) < normal_cdf(index)
                 }));
                 [y, x, z, f64::from(1 + i % 2), offset, slope_offset]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec()
-                    .into()
             });
             let headers = ["y", "x", "z", "w", "o", "os"];
-            let data = gam_data::encode_recordswith_inferred_schema(
-                headers.map(str::to_string).to_vec(),
-                rows.collect(),
-            )
-            .expect("encoded rows");
+            let data = gam_data::EncodedDataset::from_rows(headers, rows);
             let config = FitConfig {
                 family: Some("bernoulli-marginal-slope".to_string()),
                 slope_formula: Some(slope_formula.to_string()),

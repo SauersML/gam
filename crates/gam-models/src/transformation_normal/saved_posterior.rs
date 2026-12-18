@@ -108,15 +108,8 @@ mod tests {
                 let offset = 0.2 * f64::from(i % 3);
                 let y = (0.5 * x + 0.6 * (noise - offset)).exp();
                 [y, x, f64::from(1 + i % 2), offset]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec()
-                    .into()
             });
-            let data = gam_data::encode_recordswith_inferred_schema(
-                ["y", "x", "w", "o"].map(str::to_string).to_vec(),
-                rows.collect(),
-            )
-            .expect("encoded rows");
+            let data = gam_data::EncodedDataset::from_rows(["y", "x", "w", "o"], rows);
             let config = FitConfig {
                 family: Some("transformation-normal".to_string()),
                 weight_column: Some("w".to_string()),

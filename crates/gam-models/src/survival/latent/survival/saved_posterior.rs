@@ -204,16 +204,9 @@ mod tests {
                 let right = left.floor() + 1.0;
                 let [g, weight] = [f64::from(u8::from(g)), f64::from(1 + i % 2)];
                 [entry, exit, left, right, event, x, weight, offset, g]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec()
-                    .into()
             });
             let headers = ["entry", "exit", "left", "right", "event", "x", "w", "o", "g"];
-            let data = gam_data::encode_recordswith_inferred_schema(
-                headers.map(str::to_string).to_vec(),
-                rows.collect(),
-            )
-            .expect("encoded rows");
+            let data = gam_data::EncodedDataset::from_rows(headers, rows);
             let config = FitConfig {
                 survival_likelihood: Some(likelihood.to_string()),
                 baseline_target: "weibull".to_string(),
