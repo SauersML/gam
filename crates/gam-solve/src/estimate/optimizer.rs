@@ -398,10 +398,7 @@ pub(crate) fn optimize_external_design_with_specs(
                 constrained_posterior.as_ref(),
             )?;
         }
-        if nearest.is_none()
-            && cfg.likelihood.spec.has_curved_mean()
-            && !dispersion.is_zero
-        {
+        if nearest.is_none() && !dispersion.is_zero {
             posterior_center = posterior_center::posterior_center(
                 &fit,
                 factors.inverse(),

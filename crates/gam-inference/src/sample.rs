@@ -254,7 +254,7 @@ fn refuse_withheld_covariance(
 }
 
 /// Draw iid samples from the fit's PUBLISHED Gaussian posterior
-/// approximation `N(mode, V)`, where `V` is the smoothing-corrected `Vp`
+/// approximation `N(mean, V)`, where `V` is the smoothing-corrected `Vp`
 /// whenever the fit carries one and the conditional `Vb = cov_scale·H⁻¹`
 /// otherwise — the same choice `summary()` and the default
 /// `predict(interval=...)` make, so one fitted object publishes one
@@ -275,11 +275,7 @@ pub(crate) fn sample_normal_approximation(
 ) -> Result<PosteriorSamples, WorkflowError> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     refuse_withheld_covariance(&fit, rationale)?;
-    let mut mode = fit.beta.clone();
-    if let Some(shift) = fit.posterior_shift()? {
-        mode += shift;
-    }
-    let p = mode.len();
+    let p = fit.beta.len();
     if p == 0 {
         return Err(FitFailure::input(format!(
             "{rationale}: cannot sample from an empty coefficient vector"
@@ -317,19 +313,14 @@ pub(crate) fn sample_normal_approximation(
         })?;
         Ok((factor.lower_triangular(), source))
     };
-    // Under a curved link the draws are those of the posterior's nearest normal.
-    let nearest = fit.nearest_normal().map(|nearest| {
-        [&nearest.corrected, &nearest.conditional]
-            .map(|root| root.as_ref().map(|root| root.dot(&root.t())))
-    });
-    let covariances = match &nearest {
-        Some([corrected, conditional]) => (corrected.as_ref(), conditional.as_ref()),
-        None => (fit.beta_covariance_corrected(), fit.beta_covariance()),
+    let moments = |source| Ok::<_, WorkflowError>(fit.posterior_moments(source)?.map(|law| (law, source)));
+    let law = match moments(InferenceCovarianceMode::SmoothingCorrected)? {
+        Some(law) => Some(law),
+        None => moments(InferenceCovarianceMode::Conditional)?,
     };
-    let (coloring, covariance) = match covariances {
-        (Some(corrected), _) => published(corrected, InferenceCovarianceMode::SmoothingCorrected)?,
-        (None, Some(conditional)) => published(conditional, InferenceCovarianceMode::Conditional)?,
-        (None, None) => {
+    let (mean, (coloring, covariance)) = match law {
+        Some(((mean, covariance), source)) => (mean, published(&covariance, source)?),
+        None => {
             let h = fit.penalized_hessian().ok_or_else(|| {
                 FitFailure::input(format!(
                     "{rationale}: the fit saved neither a covariance nor the penalised Hessian; \
@@ -382,7 +373,7 @@ pub(crate) fn sample_normal_approximation(
             }
             let root =
                 back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p)) * sqrt_cov_scale;
-            (root, InferenceCovarianceMode::Conditional)
+            (fit.beta.clone(), (root, InferenceCovarianceMode::Conditional))
         }
     };
 
@@ -399,7 +390,7 @@ pub(crate) fn sample_normal_approximation(
         ));
         rows.mapv_inplace(|_| standard_normal(&mut rng));
     }
-    let samples = normals.dot(&coloring.t()) + &mode;
+    let samples = normals.dot(&coloring.t()) + &mean;
 
     Ok(PosteriorSamples::independent(samples, covariance))
 }

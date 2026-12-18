@@ -45,9 +45,12 @@ impl AffineCoefficientFrame {
 /// ever substituted for another.
 #[derive(Clone, Debug, Default)]
 pub struct AffineCovariances {
-    /// The centre of the posterior they are the covariances of. Under a curved link it is not the
-    /// fitted coefficients, which are the posterior's mode. `None` where it could not be found.
+    /// The centre of the posterior that has the conditional covariance. Under a curved link it is not
+    /// the fitted coefficients, which are the posterior's mode. `None` where it could not be found.
     pub center: Option<Array1<f64>>,
+    /// The centre of the one that has the smoothing-corrected covariance, the average over the
+    /// smoothing parameters. `None` where it could not be found, and without that covariance.
+    pub center_smoothing_corrected: Option<Array1<f64>>,
     /// Conditional Bayesian covariance `Vb = Var(beta | lambda_hat)`. Under a curved link it and the
     /// next are those of the normal nearest to the posterior, not the curvature at the mode.
     pub conditional: Option<Array2<f64>>,
@@ -90,17 +93,22 @@ impl AffineDesign {
 }
 
 fn fitted_covariances(fit: &gam_solve::estimate::UnifiedFitResult) -> AffineCovariances {
-    let [conditional, smoothing_corrected] = match fit.nearest_normal() {
-        Some(nearest) => [&nearest.conditional, &nearest.corrected]
-            .map(|root| root.as_ref().map(|root| root.dot(&root.t()))),
-        None => [fit.beta_covariance(), fit.beta_covariance_corrected()].map(|matrix| matrix.cloned()),
+    use gam_solve::model_types::InferenceCovarianceMode::{Conditional, SmoothingCorrected};
+
+    let center = |mode| match fit.posterior_shift(mode) {
+        Ok(Some(shift)) => Some(&fit.beta + shift),
+        Ok(None) => Some(fit.beta.clone()),
+        Err(_) => None,
     };
+    let covariance = |mode, published: Option<&Array2<f64>>| match fit.posterior_root(mode) {
+        Some(root) => Some(root.dot(&root.t())),
+        None => published.cloned(),
+    };
+    let smoothing_corrected = covariance(SmoothingCorrected, fit.beta_covariance_corrected());
     AffineCovariances {
-        center: fit.posterior_shift().ok().map(|shift| match shift {
-            Some(shift) => &fit.beta + shift,
-            None => fit.beta.clone(),
-        }),
-        conditional,
+        center: center(Conditional),
+        center_smoothing_corrected: smoothing_corrected.as_ref().and(center(SmoothingCorrected)),
+        conditional: covariance(Conditional, fit.beta_covariance()),
         smoothing_corrected,
         frequentist: fit.beta_covariance_ve().cloned(),
     }

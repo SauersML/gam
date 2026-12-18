@@ -124,6 +124,7 @@ impl ResponseUnits {
             *covariance *= variance;
         }
         fit.artifacts.covariance_roots.carry(|root| root * scale);
+        fit.artifacts.posterior_center.carry(|shift| shift * scale, |root| root * scale);
         if let Some(geometry) = fit.geometry.as_mut() {
             if let Some(posterior) = geometry.constrained_posterior.as_mut() {
                 posterior.rescale(scale, locate);

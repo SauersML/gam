@@ -54,12 +54,11 @@ def _predict(model: Any, grid: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return {key: np.asarray(table[key]) for key in table.keys()}
 
 
-def _center(model: Any, grid: dict[str, Any]) -> Any:
-    """The centre of the posterior of η."""
+def _center(model: Any, grid: dict[str, Any], *, averaged: bool) -> Any:
+    """The centre of the posterior of η, at the fitted smoothing parameters or averaged over them."""
     design = model.design_matrix(grid)
-    return np.asarray(design.offset) + np.asarray(design.matrix) @ np.asarray(
-        design.posterior_center
-    )
+    center = design.posterior_center_smoothing_corrected if averaged else design.posterior_center
+    return np.asarray(design.offset) + np.asarray(design.matrix) @ np.asarray(center)
 
 
 def _gauss_hermite_moments(link: Any, mean: Any, sd: Any) -> tuple[Any, Any]:
@@ -117,10 +116,15 @@ def test_the_columns_name_what_they_estimate(family: str) -> None:
     np.testing.assert_allclose(
         plugin, _INVERSE_LINK[family](out["linear_predictor_plugin"].astype(float)), rtol=1e-12
     )
-    # The default prediction is the posterior mean, and only a straight link makes them equal.
+    # The default prediction is the posterior mean. Under a straight link it is the curve averaged
+    # over the smoothing parameters, which the interval has in its middle.
     np.testing.assert_array_equal(model.predict(grid), out["posterior_mean"])
-    gap = np.max(np.abs(out["posterior_mean"].astype(float) - plugin))
-    assert gap == 0.0 if family == "gaussian" else gap > 1e-6
+    mean = out["posterior_mean"].astype(float)
+    assert np.max(np.abs(mean - plugin)) > 1e-6
+    if family == "gaussian":
+        np.testing.assert_allclose(mean, _center(model, grid, averaged=True), rtol=1e-9)
+        ends = out["posterior_mean_lower"].astype(float) + out["posterior_mean_upper"].astype(float)
+        np.testing.assert_allclose(mean, ends / 2.0, rtol=1e-9)
 
 
 def test_the_probabilities_add_up_to_the_events() -> None:
@@ -192,7 +196,7 @@ def test_response_band_is_the_inverse_link_of_the_eta_quantiles(family: str) -> 
     model = gamfit.fit(_simulate(family, seed=12), "y ~ s(x, k=10)", family=family)
     grid = {"x": np.linspace(0.02, 0.98, 25)}
     out = _predict(model, grid)
-    eta = _center(model, grid)
+    eta = _center(model, grid, averaged=True)
     sd = out["linear_predictor_standard_error"].astype(float)
     link = _INVERSE_LINK[family]
     np.testing.assert_allclose(out["posterior_mean_lower"], link(eta - _Z * sd), rtol=1e-9)
@@ -225,7 +229,7 @@ def test_posterior_sd_of_mean_is_the_same_integral_as_the_mean(family: str) -> N
     # covariance, so both moments come from one η posterior.
     grid = {"x": np.linspace(0.02, 0.98, 25)}
     out = _predict(model, grid, covariance_mode="conditional")
-    eta = _center(model, grid)
+    eta = _center(model, grid, averaged=False)
     sd = out["linear_predictor_standard_error"].astype(float)
     mean, variance = _gauss_hermite_moments(_INVERSE_LINK[family], eta, sd)
     np.testing.assert_allclose(out["posterior_mean"], mean, rtol=1e-7)
@@ -262,7 +266,7 @@ def test_saturated_logit_posterior_sd_does_not_collapse() -> None:
     model = gamfit.fit({"x": x, "y": y}, "y ~ s(x)", family="binomial")
     grid = {"x": np.array([-100.0, 0.5, 100.0])}
     out = _predict(model, grid, covariance_mode="conditional")
-    eta = _center(model, grid)
+    eta = _center(model, grid, averaged=False)
     sd = out["linear_predictor_standard_error"].astype(float)
     assert np.all(sd[[0, 2]] > 10.0), sd
     mean, variance = _logistic_normal_moments(eta, sd)

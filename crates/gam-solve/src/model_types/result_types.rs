@@ -1,6 +1,7 @@
 use faer::Side;
 use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::model_types::{Dispersion, EstimationError};
 use gam_linalg::faer_ndarray::FaerCholesky;
@@ -1280,24 +1281,56 @@ pub enum FaceSearch {
     NotCertified { reason: String },
 }
 
-/// The normal law that stands for the posterior of the coefficients. The published coefficients are
-/// the mode of a fit without inequality constraints and the published covariances have its curvature.
-/// Under a curved link the mode of a skewed posterior is not its mean, and the nearest normal
-/// has another width.
+/// The normal laws that stand for the posterior of the coefficients. The published coefficients are
+/// the mode of a fit without inequality constraints at its best smoothing parameters, and the
+/// published covariances are about them. The mean of the posterior is elsewhere under a curved link,
+/// where the posterior is skewed, and where the smoothing parameters are uncertain: the best ones can
+/// flatten a curve that most of the others leave bent.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum PosteriorCenter {
     /// At the published coefficients.
     #[default]
     AtCoefficients,
-    /// This far from the published coefficients.
-    Shifted {
-        shift: Array1<f64>,
-        /// Of its covariances, `None` where the published ones are near enough. The corrected one is
-        /// the published one, moved by what moves the conditional one.
-        roots: Option<CovarianceRoots>,
+    /// Beside them.
+    Beside {
+        /// At the fitted smoothing parameters.
+        conditional: NormalLaw,
+        /// Averaged over the smoothing parameters. `None` for a fit without such a covariance.
+        corrected: Option<NormalLaw>,
     },
     /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
     NotFound(String),
+}
+
+impl PosteriorCenter {
+    /// Moves the laws to other coordinates of the coefficients, their shifts by `vector` and their
+    /// roots by `matrix`.
+    pub fn carry(
+        &mut self,
+        vector: impl Fn(&Array1<f64>) -> Array1<f64>,
+        matrix: impl Fn(&Array2<f64>) -> Array2<f64>,
+    ) {
+        let Self::Beside { conditional, corrected } = self else {
+            return;
+        };
+        for law in std::iter::once(conditional).chain(corrected) {
+            if let Some(shift) = &mut law.shift {
+                *shift = vector(shift);
+            }
+            if let Some(root) = &mut law.root {
+                *root = matrix(root);
+            }
+        }
+    }
+}
+
+/// A normal law of the coefficients, as far as it is not the published one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NormalLaw {
+    /// Its centre less the published coefficients. `None` where they are its centre.
+    pub shift: Option<Array1<f64>>,
+    /// `R` with `R·Rᵀ` its covariance. `None` where the published one is near enough.
+    pub root: Option<Array2<f64>>,
 }
 
 /// `R` with `R·Rᵀ = V` for the covariances `V` of a fit, one row a coefficient.
@@ -1330,7 +1363,7 @@ impl CovarianceRoots {
 pub struct FitArtifacts {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub pirls: Option<crate::pirls::PirlsResult>,
-    /// Read through [`UnifiedFitResult::posterior_shift`].
+    /// Read through [`UnifiedFitResult::posterior_shift`] and [`UnifiedFitResult::posterior_root`].
     pub posterior_center: PosteriorCenter,
     /// Read through [`UnifiedFitResult::beta_covariance_root`] and
     /// [`UnifiedFitResult::beta_covariance_corrected_root`].
@@ -2804,25 +2837,60 @@ impl UnifiedFitResult {
         Ok(())
     }
 
-    /// The centre of the posterior less the published coefficients, `None` where they are the
-    /// centre. A fit whose posterior has no centre refuses, with the reason.
-    pub fn posterior_shift(&self) -> Result<Option<&Array1<f64>>, EstimationError> {
-        match &self.artifacts.posterior_center {
-            PosteriorCenter::AtCoefficients => Ok(None),
-            PosteriorCenter::Shifted { shift, .. } => Ok(Some(shift)),
-            PosteriorCenter::NotFound(reason) => {
-                Err(EstimationError::InvalidInput(reason.clone()))
+    /// The normal law under `mode`, where it is not the published one.
+    fn normal_law(&self, mode: InferenceCovarianceMode) -> Option<&NormalLaw> {
+        let PosteriorCenter::Beside { conditional, corrected } = &self.artifacts.posterior_center
+        else {
+            return None;
+        };
+        match mode {
+            InferenceCovarianceMode::SmoothingCorrected if self.has_smoothing_coordinate() => {
+                corrected.as_ref()
+            }
+            // Where nothing was smoothed the two are one law.
+            InferenceCovarianceMode::SmoothingCorrected | InferenceCovarianceMode::Conditional => {
+                Some(conditional)
             }
         }
     }
 
-    /// Roots of the covariances of the posterior's nearest normal, `None` where the published ones
-    /// are its own.
-    pub fn nearest_normal(&self) -> Option<&CovarianceRoots> {
-        match &self.artifacts.posterior_center {
-            PosteriorCenter::Shifted { roots, .. } => roots.as_ref(),
-            PosteriorCenter::AtCoefficients | PosteriorCenter::NotFound(_) => None,
+    /// The centre of the posterior under `mode` less the published coefficients, `None` where they are
+    /// the centre. A fit whose posterior has no centre refuses, with the reason.
+    pub fn posterior_shift(
+        &self,
+        mode: InferenceCovarianceMode,
+    ) -> Result<Option<&Array1<f64>>, EstimationError> {
+        if let PosteriorCenter::NotFound(reason) = &self.artifacts.posterior_center {
+            return Err(EstimationError::InvalidInput(reason.clone()));
         }
+        Ok(self.normal_law(mode).and_then(|law| law.shift.as_ref()))
+    }
+
+    /// `R` with `R·Rᵀ` the covariance about the centre of the posterior under `mode`, `None` where it
+    /// is the published covariance.
+    pub fn posterior_root(&self, mode: InferenceCovarianceMode) -> Option<&Array2<f64>> {
+        self.normal_law(mode).and_then(|law| law.root.as_ref())
+    }
+
+    /// The mean and the covariance of the coefficients under `mode`. `None` for a fit without that
+    /// covariance. A fit whose posterior has no centre refuses.
+    pub fn posterior_moments(
+        &self,
+        mode: InferenceCovarianceMode,
+    ) -> Result<Option<(Array1<f64>, Cow<'_, Array2<f64>>)>, EstimationError> {
+        let mean = match self.posterior_shift(mode)? {
+            Some(shift) => &self.beta + shift,
+            None => self.beta.clone(),
+        };
+        let covariance = match self.posterior_root(mode) {
+            Some(root) => Some(Cow::Owned(root.dot(&root.t()))),
+            None => match mode {
+                InferenceCovarianceMode::Conditional => self.beta_covariance(),
+                InferenceCovarianceMode::SmoothingCorrected => self.beta_covariance_corrected(),
+            }
+            .map(Cow::Borrowed),
+        };
+        Ok(covariance.map(|covariance| (mean, covariance)))
     }
 
     /// Assemble a fit from parts that prove a converged one and agree with each other.
@@ -3019,29 +3087,24 @@ impl UnifiedFitResult {
     /// The posterior's centre and the roots of the covariances have the coefficients' coordinates.
     fn validate_centre_and_roots(&self) -> Result<(), EstimationError> {
         let p = self.beta.len();
-        if let PosteriorCenter::Shifted { shift, roots } = &self.artifacts.posterior_center {
-            finite("posterior_center", shift)?;
-            if let Some(CovarianceRoots { conditional, corrected }) = roots {
-                for root in [conditional, corrected].into_iter().flatten() {
-                    finite("posterior_center", root)?;
-                    if root.nrows() != p {
-                        bail_fit_result_invariant!(
-                            "UnifiedFitResult has a nearest normal of {} coefficients for {p}",
-                            root.nrows()
-                        );
-                    }
+        if let PosteriorCenter::Beside { conditional, corrected } = &self.artifacts.posterior_center {
+            for NormalLaw { shift, root } in std::iter::once(conditional).chain(corrected) {
+                if let Some(shift) = shift {
+                    finite("posterior_center", shift)?;
                 }
-                let lacks_corrected = self.covariance_corrected.is_some() && corrected.is_none();
-                if conditional.is_none() || lacks_corrected {
+                if let Some(root) = root {
+                    finite("posterior_center", root)?;
+                }
+                let rows = [shift.as_ref().map(Array1::len), root.as_ref().map(Array2::nrows)];
+                if let Some(rows) = rows.into_iter().flatten().find(|&rows| rows != p) {
                     bail_fit_result_invariant!(
-                        "UnifiedFitResult has a nearest normal without one of its covariances"
+                        "UnifiedFitResult has a posterior law of {rows} coefficients for {p}"
                     );
                 }
             }
-            if shift.len() != p {
+            if self.covariance_corrected.is_some() && corrected.is_none() {
                 bail_fit_result_invariant!(
-                    "UnifiedFitResult posterior centre has {} coordinates for {p} coefficients",
-                    shift.len()
+                    "UnifiedFitResult has a posterior law without its smoothing-corrected part"
                 );
             }
         }
@@ -3471,7 +3534,7 @@ impl UnifiedFitResult {
                 "a covariance correction cannot reach standard errors published without their covariance"
             );
         }
-        if self.nearest_normal().is_some() {
+        if self.posterior_root(InferenceCovarianceMode::Conditional).is_some() {
             crate::bail_invalid_estim!(
                 "a covariance correction cannot reach the posterior's nearest normal"
             );
@@ -3503,6 +3566,13 @@ impl UnifiedFitResult {
         self.covariance_corrected = corrected("smoothing-corrected", &self.covariance_corrected)?;
         self.covariance_conditional = conditional;
         self.artifacts.covariance_roots = CovarianceRoots::default();
+        // The published covariances are about the coefficients, and what is added is known for them
+        // alone.
+        if let PosteriorCenter::Beside { conditional, corrected } =
+            &mut self.artifacts.posterior_center
+        {
+            *corrected = corrected.take().map(|_| conditional.clone());
+        }
         Ok(())
     }
 
@@ -3568,12 +3638,7 @@ impl UnifiedFitResult {
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
         let lift = |root: &Array2<f64>| frame.t_full.dot(root);
-        if let PosteriorCenter::Shifted { shift, roots } = &mut lifted.artifacts.posterior_center {
-            *shift = frame.t_full.dot(shift);
-            if let Some(roots) = roots {
-                roots.carry(lift);
-            }
-        }
+        lifted.artifacts.posterior_center.carry(|shift| frame.t_full.dot(shift), lift);
         lifted.artifacts.covariance_roots.carry(lift);
         let of_inference = lifted.inference.as_mut().map(|inference| {
             [
