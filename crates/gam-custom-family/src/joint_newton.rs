@@ -467,7 +467,7 @@ impl ObjectiveAccumulation {
 
     /// What a comparison of `F = −ℓ + ½βᵀS_λβ − Φ` at two coefficient vectors
     /// accumulates. The penalty is charged as its root form sums it
-    /// ([`crate::blockwise_solve::BlockPenaltyRoots::value`], #2954).
+    /// ([`BlockPenaltyRoots::value`], #2954).
     pub(crate) fn between_endpoints(
         likelihood_rows: usize,
         penalty_entries: usize,

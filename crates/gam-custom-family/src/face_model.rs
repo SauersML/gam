@@ -163,7 +163,7 @@ impl FaceModel {
         } else {
             free_shift.max(clearance - lowest)
         };
-        let walls = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
+        let walls = shift_linear_constraints_to_delta(constraints, beta)?;
         let origin = Array1::<f64>::zeros(beta.len());
         let mut active = self.pinned.clone();
         let aim = 0.5 * (TRUST_BOUNDARY_SHARE + 1.0) * radius;
@@ -326,7 +326,7 @@ fn pinned_rows(
     }
     let normals = &constraints.gather_rows(&tight)?.a / root;
     let gradient = -(rhs / root);
-    let face = crate::blockwise_solve::positive_multiplier_face(&normals, &gradient).ok_or_else(
+    let face = positive_multiplier_face(&normals, &gradient).ok_or_else(
         || {
             CustomFamilyError::trial_point(format!(
                 "the multipliers of the {} constraint rows tight at this iterate could not be \

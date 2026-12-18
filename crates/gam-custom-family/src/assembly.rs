@@ -1,6 +1,5 @@
-//! Inner-assembly construction, the unified joint cost/gradient
-//! evaluators, the joint outer-evaluate entry points, and block-local penalty assembly, split out of
-//! `outer_objective.rs` by concern (#1145). Re-exported via `custom_family`.
+//! The outer criterion at one coefficient mode: its value, gradient and Hessian, and how the
+//! penalties and the constraint rows of a block move with the hyperparameters.
 
 use super::*;
 
