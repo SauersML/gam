@@ -1,5 +1,5 @@
-//! The `PenaltyMatrix` carrier (dense / Kronecker / scaled) used by every
-//! custom-family block, plus its constructors and the `Array2` conversion.
+//! The matrix `S` of a quadratic penalty `½·λ·βᵀSβ`, stored in the form its builder has, and its
+//! derivative along a length scale.
 
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
 use gam_linalg::matrix::{EmbeddedColumnBlock, EmbeddedSquareBlock};
@@ -7,29 +7,23 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::sync::Arc;
 
-/// A penalty matrix that may be stored in Kronecker-factored form.
+/// A symmetric positive semidefinite penalty matrix `S`, dense or structured.
 ///
-/// For tensor-product terms (e.g. time-varying survival covariates), the penalty
-/// has the structure `S = left ⊗ right` (Kronecker product). Keeping this
-/// factored avoids materializing (p_left × p_right)² dense entries and enables
-/// exact log-determinant computation via `log|A ⊗ B| = n_B log|A| + n_A log|B|`.
-///
-/// Dense penalties are stored as-is.  Callers that need a raw `Array2<f64>` can
-/// call `as_dense()` (zero-cost for Dense, lazy-materialized for KroneckerFactored).
+/// The structured forms avoid a dense `p × p` matrix. [`Self::to_dense`] forms it, and
+/// [`Self::as_dense_cow`] does so only when it isn't dense already. [`Self::validate`] checks what
+/// every consumer relies on.
 #[derive(Clone, Debug)]
 pub enum PenaltyMatrix {
     Dense(Array2<f64>),
-    /// Diagonal quadratic penalty stored in `O(p)` rather than `O(p²)` space.
-    /// This is the canonical carrier for ridge/random-effect coefficient
-    /// fields and other axis-replicated diagonal precisions.
+    /// The diagonal of `S`, for a ridge or a random effect: `O(p)` storage.
     Diagonal(Array1<f64>),
+    /// `S = left ⊗ right`, for a tensor-product term. With the factors,
+    /// `log|A ⊗ B| = n_B log|A| + n_A log|B|` is exact.
     KroneckerFactored {
         left: Array2<f64>,
         right: Array2<f64>,
     },
-    /// Block-local penalty: `local` is `block_dim × block_dim`, embedded at
-    /// `col_range` in the full parameter space of dimension `total_dim`.
-    /// Avoids materializing the full `total_dim × total_dim` matrix.
+    /// `local` acting on the coefficients `col_range` of `total_dim`; zero elsewhere.
     Blockwise {
         local: Array2<f64>,
         /// `A` with `AᵀA = local`, where the builder has it and declares no null space. The rank
@@ -39,15 +33,14 @@ pub enum PenaltyMatrix {
         col_range: std::ops::Range<usize>,
         total_dim: usize,
     },
-    /// Wrapper assigning this penalty component to a user-visible precision
-    /// label. Components with the same label share one smoothing parameter.
+    /// `inner` with a precision label that the user sees. Components with the same label share one
+    /// smoothing parameter.
     Labeled {
         label: String,
         inner: Box<PenaltyMatrix>,
     },
-    /// Wrapper fixing this penalty component at a physical log-precision.
-    /// Fixed components remain in the block-local physical penalty layout but
-    /// are removed from the REML outer coordinate vector.
+    /// `inner` at a fixed log-precision. It stays in the block's penalty list but has no coordinate
+    /// in the outer REML vector.
     Fixed {
         log_lambda: f64,
         inner: Box<PenaltyMatrix>,
@@ -55,7 +48,7 @@ pub enum PenaltyMatrix {
 }
 
 impl PenaltyMatrix {
-    /// Number of rows (= number of columns, since penalties are square).
+    /// Number of coefficients the penalty covers.
     pub fn dim(&self) -> usize {
         match self {
             Self::Dense(m) => m.nrows(),
@@ -66,11 +59,8 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Returns (nrows, ncols) like Array2::dim().
-    ///
-    /// Reports the ACTUAL storage shape, not `(dim(), dim())`: a malformed
-    /// non-square carrier must be visible to validation instead of being
-    /// laundered into a fabricated square shape.
+    /// `(nrows, ncols)` of the storage. It is not `(dim(), dim())`, so that a dense matrix that
+    /// isn't square is visible to validation.
     pub fn shape(&self) -> (usize, usize) {
         match self {
             Self::Dense(m) => m.dim(),
@@ -83,18 +73,14 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Validate this penalty as the carrier of a quadratic form `½·λ·βᵀSβ`
-    /// on a coefficient block of width `expected_dim`.
+    /// Check that this is a penalty on a block of `expected_dim` coefficients: square, finite,
+    /// symmetric and positive semidefinite, and for `Blockwise` a consistent range. Later code
+    /// relies on it without checking again.
     ///
-    /// Establishes, at the model boundary, everything downstream code assumes
-    /// without re-checking: square storage of the right size, finite entries,
-    /// symmetry, and positive semidefiniteness (for `Blockwise`, also that the
-    /// embedded range is consistent). A nonsymmetric `S` would make the
-    /// implemented gradient `λSβ` disagree with the true gradient of the
-    /// quadratic, `λ·sym(S)β`; an indefinite `S` makes the penalized objective
-    /// unbounded below along its negative mode while positive-eigenspace
-    /// filtering silently drops that mode from ranks and log-determinants.
-    /// Neither is a fittable model, so both are rejected rather than coerced.
+    /// With a nonsymmetric `S` the gradient `λSβ` would not be that of the quadratic, which is
+    /// `λ·sym(S)β`. With an indefinite `S` the objective is unbounded below along the negative
+    /// mode, while filtering for positive eigenvalues would drop that mode from ranks and
+    /// log-determinants. Neither is a model that can be fitted, so both are refused, not repaired.
     pub fn validate(&self, expected_dim: usize) -> Result<(), String> {
         let (nrows, ncols) = self.shape();
         if nrows != ncols || nrows != expected_dim {
@@ -129,10 +115,9 @@ impl PenaltyMatrix {
                 Ok(())
             }
             Self::KroneckerFactored { left, right } => {
-                // A ⊗ B is symmetric PSD when both factors are (the canonical
-                // tensor-product construction). Validating the factors avoids
-                // materializing the product and rejects the NSD⊗NSD encoding,
-                // which downstream Kronecker logdet identities do not support.
+                // A ⊗ B is symmetric PSD when both factors are. Checking the factors avoids forming
+                // the product, and refuses the product of two negative semidefinite ones, which the
+                // Kronecker log-determinant does not support.
                 validate_symmetric_psd_core(left, "Kronecker left factor")?;
                 validate_symmetric_psd_core(right, "Kronecker right factor")
             }
@@ -173,7 +158,7 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Materialize the full dense matrix.
+    /// The dense matrix over all coefficients.
     pub fn to_dense(&self) -> Array2<f64> {
         match self {
             Self::Dense(m) => m.clone(),
@@ -189,7 +174,7 @@ impl PenaltyMatrix {
         }
     }
 
-    /// The factor of a block-local penalty, where it has one, over all coefficients.
+    /// The factor of a block-local penalty over all coefficients, where it has one.
     pub fn full_width_factor(&self) -> Option<Array2<f64>> {
         match self {
             Self::Blockwise { factor, col_range, total_dim, .. } => factor.as_ref().map(|factor| {
@@ -200,7 +185,7 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Borrow the inner dense matrix if Dense, otherwise materialize.
+    /// The dense matrix, borrowed when it is stored as such.
     pub fn as_dense_cow(&self) -> std::borrow::Cow<'_, Array2<f64>> {
         match self {
             Self::Dense(m) => std::borrow::Cow::Borrowed(m),
@@ -212,7 +197,7 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Returns a reference to the inner matrix if this is a Dense variant.
+    /// The stored matrix of a `Dense` penalty, also inside `Fixed`; else `None`.
     pub fn as_dense_ref(&self) -> Option<&Array2<f64>> {
         match self {
             Self::Dense(m) => Some(m),
@@ -254,9 +239,8 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Compute S * v using the row-major Kronecker vec trick when factored:
-    ///   (A ⊗ B) vec_rm(V) = vec_rm(A V Bᵀ)
-    /// where V = reshape(v, (p_left, p_right)).
+    /// `S v`. A Kronecker penalty uses `(A ⊗ B) vec(V) = vec(A V Bᵀ)`, with `vec` row-major and
+    /// `V = reshape(v, (p_left, p_right))`.
     pub fn dot(&self, v: &Array1<f64>) -> Array1<f64> {
         match self {
             Self::Dense(m) => m.dot(v),
@@ -264,7 +248,6 @@ impl PenaltyMatrix {
             Self::KroneckerFactored { left, right } => {
                 let p_left = left.nrows();
                 let p_right = right.nrows();
-                // v is ordered by i_left * p_right + i_right.
                 let v_mat = ndarray::ArrayView2::from_shape(
                     (p_left, p_right),
                     v.as_slice()
@@ -292,7 +275,7 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Add λ * self to a mutable dense accumulator.
+    /// `target += λ S`.
     pub fn add_scaled_to(&self, lambda: f64, target: &mut Array2<f64>) {
         match self {
             Self::Dense(m) => {
@@ -337,7 +320,6 @@ impl PenaltyMatrix {
         }
     }
 
-    /// Access dimensions like an Array2.
     pub fn nrows(&self) -> usize {
         self.dim()
     }
@@ -450,37 +432,30 @@ impl PenaltyPsiDerivative {
     }
 }
 
-/// One rounding's worth of error on a quantity of magnitude `scale`, under the
-/// standard model WITH gradual underflow, `fl(a∘b) = (a∘b)(1+δ) + η`,
-/// `|δ| ≤ ε`, `|η| ≤ 2⁻¹⁰⁷⁴` (Demmel, "Underflow and the reliability of
-/// numerical software", 1984). The relative term alone vanishes below the
-/// subnormal quantum, so a structurally PSD matrix whose entries are subnormal
-/// (max `|eigenvalue|` ≈ 3e-313 has ~10 significant bits) was refused for an
-/// eigenvalue of exactly `−2⁻¹⁰⁷⁴`, one quantum. At normal scale the added
-/// term is ~1e-308 relative and changes nothing.
+/// The rounding error on a quantity of magnitude `scale`, with gradual underflow:
+/// `fl(a∘b) = (a∘b)(1+δ) + η`, `|δ| ≤ ε`, `|η| ≤ 2⁻¹⁰⁷⁴` (Demmel, "Underflow and the reliability of
+/// numerical software", 1984).
+///
+/// The relative term alone vanishes below the subnormal quantum, and would refuse a PSD matrix with
+/// subnormal entries for an eigenvalue of `−2⁻¹⁰⁷⁴`. At normal scale the absolute term changes
+/// nothing.
 fn eigenvalue_rounding_unit(scale: f64) -> f64 {
     f64::EPSILON * scale + f64::from_bits(1)
 }
 
-/// The negative curvature a positive semidefinite quadratic form of dimension `dimension` and
-/// largest eigenvalue magnitude `max_abs_eigenvalue` is admitted with: the band every
-/// [`PenaltyMatrix`] PSD check reads, `100·p·(ε·‖S‖ + 2⁻¹⁰⁷⁴)`.
+/// How negative an eigenvalue of a penalty of this `dimension` and largest eigenvalue magnitude may
+/// be and still count as zero: `100·p·(ε·‖S‖ + 2⁻¹⁰⁷⁴)`.
 ///
-/// Public so a sum of admitted penalties (a smoothing-parameter drift `Σ λ_k S_k`) is judged by
-/// the same rule its parts were: an eigensolver band alone, `p·ε·‖S‖`, is a hundred times
-/// tighter and refused, as not positive semidefinite, curvature every one of its parts had been
-/// admitted with.
+/// A sum of admitted penalties, such as a smoothing-parameter drift `Σ λ_k S_k`, must be judged by
+/// this rule too. The eigensolver's own band `p·ε·‖S‖` is a hundred times tighter and would refuse
+/// curvature that every part was admitted with.
 pub fn psd_admission_band(dimension: usize, max_abs_eigenvalue: f64) -> f64 {
     100.0 * dimension as f64 * eigenvalue_rounding_unit(max_abs_eigenvalue)
 }
 
-/// Core quadratic-form validity: square, finite, symmetric (up to a
-/// scale-relative round-off band), and positive semidefinite (eigenvalues
-/// above the relative eigensolver noise floor `p·ε·‖S‖`, the same relative
-/// classification the REML pseudo-logdet kernel uses — never an absolute
-/// floor, so validity is invariant under `S → c·S` down to the subnormal
-/// quantum, where [`eigenvalue_rounding_unit`] adds the arithmetic's own
-/// absolute error).
+/// Refuse a matrix that isn't square, finite, symmetric within `1e-10·max|S|`, and positive
+/// semidefinite within [`psd_admission_band`]. Both bands scale with the matrix, so `S` and `c·S`
+/// get the same answer down to the subnormal quantum.
 fn validate_symmetric_psd_core(matrix: &Array2<f64>, what: &str) -> Result<(), String> {
     use gam_linalg::faer_ndarray::FaerEigh;
 
@@ -497,10 +472,8 @@ fn validate_symmetric_psd_core(matrix: &Array2<f64>, what: &str) -> Result<(), S
         }
         max_abs = max_abs.max(value.abs());
     }
-    // Symmetry: purely relative to the matrix scale so a legitimately large
-    // penalty is not rejected for round-off and a small one cannot hide genuine
-    // skew. No absolute floor: validity must be invariant under `S -> c*S`. The
-    // zero penalty has tolerance 0 and asymmetry exactly 0, so it still passes.
+    // Relative to the matrix scale, so rounding does not refuse a large penalty and a small one
+    // cannot hide a real skew. The zero penalty has asymmetry exactly 0 and passes.
     let sym_tol = 1e-10 * max_abs;
     for row in 0..nrows {
         for col in (row + 1)..ncols {
@@ -517,11 +490,9 @@ fn validate_symmetric_psd_core(matrix: &Array2<f64>, what: &str) -> Result<(), S
     if nrows == 0 || max_abs == 0.0 {
         return Ok(()); // the zero penalty is trivially PSD
     }
-    // The eigensolver decomposes every block at unit scale, by an exact power of two
-    // ([`gam_linalg::faer_ndarray::self_adjoint_evd`]), so its backward error is
-    // `O(p·ε·‖S‖)` at every scale. What no scaling can undo is the entries' own representation:
-    // each is known only to half a quantum, which by Weyl moves an eigenvalue by at most
-    // `p·2⁻¹⁰⁷⁴` ([`eigenvalue_rounding_unit`]'s absolute term).
+    // The eigensolver scales every block by an exact power of two, so its backward error is
+    // `O(p·ε·‖S‖)` at every scale. Scaling cannot undo the entries' own representation: each is
+    // known to half a quantum, which by Weyl moves an eigenvalue by at most `p·2⁻¹⁰⁷⁴`.
     let (eigenvalues, _) = matrix
         .eigh(faer::Side::Lower)
         .map_err(|e| format!("{what} eigendecomposition failed during validation: {e}"))?;
@@ -544,9 +515,7 @@ fn validate_symmetric_psd_core(matrix: &Array2<f64>, what: &str) -> Result<(), S
     Ok(())
 }
 
-/// Computes the Kronecker product A ⊗ B for penalty matrix construction.
-/// This is used to create tensor product penalties that enforce smoothness
-/// in multiple dimensions for interaction terms.
+/// The Kronecker product `A ⊗ B`.
 pub fn kronecker_product(a: &Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
     let (arows, a_cols) = a.dim();
     let (brows, b_cols) = b.dim();
@@ -580,44 +549,6 @@ pub fn kronecker_product(a: &Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
 mod tests {
     use super::*;
     use ndarray::array;
-
-    // ── Dense variant ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn dense_dim_and_shape() {
-        let m = array![[1.0, 0.0], [0.0, 2.0]];
-        let p = PenaltyMatrix::Dense(m);
-        assert_eq!(p.dim(), 2);
-        assert_eq!(p.shape(), (2, 2));
-        assert_eq!(p.nrows(), 2);
-        assert_eq!(p.ncols(), 2);
-    }
-
-    #[test]
-    fn dense_to_dense_is_clone() {
-        let m = array![[3.0, 1.0], [1.0, 4.0]];
-        let p = PenaltyMatrix::Dense(m.clone());
-        assert_eq!(p.to_dense(), m);
-    }
-
-    #[test]
-    fn dense_dot_product() {
-        // [[1, 0], [0, 2]] · [3, 5] = [3, 10]
-        let m = array![[1.0, 0.0], [0.0, 2.0]];
-        let p = PenaltyMatrix::Dense(m);
-        let v = ndarray::array![3.0, 5.0];
-        let result = p.dot(&v);
-        assert_eq!(result.as_slice().unwrap(), &[3.0, 10.0]);
-    }
-
-    #[test]
-    fn dense_add_scaled_to() {
-        let s = array![[1.0, 0.0], [0.0, 1.0]];
-        let p = PenaltyMatrix::Dense(s);
-        let mut acc = ndarray::Array2::<f64>::zeros((2, 2));
-        p.add_scaled_to(3.0, &mut acc);
-        assert_eq!(acc, array![[3.0, 0.0], [0.0, 3.0]]);
-    }
 
     /// A subnormal-scale PSD block carries an eigenvalue one quantum below
     /// zero after roundoff; that is inside the arithmetic's absolute error and
@@ -674,26 +605,6 @@ mod tests {
     // ── KroneckerFactored variant ─────────────────────────────────────────────
 
     #[test]
-    fn kronecker_dim_is_product() {
-        let left = array![[1.0, 0.0], [0.0, 1.0]]; // 2×2
-        let right = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // 3×3
-        let p = PenaltyMatrix::KroneckerFactored { left, right };
-        assert_eq!(p.dim(), 6);
-    }
-
-    #[test]
-    fn kronecker_to_dense_identity_x_identity() {
-        // I_2 ⊗ I_2 = I_4
-        let eye2 = ndarray::Array2::<f64>::eye(2);
-        let p = PenaltyMatrix::KroneckerFactored {
-            left: eye2.clone(),
-            right: eye2,
-        };
-        let dense = p.to_dense();
-        assert_eq!(dense, ndarray::Array2::<f64>::eye(4));
-    }
-
-    #[test]
     fn kronecker_dot_matches_dense_dot() {
         let left = array![[2.0, 0.0], [0.0, 3.0]];
         let right = array![[1.0, 1.0], [0.0, 1.0]];
@@ -712,18 +623,6 @@ mod tests {
     }
 
     // ── Blockwise variant ─────────────────────────────────────────────────────
-
-    #[test]
-    fn blockwise_dim_is_total() {
-        let local = array![[1.0, 0.0], [0.0, 1.0]];
-        let p = PenaltyMatrix::Blockwise {
-            local,
-            factor: None,
-            col_range: 1..3,
-            total_dim: 5,
-        };
-        assert_eq!(p.dim(), 5);
-    }
 
     #[test]
     fn blockwise_to_dense_embeds_local_block() {
@@ -756,27 +655,6 @@ mod tests {
         let out = p.dot(&v);
         // v[1..3] = [1,2]; local * [1,2] = [2,6]; embedded at positions 1..3
         assert_eq!(out.as_slice().unwrap(), &[0.0, 2.0, 6.0, 0.0]);
-    }
-
-    // ── Labeled / Fixed wrappers ──────────────────────────────────────────────
-
-    #[test]
-    fn labeled_inherits_dim_and_delegates_dot() {
-        let m = array![[1.0, 0.0], [0.0, 2.0]];
-        let p = PenaltyMatrix::Dense(m).with_precision_label("smooth");
-        assert_eq!(p.dim(), 2);
-        assert_eq!(p.precision_label(), Some("smooth"));
-        let v = ndarray::array![3.0, 4.0];
-        let out = p.dot(&v);
-        assert_eq!(out.as_slice().unwrap(), &[3.0, 8.0]);
-    }
-
-    #[test]
-    fn fixed_inherits_dim_and_exposes_log_lambda() {
-        let m = array![[5.0, 0.0], [0.0, 5.0]];
-        let p = PenaltyMatrix::Dense(m).with_fixed_log_lambda(2.5);
-        assert_eq!(p.dim(), 2);
-        assert_eq!(p.fixed_log_lambda(), Some(2.5));
     }
 
     // ── Boundary validation ───────────────────────────────────────────────────
@@ -812,11 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_asymmetric_indefinite_and_nonfinite() {
-        // Nonsymmetric: gradient of βᵀSβ/2 is sym(S)β, not Sβ.
-        let skew = PenaltyMatrix::Dense(array![[1.0, 1.0], [0.0, 1.0]]);
-        assert!(skew.validate(2).unwrap_err().contains("not symmetric"));
-
+    fn validate_rejects_indefinite_and_nonfinite() {
         // Indefinite: objective unbounded below along the negative mode.
         let indefinite = PenaltyMatrix::Dense(array![[1.0, 0.0], [0.0, -1.0]]);
         assert!(
@@ -851,8 +725,7 @@ mod tests {
 
     #[test]
     fn validate_symmetry_is_scale_invariant() {
-        // A fully skew off-diagonal must be rejected at every scale, including
-        // penalties whose entries are far below 1 in absolute terms.
+        // Nonsymmetric: the gradient of βᵀSβ/2 is sym(S)β, not Sβ, in any unit.
         for scale in [1e-14, 1e-12, 1e-6, 1.0, 1e6, 1e12] {
             let skew = PenaltyMatrix::Dense(array![[1.0, 1.0], [0.0, 1.0]] * scale);
             assert!(

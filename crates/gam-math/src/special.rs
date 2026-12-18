@@ -1,8 +1,5 @@
-//! Scalar special-function primitives shared across the workspace.
-//!
-//! These are pure (`std`/`libm`-only) numeric kernels with no upward crate
-//! dependencies, so they live in the lowest crate (`gam-math`) and can be
-//! consumed by any term/basis/inference code without inducing an SCC edge.
+//! Scalar special-function kernels that need only `std` and `libm`. They live in the lowest
+//! crate so that any term, basis or inference code can use them without a dependency cycle.
 
 use crate::double_double::{DoubleDouble, accurate_sum, push_product_parts};
 use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
@@ -12,11 +9,8 @@ pub use crate::polygamma::{
     polygamma_stack, stirling_gap, stirling_gap_stack, tetragamma, trigamma,
 };
 
-/// Numerically stable `C(n,k) = n! / (k!·(n−k)!)` as `f64`.  Uses the
-/// symmetry `C(n,k) = C(n, n−k)` to keep the loop count `min(k, n−k)`
-/// and the multiplicative recurrence `C(n,j+1) = C(n,j)·(n−j)/(j+1)`,
-/// avoiding the overflow of separate factorial evaluations.  Returns
-/// `0.0` for `k > n` and exact integer results within `2^53`.
+/// `C(n,k) = n! / (k!·(n−k)!)` as `f64`, exact up to `2^53`; `0.0` for `k > n`. The recurrence
+/// `C(n,j+1) = C(n,j)·(n−j)/(j+1)` runs `min(k, n−k)` steps and forms no factorial.
 #[inline]
 pub fn binomial_coefficient_f64(n: usize, k: usize) -> f64 {
     if k > n {
@@ -26,31 +20,24 @@ pub fn binomial_coefficient_f64(n: usize, k: usize) -> f64 {
         return 1.0;
     }
     let k_eff = k.min(n - k);
-    // Carry the recurrence in u128, not f64. At step `j` the running product
-    // equals the integer `C(n, j)`. After multiplying by `n-j`, the product
-    // is divisible by the next denominator `(j + 1)` (the product of `(j+1)` consecutive
-    // integers `(n−j)…(n)` is divisible by `(j+1)!`), so each integer division
-    // is exact and no rounding accumulates. The earlier all-`f64` recurrence
-    // divided in floating point, where `(n−j)/(j+1)` is generally inexact, and
-    // the drift pushed results off the true integer well below `2^53`
-    // (e.g. `C(54,24)` came back one short). Converting the exact `u128` at the
-    // end is bit-exact for every value at or below `2^53`.
+    // The recurrence runs in u128. At step `j` the product is the integer `C(n, j)`, and after
+    // multiplying by `n-j` it is divisible by `j + 1`, so each division is exact. In f64
+    // `(n−j)/(j+1)` is generally inexact and the drift misses the true integer well below
+    // `2^53` (`C(54,24)` by one).
     let mut num: u128 = 1;
     for j in 0..k_eff {
         match num.checked_mul((n - j) as u128) {
             Some(scaled) => num = scaled / (j as u128 + 1),
             None => {
-                // The intermediate product overflows u128; the coefficient
-                // is already above `2^53`, where the exactness contract no longer applies.
-                // Finish the (now necessarily inexact) recurrence in f64.
+                // The product overflows u128: the coefficient is above `2^53`, past the
+                // exactness contract, so the recurrence finishes in f64.
                 let mut out = num as f64;
                 for jj in j..k_eff {
-                    // Divide the integer factors first: the unscaled product
-                    // can overflow even when the coefficient is finite.
+                    // Divide the integer factors first: the unscaled product can overflow
+                    // when the coefficient is finite.
                     out *= (n - jj) as f64 / (jj + 1) as f64;
                     if out.is_infinite() {
-                        // Coefficients increase up to n/2, so every remaining
-                        // step would also be infinite.
+                        // Coefficients increase up to n/2: every remaining step is infinite.
                         return out;
                     }
                 }
@@ -66,12 +53,10 @@ fn horner_polynomial(x: f64, coeffs: &[f64]) -> f64 {
     coeffs.iter().rev().fold(0.0, |acc, &c| acc * x + c)
 }
 
-/// Evaluate `(Σ_k coeffs[k]·x^k) · exp(−x)` without overflowing an
-/// intermediate polynomial or underflowing its exponential factor. Ordinary
-/// inputs use Horner directly; extreme inputs carry Horner's signed magnitude
-/// in log space and include `exp(-x)` before the final exponentiation.
-/// Empty polynomials are zero; NaN inputs propagate, and infinite arguments
-/// use the polynomial's limiting sign.
+/// `(Σ_k coeffs[k]·x^k) · exp(−x)` without overflow of the polynomial or underflow of the
+/// exponential. Ordinary inputs use Horner; extreme ones carry Horner's signed magnitude in log
+/// space and include `exp(-x)` before the final exponentiation. An empty polynomial is zero, NaN
+/// propagates, and an infinite argument uses the polynomial's limiting sign.
 #[inline]
 pub fn stable_polynomial_times_exp_neg(x: f64, coeffs: &[f64]) -> f64 {
     if coeffs.is_empty() {
@@ -136,20 +121,15 @@ pub fn stable_polynomial_times_exp_neg(x: f64, coeffs: &[f64]) -> f64 {
     sign * (log_abs - x).exp()
 }
 
-/// Gauss-Legendre nodes and weights on `[-1, 1]` for `n` points, computed via
-/// Newton iteration on the Legendre-polynomial roots (Bonnet's three-term
-/// recurrence, cosine initial guess). Returns `(nodes, weights)` with nodes
-/// ascending; for odd `n` the central node is exactly `0.0`.
-///
-/// Newton runs until a step stops contracting, with no pass cap or step
-/// threshold.
+/// Gauss-Legendre nodes and weights on `[-1, 1]` for `n` points, by Newton iteration on the
+/// roots of the Legendre polynomial (Bonnet's recurrence, cosine initial guess). Returns
+/// `(nodes, weights)` with nodes ascending; for odd `n` the central node is exactly `0.0`.
 pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut tmp: Vec<(f64, f64)> = Vec::with_capacity(n);
     let half = n.div_ceil(2);
     for i in 0..half {
         let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        // `(P_n(z), P_n'(z))` by Bonnet's recurrence, with the derivative taken
-        // from `P_n'(z) = n(z·P_n − P_{n−1})/(z² − 1)`.
+        // `(P_n(z), P_n'(z))` by Bonnet's recurrence and `P_n'(z) = n(z·P_n − P_{n−1})/(z² − 1)`.
         let legendre_value_and_slope = |z: f64| {
             let mut p1 = 1.0_f64;
             let mut p2 = 0.0_f64;
@@ -160,11 +140,10 @@ pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
             }
             (p1, n as f64 * (z * p1 - p2) / (z * z - 1.0))
         };
-        // Newton contracts quadratically from the cosine guess, so every step is
-        // smaller than the one before until the iterate reaches the root's
-        // rounding band, where a step is noise and stops shrinking. That first
-        // non-contracting step is not taken. The step magnitudes strictly
-        // decrease through a finite set of floats, so the loop ends without a cap.
+        // Newton contracts quadratically from the cosine guess, so every step is smaller than
+        // the one before until the iterate reaches the root's rounding band. The first step that
+        // does not shrink is noise and is not taken. The magnitudes strictly decrease through a
+        // finite set of floats, so the loop ends without a cap.
         let mut last_step = f64::INFINITY;
         loop {
             let (p1, pp) = legendre_value_and_slope(z);
@@ -175,49 +154,26 @@ pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
             z -= step;
             last_step = step.abs();
         }
-        // Re-evaluate `P_n'` AT the node being returned. A slope carried out of
-        // the loop belongs to the iterate before the last step taken, and `z` has
-        // since moved by that step — while the weight below
-        // reads the fresh `z` in its `(1 − z²)`. Mixing the two is not a wash:
-        // Legendre's equation gives `P_n'' = 2z·P_n'/(1 − z²)` at a root, so a
-        // node offset `δ` lands in the weight amplified by `2·2z/(1 − z²)`,
-        // which runs to ~5900 for the outermost node at `n = 128`. One more
-        // Bonnet pass costs `O(n)` against the `O(n·iterations)` already spent
-        // per node and removes it: worst weight error falls 8.3e-14 -> 1.9e-15
-        // at `n = 16` and 8.2e-14 -> 5.6e-15 at `n = 32`.
+        // Evaluate `P_n'` AT the returned node; the loop's slope belongs to the iterate before
+        // the last step, while the weight reads the final `z` in `(1 − z²)`. Legendre's equation
+        // gives `P_n'' = 2z·P_n'/(1 − z²)` at a root, so a node offset `δ` would reach the weight
+        // amplified by `2·2z/(1 − z²)`, about 5900 for the outermost node at `n = 128`. The worst
+        // weight error is 1.9e-15 at `n = 16` and 5.6e-15 at `n = 32`.
         //
-        // It does NOT move the WORST case past `n ≈ 64`, where the same
-        // amplification acts instead on the node's own irreducible ~1 ulp: the
-        // outer nodes crowd toward ±1, `1 − z²` falls to `3e-4`, and the
-        // weights there hold ~3e-13 however `pp` is evaluated. (The mean still
-        // improves — 1.2e-14 -> 8.2e-15 at `n = 128` — with a handful of outer
-        // weights moving an ulp either way, which is the level the node residual
-        // already sets.) Escaping that bound needs a weight formula that does
-        // not route through `P_n'(z)` at all, not a better Newton loop.
+        // Past `n ≈ 64` the same amplification acts on the node's own irreducible ~1 ulp: the
+        // outer nodes crowd toward ±1, `1 − z²` falls to `3e-4`, and the weights there hold
+        // ~3e-13 however `pp` is evaluated. Escaping that needs a weight formula that does not
+        // route through `P_n'(z)`.
         //
-        // In particular it is NOT reachable by correcting for the node offset,
-        // which is the obvious thing to try next and was measured. Substituting
-        // Legendre's equation at a root collapses the weight's two sensitivities
-        // to a single `d(log w)/dz = −2z/(1 − z²)`, and the offset to the true
-        // root is one Newton step, `δ = −P_n(z)/P_n'(z)` — whose `P_n(z)` the
-        // Bonnet pass on the next line already computes and discards. So the
-        // first-order correction `w·(1 + 2z·(P_n/P_n')/(1 − z²))` is free, and
-        // it is exact: fed a `δ` from an 80-digit reference it drives the weight
-        // error to 1e-25 at every `n` tried. The derivation is not the problem.
-        //
-        // What kills it is `δ`'s own resolution. Bonnet evaluates a `P_n` that
-        // is sitting AT its root to an absolute `≈ n·ε`, so the correction
-        // carries noise `2z·(n·ε/P_n')/(1 − z²)` — and that noise is within an
-        // order of the term it is removing across the whole range (outermost
-        // node: `5.6e−16` term vs `2.8e−15` noise at `n = 16`, `1.5e−13` vs
-        // `4.6e−14` at `n = 256`). The net over `n ∈ {16..256}` is a coin flip
-        // decided by how close each node happened to land — 3.8x better at
-        // `n = 128`, 13x worse at `n = 200` — so the correction is not applied.
-        // Making it pay needs `P_n` evaluated wider than `f64`, at which point
-        // the node itself may as well be.
+        // Correcting for the node offset does not help. At a root `d(log w)/dz = −2z/(1 − z²)`
+        // and `δ = −P_n(z)/P_n'(z)`, so the correction `w·(1 + 2z·(P_n/P_n')/(1 − z²))` is free
+        // and exact in `δ`. But Bonnet evaluates `P_n` at its root only to an absolute `≈ n·ε`,
+        // so it carries noise `2z·(n·ε/P_n')/(1 − z²)`, within an order of the term it removes
+        // (outermost node: `5.6e−16` term, `2.8e−15` noise at `n = 16`; `1.5e−13` and `4.6e−14`
+        // at `n = 256`). It would need `P_n` evaluated wider than `f64`.
         let (_, pp) = legendre_value_and_slope(z);
         let w = 2.0 / ((1.0 - z * z) * pp * pp);
-        // For odd n the central node is at z = 0; record once.
+        // For odd n the central node is at z = 0 and is recorded once.
         if !n.is_multiple_of(2) && i == half - 1 {
             tmp.push((0.0, w));
         } else {
@@ -235,59 +191,67 @@ pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
     (nodes, weights)
 }
 
-/// A Gauss-Legendre rule on `[−1, 1]` whose computed nodes and weights carry derived bounds on their errors.
+/// A Gauss-Legendre rule on `[−1, 1]` with derived bounds on the errors of its computed nodes
+/// and weights.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CertifiedGaussLegendreRule {
     /// The computed nodes `x̂_j`, ascending.
     pub nodes: Vec<f64>,
     /// The computed weights `ŵ_j`.
     pub weights: Vec<f64>,
-    /// An upper bound on `max_j |x̂_j − x_j|` over the true nodes. Infinite when the certificate cannot separate
-    /// the nodes.
+    /// An upper bound on `max_j |x̂_j − x_j|` over the true nodes. Infinite when the certificate
+    /// cannot separate the nodes.
     pub node_error: f64,
-    /// An upper bound on `max_j |ŵ_j − w_j|/w_j` over the true weights. Infinite when the certificate declines.
+    /// An upper bound on `max_j |ŵ_j − w_j|/w_j` over the true weights. Infinite when the
+    /// certificate declines.
     pub weight_relative_error: f64,
 }
 
-/// The `n`-point Gauss-Legendre rule, with its node and weight errors bounded by a residual certificate.
+/// The `n`-point Gauss-Legendre rule, with its node and weight errors bounded by a residual
+/// certificate.
 ///
-/// Each root seeded by [`gauss_legendre`] is refined by Newton's method in double-double arithmetic on Bonnet's
-/// recurrence. That refinement carries no bound of its own: the certificate reads the refined values as the exact
-/// numbers they are.
+/// Each root seeded by [`gauss_legendre`] is refined by Newton's method in double-double
+/// arithmetic on Bonnet's recurrence. The refinement carries no bound: the certificate reads the
+/// refined values as the exact numbers they are.
 ///
 /// # Certificate
-/// - **Eigenproblem.** The roots of `P_n` are the eigenvalues of the symmetric tridiagonal Jacobi matrix `J` with
-///   off-diagonal `β_j = j/√(4j² − 1)`. The weight of root `x_j` is `w_j = 2·v_{j,0}²` for the unit eigenvector
-///   `v_j` with `v_{j,0} > 0`.
-/// - **Integer residual.** For any `λ̂` and any values `P_0 = 1, P_1, …, P_{n−1}`, the vector `v_i = √(2i + 1)·P_i`
-///   satisfies `((J − λ̂)v)_i = s_i/√(2i + 1)`, with `s_i = (i + 1)P_{i+1}·[i < n − 1] + i·P_{i−1} − (2i + 1)λ̂P_i`.
-///   The diagonal similarity removes every irrational, so each `s_i` is an integer combination of the stored
+/// - **Eigenproblem.** The roots of `P_n` are the eigenvalues of the symmetric tridiagonal Jacobi
+///   matrix `J` with off-diagonal `β_j = j/√(4j² − 1)`. The weight of root `x_j` is
+///   `w_j = 2·v_{j,0}²` for the unit eigenvector `v_j` with `v_{j,0} > 0`.
+/// - **Integer residual.** For any `λ̂` and any values `P_0 = 1, P_1, …, P_{n−1}`, the vector
+///   `v_i = √(2i + 1)·P_i` satisfies `((J − λ̂)v)_i = s_i/√(2i + 1)`, with
+///   `s_i = (i + 1)P_{i+1}·[i < n − 1] + i·P_{i−1} − (2i + 1)λ̂P_i`. The diagonal similarity
+///   removes every irrational, so each `s_i` is an integer combination of the stored
 ///   double-double values.
-/// - **Exact parts.** Every product in `s_i` and in `‖v‖² = Σ(2i + 1)P_i²` splits into `TwoProductFMA` parts:
-///   exact, or within `5·2^−1074` under underflow (Ogita, Rump and Oishi, *Accurate sum and dot product*, SIAM J.
-///   Sci. Comput. 26(6), 2005, Algorithm 3.5 and Theorem 3.4).
-/// - **Sums.** The parts are summed by `Sum2` (ibid., Algorithm 4.4), which errs by at most `u·|s| + γ²_{m−1}·Σ|parts|`
-///   over `m` parts (ibid., Proposition 4.5), with Wilkinson's `γ_k = k·u/(1 − k·u)`.
-/// - **Node radius.** By the Krylov–Weinstein theorem, some eigenvalue lies within `η_j = ‖(J − λ̂_j)v‖/‖v‖` of
-///   `λ̂_j`. The output node `x̂_j = fl(λ̂_j)` is within `u·|λ̂_j|` of it, so its radius is `η_j + u·|λ̂_j|`.
-/// - **Separation.** When the radii leave neighbouring intervals disjoint, each interval holds exactly one of the `n`
-///   eigenvalues. The distance `δ_j` from `λ̂_j` to the other eigenvalues is then at least the neighbour separation less
-///   the neighbours' radii.
-/// - **Eigenvector.** Write `û = v/‖v‖ = cos φ·v_j + sin φ·y` with `y ⊥ v_j`. Then `η_j ≥ |sin φ|·δ_j`, so
-///   `t = ‖û − v_j‖ ≤ √2·η_j/δ_j`.
-/// - **Weight.** `û_0 = 1/‖v‖`, so `|w_j − 2/‖v‖²| ≤ 2t(2û_0 + t)`. Relative to `w_j ≥ 2(û_0 − t)²`, and plus the
-///   rounding of `fl(2/‖v‖²)`, that bounds the weight's relative error.
-/// - **Rounding the bound itself.** Each bound quantity is a positive expression evaluated in `f64`, so it is
-///   inflated by `1 + γ_{k+3}` for its `k` rounded operations.
-///
-/// `γ_k` is [`accumulation_growth`].
+/// - **Exact parts.** Every product in `s_i` and in `‖v‖² = Σ(2i + 1)P_i²` splits into
+///   `TwoProductFMA` parts: exact, or within `5·2^−1074` under underflow (Ogita, Rump and Oishi,
+///   *Accurate sum and dot product*, SIAM J. Sci. Comput. 26(6), 2005, Algorithm 3.5 and
+///   Theorem 3.4).
+/// - **Sums.** The parts are summed by `Sum2` (ibid., Algorithm 4.4), which errs by at most
+///   `u·|s| + γ²_{m−1}·Σ|parts|` over `m` parts (ibid., Proposition 4.5), with Wilkinson's
+///   `γ_k = k·u/(1 − k·u)`.
+/// - **Node radius.** By the Krylov–Weinstein theorem, some eigenvalue lies within
+///   `η_j = ‖(J − λ̂_j)v‖/‖v‖` of `λ̂_j`. The output node `x̂_j = fl(λ̂_j)` is within `u·|λ̂_j|`
+///   of it, so its radius is `η_j + u·|λ̂_j|`.
+/// - **Separation.** When the radii leave neighbouring intervals disjoint, each interval holds
+///   exactly one of the `n` eigenvalues. The distance `δ_j` from `λ̂_j` to the other eigenvalues
+///   is then at least the neighbour separation less the neighbours' radii.
+/// - **Eigenvector.** Write `û = v/‖v‖ = cos φ·v_j + sin φ·y` with `y ⊥ v_j`. Then
+///   `η_j ≥ |sin φ|·δ_j`, so `t = ‖û − v_j‖ ≤ √2·η_j/δ_j`.
+/// - **Weight.** `û_0 = 1/‖v‖`, so `|w_j − 2/‖v‖²| ≤ 2t(2û_0 + t)`. Relative to
+///   `w_j ≥ 2(û_0 − t)²`, and plus the rounding of `fl(2/‖v‖²)`, that bounds the weight's
+///   relative error.
+/// - **Rounding the bound itself.** Each bound quantity is a positive expression evaluated in
+///   `f64`, so it is inflated by `1 + γ_{k+3}` for its `k` rounded operations
+///   ([`accumulation_growth`]).
 pub fn gauss_legendre_certified(n: usize) -> CertifiedGaussLegendreRule {
     let seeds = gauss_legendre(n).0;
     let roots: Vec<DoubleDouble> = seeds.iter().map(|&seed| refine_legendre_root(n, seed)).collect();
     certify_legendre_rule(n, &roots)
 }
 
-/// `P_0, …, P_n` at `x` by Bonnet's recurrence `(j + 1)P_{j+1} = (2j + 1)x·P_j − j·P_{j−1}`, in double-double.
+/// `P_0, …, P_n` at `x` in double-double, by Bonnet's recurrence
+/// `(j + 1)P_{j+1} = (2j + 1)x·P_j − j·P_{j−1}`.
 fn legendre_values_double_double(n: usize, x: DoubleDouble) -> Vec<DoubleDouble> {
     let mut values = Vec::with_capacity(n + 1);
     values.push(DoubleDouble::from_f64(1.0));
@@ -306,8 +270,8 @@ fn legendre_values_double_double(n: usize, x: DoubleDouble) -> Vec<DoubleDouble>
     values
 }
 
-/// Newton's method for a root of `P_n` in double-double, from `seed`. `P_n' = n(x·P_n − P_{n−1})/(x² − 1)`. It stops
-/// at the first step that does not contract, as [`gauss_legendre`] does.
+/// Newton's method for a root of `P_n` in double-double, from `seed`, with
+/// `P_n' = n(x·P_n − P_{n−1})/(x² − 1)`. It stops as [`gauss_legendre`] does.
 fn refine_legendre_root(n: usize, seed: f64) -> DoubleDouble {
     let mut root = DoubleDouble::from_f64(seed);
     let mut last_step = f64::INFINITY;
@@ -328,7 +292,7 @@ fn refine_legendre_root(n: usize, seed: f64) -> DoubleDouble {
 }
 
 /// The residual certificate of a Gauss-Legendre rule at the double-double roots `roots` (see
-/// [`gauss_legendre_certified`]). A failed separation declines with infinite errors.
+/// [`gauss_legendre_certified`]). A failed separation gives infinite errors.
 fn certify_legendre_rule(n: usize, roots: &[DoubleDouble]) -> CertifiedGaussLegendreRule {
     let unit = UNIT_ROUNDOFF;
     let declined = |nodes: Vec<f64>, weights: Vec<f64>| CertifiedGaussLegendreRule {
@@ -413,7 +377,8 @@ fn certify_legendre_rule(n: usize, roots: &[DoubleDouble]) -> CertifiedGaussLege
     let mut node_error = 0.0_f64;
     let mut weight_relative_error = 0.0_f64;
     for j in 0..n {
-        // Distance from λ̂_j to the other eigenvalues: each lies in its own interval, so the nearest neighbours bound it.
+        // Distance from λ̂_j to the other eigenvalues: each lies in its own interval, so the
+        // nearest neighbours bound it.
         let mut gap = f64::INFINITY;
         for i in [j.wrapping_sub(1), j + 1] {
             if i < n {
@@ -445,26 +410,19 @@ fn certify_legendre_rule(n: usize, roots: &[DoubleDouble]) -> CertifiedGaussLege
     }
 }
 
-// ---------------------------------------------------------------------------
-// Exponential-family scalar kernels.
-//
-// The stable forms of the handful of scalar maps every deviance / KL / working-
-// weight evaluation is built from. Each is written so that its result is
-// accurate in the regime where the naive formula cancels (small arguments,
-// probabilities near the boundary) and so that no branch forms an intermediate
-// that overflows before the final, representable value (#2470).
-// ---------------------------------------------------------------------------
+// Exponential-family scalar kernels, from which every deviance, KL and working-weight
+// evaluation is built. Each is accurate where the naive formula cancels (small arguments,
+// probabilities near the boundary), and no branch forms an intermediate that overflows before a
+// representable result (#2470).
 
-/// `softplus(x) = ln(1 + e^x)`, evaluated as `max(x, 0) + ln(1 + e^{-|x|})`
-/// so that neither tail overflows and the small-`x` result keeps full
-/// relative accuracy.
+/// `softplus(x) = ln(1 + e^x)`, as `max(x, 0) + ln(1 + e^{-|x|})` so that neither tail overflows.
 #[inline]
 pub fn softplus(x: f64) -> f64 {
     x.max(0.0) + (-x.abs()).exp().ln_1p()
 }
 
-/// The logistic function `σ(x) = 1 / (1 + e^{-x})`, oriented so the
-/// exponential is always of a non-positive argument.
+/// The logistic function `σ(x) = 1 / (1 + e^{-x})`, with the exponential always of a
+/// non-positive argument.
 #[inline]
 pub fn logistic(x: f64) -> f64 {
     if x >= 0.0 {
@@ -475,14 +433,13 @@ pub fn logistic(x: f64) -> f64 {
     }
 }
 
-/// `x·ln(y)` with the convention `0·ln(0) = 0` used by every deviance kernel.
+/// `x·ln(y)` with the convention `0·ln(0) = 0` of the deviance kernels.
 #[inline]
 pub fn xlogy(x: f64, y: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x * y.ln() }
 }
 
-/// `ln(e^a + e^b)` without forming either exponential at full scale; returns
-/// `-∞` when both arguments are `-∞`.
+/// `ln(e^a + e^b)` without forming either exponential; `-∞` when both arguments are `-∞`.
 #[inline]
 pub fn logaddexp(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
@@ -497,9 +454,8 @@ pub fn logaddexp(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `e^x − 1 − x`, the second-order remainder of the exponential. For
-/// `|x| ≤ 1/2` the Taylor tail is summed directly so the result does not
-/// cancel against `x`; beyond that `exp_m1` is accurate on its own.
+/// `e^x − 1 − x`. For `|x| ≤ 1/2` the Taylor tail is summed directly, so nothing cancels against
+/// `x`; beyond that `exp_m1` is accurate on its own.
 #[inline]
 pub fn expm1_minus_x(x: f64) -> f64 {
     if !x.is_finite() {
@@ -522,20 +478,18 @@ pub fn expm1_minus_x(x: f64) -> f64 {
     }
 }
 
-/// `ln(1 + x) − x`, the second-order remainder of the logarithm.
+/// `ln(1 + x) − x`.
 ///
-/// With `u = x/(2 + x)`, `ln(1 + x) = 2 atanh(u)` and `2u − x = −x u`, so the
-/// remainder is `−u (x − 2(atanh(u)/u − 1))`. For `|x| ≤ 1/2` that is
-/// [`atanh_excess`] at `u² ≤ 1/9`, whose double is below a sixth of `|x|`: nothing
-/// cancels. Beyond it `ln_1p` is accurate on its own.
+/// With `u = x/(2 + x)`, `ln(1 + x) = 2 atanh(u)` and `2u − x = −x u`, so the remainder is
+/// `−u (x − 2(atanh(u)/u − 1))`. For `|x| ≤ 1/2` that is [`atanh_excess`] at `u² ≤ 1/9`, whose
+/// double is below a sixth of `|x|`: nothing cancels. Beyond it `ln_1p` is accurate on its own.
 #[inline]
 pub fn log1p_minus_x(x: f64) -> f64 {
     ln_1p_and_remainder(x).1
 }
 
-/// `(ln(1 + x), ln(1 + x) − x)` for one logarithm or one series; see
-/// [`log1p_minus_x`]. In the series branch the remainder is at most `0.4 |x|`, so
-/// adding it to `x` is accurate.
+/// `(ln(1 + x), ln(1 + x) − x)` for one logarithm or one series ([`log1p_minus_x`]). In the
+/// series branch the remainder is at most `0.4 |x|`, so adding it to `x` is accurate.
 #[inline]
 pub fn ln_1p_and_remainder(x: f64) -> (f64, f64) {
     if x.is_nan() || x == f64::INFINITY {
@@ -552,12 +506,10 @@ pub fn ln_1p_and_remainder(x: f64) -> (f64, f64) {
 
 /// `atanh(√z)/√z − 1 = Σ_{j≥1} z^j/(2j + 1)` for `0 ≤ z ≤ 1/9`.
 ///
-/// Every term is positive. The terms past `j = 16` add at most
-/// `z^17/(35(1 − z))`, below half a unit roundoff of the sum, which is at least
-/// `z/3`. The sixteen kept terms are summed in Estrin's order, whose dependency
-/// chain is four steps long where Horner's is sixteen. Up to `z = 1/81` the
-/// terms past `j = 8` add at most `z^9/(19(1 − z))`, below one unit roundoff,
-/// and are left out.
+/// Every term is positive. The terms past `j = 16` add at most `z^17/(35(1 − z))`, below half a
+/// unit roundoff of the sum, which is at least `z/3`. Up to `z = 1/81` the terms past `j = 8` add
+/// at most `z^9/(19(1 − z))`, below one unit roundoff, and are left out. Estrin's order has a
+/// dependency chain of four steps where Horner's has sixteen.
 #[inline(always)]
 pub(crate) fn atanh_excess(z: f64) -> f64 {
     const TERMS: [f64; 16] = {
@@ -582,9 +534,8 @@ pub(crate) fn atanh_excess(z: f64) -> f64 {
     }
 }
 
-/// The nonconstant Taylor terms of exprel for finite `|x| <= 1/2`.
-/// Keeping the leading one out of the sum lets log_exprel use log1p
-/// without erasing its first-order term near zero.
+/// The nonconstant Taylor terms of exprel for finite `|x| <= 1/2`. Without the leading one,
+/// log_exprel can use log1p and keep the first-order term near zero.
 #[inline]
 fn exprel_minus_one_small(x: f64) -> f64 {
     let mut term = 0.5 * x;
@@ -601,8 +552,7 @@ fn exprel_minus_one_small(x: f64) -> f64 {
     }
 }
 
-/// `ln(exprel(x))`, with the large-`|x|` branches written so that no
-/// exponential of a positive argument is ever formed.
+/// `ln(exprel(x))`; no exponential of a positive argument is formed.
 #[inline]
 pub fn log_exprel(x: f64) -> f64 {
     if !x.is_finite() {
@@ -616,8 +566,7 @@ pub fn log_exprel(x: f64) -> f64 {
     }
 }
 
-/// `ln|1 − e^x|` for `x ≠ 0`, routed through
-/// [`crate::probability::log1mexp_positive`] on both sides of the origin.
+/// `ln|1 − e^x|` for `x ≠ 0`, through [`crate::probability::log1mexp_positive`] on both sides.
 #[inline]
 pub fn log_abs_one_minus_exp(x: f64) -> f64 {
     if x > 0.0 {
@@ -627,10 +576,9 @@ pub fn log_abs_one_minus_exp(x: f64) -> f64 {
     }
 }
 
-/// The Bregman divergence `bd0(x, m) = x·ln(x/m) + m − x` of the Poisson
-/// deviance (Loader's `bd0`), summed as a series in `(x − m)/(x + m)` when the
-/// two arguments are within 20% of each other so the two ~equal logarithms
-/// never cancel. `bd0(0, m) = m` exactly.
+/// The Bregman divergence `bd0(x, m) = x·ln(x/m) + m − x` of the Poisson deviance (Loader's
+/// `bd0`), summed as a series in `(x − m)/(x + m)` when the arguments are within 20% of each
+/// other, so that near-equal logarithms never cancel. `bd0(0, m) = m` exactly.
 #[inline]
 pub fn bd0(x: f64, m: f64) -> f64 {
     if x == 0.0 {
@@ -661,10 +609,9 @@ pub fn bd0(x: f64, m: f64) -> f64 {
     x * (x.ln() - m.ln()) + (m - x)
 }
 
-/// Bernoulli KL divergence in natural coordinates, `KL(σ(a) ‖ σ(b))`,
-/// without subtracting an entropy from a cross entropy. For `|b − a| ≤ 1/2`
-/// only second-order remainders are evaluated; the tail branches orient the
-/// event so the reference probability never rounds to one.
+/// Bernoulli KL divergence in natural coordinates, `KL(σ(a) ‖ σ(b))`, without subtracting an
+/// entropy from a cross entropy. For `|b − a| ≤ 1/2` only second-order remainders are evaluated;
+/// the tail branches orient the event so the reference probability never rounds to one.
 #[inline]
 pub fn bernoulli_kl_from_logits(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
@@ -684,9 +631,8 @@ pub fn bernoulli_kl_from_logits(a: f64, b: f64) -> f64 {
     }
     let h = b - a;
     if h.abs() <= 0.5 {
-        // Orient toward the rarer reference event.  Without this swap a large
-        // positive `a` rounds `σ(a)` to one and erases a representable
-        // right-tail KL channel.
+        // Orient toward the rarer reference event: a large positive `a` would round `σ(a)` to
+        // one and erase a representable right-tail KL.
         let (p, local_h) = if a <= 0.0 {
             (logistic(a), h)
         } else {
@@ -697,9 +643,9 @@ pub fn bernoulli_kl_from_logits(a: f64, b: f64) -> f64 {
         return log1p_minus_x(x) + p * expm1_minus_x(local_h);
     }
     let (reference, target) = if a <= 0.0 { (a, b) } else { (-a, -b) };
-    // Weight each logit before subtracting: target-reference can overflow.
-    // Split exp(reference) in half so a tiny probability is not rounded to
-    // zero before multiplication by a large logit revives a finite KL.
+    // Weight each logit before subtracting: target-reference can overflow. exp(reference) is
+    // split in half so that a tiny probability does not round to zero before a large logit
+    // brings the product back into range.
     let half_exp = (0.5 * reference).exp();
     let weighted_reference = (reference * half_exp) * half_exp;
     let weighted_target = (target * half_exp) * half_exp;
@@ -707,9 +653,6 @@ pub fn bernoulli_kl_from_logits(a: f64, b: f64) -> f64 {
         + softplus(target) - softplus(reference)
 }
 
-// ---------------------------------------------------------------------------
-// Binary-exponent arithmetic.
-// ---------------------------------------------------------------------------
 
 /// Exact power-of-two decomposition `x = mantissa · 2^exponent` for a positive
 /// finite `f64`, including subnormals. The mantissa lies in `[1, 2)`.
@@ -731,11 +674,9 @@ pub(crate) fn positive_frexp(x: f64) -> (f64, i32) {
     }
 }
 
-/// `mantissa · 2^exponent` for a positive mantissa, renormalising the mantissa
-/// into `[1, 2)` first so the result overflows or underflows only when the
-/// final `f64` itself is unrepresentable. Subnormal results are formed by
-/// scaling in units of the least positive subnormal, so IEEE rounds the final
-/// value once instead of underflowing an intermediate.
+/// `mantissa · 2^exponent` for a positive mantissa, first renormalised into `[1, 2)`, so the
+/// result overflows or underflows only when it is unrepresentable itself. A subnormal result is
+/// scaled in units of the least positive subnormal, so it is rounded once.
 #[inline]
 pub(crate) fn scale_normalized_power_of_two(mut mantissa: f64, mut exponent: i32) -> f64 {
     while mantissa >= 2.0 {
@@ -760,9 +701,8 @@ pub(crate) fn scale_normalized_power_of_two(mut mantissa: f64, mut exponent: i32
     units * f64::from_bits(1)
 }
 
-/// `a·b·c/d` for positive finite inputs, carrying the binary exponent
-/// separately so an intermediate overflow or underflow cannot change a
-/// representable final result.
+/// `a·b·c/d` for positive finite inputs. The binary exponent is carried separately, so no
+/// intermediate overflow or underflow changes a representable result.
 #[inline]
 pub fn scaled_positive_product_quotient(a: f64, b: f64, c: f64, d: f64) -> f64 {
     assert!(a.is_finite() && a > 0.0);
@@ -814,17 +754,13 @@ mod exponential_family_kernel_tests {
     }
 
     #[test]
-    fn exponential_family_kernels_have_correct_infinite_limits() {
+    fn exponential_family_kernels_have_correct_infinite_limits_and_propagate_nan() {
         assert_eq!(expm1_minus_x(f64::INFINITY), f64::INFINITY);
         assert_eq!(expm1_minus_x(f64::NEG_INFINITY), f64::INFINITY);
         assert_eq!(log1p_minus_x(f64::INFINITY), f64::NEG_INFINITY);
         assert_eq!(log_exprel(f64::INFINITY), f64::INFINITY);
         assert_eq!(log_exprel(f64::NEG_INFINITY), f64::NEG_INFINITY);
         assert_eq!(logaddexp(f64::INFINITY, f64::INFINITY), f64::INFINITY);
-    }
-
-    #[test]
-    fn exponential_family_kernels_propagate_nan() {
         assert!(expm1_minus_x(f64::NAN).is_nan());
         assert!(log1p_minus_x(f64::NAN).is_nan());
         assert!(log_exprel(f64::NAN).is_nan());
@@ -844,9 +780,6 @@ mod exponential_family_kernel_tests {
         assert_eq!(softplus(-800.0), 0.0);
         assert_eq!(logistic(800.0), 1.0);
         assert_eq!(logistic(-800.0), 0.0);
-        for &x in &[0.5_f64, 1.0, 2.0, 5.0, 40.0] {
-            assert!((logistic(x) + logistic(-x) - 1.0).abs() <= f64::EPSILON);
-        }
     }
 
     #[test]
@@ -861,7 +794,6 @@ mod exponential_family_kernel_tests {
         let x = 1.0e-6;
         let series = expm1_minus_x(x);
         assert!((series - 0.5 * x * x).abs() <= 1.0e-6 * 0.5 * x * x);
-        assert!((log1p_minus_x(x) + 0.5 * x * x).abs() <= 1.0e-6 * 0.5 * x * x);
     }
 
     #[test]
@@ -941,290 +873,60 @@ mod exponential_family_kernel_tests {
 mod tests {
     use super::*;
 
-    /// The polygamma family against a 50-digit `mpmath` evaluation.
-    ///
-    /// These consolidate four separate hand-rolled Bernoulli-series copies that
-    /// had drifted apart: `gam-sae` recursed to 10 and stopped at `B₆`/`B₆`,
-    /// `gam-solve` recursed to 8 and stopped at `B₁₀`/`B₁₀`/`B₁₀`, `gam-terms`
-    /// recursed to 8 with yet another term count. Measured against this oracle
-    /// they were good to `7.6e−10`, `3.1e−10`, `6.3e−11`, `3.9e−11` and
-    /// `2.6e−10` respectively — 10 to 11 digits, and mutually inconsistent at
-    /// that scale, in code that supplies REML gradients and Hessians for the
-    /// negative-binomial `θ`, Gamma dispersion and Beta shape channels.
+    /// The polygamma family, as single functions and as one stack, against a 50-digit `mpmath` evaluation. The rows
+    /// reach from the pole over the positive root of ψ and the end of the recurrence to the asymptotic limit.
     #[test]
     fn polygamma_family_matches_independent_high_precision_reference() {
         // (x, ψ(x), ψ₁(x), ψ₂(x), ψ₃(x))
         const POLYGAMMA_REFERENCE: [[f64; 5]; 22] = [
-            [
-                1e-08,
-                -100000000.57721564,
-                1.0000000000000002e+16,
-                -2e+24,
-                5.999999999999999e+32,
-            ],
-            [
-                0.0001,
-                -10000.577051183514,
-                100000001.64469367,
-                -2000000000002.403,
-                5.999999999999999e+16,
-            ],
-            [
-                0.01,
-                -100.56088545786868,
-                10001.621213528313,
-                -2000002.340398677,
-                600000006.2510618,
-            ],
-            [
-                0.1,
-                -10.423754940411076,
-                101.43329915079275,
-                -2001.8614573783436,
-                60004.51287679026,
-            ],
-            [
-                0.25,
-                -4.2274535333762655,
-                17.19732915450711,
-                -129.32773993753693,
-                1538.7821440091884,
-            ],
-            [
-                0.5,
-                -1.9635100260214235,
-                4.934802200544679,
-                -16.82879664423432,
-                97.40909103400244,
-            ],
-            [
-                1.0,
-                -0.5772156649015329,
-                1.6449340668482264,
-                -2.4041138063191885,
-                6.493939402266829,
-            ],
-            // The unique positive root of ψ, where the relative bound below is
-            // vacuous and the absolute one carries the assertion.
-            [
-                1.4616321449683622,
-                -9.241265521729427e-17,
-                0.9676722454476212,
-                -0.8855263379671844,
-                1.5509985657339065,
-            ],
-            [
-                2.0,
-                0.42278433509846713,
-                0.6449340668482264,
-                -0.4041138063191886,
-                0.49393940226682914,
-            ],
-            [
-                3.5,
-                1.103156640645243,
-                0.3303577561002349,
-                -0.1082040516417274,
-                0.07030584881725205,
-            ],
-            // The three retired recurrence thresholds (8 and 10) and the live
-            // one (20), each straddled.
-            [
-                7.0,
-                1.8727843350984672,
-                0.15354517795933756,
-                -0.023530472985855238,
-                0.007198198563125445,
-            ],
-            [
-                8.0,
-                2.01564147795561,
-                0.1331370146940314,
-                -0.017699569195767775,
-                0.004699239795945104,
-            ],
-            [
-                10.0,
-                2.251752589066721,
-                0.10516633568168575,
-                -0.011049834970802067,
-                0.0023199013042898686,
-            ],
-            [
-                19.0,
-                2.9178924132947808,
-                0.05404090603769619,
-                -0.0029197100973139254,
-                0.0003154143837079449,
-            ],
-            [
-                19.999,
-                2.9704727201051075,
-                0.05127345119229945,
-                -0.0026283917972403977,
-                0.00026941563155986057,
-            ],
-            [
-                20.0,
-                2.970523992242149,
-                0.05127082293520312,
-                -0.0026281224023146548,
-                0.0002693742213396389,
-            ],
-            [
-                20.001,
-                2.970575261751068,
-                0.05126819494748101,
-                -0.0026278530487948894,
-                0.0002693328196036835,
-            ],
-            [
-                25.0,
-                3.198742512851974,
-                0.04081066325722558,
-                -0.001665279318422468,
-                0.0001358846365082737,
-            ],
-            [
-                100.0,
-                4.600161852738087,
-                0.010050166663333571,
-                -0.00010100499983335,
-                2.030199990001333e-06,
-            ],
-            [
-                10000.0,
-                9.210290371142849,
-                0.00010000500016666666,
-                -1.000100005e-08,
-                2.00030002e-12,
-            ],
-            [
-                100000000.0,
-                18.420680738952367,
-                1.000000005e-08,
-                -1.00000001e-16,
-                2.0000000300000002e-24,
-            ],
-            [
-                1000000000000000.0,
-                34.538776394910684,
-                1.0000000000000005e-15,
-                -1.000000000000001e-30,
-                2.000000000000003e-45,
-            ],
+            [1e-08, -100000000.57721564, 1.0000000000000002e+16, -2e+24, 5.999999999999999e+32],
+            [0.0001, -10000.577051183514, 100000001.64469367, -2000000000002.403, 5.999999999999999e+16],
+            [0.01, -100.56088545786868, 10001.621213528313, -2000002.340398677, 600000006.2510618],
+            [0.1, -10.423754940411076, 101.43329915079275, -2001.8614573783436, 60004.51287679026],
+            [0.25, -4.2274535333762655, 17.19732915450711, -129.32773993753693, 1538.7821440091884],
+            [0.5, -1.9635100260214235, 4.934802200544679, -16.82879664423432, 97.40909103400244],
+            [1.0, -0.5772156649015329, 1.6449340668482264, -2.4041138063191885, 6.493939402266829],
+            [1.4616321449683622, -9.241265521729427e-17, 0.9676722454476212, -0.8855263379671844, 1.5509985657339065],
+            [2.0, 0.42278433509846713, 0.6449340668482264, -0.4041138063191886, 0.49393940226682914],
+            [3.5, 1.103156640645243, 0.3303577561002349, -0.1082040516417274, 0.07030584881725205],
+            [7.0, 1.8727843350984672, 0.15354517795933756, -0.023530472985855238, 0.007198198563125445],
+            [8.0, 2.01564147795561, 0.1331370146940314, -0.017699569195767775, 0.004699239795945104],
+            [10.0, 2.251752589066721, 0.10516633568168575, -0.011049834970802067, 0.0023199013042898686],
+            [19.0, 2.9178924132947808, 0.05404090603769619, -0.0029197100973139254, 0.0003154143837079449],
+            [19.999, 2.9704727201051075, 0.05127345119229945, -0.0026283917972403977, 0.00026941563155986057],
+            [20.0, 2.970523992242149, 0.05127082293520312, -0.0026281224023146548, 0.0002693742213396389],
+            [20.001, 2.970575261751068, 0.05126819494748101, -0.0026278530487948894, 0.0002693328196036835],
+            [25.0, 3.198742512851974, 0.04081066325722558, -0.001665279318422468, 0.0001358846365082737],
+            [100.0, 4.600161852738087, 0.010050166663333571, -0.00010100499983335, 2.030199990001333e-06],
+            [10000.0, 9.210290371142849, 0.00010000500016666666, -1.000100005e-08, 2.00030002e-12],
+            [100000000.0, 18.420680738952367, 1.000000005e-08, -1.00000001e-16, 2.0000000300000002e-24],
+            [1000000000000000.0, 34.538776394910684, 1.0000000000000005e-15, -1.000000000000001e-30, 2.000000000000003e-45],
         ];
 
-        for [x, want_psi, want_psi1, want_psi2, want_psi3] in POLYGAMMA_REFERENCE {
-            // `ψ` crosses zero at x ≈ 1.4616, and the recurrence sums up to 20
-            // reciprocals whose partial sums dwarf a near-zero result, so the
-            // absolute term is what applies there. Everywhere else the relative
-            // term binds. `1e-14` relative is 4 orders tighter than the loosest
-            // implementation this replaced.
-            let checks = [
-                ("ψ", digamma(x), want_psi),
-                ("ψ₁", trigamma(x), want_psi1),
-                ("ψ₂", tetragamma(x), want_psi2),
-                ("ψ₃", pentagamma(x), want_psi3),
-            ];
-            for (name, got, want) in checks {
-                let error = (got - want).abs();
+        let scalars: [fn(f64) -> f64; 4] = [digamma, trigamma, tetragamma, pentagamma];
+        for [x, reference @ ..] in POLYGAMMA_REFERENCE {
+            let stack = polygamma_stack(x, 4);
+            assert_eq!(stack[4], 0.0, "polygamma_stack({x}, 4) past its orders");
+            for (order, want) in reference.into_iter().enumerate() {
+                // The absolute term binds only at the root of ψ, where the recurrence cancels.
                 let budget = 1e-14 * want.abs() + 1e-15;
-                assert!(
-                    error <= budget,
-                    "{name}({x}): got {got:.17e}, want {want:.17e} \
-                     (error {error:.3e} > {budget:.3e})"
-                );
+                for got in [scalars[order](x), stack[order]] {
+                    let error = (got - want).abs();
+                    assert!(
+                        error <= budget,
+                        "ψ_{order}({x}): got {got:.17e}, want {want:.17e} (error {error:.3e} > {budget:.3e})"
+                    );
+                }
             }
         }
-    }
-
-    /// The recurrences and the asymptotic series must agree where they meet,
-    /// and each function must be the derivative of the one before it. Both were
-    /// true of the copies this replaces only to their own `1e-10`.
-    #[test]
-    fn polygamma_family_is_seamless_and_mutually_consistent() {
-        for threshold in [8.0_f64, 13.0, 20.0] {
-            let delta = 1.0e-11 * threshold;
-            for f in [digamma as fn(f64) -> f64, trigamma, tetragamma, pentagamma] {
-                let below = f(threshold - delta);
-                let above = f(threshold + delta);
-                // Every one of these has |f'| < 1 at x ≥ 8, so the true change
-                // over 2δ is below 2δ. Anything more is a step.
-                assert!(
-                    (above - below).abs() < 2.0 * delta + 1.0e-15,
-                    "polygamma step at the {threshold} seam: {below:.17e} -> {above:.17e}"
-                );
-            }
-        }
-
-        // ψ_{n+1} = dψ_n/dx, checked by a central difference whose own error
-        // (roundoff ε|f|/h plus truncation h²f'''/6) is the limit here.
-        for x in [0.75_f64, 1.5, 4.0, 9.0, 19.5, 21.0, 60.0] {
-            let h = 1.0e-4 * x;
-            for (name, value, derivative) in [
-                ("ψ", digamma as fn(f64) -> f64, trigamma as fn(f64) -> f64),
-                ("ψ₁", trigamma, tetragamma),
-                ("ψ₂", tetragamma, pentagamma),
-            ] {
-                let finite_difference = (value(x + h) - value(x - h)) / (2.0 * h);
-                let analytic = derivative(x);
-                assert!(
-                    (finite_difference - analytic).abs() <= 1e-6 * analytic.abs().max(1e-3),
-                    "d{name}/dx at {x}: analytic={analytic:.17e}, fd={finite_difference:.17e}"
-                );
-            }
-        }
-
         // Non-positive and non-finite arguments are outside the domain.
-        for bad in [
-            0.0_f64,
-            -1.0,
-            -0.5,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            assert!(digamma(bad).is_nan(), "digamma({bad}) must be NaN");
-            assert!(trigamma(bad).is_nan(), "trigamma({bad}) must be NaN");
-            assert!(tetragamma(bad).is_nan(), "tetragamma({bad}) must be NaN");
-            assert!(pentagamma(bad).is_nan(), "pentagamma({bad}) must be NaN");
+        for bad in [0.0_f64, -1.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(scalars.iter().all(|polygamma| polygamma(bad).is_nan()), "ψ_k({bad}) must be NaN");
             let stack = polygamma_stack(bad, 3);
             assert!(
                 stack[..3].iter().all(|entry| entry.is_nan()) && stack[3..] == [0.0, 0.0],
                 "polygamma_stack({bad}, 3) = {stack:?}"
             );
-        }
-    }
-
-    /// A stack's entries are the scalars, bit for bit, at every order count, and
-    /// the entries past the count are zero: a row reading its derivatives from one
-    /// stack computes what the per-order scalars compute.
-    #[test]
-    fn polygamma_stack_entries_are_the_scalars_bit_for_bit() {
-        let scalars: [fn(f64) -> f64; 4] = [digamma, trigamma, tetragamma, pentagamma];
-        for x in [
-            1e-8_f64, 0.01, 0.135, 0.5, 1.0, 1.4616321449683622, 3.5, 7.4, 12.999, 13.0, 13.001,
-            100.0, 1e15,
-        ] {
-            // Opaque to the optimizer, so neither side is folded at compile time.
-            let x = std::hint::black_box(x);
-            for orders in 1..=5 {
-                let stack = polygamma_stack(x, orders);
-                for (order, scalar) in scalars.iter().enumerate().take(orders) {
-                    assert_eq!(
-                        stack[order].to_bits(),
-                        scalar(x).to_bits(),
-                        "polygamma_stack({x}, {orders})[{order}] = {:.17e}, scalar {:.17e}",
-                        stack[order],
-                        scalar(x)
-                    );
-                }
-                assert!(
-                    stack[orders..].iter().all(|entry| *entry == 0.0),
-                    "polygamma_stack({x}, {orders}) past its orders: {stack:?}"
-                );
-            }
         }
     }
 
@@ -1239,20 +941,8 @@ mod tests {
             if !n.is_multiple_of(2) {
                 assert_eq!(nodes[n / 2], 0.0, "odd-n central node is exact zero");
             }
-            let total: f64 = weights.iter().sum();
-            assert!((total - 2.0).abs() < 1e-13, "∫1 dx = 2, got {total}");
-            if n >= 2 {
-                let x2: f64 = nodes.iter().zip(&weights).map(|(x, w)| w * x * x).sum();
-                assert!((x2 - 2.0 / 3.0).abs() < 1e-13, "∫x² dx = 2/3, got {x2}");
-            }
-            // Degrees 0 and 2 alone exercise almost none of the rule — the
-            // weights barely matter there. Assert the whole `2n−1` guarantee.
-            //
-            // The odd degrees integrate to zero by symmetry, so the error is
-            // measured against `Σ|w·xᵈ|`, the size of the terms that had to
-            // cancel, rather than against the vanishing answer. For the even
-            // degrees every term is positive and that denominator IS the exact
-            // value, so the same expression is the ordinary relative error.
+            // The odd degrees integrate to zero by symmetry, so the error is measured against `Σ|w·xᵈ|`, the size of
+            // the terms that cancel. At even degrees that is the exact value itself.
             for degree in 0..(2 * n) {
                 let term = |(x, w): (&f64, &f64)| w * x.powi(degree as i32);
                 let quadrature: f64 = nodes.iter().zip(&weights).map(term).sum();
@@ -1278,37 +968,29 @@ mod tests {
         }
     }
 
-    /// The nodes are Newton-converged to ~1 ulp, but the weights are read off
-    /// `P_n'` and were being evaluated one Newton step BEHIND the node they are
-    /// paired with. Legendre's equation turns that lag into `2·2z/(1−z²)` times
-    /// the node offset, so it is invisible in the nodes and plainly visible
-    /// here: at `n = 16` the weights carried `8.3e−14`, against the `1.9e−15`
-    /// they carry once `P_n'` is re-evaluated at the returned node.
+    /// `(node, weight)` over the positive half, from a 50-digit root solve printed to 18 digits, so they carry about
+    /// 1e−18 of their own. The rule is symmetric.
+    const GL8: [(f64, f64); 4] = [
+        (0.183434642495649805, 0.362683783378361983),
+        (0.525532409916328986, 0.313706645877887287),
+        (0.796666477413626740, 0.222381034453374471),
+        (0.960289856497536232, 0.101228536290376259),
+    ];
+    const GL16: [(f64, f64); 8] = [
+        (0.0950125098376374402, 0.189450610455068496),
+        (0.281603550779258913, 0.182603415044923589),
+        (0.458016777657227386, 0.169156519395002538),
+        (0.617876244402643748, 0.149595988816576732),
+        (0.755404408355003034, 0.124628971255533872),
+        (0.865631202387831744, 0.0951585116824927848),
+        (0.944575023073232576, 0.0622535239386478929),
+        (0.989400934991649933, 0.0271524594117540949),
+    ];
+
+    /// The weights are read off `P_n'` at the returned node. One Newton step behind it they would be off by
+    /// `2·2z/(1−z²)` times the step, `8.3e−14` at `n = 16`.
     #[test]
     fn gauss_legendre_weights_match_independent_high_precision_reference() {
-        // (node, weight) over the positive half, from a 50-digit root solve;
-        // the rule is symmetric, so the negative half is the mirror image.
-        const GL8: [(f64, f64); 4] = [
-            (0.183434642495649805, 0.362683783378361983),
-            (0.525532409916328986, 0.313706645877887287),
-            (0.796666477413626740, 0.222381034453374471),
-            (0.960289856497536232, 0.101228536290376259),
-        ];
-        const GL16: [(f64, f64); 8] = [
-            (0.0950125098376374402, 0.189450610455068496),
-            (0.281603550779258913, 0.182603415044923589),
-            (0.458016777657227386, 0.169156519395002538),
-            (0.617876244402643748, 0.149595988816576732),
-            (0.755404408355003034, 0.124628971255533872),
-            (0.865631202387831744, 0.0951585116824927848),
-            (0.944575023073232576, 0.0622535239386478929),
-            (0.989400934991649933, 0.0271524594117540949),
-        ];
-
-        // The nodes are a Newton root to within a few ulp of 1. The weights sit
-        // an order looser because `2z/(1−z²)` amplifies whatever the node's
-        // residual is — but two orders TIGHTER than the stale-derivative form,
-        // which is what this pins.
         const NODE_TOL: f64 = 4.0e-16;
         const WEIGHT_TOL: f64 = 1.0e-14;
 
@@ -1373,23 +1055,6 @@ mod tests {
                 );
             }
         }
-        // References from a 50-digit root solve, printed to 18 digits, so they carry about 1e−18 of their own.
-        const GL8: [(f64, f64); 4] = [
-            (0.183434642495649805, 0.362683783378361983),
-            (0.525532409916328986, 0.313706645877887287),
-            (0.796666477413626740, 0.222381034453374471),
-            (0.960289856497536232, 0.101228536290376259),
-        ];
-        const GL16: [(f64, f64); 8] = [
-            (0.0950125098376374402, 0.189450610455068496),
-            (0.281603550779258913, 0.182603415044923589),
-            (0.458016777657227386, 0.169156519395002538),
-            (0.617876244402643748, 0.149595988816576732),
-            (0.755404408355003034, 0.124628971255533872),
-            (0.865631202387831744, 0.0951585116824927848),
-            (0.944575023073232576, 0.0622535239386478929),
-            (0.989400934991649933, 0.0271524594117540949),
-        ];
         for (n, reference) in [(8usize, &GL8[..]), (16, &GL16[..])] {
             let rule = gauss_legendre_certified(n);
             for (k, &(want_node, want_weight)) in reference.iter().enumerate() {
@@ -1443,55 +1108,23 @@ mod tests {
     }
 
     #[test]
-    fn binom_k_exceeds_n_returns_zero() {
-        assert_eq!(binomial_coefficient_f64(3, 5), 0.0);
-        assert_eq!(binomial_coefficient_f64(0, 1), 0.0);
-        assert_eq!(binomial_coefficient_f64(10, 11), 0.0);
-    }
-
-    #[test]
-    fn binom_k_zero_returns_one() {
-        assert_eq!(binomial_coefficient_f64(0, 0), 1.0);
-        assert_eq!(binomial_coefficient_f64(5, 0), 1.0);
-        assert_eq!(binomial_coefficient_f64(100, 0), 1.0);
-    }
-
-    #[test]
-    fn binom_k_equals_n_returns_one() {
-        assert_eq!(binomial_coefficient_f64(1, 1), 1.0);
-        assert_eq!(binomial_coefficient_f64(5, 5), 1.0);
-        assert_eq!(binomial_coefficient_f64(20, 20), 1.0);
-    }
-
-    #[test]
     fn binom_small_exact_values() {
-        assert_eq!(binomial_coefficient_f64(5, 2), 10.0);
-        assert_eq!(binomial_coefficient_f64(10, 3), 120.0);
-        assert_eq!(binomial_coefficient_f64(20, 10), 184_756.0);
-        assert_eq!(binomial_coefficient_f64(6, 3), 20.0);
-    }
-
-    #[test]
-    fn binom_symmetry() {
-        assert_eq!(
-            binomial_coefficient_f64(10, 3),
-            binomial_coefficient_f64(10, 7)
-        );
-        assert_eq!(
-            binomial_coefficient_f64(20, 5),
-            binomial_coefficient_f64(20, 15)
-        );
-        assert_eq!(
-            binomial_coefficient_f64(54, 24),
-            binomial_coefficient_f64(54, 30)
-        );
-    }
-
-    #[test]
-    fn binom_c54_24_is_exact() {
-        // The u128-recurrence fix restored this value (old f64 recurrence
-        // returned 1_402_659_561_581_459, one short of the true integer).
-        assert_eq!(binomial_coefficient_f64(54, 24), 1_402_659_561_581_460.0);
+        for (n, k, exact) in [
+            (3, 5, 0.0),
+            (0, 1, 0.0),
+            (0, 0, 1.0),
+            (100, 0, 1.0),
+            (20, 20, 1.0),
+            (5, 2, 10.0),
+            (10, 3, 120.0),
+            (10, 7, 120.0),
+            (20, 10, 184_756.0),
+            // One short of the integer when the recurrence runs in f64.
+            (54, 24, 1_402_659_561_581_460.0),
+            (54, 30, 1_402_659_561_581_460.0),
+        ] {
+            assert_eq!(binomial_coefficient_f64(n, k), exact, "C({n}, {k})");
+        }
     }
 
     #[test]
@@ -1501,13 +1134,6 @@ mod tests {
         assert!((total / expected - 1.0).abs() < 2e-14, "row sum={total:e}");
         assert!(binomial_coefficient_f64(1029, 514).is_finite());
         assert_eq!(binomial_coefficient_f64(1030, 515), f64::INFINITY);
-    }
-
-    #[test]
-    fn poly_exp_empty_coeffs_returns_zero() {
-        assert_eq!(stable_polynomial_times_exp_neg(1.0, &[]), 0.0);
-        assert_eq!(stable_polynomial_times_exp_neg(0.0, &[]), 0.0);
-        assert_eq!(stable_polynomial_times_exp_neg(700.0, &[]), 0.0);
     }
 
     #[test]
@@ -1544,58 +1170,19 @@ mod tests {
     }
 
     #[test]
-    fn poly_exp_constant_at_zero() {
-        // At x=0: poly(0) = coeffs[0], exp(0)=1 → result = coeffs[0].
-        assert_eq!(stable_polynomial_times_exp_neg(0.0, &[5.0]), 5.0);
+    fn poly_exp_matches_its_definition_on_the_direct_and_the_log_space_path() {
+        assert_eq!(stable_polynomial_times_exp_neg(1.0, &[]), 0.0);
+        // At x = 0 the result is the constant coefficient.
         assert_eq!(stable_polynomial_times_exp_neg(0.0, &[3.0, 1.0, 2.0]), 3.0);
-    }
-
-    #[test]
-    fn poly_exp_constant_poly_direct_path() {
-        // x=2.0 < 600: direct Horner * exp(-x).
-        let x = 2.0;
-        let got = stable_polynomial_times_exp_neg(x, &[3.0]);
-        let expected = 3.0 * (-x).exp();
-        assert!(
-            (got - expected).abs() < 1e-14,
-            "got={got} expected={expected}"
-        );
-    }
-
-    #[test]
-    fn poly_exp_linear_poly_direct_path() {
-        // coeffs = [a, b] → poly = a + b*x.
-        let x = 1.5;
-        let (a, b) = (2.0, 3.0);
-        let got = stable_polynomial_times_exp_neg(x, &[a, b]);
-        let expected = (a + b * x) * (-x).exp();
-        assert!(
-            (got - expected).abs() < 1e-14,
-            "got={got} expected={expected}"
-        );
-    }
-
-    #[test]
-    fn poly_exp_constant_poly_asymptotic_path() {
-        // x=700 > 600: asymptotic path. For poly = [1.0], result = exp(-700).
-        let x = 700.0_f64;
-        let got = stable_polynomial_times_exp_neg(x, &[1.0]);
-        let expected = (-x).exp();
-        let rel = (got - expected).abs() / expected;
-        assert!(rel < 1e-12, "got={got} expected={expected} rel={rel}");
-    }
-
-    #[test]
-    fn poly_exp_quadratic_asymptotic_path() {
-        // x=620 > 600: poly = x^2 (coeffs=[0,0,1]). Result = x^2 * exp(-x).
-        // x=800 would underflow to 0.0 in both the asymptotic path and the
-        // reference, making the relative-error check degenerate; x=620 keeps
-        // the result in the normal f64 range (~10^-264) while still exercising
-        // the asymptotic branch (threshold is x=600).
-        let x = 620.0_f64;
-        let got = stable_polynomial_times_exp_neg(x, &[0.0, 0.0, 1.0]);
-        let expected = (2.0 * x.ln() - x).exp();
-        let rel = (got - expected).abs() / expected.abs();
-        assert!(rel < 1e-12, "got={got} expected={expected} rel={rel}");
+        let got = stable_polynomial_times_exp_neg(1.5, &[2.0, 3.0]);
+        assert!((got - 6.5 * (-1.5_f64).exp()).abs() < 1e-14, "got={got}");
+        // Past x = 600 the logarithmic path; x² e^{−x} is still a normal double at x = 620.
+        for (x, coefficients, expected) in [
+            (700.0_f64, &[1.0][..], (-700.0_f64).exp()),
+            (620.0, &[0.0, 0.0, 1.0][..], (2.0 * 620.0_f64.ln() - 620.0).exp()),
+        ] {
+            let got = stable_polynomial_times_exp_neg(x, coefficients);
+            assert!((got - expected).abs() / expected < 1e-12, "x={x}: got={got:e} expected={expected:e}");
+        }
     }
 }

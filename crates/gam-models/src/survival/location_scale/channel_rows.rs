@@ -4,10 +4,10 @@
 
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
+use crate::gamlss::SharedDesign;
 use crate::gamlss::channel_rows::ChannelRow;
 use crate::gamlss::design_motion;
 use crate::gamlss::likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows};
-use crate::outer_subsample::OuterScoreSubsample;
 use gam_runtime::resource::ResourcePolicy;
 
 /// The exit and the entry channel of the location and of log σ.
@@ -56,8 +56,6 @@ impl Tied {
 #[derive(Clone, Copy)]
 pub(crate) struct SurvivalLsRow {
     likelihood: Option<([f64; SLS_ROW_K], SurvivalExactRowKernel)>,
-    /// Read by the fifth derivative alone.
-    fifth: Option<SlsFifthEntries>,
     tied: Tied,
 }
 
@@ -93,10 +91,8 @@ impl ChannelRow<SLS_ROW_K> for SurvivalLsRow {
         let Some((primary, kernel)) = &self.likelihood else {
             return Ok([[0.0; SLS_ROW_K]; SLS_ROW_K]);
         };
-        let fifth = self.fifth.as_ref().ok_or("the row was built without its fifth derivative")?;
         let [z, w, v] = along.map(|direction| self.tied.spread(direction));
-        let fifth = sls_row_fifth_generated(primary, kernel, fifth, &z, &w, &v);
-        Ok(self.tied.gather_both(fifth))
+        Ok(self.tied.gather_both(sls_row_fifth_generated(primary, kernel, &z, &w, &v)))
     }
 }
 
@@ -220,16 +216,15 @@ impl SurvivalLocationScaleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
-        subsample: Option<Arc<OuterScoreSubsample>>,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
         let policy = &self.policy;
         if self.x_link_wiggle.is_some() {
             design_motion::workspace::<SLS_WIGGLE_K, _>(
-                self, policy, block_states, specs, hyper_layout, subsample,
+                self, policy, block_states, specs, hyper_layout,
             )
         } else {
             design_motion::workspace::<SLS_ROW_K, _>(
-                self, policy, block_states, specs, hyper_layout, subsample,
+                self, policy, block_states, specs, hyper_layout,
             )
         }
     }
@@ -253,7 +248,7 @@ impl SurvivalLocationScaleFamily {
             .into_iter()
             .enumerate()
             .map(|(copy, design)| ChannelDesign {
-                design: Arc::new(design),
+                design: SharedDesign::new(design),
                 block: Self::BLOCK_TIME,
                 copy,
                 copies: 3,
@@ -278,6 +273,7 @@ impl SurvivalLocationScaleFamily {
                         .try_to_dense_arc_with_policy("survival location-scale channel", policy)?,
                     None => Arc::new(Array2::zeros((self.n, 0))),
                 };
+                let design = SharedDesign::new(design);
                 designs.push(ChannelDesign { design, block, copy, copies });
             }
         }
@@ -304,19 +300,15 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
         block_states: &[ParameterBlockState],
         directions: usize,
     ) -> Result<LikelihoodRows<SurvivalLsRow>, String> {
+        if directions > <Self as ChannelRowFamily<SLS_ROW_K>>::DIRECTIONS {
+            return Err("the row ends at its fifth derivative".to_string());
+        }
         let dynamic = self.build_dynamic_geometry(block_states)?;
         let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
         let tied = self.tied();
         let rows = (0..self.n).into_par_iter().map(|row| {
-            let (likelihood, fifth) = if directions > 2 {
-                let inputs = kernel.row_nll_fifth_inputs_opt(row)?;
-                inputs
-                    .map(|(primary, kernel, fifth)| ((primary, kernel), fifth))
-                    .unzip()
-            } else {
-                (kernel.row_nll_inputs_opt(row)?, None)
-            };
-            Ok::<_, String>(SurvivalLsRow { likelihood, fifth, tied })
+            let likelihood = kernel.row_nll_inputs_opt(row)?;
+            Ok::<_, String>(SurvivalLsRow { likelihood, tied })
         });
         Ok(LikelihoodRows {
             rows: rows.collect::<Result<_, _>>()?,
@@ -366,7 +358,7 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         let exit = b_u1.into_iter().take(EXIT_ORDERS);
         Ok(LikelihoodRows {
             rows,
-            basis: exit.chain(b_u0.into_iter().take(ENTRY_ORDERS)).collect(),
+            basis: exit.chain(b_u0.into_iter().take(ENTRY_ORDERS)).map(Arc::new).collect(),
         })
     }
 }

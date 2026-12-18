@@ -337,40 +337,6 @@ pub(crate) fn matern_identifiability_transform(
     }
 }
 
-/// The penalties of a Matérn smooth, from what its metadata records.
-///
-/// The metadata keeps the length scale in the units of the data and the centers in the
-/// standardized frame, so the scale is converted. At another scale than the design's the
-/// penalty would charge functions the design does not hold (#706).
-pub fn matern_operator_penalty_triplet_from_metadata(
-    metadata: &BasisMetadata,
-) -> Result<FilteredPenalties, BasisError> {
-    let BasisMetadata::Matern {
-        centers,
-        length_scale,
-        periodic,
-        nu,
-        include_intercept,
-        identifiability_transform,
-        aniso_log_scales,
-        input_scale,
-    } = metadata
-    else {
-        crate::bail_invalid_basis!("Matérn operator penalties require Matérn metadata");
-    };
-    matern_operator_penalty_triplet_at_length_scale(
-        centers.view(),
-        periodic.as_deref(),
-        identifiability_transform.as_ref(),
-        *nu,
-        *include_intercept,
-        aniso_log_scales.as_deref(),
-        input_scale
-            .to_standardized_units(*length_scale)
-            .standardized_value(),
-    )
-}
-
 /// The mass, tension, stiffness and, from ν = 5/2 on, third-order energies of a Matérn smooth
 /// at its centers, each normalized and with a strength of its own.
 ///
@@ -391,50 +357,15 @@ pub fn matern_operator_penalty_triplet_at_length_scale(
     effective_length_scale: f64,
 ) -> Result<FilteredPenalties, BasisError> {
     let centers = expand_periodic_centers(&centers.to_owned(), periodic)?;
-    filter_penalty_candidates(build_matern_operator_penalty_candidates(
+    let operators = MaternOperators::new(
         centers.view(),
         effective_length_scale,
         nu,
         include_intercept,
         identifiability_transform,
         aniso_log_scales,
-    )?)
-}
-
-/// The penalties of [`matern_operator_penalty_triplet_at_length_scale`] before the empty ones
-/// are taken out. `tension` and the third order leave out the decay to the nearest center,
-/// which `f64` cannot hold at a short length scale.
-pub(crate) fn build_matern_operator_penalty_candidates(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    identifiability_transform: Option<&Array2<f64>>,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let ops = build_matern_collocation_operator_matrices(
-        centers,
-        None,
-        length_scale,
-        nu,
-        include_intercept,
-        identifiability_transform.map(|z| z.view()),
-        aniso_log_scales,
     )?;
-    let gate = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, centers.ncols());
-    let on = |dial: &OperatorPenaltySpec| matches!(dial, OperatorPenaltySpec::Active { .. });
-    [
-        (on(&gate.mass).then_some(&ops.d0), PenaltySource::OperatorMass, 0.0),
-        (on(&gate.tension).then_some(&ops.d1), PenaltySource::OperatorTension, ops.decay),
-        (on(&gate.stiffness).then_some(&ops.d2), PenaltySource::OperatorStiffness, 0.0),
-        (ops.d3.as_ref(), PenaltySource::OperatorThirdOrder, ops.decay),
-    ]
-    .into_iter()
-    .filter_map(|(operator, source, decay)| Some((operator?, source, decay)))
-    .map(|(operator, source, decay)| {
-        collocation_operator_penalty_candidate(operator, source, decay, "Matérn operator penalty")
-    })
-    .collect()
+    filter_penalty_candidates(operators.candidates()?)
 }
 
 /// Streaming row chunk for dense basis evaluation, or `None` to materialize.

@@ -277,6 +277,81 @@ mod spatial_length_scale_monotone_tests {
         );
     }
 
+    /// A quarter of the rows knows the length well enough to start there, and the search on all
+    /// rows ends at the same criterion as from its ordinary start.
+    #[test]
+    fn a_length_learned_on_fewer_rows_starts_the_same_search() {
+        let n = 2000usize;
+        let turn = std::f64::consts::TAU;
+        let data = Array2::from_shape_fn((n, 1), |(i, _)| (i as f64 + 0.5) / n as f64);
+        let y = Array1::from_shape_fn(n, |i| {
+            let noise = (turn * (0.618_033_988_749_895 * (i * i) as f64).fract()).sin();
+            (turn * 1.5 * data[[i, 0]]).sin() + 0.4 * noise
+        });
+        let spec = TermCollectionSpec {
+            linear_terms: vec![],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "matern".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![0],
+                    spec: MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: CenterStrategy::FarthestPoint { num_centers: 20 },
+                        length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.05),
+                        nu: MaternNu::FiveHalves,
+                        include_intercept: false,
+                        identifiability: MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+            }],
+            level: Default::default(),
+        };
+        let (weights, offset) = (Array1::ones(n), Array1::zeros(n));
+        let (options, search) = (FitOptions::default(), Default::default());
+        let family = LikelihoodSpec::gaussian_identity();
+        let fit = |spec: &TermCollectionSpec| {
+            fit_term_collectionwith_spatial_length_scale_optimization(
+                data.view(),
+                y.clone(),
+                weights.clone(),
+                offset.clone(),
+                spec,
+                family.clone(),
+                &options,
+                &search,
+            )
+            .expect("a wave has a Matérn fit")
+        };
+        let start = |count: usize| {
+            start_from_fewer_rows(
+                data.view(),
+                y.view(),
+                weights.view(),
+                offset.view(),
+                &spec,
+                &family,
+                &options,
+                &search,
+                &[0],
+                count,
+            )
+            .expect("a start or none")
+        };
+        assert!(start(1001).is_none(), "more than half of the rows save nothing");
+        let (learned, _) = start(500).expect("500 of 2000 rows have a fit");
+        let length = |spec: &TermCollectionSpec| get_spatial_length_scale(spec, 0).expect("a length");
+        let (ordinary, from_learned) = (fit(&spec), fit(&learned));
+        let ratio = length(&learned) / length(&ordinary.resolvedspec);
+        assert!((0.5..2.0).contains(&ratio), "length on 500 rows / on all rows = {ratio}");
+        let difference = fit_score(&from_learned.fit) - fit_score(&ordinary.fit);
+        assert!(difference < 1e-3, "criterion {difference} worse from the learned length");
+    }
+
     #[test]
     fn spatial_length_scale_optimization_monotone_improves_or_keeps_score_for_matern() {
         let n = 60usize;

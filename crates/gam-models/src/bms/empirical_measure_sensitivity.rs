@@ -19,7 +19,8 @@
 //! therefore needs the TOTAL `d score_β / d ζ_j`, not the per-row mixed partial
 //! the standard-normal kernel supplies. The cross-row half factors as
 //! `Σ_b u_b · D_{bj}` with `u_b = ∂(score_β)/∂node_b` (the row side, from
-//! [`rigid_empirical_score_zeta_channels`]) and `D = ∂node/∂ζ` (the measure
+//! [`rigid_empirical_score_zeta_channels`] or, with a score warp or a link deviation,
+//! [`super::BernoulliMarginalSlopeFamily::flex_score_zeta_channels`]) and `D = ∂node/∂ζ` (the measure
 //! side, from [`EmpiricalZGridBuild::node_zeta_vjp`]), which is what makes the
 //! correction assemble as one modified sensitivity matrix
 //! `S_eff = S + (U_Q·D)ᵀ` and leaves the whole downstream congruence untouched.
@@ -618,7 +619,7 @@ fn detect_tie_straddle(
 // The row side: `S` (direct) and `U_Q` (through the grid)
 // ---------------------------------------------------------------------------
 
-/// The two `ζ`-sensitivity channels of the rigid empirical-grid BMS kernel.
+/// The two `ζ`-sensitivity channels of a BMS fit's score.
 ///
 /// Together with `D` these are everything the Murphy–Topel chain needs:
 ///
@@ -626,17 +627,18 @@ fn detect_tie_straddle(
 ///   d score_β / d ζ_j  =  s_j  +  Σ_b u_b · D_{bj}
 ///   S_eff              =  S    +  Dᵀ·U_Qᵀ
 /// ```
-pub(crate) struct EmpiricalRigidZetaChannels {
+pub(crate) struct ScoreZetaChannels {
     /// `S` (`n × p_β`): the DIRECT sensitivity `∂score_β,i/∂ζ_i` with the grid
     /// held fixed — the analogue of what
     /// [`super::gradient_paths::rigid_standard_normal_score_zeta_sensitivity`]
-    /// returns for the closed-form kernel, and NOT equal to it: the empirical
+    /// returns for the closed-form kernel, and NOT equal to it: the rigid empirical
     /// row's observed index is `a(m, g) + s·g·ζ_i` around an implicitly solved
     /// intercept, not `q·√(1+(s·g)²) + s·g·ζ_i`.
     pub(crate) direct: Array2<f64>,
     /// `U_Qᵀ` (`m × p_β`): `∂score_β/∂node_b` summed over ALL rows. This is the
     /// channel that has no counterpart in the standard-normal kernel, because
-    /// there the measure is a fixed law rather than a statistic of the sample.
+    /// there the measure is a fixed law rather than a statistic of the sample
+    /// (`m = 0`).
     pub(crate) node: Array2<f64>,
 }
 
@@ -717,7 +719,7 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
     marginal_design: ArrayView2<'_, f64>,
     slope_design: ArrayView2<'_, f64>,
     p_beta: usize,
-) -> Result<EmpiricalRigidZetaChannels, String> {
+) -> Result<ScoreZetaChannels, String> {
     let n = marginal_eta.len();
     let p_m = marginal_design.ncols();
     let r = slope_design.ncols();
@@ -856,7 +858,7 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
     if !direct.iter().all(|v| v.is_finite()) || !node.iter().all(|v| v.is_finite()) {
         return Err("empirical score_zeta channels produced a non-finite sensitivity".to_string());
     }
-    Ok(EmpiricalRigidZetaChannels { direct, node })
+    Ok(ScoreZetaChannels { direct, node })
 }
 
 // ---------------------------------------------------------------------------
@@ -867,15 +869,16 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
 /// branch buried in the fit driver.
 ///
 /// gam#2484 originally read "a non-StandardNormal second-stage measure has no
-/// generated-regressor correction". That is no longer the class: the ordinary
-/// rigid `GlobalEmpirical` fit HAS one. What is left without a channel is a
-/// short, enumerable list, and this type is where the list lives — separately
-/// testable, so each arm has a witness that does not need a full fit.
+/// generated-regressor correction". That is no longer the class: a
+/// `GlobalEmpirical` fit HAS one, with or without a score warp or a link deviation.
+/// What is left without a channel is a short, enumerable list, and this type is
+/// where the list lives — separately testable, so each arm has a witness that does
+/// not need a full fit.
 pub(crate) enum EmpiricalGeneratedRegressorChannel<'a> {
     /// `StandardNormal`: the closed-form kernel, whose mixed derivative is local
     /// in the row. Nothing extra to add.
     ClosedForm,
-    /// A rigid global-empirical measure with a differentiable build record: the
+    /// A global-empirical measure with a differentiable build record: the
     /// direct channel is the empirical kernel's own and the cross-row channel is
     /// pulled back through this record.
     Empirical(&'a EmpiricalZGridBuild),
@@ -888,14 +891,9 @@ pub(crate) enum EmpiricalGeneratedRegressorChannel<'a> {
 }
 
 /// Classify the measure the fit ended up with.
-///
-/// `flex_active` is the score-warp / link-deviation flag: those blocks evaluate
-/// a basis AT the latent score, so the row's dependence on the grid is not the
-/// rigid intercept's and the node derivative derived here does not describe it.
 pub(crate) fn classify_empirical_generated_regressor_channel<'a>(
     latent_measure: &LatentMeasureKind,
     build: Option<&'a EmpiricalZGridBuild>,
-    flex_active: bool,
 ) -> EmpiricalGeneratedRegressorChannel<'a> {
     match latent_measure {
         LatentMeasureKind::StandardNormal => EmpiricalGeneratedRegressorChannel::ClosedForm,
@@ -906,17 +904,6 @@ pub(crate) fn classify_empirical_generated_regressor_channel<'a>(
                     "a per-row local-empirical measure carries no fit-time build record: it is \
                      only produced by deserializing a saved model, never by the latent-measure \
                      gate, so the equal-mass allocation behind its nodes is not known"
-                        .to_string(),
-            }
-        }
-        LatentMeasureKind::GlobalEmpirical { .. } if flex_active => {
-            EmpiricalGeneratedRegressorChannel::Unavailable {
-                latent_measure: "global-empirical".to_string(),
-                unavailable_channel:
-                    "a score-warp / link-deviation block evaluates a basis AT the latent score, \
-                     so the row depends on the grid through that basis as well as through the \
-                     calibration intercept, and the rigid kernel's node derivative is not the \
-                     row's"
                         .to_string(),
             }
         }

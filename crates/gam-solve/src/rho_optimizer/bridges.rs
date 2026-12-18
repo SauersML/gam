@@ -224,13 +224,6 @@ pub(crate) enum CostStallVerdict {
     },
 }
 
-/// Whether `value`, computed to within `resolution`, is resolvably below
-/// `reference`, computed to within `reference_resolution` (#3018): the one test of
-/// resolved descent, owned by `opt`. It decides whether a step bought progress,
-/// whether the #2817 licence saw descent, and whether a trial refused for its rank
-/// holds descent the seed loop can cross to (#2939).
-pub(crate) use opt::resolvably_below;
-
 pub(crate) use super::decrement_bands::value_representation_band;
 
 /// The resolution of a criterion value an evaluation computed (#3018): a bound
@@ -1956,7 +1949,7 @@ impl OuterSecondOrderBridge<'_> {
     /// criterion has stopped moving at the rung's own resolution: the accepted
     /// step did not resolvably buy more than `τ` against the incumbent it left,
     /// `step_decrease ≤ τ + step_resolution`, where `step_resolution` is the
-    /// two values' evaluation errors ([`resolvably_below`]). The rung says at
+    /// two values' evaluation errors ([`opt::resolvably_below`]). The rung says at
     /// most `τ` of decrease is left; a step that resolvably bought more is the
     /// criterion contradicting it. The gate used to be the cost-stall guard's
     /// verdict, which asks whether the step bought anything resolvable at all:
@@ -3368,69 +3361,6 @@ pub(crate) fn hessian_for_source(
     }
 }
 
-/// The progress certificate that ends a stalled fixed-point walk instead of an
-/// iteration count (#2817).
-///
-/// A fixed-point walk is not a descent method: neither its cost nor its step is
-/// monotone along it, and a limit cycle of the map buys nothing forever. Each
-/// evaluation is judged on its own, by the two things a walk can buy (#3176):
-///
-/// - a resolved improvement of the incumbent: a value [`resolvably_below`] the
-///   best one so far. An EFS evaluation publishes no certificate evidence, so
-///   each value is charged only its own rounding `γ₁·|V|`
-///   ([`value_representation_band`]): the improvement is
-///   judged against `γ₁|V_best| + γ₁|V|`. The criterion's statistical
-///   resolution `τ` is a decrease-*left* quantity, the certificate's decrement
-///   tolerance, not the arithmetic error of one value; charging it here would
-///   stop a walk still improving by less than `τ` but by far more than its
-///   values' rounding.
-/// - contraction of the map: a proposed step shorter than the previous one.
-///   A fixed-point iteration converges only where its map contracts, so a
-///   step that shrinks is the walk's evidence it is closing on a fixed point.
-///
-/// An evaluation that buys neither stops the walk: the map is not contracting
-/// there and the criterion saw no resolvable progress, so no evidence says
-/// another step would. The stop is no convergence claim; the runner judges the
-/// best iterate.
-///
-/// Termination needs no count. The criterion is bounded below on the declared
-/// domain and each resolved improvement strictly lowers the floating-point
-/// incumbent, so resolved improvements are finite, and between two of them
-/// every continuing evaluation strictly lowers a floating-point step norm
-/// bounded below by zero.
-pub(crate) struct FixedPointProgress {
-    best_value: f64,
-    previous_step_norm: f64,
-}
-
-impl FixedPointProgress {
-    pub(crate) fn new() -> Self {
-        Self {
-            best_value: f64::INFINITY,
-            previous_step_norm: f64::INFINITY,
-        }
-    }
-
-    /// Fold one evaluated point in. `true` when it bought neither a resolved
-    /// improvement of the incumbent nor a contraction of the step, so the walk
-    /// should stop.
-    pub(crate) fn observe(&mut self, value: f64, step_norm: f64) -> bool {
-        if !value.is_finite() || !step_norm.is_finite() {
-            return false;
-        }
-        let improved = resolvably_below(
-            self.best_value,
-            value_representation_band(self.best_value),
-            value,
-            value_representation_band(value),
-        );
-        let contracted = step_norm < self.previous_step_norm;
-        self.best_value = self.best_value.min(value);
-        self.previous_step_norm = step_norm;
-        !(improved || contracted)
-    }
-}
-
 pub(crate) fn solution_into_outer_result(
     solution: Solution,
     converged: bool,
@@ -3456,75 +3386,8 @@ pub(crate) fn solution_into_outer_result(
     // #2547: carry the solver's own verdict instead of reconstructing one.
     // Every route that produces an `opt::Solution` funnels through here, so
     // this one site gives all of them their stop reason.
-    result.operator_stop_reason = Some(stop_reason_from(solution.termination));
     result.solver_termination = Some(solution.termination);
     result
-}
-
-/// Project `opt`'s [`TerminationReason`] onto gam's coarser
-/// [`OperatorTrustRegionStopReason`].
-///
-/// A lossy projection kept for the retry orchestrator, which dispatches
-/// on the coarse category. Consumers that need the test that actually
-/// fired — and the quantity it was judged against — read
-/// `OuterResult::termination`; that is the point of carrying it.
-pub(crate) fn stop_reason_from(reason: TerminationReason) -> OperatorTrustRegionStopReason {
-    match reason {
-        // A cost stall whose best-iterate projected gradient cleared the
-        // outer tolerance is a KKT-stationary success, and the retry
-        // orchestrator has always treated it as `Converged`. Preserved
-        // exactly rather than unified with the floor case, because
-        // changing it would change which fits certify.
-        //
-        // Worth flagging while touching this: `CostStallFlatValley`'s own
-        // doc says the final analytic certificate needs that provenance in
-        // BOTH cases — "the in-loop guard may already have certified the
-        // score-relative residual OR may have returned a non-stationary
-        // floor; either way the final analytic certificate needs this
-        // provenance". Mapping the certified half to `Converged` discards
-        // it. Real question, separate change; `OuterResult::termination`
-        // now carries the undiscarded fact either way.
-        TerminationReason::CostStallStationary { .. } => OperatorTrustRegionStopReason::Converged,
-        TerminationReason::CostStallFloor { .. } => {
-            OperatorTrustRegionStopReason::CostStallFlatValley
-        }
-        TerminationReason::TrustRegionRejectFloor { .. } => {
-            OperatorTrustRegionStopReason::RejectFloor
-        }
-        TerminationReason::IterationBudget { .. } => OperatorTrustRegionStopReason::IterationBudget,
-        // A stop the solver stands behind: it applied a test and the test
-        // passed. Not a trust-region event, so it reports as converged.
-        TerminationReason::GradientTolerance { .. }
-        | TerminationReason::SmallStepFlatObjective { .. }
-        | TerminationReason::RelativeStationarityWindow { .. }
-        | TerminationReason::ModelNoiseFloor { .. }
-        // The caller's own resolution rung: the solver stopped because the
-        // model's interior Newton decrement fell below the tolerance THIS
-        // crate handed it — the certificate's own test, applied online.
-        | TerminationReason::ModelDecrementTolerance { .. } => {
-            OperatorTrustRegionStopReason::Converged
-        }
-        // A failure. These used to join the arm above, on the premise that
-        // they are "a hard failure the caller sees through the `Err` arm" --
-        // which is false for `LineSearchFailed` on the path it actually
-        // takes: `run_plan` returns `Ok(non-converged)` whenever the last
-        // iterate is finite, because that iterate is a usable checkpoint. So
-        // the caller sees no `Err`, and the coarse reason it does see said
-        // `Converged`. A binomial/logit REML fit that never accepted a single
-        // step reported `stop_reason=Converged after 1 outer iteration(s)`
-        // (#2614). The comment immediately below already argues that
-        // defaulting an unknown stop to `Converged` would be wrong; three
-        // KNOWN failures were doing exactly that.
-        TerminationReason::LineSearchFailed { .. }
-        | TerminationReason::ObjectiveFailed
-        | TerminationReason::NumericalFailure => OperatorTrustRegionStopReason::SolverFailure,
-        // `TerminationReason` is `#[non_exhaustive]`: a variant added
-        // upstream lands here rather than breaking the build. Treating an
-        // unknown stop as `Converged` would be the wrong default, so it
-        // maps to the budget category, which the orchestrator already
-        // handles as "did not certify".
-        _ => OperatorTrustRegionStopReason::IterationBudget,
-    }
 }
 
 pub(crate) fn outer_result_with_gradient_norm(
@@ -3614,94 +3477,6 @@ mod termination_provenance_tests {
             .stationarity_evidence()
             .expect("a gradient-tolerance stop was decided against a threshold");
         assert!(evidence.measured <= evidence.threshold);
-        assert_eq!(
-            result.operator_stop_reason,
-            Some(OperatorTrustRegionStopReason::Converged)
-        );
-    }
-
-    /// A stop that made no stationarity claim must not present one. An
-    /// iteration budget knows a gradient norm but never compared it to
-    /// anything, and reporting it as evidence is the defect #2465 names.
-    #[test]
-    fn a_budget_exhaustion_reports_no_stationarity_evidence() {
-        let reason = TerminationReason::IterationBudget {
-            iterations: 200,
-            grad_norm: 1.58e2,
-            threshold: 1.0e-3,
-        };
-        assert!(reason.stationarity_evidence().is_none());
-        assert!(reason.grad_norm().is_some());
-        assert!(!reason.is_stationary_claim());
-        assert_eq!(
-            stop_reason_from(reason),
-            OperatorTrustRegionStopReason::IterationBudget
-        );
-    }
-
-    /// The weak exit and the strong one both succeed, and the projection
-    /// to gam's coarse enum cannot tell them apart — which is exactly why
-    /// `termination` is carried alongside it rather than replaced by it.
-    #[test]
-    fn the_relative_window_exit_is_distinguishable_only_through_termination() {
-        let strong = TerminationReason::GradientTolerance {
-            grad_norm: 1.0e-9,
-            threshold: 1.0e-8,
-        };
-        let weak = TerminationReason::RelativeStationarityWindow {
-            grad_inf: 6.984e-2,
-            threshold: 1.0e-3 * (1.0 + 30.0),
-            window: 3,
-        };
-        assert_eq!(stop_reason_from(strong), stop_reason_from(weak));
-        let s = strong.stationarity_evidence().unwrap();
-        let w = weak.stationarity_evidence().unwrap();
-        assert_eq!(s.scaling, opt::StationarityScaling::Absolute);
-        assert_eq!(w.scaling, opt::StationarityScaling::RelativeToIterate);
-        assert!(w.threshold > s.threshold);
-    }
-
-    /// A stop that FAILED must not project onto the same coarse reason as a
-    /// stop that passed a test.
-    ///
-    /// `LineSearchFailed` reached this projection reporting `Converged`, and
-    /// the path that produces it is not hypothetical: `run_plan` returns
-    /// `Ok(non-converged)` whenever the failed search's last iterate is
-    /// finite, so the caller sees no `Err` and reads only this label. A
-    /// binomial/logit REML fit that accepted no step at all reported
-    /// `stop_reason=Converged after 1 outer iteration(s)` (#2614). The three
-    /// failure variants are asserted together because they entered the
-    /// defect together, in one `|` chain.
-    #[test]
-    fn a_failed_stop_does_not_project_onto_converged() {
-        let passed = TerminationReason::GradientTolerance {
-            grad_norm: 1.0e-9,
-            threshold: 1.0e-8,
-        };
-        assert_eq!(
-            stop_reason_from(passed),
-            OperatorTrustRegionStopReason::Converged,
-            "a satisfied gradient test is still a convergence"
-        );
-        for failed in [
-            TerminationReason::LineSearchFailed {
-                grad_norm: 1.484_825,
-            },
-            TerminationReason::ObjectiveFailed,
-            TerminationReason::NumericalFailure,
-        ] {
-            let projected = stop_reason_from(failed);
-            assert_eq!(
-                projected,
-                OperatorTrustRegionStopReason::SolverFailure,
-                "{failed:?} is a failure, not a convergence; it projected to {projected:?}"
-            );
-            assert!(
-                failed.stationarity_evidence().is_none(),
-                "{failed:?} compared nothing to anything, so it has no stationarity evidence to \
-                 report -- if it grows one, this projection needs revisiting"
-            );
-        }
     }
 }
 

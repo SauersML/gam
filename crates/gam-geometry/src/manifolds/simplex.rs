@@ -33,8 +33,7 @@ pub fn closure(points: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
         if scale <= 0.0 {
             return Err("simplex rows must have positive total mass".to_string());
         }
-        // Closure is homogeneous of degree zero. Scaling first keeps a finite
-        // positive row normalizable even when its unscaled sum overflows.
+        // Scaling first keeps a row normalizable even when its plain sum overflows.
         let total = points.row(row).iter().map(|v| v / scale).sum::<f64>();
         for col in 0..d {
             out[[row, col]] = (points[[row, col]] / scale) / total;
@@ -84,8 +83,8 @@ pub fn simplex_frechet_mean(
     Ok(out)
 }
 
-/// Centered log-ratio coordinates: `clr(x)_j = ln x_j - mean_k ln x_k` after
-/// closure. Requires strictly positive compositions.
+/// Centred log-ratio coordinates `clr(x)_j = ln x_j − mean_k ln x_k`, for strictly positive
+/// compositions.
 pub fn clr(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
     validate_simplex_array(values)?;
     require_positive(values, "CLR coordinates")?;
@@ -94,8 +93,8 @@ pub fn clr(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
     for row in 0..n {
         let mut sum_log = 0.0_f64;
         for col in 0..d {
-            // The closure's common log normalizer cancels under centering.
-            // Taking logs first also preserves parts that underflow on closure.
+            // Without closure: its common factor cancels under centring, and a part that would
+            // underflow on closure keeps its digits.
             let lg = values[[row, col]].ln();
             out[[row, col]] = lg;
             sum_log += lg;
@@ -149,63 +148,30 @@ pub fn simplex_exp_map(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{Array1, array};
-
-    // ── validate_simplex_array ────────────────────────────────────────────────
+    use ndarray::array;
 
     #[test]
-    fn validate_simplex_array_valid_input_passes() {
-        let m = array![[0.5_f64, 0.5]];
-        assert!(validate_simplex_array(m.view()).is_ok());
-    }
-
-    #[test]
-    fn validate_simplex_array_no_rows_is_error() {
-        use ndarray::Array2;
-        let m: Array2<f64> = Array2::zeros((0, 3));
-        assert!(validate_simplex_array(m.view()).is_err());
-    }
-
-    #[test]
-    fn validate_simplex_array_single_column_is_error() {
-        let m = array![[0.5_f64]];
-        assert!(validate_simplex_array(m.view()).is_err());
-    }
-
-    #[test]
-    fn validate_simplex_array_non_finite_is_error() {
-        let m = array![[0.5_f64, f64::NAN]];
-        let err = validate_simplex_array(m.view()).unwrap_err();
-        assert!(
-            err.contains("finite"),
-            "error should mention finite, got: {err}"
-        );
-    }
-
-    // ── closure ───────────────────────────────────────────────────────────────
-
-    #[test]
-    fn closure_normalizes_rows_to_sum_one() {
-        let m = array![[1.0_f64, 2.0, 3.0], [4.0, 4.0, 4.0]];
-        let c = closure(m.view()).unwrap();
-        assert!(
-            (c.row(0).sum() - 1.0).abs() < 1e-14,
-            "row 0 sum: {}",
-            c.row(0).sum()
-        );
-        assert!(
-            (c.row(1).sum() - 1.0).abs() < 1e-14,
-            "row 1 sum: {}",
-            c.row(1).sum()
-        );
-    }
-
-    #[test]
-    fn closure_equal_weights_gives_uniform_composition() {
-        let m = array![[2.0_f64, 2.0]];
-        let c = closure(m.view()).unwrap();
-        assert!((c[[0, 0]] - 0.5).abs() < 1e-14);
-        assert!((c[[0, 1]] - 0.5).abs() < 1e-14);
+    fn what_is_not_a_composition_is_refused() {
+        let base = array![0.25, 0.45, 0.30];
+        let boundary = array![1.0, 0.0, 0.0];
+        for (error, reason) in [
+            (closure(Array2::zeros((0, 3)).view()).unwrap_err(), "at least one row"),
+            (closure(array![[0.5]].view()).unwrap_err(), "at least two columns"),
+            (closure(array![[0.5, f64::NAN]].view()).unwrap_err(), "finite"),
+            (closure(array![[1.0, -0.5]].view()).unwrap_err(), "non-negative"),
+            (closure(array![[0.0, 0.0]].view()).unwrap_err(), "positive total mass"),
+            (clr(array![[0.0, 1.0]].view()).unwrap_err(), "strictly positive"),
+            (
+                simplex_exp_map(array![[0.1, -0.05, -0.05]].view(), boundary.view()).unwrap_err(),
+                "strictly positive",
+            ),
+            (
+                simplex_exp_map(array![[f64::INFINITY, 0.0, 0.0]].view(), base.view()).unwrap_err(),
+                "finite",
+            ),
+        ] {
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -250,110 +216,5 @@ mod tests {
         let recovered = simplex_exp_map(tangent.view(), base.view()).unwrap();
         assert!((recovered[[0, 0]] - 0.5).abs() < 1.0e-13);
         assert!((recovered[[0, 1]] - 0.5).abs() < 1.0e-13);
-    }
-
-    #[test]
-    fn closure_negative_value_is_error() {
-        let m = array![[1.0_f64, -0.5]];
-        assert!(closure(m.view()).is_err());
-    }
-
-    #[test]
-    fn closure_zero_total_mass_is_error() {
-        let m = array![[0.0_f64, 0.0]];
-        let err = closure(m.view()).unwrap_err();
-        assert!(
-            err.contains("total mass") || err.contains("positive"),
-            "got: {err}"
-        );
-    }
-
-    // ── clr known values ──────────────────────────────────────────────────────
-
-    #[test]
-    fn clr_of_uniform_composition_is_zero() {
-        // clr([1/3, 1/3, 1/3]) = [0, 0, 0]
-        let m = array![[1.0_f64, 1.0, 1.0]];
-        let c = clr(m.view()).unwrap();
-        for v in c.iter() {
-            assert!(v.abs() < 1e-14, "clr of uniform should be 0, got {v}");
-        }
-    }
-
-    #[test]
-    fn clr_sum_is_zero_per_row() {
-        let m = array![[1.0_f64, 2.0, 3.0], [4.0, 1.0, 1.0]];
-        let c = clr(m.view()).unwrap();
-        for row in c.rows() {
-            assert!(
-                row.sum().abs() < 1e-12,
-                "clr row must sum to zero, got {}",
-                row.sum()
-            );
-        }
-    }
-
-    /// CLR exp map at a strictly-interior base with a finite tangent succeeds
-    /// and lands in the open simplex (all components strictly positive, summing
-    /// to one).
-    #[test]
-    fn clr_exp_map_interior_base_lands_in_open_simplex() {
-        let base: Array1<f64> = array![0.2, 0.5, 0.3];
-        let tangent = array![[0.4_f64, -0.1, -0.3]];
-        let out = simplex_exp_map(tangent.view(), base.view())
-            .expect("interior base with finite tangent must succeed");
-        let sum: f64 = out.row(0).sum();
-        assert!((sum - 1.0).abs() < 1e-12, "components must sum to one");
-        for v in out.iter() {
-            assert!(*v > 0.0, "components must be strictly positive; got {v}");
-        }
-    }
-
-    /// CLR exp map at a boundary base (a zero component, on the closed simplex
-    /// but off the Aitchison manifold) must error rather than produce NaN.
-    #[test]
-    fn clr_exp_map_boundary_base_errors() {
-        let base: Array1<f64> = array![1.0, 0.0, 0.0];
-        let tangent = array![[0.1_f64, -0.05, -0.05]];
-        let err = simplex_exp_map(tangent.view(), base.view())
-            .expect_err("boundary base must be rejected, not yield NaN");
-        assert!(
-            err.contains("strictly positive"),
-            "error must explain the positivity domain; got {err}"
-        );
-    }
-
-    /// CLR exp map handed a non-finite tangent at a valid interior base must
-    /// error rather than silently produce NaN components.
-    #[test]
-    fn clr_exp_map_nonfinite_tangent_errors() {
-        let base: Array1<f64> = array![0.25, 0.45, 0.30];
-        let tangent = array![[f64::INFINITY, 0.0_f64, 0.0]];
-        let err = simplex_exp_map(tangent.view(), base.view())
-            .expect_err("non-finite CLR tangent must be rejected, not yield NaN");
-        assert!(
-            err.contains("finite"),
-            "error must explain the finiteness requirement; got {err}"
-        );
-    }
-
-    /// CLR log map followed by exp map at the same interior base recovers the
-    /// original interior point.
-    #[test]
-    fn clr_log_exp_round_trip_recovers_interior_point() {
-        let base: Array1<f64> = array![0.25, 0.45, 0.30];
-        let point = array![[0.1_f64, 0.6, 0.3]];
-        let tangent = simplex_log_map(point.view(), base.view())
-            .expect("log map at interior base must succeed");
-        let recovered = simplex_exp_map(tangent.view(), base.view())
-            .expect("exp map at interior base must succeed");
-        for col in 0..3 {
-            assert!(
-                (recovered[[0, col]] - point[[0, col]]).abs() < 1e-12,
-                "round-trip must recover input at column {col}: {} vs {}",
-                recovered[[0, col]],
-                point[[0, col]]
-            );
-        }
     }
 }

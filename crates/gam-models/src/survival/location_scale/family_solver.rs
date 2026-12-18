@@ -635,135 +635,43 @@ impl SurvivalLocationScaleFamily {
     ) -> Result<(f64, Vec<Array1<f64>>), String> {
         let n = self.n;
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        let mut ll = 0.0;
 
-        let mut grad_time_eta_h0 = Array1::<f64>::zeros(n);
-        let mut grad_time_eta_h1 = Array1::<f64>::zeros(n);
-        let mut grad_time_eta_d = Array1::<f64>::zeros(n);
-        let mut d1_q0 = Array1::<f64>::zeros(n);
-        let mut d1_q1 = Array1::<f64>::zeros(n);
-        let mut d1_qdot = Array1::<f64>::zeros(n);
-
-        if n >= Self::EVALUATE_PARALLEL_ROW_THRESHOLD && rayon::current_num_threads() > 1 {
-            const CHUNK: usize = 1024;
-            let d1_q0_s = d1_q0
-                .as_slice_memory_order_mut()
-                .expect("zeros is contiguous");
-            let d1_q1_s = d1_q1
-                .as_slice_memory_order_mut()
-                .expect("zeros is contiguous");
-            let d1_qdot_s = d1_qdot
-                .as_slice_memory_order_mut()
-                .expect("zeros is contiguous");
-            let g_h0_s = grad_time_eta_h0
-                .as_slice_memory_order_mut()
-                .expect("zeros is contiguous");
-            let g_h1_s = grad_time_eta_h1
-                .as_slice_memory_order_mut()
-                .expect("zeros is contiguous");
-            let g_d_s = grad_time_eta_d
-                .as_slice_memory_order_mut()
-                .expect("zeros is contiguous");
-            let ll_partials: Vec<f64> = d1_q0_s
-                .par_chunks_mut(CHUNK)
-                .zip(d1_q1_s.par_chunks_mut(CHUNK))
-                .zip(d1_qdot_s.par_chunks_mut(CHUNK))
-                .zip(g_h0_s.par_chunks_mut(CHUNK))
-                .zip(g_h1_s.par_chunks_mut(CHUNK))
-                .zip(g_d_s.par_chunks_mut(CHUNK))
-                .enumerate()
-                .map(
-                    |(chunk_idx, (((((d1q0_c, d1q1_c), d1qd_c), gh0_c), gh1_c), gd_c))|
-                     -> Result<f64, String> {
-                        let start = chunk_idx * CHUNK;
-                        let mut acc = 0.0_f64;
-                        for local in 0..d1q0_c.len() {
-                            let i = start + local;
-                            let state = self.row_predictor_state_at(&dynamic, i);
-                            if let Some(row) = self.row_derivatives(i, state)? {
-                                acc += row.ll;
-                                d1q0_c[local] = row.d1_q0;
-                                d1q1_c[local] = row.d1_q1;
-                                d1qd_c[local] = row.d1_qdot1;
-                                gh0_c[local] = row.grad_time_eta_h0;
-                                gh1_c[local] = row.grad_time_eta_h1;
-                                gd_c[local] = row.grad_time_eta_d;
-                            }
-                        }
-                        Ok(acc)
-                    },
-                )
-                .collect::<Result<Vec<f64>, String>>()?;
-            ll = gam_linalg::pairwise_reduce::pairwise_sum(&ll_partials);
-        } else {
-            for i in 0..n {
-                let state = self.row_predictor_state_at(&dynamic, i);
-                let Some(row) = self.row_derivatives(i, state)? else {
-                    continue;
-                };
-                ll += row.ll;
-                d1_q0[i] = row.d1_q0;
-                d1_q1[i] = row.d1_q1;
-                d1_qdot[i] = row.d1_qdot1;
-                grad_time_eta_h0[i] = row.grad_time_eta_h0;
-                grad_time_eta_h1[i] = row.grad_time_eta_h1;
-                grad_time_eta_d[i] = row.grad_time_eta_d;
-            }
-        }
+        // Every row's log-likelihood, its derivatives in `u0`, `u1` and `g`, and that of an
+        // event's `−eta_ls`.
+        let rows = (0..n)
+            .into_par_iter()
+            .with_min_len(Self::EVALUATE_PARALLEL_ROW_THRESHOLD)
+            .map(|row| {
+                let state = self.row_predictor_state_at(&dynamic, row);
+                let kernel = self.exact_row_kernel(row, state)?;
+                let kernel = kernel.unwrap_or(SurvivalExactRowKernel::NONE);
+                let SurvivalExactRowKernel { u0, u1, g, log_scale, log_likelihood } = kernel;
+                Ok([log_likelihood, -u0[1], -u1[1], -g[1], -log_scale])
+            })
+            .collect::<Result<Vec<[f64; 5]>, String>>()?;
+        let [log_likelihoods, d1_q0, d1_q1, d1_qdot, log_scale_score] =
+            std::array::from_fn(|k| rows.iter().map(|row| row[k]).collect::<Array1<f64>>());
+        let ll = gam_linalg::pairwise_reduce::pairwise_sum(
+            log_likelihoods.as_slice().expect("a collected vector is contiguous"),
+        );
 
         // The row partials are taken in the index channels (u0, u1, g). The
         // scale divides the time transform (#2695), so the raw time channels
         // map through `∂u0/∂h0 = s0`, `∂u1/∂h1 = s1`, `∂g/∂h1 = −eta_ls'` and
         // `∂g/∂hdot = 1`, with `s = e^{−eta_ls}` and `du1/dt = s1·g`.
-        let mut time_row_exit = Array1::<f64>::zeros(n);
-        ndarray::Zip::from(&mut grad_time_eta_h0)
-            .and(&dynamic.inv_sigma_entry)
-            .for_each(|g, &s| *g *= s);
-        ndarray::Zip::from(&mut time_row_exit)
-            .and(&grad_time_eta_h1)
-            .and(&grad_time_eta_d)
-            .and(&dynamic.inv_sigma_exit)
-            .and(&dynamic.eta_ls_deriv_exit)
-            .for_each(|out, &gu, &gg, &s, &lsd| *out = s * gu - lsd * gg);
-        let grad_time = dynamic.time_jac_entry.t().dot(&grad_time_eta_h0)
+        let time_row_entry = &d1_q0 * &dynamic.inv_sigma_entry;
+        let time_row_exit =
+            &d1_q1 * &dynamic.inv_sigma_exit - &d1_qdot * &dynamic.eta_ls_deriv_exit;
+        let grad_time = dynamic.time_jac_entry.t().dot(&time_row_entry)
             + dynamic.time_jac_exit.t().dot(&time_row_exit)
-            + dynamic.time_jac_deriv.t().dot(&grad_time_eta_d);
+            + dynamic.time_jac_deriv.t().dot(&d1_qdot);
 
-        // #2342: stable combined index-derivative sum `S1 = d1_q0 + d1_q1` for
-        // the far-tail rows whose entry (`d1_q0 = w·A′(u0)`) and exit
-        // (`d1_q1`) hazard channels are each ~1e300 and (near-)opposite. The
-        // naive coefficient contraction `d1_q1·dq_exit + d1_q0·dq_entry` sums
-        // them at a SHARED coefficient and cancels catastrophically; the
-        // regroup `S1·dq_exit + d1_q0·(dq_entry − dq_exit)` keeps every retained
-        // quantity moderate (or honestly-huge times an exact/Sterbenz zero). We
-        // compute `S1` cancellation-free (paired stacks) only where the gate
-        // fires; every other row keeps today's op order bitwise. `δu` is the
-        // Sterbenz-safe channel gap `(h1−h0)+(q1−q0)` — never `u1−u0`, which
-        // rounds to 0 in the far tail.
-        let mut paired_s1 = Array1::<f64>::zeros(n);
-        let mut use_paired = vec![false; n];
-        for i in 0..n {
-            let u0 = dynamic.hs_entry[i] + dynamic.q_entry[i];
-            if self.w[i] > 0.0
-                && self.entry_active[i]
-                && paired_stacks::paired_contraction_needs_regroup(&self.inverse_link, u0)
-            {
-                let u1 = dynamic.hs_exit[i] + dynamic.q_exit[i];
-                let delta_u = (dynamic.hs_exit[i] - dynamic.hs_entry[i])
-                    + (dynamic.q_exit[i] - dynamic.q_entry[i]);
-                if let Some(sums) = paired_stacks::weighted_paired_index_sums(
-                    &self.inverse_link,
-                    u0,
-                    u1,
-                    delta_u,
-                    self.y[i],
-                    self.w[i],
-                ) {
-                    paired_s1[i] = sums[0];
-                    use_paired[i] = true;
-                }
-            }
-        }
+        // #2342: in the far tail `d1_q0` and `d1_q1` are huge and opposite. Where both read
+        // one coefficient, `d1_q1·dq_exit + d1_q0·dq_entry` is then taken as
+        // `S1·dq_exit + d1_q0·(dq_entry − dq_exit)` with the row's own sum `S1`, which keeps
+        // every retained quantity moderate, or honestly huge times an exact zero.
+        let far_tail: Vec<Option<[f64; 2]>> =
+            (0..n).map(|row| self.far_tail_index_sums(&dynamic, row)).collect();
 
         let mut scratch = Array1::<f64>::zeros(n);
 
@@ -793,15 +701,12 @@ impl SurvivalLocationScaleFamily {
             out + x_t_deriv.transpose_vector_multiply(&scratch)
         } else {
             // combined[i] = d1_q1[i]*dq_t_exit[i] + d1_q0[i]*dq_t_entry[i] + d1_qdot[i]*dqdot_t[i]
-            // regrouped to S1·dq_exit + d1_q0·(dq_entry − dq_exit) on the far-tail
-            // rows (#2342); byte-identical to the pre-#2342 Zip on every other row.
             for i in 0..n {
                 let exit = dynamic.dq_t_exit[i];
                 let entry = dynamic.dq_t_entry[i];
-                scratch[i] = if use_paired[i] {
-                    paired_s1[i] * exit + d1_q0[i] * (entry - exit)
-                } else {
-                    d1_q1[i] * exit + d1_q0[i] * entry
+                scratch[i] = match far_tail[i] {
+                    Some([first, _]) => first * exit + d1_q0[i] * (entry - exit),
+                    None => d1_q1[i] * exit + d1_q0[i] * entry,
                 };
             }
             ndarray::Zip::from(&mut scratch)
@@ -818,13 +723,6 @@ impl SurvivalLocationScaleFamily {
         // adds `−w·d` at exit.
         let ls_exit = &dynamic.dq_ls_exit - &dynamic.hs_exit;
         let ls_entry = &dynamic.dq_ls_entry - &dynamic.hs_entry;
-        let log_scale_score = Array1::from_shape_fn(n, |i| {
-            if self.w[i] > 0.0 {
-                -self.w[i] * self.y[i]
-            } else {
-                0.0
-            }
-        });
         let grad_ls = if let (Some(x_ls_entry), Some(x_ls_deriv)) = (
             self.x_log_sigma_entry.as_ref(),
             self.x_log_sigma_deriv.as_ref(),
@@ -860,12 +758,13 @@ impl SurvivalLocationScaleFamily {
             for i in 0..n {
                 let exit = ls_exit[i];
                 let entry = ls_entry[i];
-                scratch[i] = if use_paired[i] {
-                    let gap = (dynamic.dq_ls_entry[i] - dynamic.dq_ls_exit[i])
-                        - (dynamic.hs_entry[i] - dynamic.hs_exit[i]);
-                    paired_s1[i] * exit + d1_q0[i] * gap
-                } else {
-                    d1_q1[i] * exit + d1_q0[i] * entry
+                scratch[i] = match far_tail[i] {
+                    Some([first, _]) => {
+                        let gap = (dynamic.dq_ls_entry[i] - dynamic.dq_ls_exit[i])
+                            - (dynamic.hs_entry[i] - dynamic.hs_exit[i]);
+                        first * exit + d1_q0[i] * gap
+                    }
+                    None => d1_q1[i] * exit + d1_q0[i] * entry,
                 };
             }
             ndarray::Zip::from(&mut scratch)
@@ -1071,16 +970,12 @@ impl CustomFamily for SurvivalLocationScaleFamily {
     }
 
     /// The fifth likelihood derivative lowers through `sls_row_program`'s
-    /// three-seed directional surface wherever every residual-distribution
-    /// stack has a closed-form fifth derivative. The link-wiggle runtime
-    /// lowering carries no fifth order, and neither do the parameterized links
-    /// served by the generic pdf-jet dispatch.
+    /// three-seed directional surface. The link-wiggle runtime lowering carries no
+    /// fifth order.
     fn jeffreys_third_information_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        if self.row_kernel_directional_supported()
-            && Self::inverse_link_has_fifth_derivative_stacks(&self.inverse_link)
-        {
+        if self.row_kernel_directional_supported() {
             Some(self)
         } else {
             None
@@ -1180,7 +1075,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             let state = self.row_predictor_state_at(&dynamic, i);
             Ok(self
                 .exact_row_kernel(i, state)?
-                .map_or(0.0, |kernel| kernel.log_likelihood_at(&state)))
+                .map_or(0.0, |kernel| kernel.log_likelihood))
         };
 
         const PARALLEL_LOG_LIKELIHOOD_ROW_THRESHOLD: usize = 1024;
@@ -1356,7 +1251,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             }
             return self.baseline_theta_joint_psi_terms(block_states, axis - link_axes);
         }
-        match self.design_motion(block_states, specs, hyper_layout, None)? {
+        match self.design_motion(block_states, specs, hyper_layout)? {
             Some(workspace) => workspace.first_order_terms(psi_index),
             None => Ok(None),
         }
@@ -1373,19 +1268,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        let options = BlockwiseFitOptions::default();
-        self.exact_newton_joint_psi_workspace_with_options(
-            block_states, specs, hyper_layout, &options,
-        )
-    }
-
-    fn exact_newton_joint_psi_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
         if hyper_layout.family_axis_count() != 0 {
             return Err(
                 "SurvivalLocationScaleFamily has no exact-psi workspace over its family-owned \
@@ -1393,8 +1275,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
                     .to_string(),
             );
         }
-        let subsample = options.outer_score_subsample.clone();
-        self.design_motion(block_states, specs, hyper_layout, subsample)
+        self.design_motion(block_states, specs, hyper_layout)
     }
 
     fn exact_newton_joint_psihessian_directional_derivative(
@@ -1406,7 +1287,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         let Some(axis) = hyper_layout.family_axis(psi_index) else {
-            let workspace = self.design_motion(block_states, specs, hyper_layout, None)?;
+            let workspace = self.design_motion(block_states, specs, hyper_layout)?;
             let drift = match workspace {
                 Some(workspace) => workspace.hessian_directional_derivative(psi_index, d_beta_flat)?,
                 None => None,

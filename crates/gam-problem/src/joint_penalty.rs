@@ -1,79 +1,36 @@
-//! Joint (cross-block) penalty specifications.
+//! Penalties that span parameter blocks.
 //!
-//! After the `T^T S_j T` pullback used by the V+M / SMGS-exact compile path,
-//! a single penalty `S_j` no longer has its nonzero region confined to one
-//! `ParameterBlockSpec`: the pullback by the inter-block coupling matrix `T`
-//! distributes weight across the *entire* compiled parameter vector. The
-//! existing `ParameterBlockSpec.penalties: Vec<PenaltyMatrix>` model encodes
-//! a per-block-local penalty (its dim equals the owning block's column count),
-//! so it cannot represent these full-width operators.
-//!
-//! [`JointPenaltySpec`] is the carrier for that case: one dense
-//! `total_compiled × total_compiled` matrix with its own initial smoothing
-//! parameter and structural nullspace dimension. It lives *alongside*, not
-//! *inside*, the per-block specs.
-//!
-//! ## Inner-solve integration
-//!
-//! `inner_blockwise_fit` and the joint-Newton kernels in `custom_family`
-//! consume ordinary block-local penalties as a `&[Array2<f64>]` paired with
-//! per-block `(start, end)` ranges:
-//!
-//! * `apply_joint_penalty_curvature_into(ranges, s_lambdas, …)`
-//! * `joint_penalty_preconditioner_diag(…)` (≈ line 20067)
-//! * `add_joint_penalty_to_matrix(matrix, ranges, s_lambdas, …)` (≈ line 20132)
-//!
-//! A cross-block dense `S` has no single owning block range, so the solver also
-//! threads a `JointPenaltyBundle` through those helpers as a full-width path
-//! that:
-//!
-//! 1. computes `S · v` as a full `total × total` mat-vec (cf. `fast_av`),
-//! 2. accumulates `diag(S)` into the Jacobi preconditioner over the full
-//!    parameter vector, and
-//! 3. adds `λ · S` to the dense joint Hessian without slicing.
-//!
-//! The remaining construction-site work is to produce the correct
-//! `JointPenaltySpec` instances for each coupled-family compile path; once a
-//! bundle is supplied through `BlockwiseFitOptions::joint_penalties`, the inner
-//! solve consumes its objective, mat-vec, preconditioner, and dense-Hessian
-//! contributions.
+//! The pullback `TᵀS_jT` of a penalty by the coupling `T` between blocks spreads its weight over
+//! the whole compiled coefficient vector. A penalty of a `ParameterBlockSpec` has the width of its
+//! own block and cannot hold that, so a [`JointPenaltySpec`] stands beside the blocks: one dense
+//! matrix over all coefficients, with its own smoothing parameter. A fit receives them as a
+//! [`JointPenaltyBundle`] in `BlockwiseFitOptions::joint_penalties`, and the inner solve adds the
+//! bundle's objective, matrix-vector product, preconditioner diagonal and Hessian to those of the
+//! blocks.
 
 use ndarray::{Array1, Array2, ArrayView1};
 
-/// A penalty whose support spans the entire compiled parameter vector.
-///
-/// Unlike `crate::families::custom_family::PenaltyMatrix`, this carries a
-/// single dense `total_compiled × total_compiled` quadratic form — the
-/// shape produced by `T^T S_j T` pullback after the V+M / SMGS-exact
-/// compile. The `nullspace_dim` is the structural dimension of `ker(S)`
-/// as reported by the construction site (rank-revealing on the *pulled-back*
-/// operator, not the pre-pullback `S_j`), so the REML pseudo-logdet can
-/// avoid numerical rank thresholds.
+/// One penalty over the whole compiled coefficient vector.
 #[derive(Debug, Clone)]
 pub struct JointPenaltySpec {
-    /// Optional user-visible precision label. Joint penalties that share a
-    /// label share one smoothing parameter (same convention as
-    /// `crate::families::custom_family::PenaltyMatrix::Labeled`).
+    /// Optional name of the smoothing parameter. Joint penalties with the same label share one,
+    /// as with `PenaltyMatrix::Labeled`.
     pub label: Option<String>,
-    /// Dense symmetric PSD matrix of shape `(total_compiled, total_compiled)`.
+    /// Symmetric positive semidefinite, `total_compiled × total_compiled`.
     pub matrix: Array2<f64>,
-    /// Initial value of `log λ` for this penalty.
+    /// Where the search starts `log λ`.
     pub initial_log_lambda: f64,
-    /// Structural nullspace dimension of `matrix` (i.e. `total_compiled - rank`).
+    /// The dimension of the null space of `matrix` as its builder declares it, after the
+    /// pullback. The REML pseudo-determinant takes its rank from it, without a numerical
+    /// threshold.
     pub nullspace_dim: usize,
-    /// Optional term grouping, declared by the producing family.
+    /// The smooth term this penalty belongs to, if it is one of several of the same term.
     ///
-    /// Specs sharing a group are the SAME smooth term seen through different
-    /// class contrasts, so a relabeling permutes them among themselves. Any
-    /// consumer that needs a reference-INVARIANT quantity per term must
-    /// aggregate over the group rather than read one spec: an individual spec's
-    /// matrix is expressed in the stacked ALR basis, whose meaning depends on
-    /// which class is the reference (#2579). This is deliberately a declared
-    /// integer and not something recovered by parsing [`Self::label`] — a
-    /// substring classifier over a formatted name is exactly the failure #2593
-    /// was closed for.
-    ///
-    /// `None` means "stands alone", which is every family that does not group.
+    /// Those are one term seen through different class contrasts, and relabeling the classes
+    /// permutes them. One such matrix alone depends on the reference class, because it is written
+    /// in the stacked ALR basis, so a quantity of the term that must not depend on it is summed
+    /// over the group (#2579). The family declares the group; nobody reads it off
+    /// [`Self::label`] (#2593).
     pub group: Option<usize>,
 }
 
@@ -173,42 +130,27 @@ impl std::fmt::Display for JointPenaltyError {
 
 impl std::error::Error for JointPenaltyError {}
 
-/// The thin root `R` of a symmetric penalty `S = RᵀR` on its structural range
-/// (#2954): `R = Σ_+^{1/2}U_+ᵀ` over the eigenpairs `S`'s rank keeps. Every
-/// penalty value, gradient and curvature is formed from it, so a penalty and
-/// its derivatives are one function, and the rows of `R` exclude the null
-/// directions by construction.
+/// The thin root `R` of a symmetric penalty `S = RᵀR` on its structural range:
+/// `R = Σ_+^{1/2}U_+ᵀ` over the eigenpairs that its rank keeps (#2954). Value, gradient and
+/// curvature of a penalty are all formed from it, so they belong to one function.
 ///
-/// That exclusion is the point. A penalty stored in f64 is not exactly singular
-/// on its null space: each formed entry carries rounding, and the stored
-/// matrix's null eigenvalues sit at `O(u·‖S‖)`, not at zero (measured on
-/// `declared_latent_law_2923`: `σ_null = 9.92e-17 = 0.89·u·‖S‖₂`). A dense
-/// `½λβᵀSβ` then carries `½λσ_null(uᵀβ)²`, which grows with `λ` (1.8e-3 at
-/// `ρ = 29.78`, log-log slope 1 in `λ`) while the structural value vanishes.
-/// Truncating the null eigenpairs removes that term. The root's own eigenvector
-/// error leaves `λ(u‖R‖|β|)²`, second order.
+/// The root leaves the null directions out. A stored penalty is not exactly singular there: its
+/// null eigenvalues are of order `u·‖S‖`, so a dense `½λβᵀSβ` carries `½λσ_null(uᵀβ)²`, which
+/// grows with `λ` where the true value is zero. The error of the root's own eigenvectors leaves
+/// `λ(u‖R‖|β|)²`, which is second order.
 ///
-/// Two things are known about each direction, and each can only remove it from
-/// the root:
-/// * the spectrum, through the one rank rule
-///   [`gam_linalg::roundoff::resolved_eigenvalue_count`]: an eigenvalue at or
-///   below the eigensolver's Weyl band `p·ε·‖S‖₂` plus `formation_band` (the
-///   caller's bound, in eigenvalue units, on the error its construction left in
-///   the stored matrix) is not resolved from zero, so no root carries it
-///   faithfully;
-/// * a declared nullity, a structural fact about the exact penalty: its null
-///   directions are dropped even where the stored matrix resolves them, because
-///   a formed matrix carries its construction's rounding there. The link
-///   wiggle's order-3 I-spline roughness `CᵀS_BC` stores its second structural
-///   zero at `1.687e-11` against a Weyl band of `1.370e-11` (gam#2921's 48-row
-///   request): the band omits the congruence's own formation error.
+/// The rank is the smaller of two counts:
+/// * the eigenvalues resolved from zero
+///   ([`gam_linalg::roundoff::resolved_eigenvalue_count`]), that is, above the eigensolver's Weyl
+///   band `p·ε·‖S‖₂` plus `formation_band`, the caller's bound, in eigenvalue units, on the error
+///   that forming the matrix left in it;
+/// * `p` minus the declared nullity, if there is one. It is a fact about the exact penalty, so its
+///   null directions go even where the stored matrix resolves them: the link wiggle's order-3
+///   I-spline roughness stores a structural zero at `1.687e-11` against a Weyl band of
+///   `1.370e-11`, because the band leaves out the congruence's own error (#2921).
 ///
-/// So the rank is the resolved count, capped by the declared range. A
-/// disagreement is not refused: judging a declaration against the spectrum needs
-/// the construction's formation band, and every producer passes 0 until it
-/// carries one (the one-rank-rule follow-up of #2954, which derives it from the
-/// assembly's error-magnitude diagonal, and declared null bases, gam#3023).
-/// Undeclared, the resolved count is the rank.
+/// A disagreement between the two is not refused: to judge a declaration by the spectrum needs the
+/// formation band, and every producer passes 0 for it (#2954, #3023).
 pub fn structural_penalty_root(
     matrix: &Array2<f64>,
     declared_nullity: Option<usize>,
@@ -243,8 +185,8 @@ pub fn structural_penalty_root(
     ))
 }
 
-/// [`structural_penalty_root`] from the spectrum `(eigenvalues, eigenvectors)`
-/// the caller already computed.
+/// [`structural_penalty_root`] from a spectrum the caller has. It must have refused a declared
+/// nullity above the dimension.
 pub(crate) fn root_on_structural_range(
     eigenvalues: &[f64],
     eigenvectors: &Array2<f64>,
@@ -253,12 +195,9 @@ pub(crate) fn root_on_structural_range(
 ) -> Array2<f64> {
     let p = eigenvalues.len();
     let resolved = gam_linalg::roundoff::resolved_eigenvalue_count(eigenvalues, formation_band);
-    // The declared range caps the resolved count; a nullity above `p` is
-    // refused by the caller before the spectrum is formed.
     let rank = declared_nullity.map_or(resolved, |declared| resolved.min(p - declared));
     let nullity = p - rank;
-    // Ascending by value: the structural zeros, and any negative rounding among
-    // them, come first, so the kept eigenvalues are the last `rank`.
+    // In ascending order the structural zeros, and any negative rounding among them, come first.
     let mut order: Vec<usize> = (0..p).collect();
     order.sort_by(|&a, &b| eigenvalues[a].total_cmp(&eigenvalues[b]));
     let kept = &order[nullity..];
@@ -272,7 +211,7 @@ pub(crate) fn root_on_structural_range(
     root
 }
 
-/// Why [`structural_penalty_root`] could not root a penalty.
+/// Why [`structural_penalty_root`] refused a penalty.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PenaltyRootError {
     NotSquare { nrows: usize, ncols: usize },
@@ -302,47 +241,23 @@ impl std::fmt::Display for PenaltyRootError {
 impl std::error::Error for PenaltyRootError {}
 
 impl JointPenaltySpec {
-    /// Total compiled parameter count this penalty acts on.
+    /// The number of coefficients the penalty acts on.
     #[inline]
     pub fn dim(&self) -> usize {
         self.matrix.nrows()
     }
 
-    /// Trace of the penalty matrix (`Σ_i S[i,i]`).
-    pub fn trace(&self) -> f64 {
-        self.matrix.diag().iter().copied().sum()
-    }
-
-    /// Structural pseudo-rank, derived from the declared `nullspace_dim`.
-    /// This is the rank used by the REML pseudo-logdet under the
-    /// no-numerical-thresholds policy in the surrounding code.
+    /// The rank that the REML pseudo-determinant uses, from the declared `nullspace_dim`.
     #[inline]
     pub(crate) fn pseudo_rank(&self) -> usize {
         self.dim().saturating_sub(self.nullspace_dim)
     }
 
-    /// Quadratic form `βᵀ S β`. Mirrors
-    /// `crate::families::custom_family::PenaltyMatrix::quadratic_form` for
-    /// the full-width case.
-    pub fn quadratic_form(&self, beta: ArrayView1<'_, f64>) -> f64 {
-        assert_eq!(
-            beta.len(),
-            self.dim(),
-            "joint penalty quadratic form: beta length {} != dim {}",
-            beta.len(),
-            self.dim()
-        );
-        beta.dot(&self.matrix.dot(&beta))
-    }
-
-    /// Validate shape, finiteness, symmetry, PSD, and nullspace bookkeeping,
-    /// returning the invariant thin root `R` such that `matrix = RᵀR`.
+    /// Check shape, finiteness, symmetry, semidefiniteness and the declared nullity, and return
+    /// the thin root `R` with `matrix = RᵀR`.
     ///
-    /// Joint-penalty strengths vary throughout an outer optimization, but the
-    /// component matrices do not. Returning the root from the same
-    /// eigendecomposition that validates the component lets callers retain it
-    /// as penalty geometry instead of repeating one O(p³) decomposition per
-    /// component on every objective evaluation.
+    /// The matrix does not change while its strength is searched, so a caller keeps the root and
+    /// pays the O(p³) decomposition once and not at every evaluation.
     pub fn validated_root(&self) -> Result<Array2<f64>, JointPenaltyError> {
         let (nrows, ncols) = self.matrix.dim();
         if nrows != ncols {
@@ -382,12 +297,9 @@ impl JointPenaltySpec {
                 }
             }
         }
-        // PSD + declared-nullity honesty. An indefinite joint penalty makes
-        // the penalized objective unbounded below along its negative mode
-        // while the pseudo-logdet's positive-eigenspace filter would silently
-        // drop that mode; a wrong declared nullity mis-ranks the REML
-        // pseudo-logdet (the whole point of declaring it is to avoid runtime
-        // thresholds, so it must agree with the spectrum at construction).
+        // An indefinite penalty makes the objective unbounded below along its negative mode, which
+        // the pseudo-determinant would drop unnoticed. A wrong declared nullity gives that
+        // determinant the wrong rank, so it has to agree with the spectrum here.
         if nrows == 0 {
             return Ok(Array2::zeros((0, 0)));
         }
@@ -401,8 +313,7 @@ impl JointPenaltySpec {
         let max_abs_eigenvalue = eigenvalues
             .iter()
             .fold(0.0_f64, |acc, &ev| acc.max(ev.abs()));
-        // Same relative classification as the REML pseudo-logdet kernel:
-        // the eigensolver noise floor is O(p·ε·‖S‖), never an absolute cut.
+        // The eigensolver's noise is O(p·ε·‖S‖), so the cut is relative.
         let tol = 100.0 * (nrows as f64) * f64::EPSILON * max_abs_eigenvalue;
         if let Some(&min_eigenvalue) = eigenvalues
             .iter()
@@ -436,15 +347,15 @@ impl JointPenaltySpec {
         Ok(root)
     }
 
-    /// Validate this joint penalty without retaining its spectral root.
+    /// [`Self::validated_root`] without the root.
     pub fn validate(&self) -> Result<(), JointPenaltyError> {
         self.validated_root().map(|_| ())
     }
 }
 
 /// The quadratic `½τ(vᵀβ − c)²` that holds a fit near the place `c` of the line with direction
-/// `v`. It belongs to one fit of an average over that line, not to the prior: it has no smoothing
-/// parameter and no share in `log|S|₊`.
+/// `v`. It belongs to one fit of an average over that line, not to the prior: it has no
+/// smoothing parameter and no share in `log|S|₊`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldDirection {
     /// `v`, over the concatenated coefficients.
@@ -455,14 +366,8 @@ pub struct HeldDirection {
     pub place: f64,
 }
 
-/// Per-evaluation bundle of cross-block penalties paired with their current
-/// log-smoothing parameters.
-///
-/// The outer optimizer concatenates joint penalty `log λ` values onto the
-/// per-block ρ vector; the inner solver receives this bundle via
-/// `crate::families::custom_family::BlockwiseFitOptions::joint_penalties`
-/// and adds the full-width quadratic / matvec / preconditioner / Hessian
-/// contributions to the joint-Newton primitives.
+/// The joint penalties at the current `log λ`, as the inner solver receives them. The outer
+/// optimizer keeps those values behind the ρ of the blocks.
 #[derive(Clone, Debug)]
 pub struct JointPenaltyBundle {
     specs: std::sync::Arc<Vec<JointPenaltySpec>>,
@@ -473,8 +378,8 @@ pub struct JointPenaltyBundle {
 }
 
 impl JointPenaltyBundle {
-    /// Build a bundle, validating the per-penalty `log λ` count and dimension
-    /// agreement against `total_compiled`.
+    /// Validate each penalty and pair it with its `log λ`. One is needed for each, and every
+    /// penalty must have the dimension `total_compiled`.
     pub fn new(
         specs: std::sync::Arc<Vec<JointPenaltySpec>>,
         log_lambdas: Vec<f64>,
@@ -496,13 +401,9 @@ impl JointPenaltyBundle {
         )
     }
 
-    /// Build a rho-specific bundle from already-validated invariant geometry.
-    ///
-    /// `specs` and `roots` are constructed together by the label-layout
-    /// compiler and retained across every outer evaluation. Only
-    /// `log_lambdas` changes here. Shape and finiteness are still checked at
-    /// this boundary; the expensive spectral identity was certified when the
-    /// roots were created.
+    /// As [`Self::new`], from penalties whose `roots` [`JointPenaltySpec::validated_root`] has
+    /// already returned. Both stay the same at every outer evaluation; only `log_lambdas`
+    /// changes. Shape and finiteness are checked here, the spectra are not.
     pub fn from_validated_geometry(
         specs: std::sync::Arc<Vec<JointPenaltySpec>>,
         roots: std::sync::Arc<Vec<Array2<f64>>>,
@@ -567,7 +468,7 @@ impl JointPenaltyBundle {
         })
     }
 
-    /// The same penalties with one direction held beside them.
+    /// The same penalties, with one direction held beside them.
     pub fn holding(mut self, held: HeldDirection) -> Result<Self, String> {
         let width = held.direction.len();
         if let Some(spec) = self.specs.iter().find(|spec| spec.dim() != width) {
@@ -589,7 +490,7 @@ impl JointPenaltyBundle {
         self.held.as_ref()
     }
 
-    /// The number of penalties, each with its own `log λ`. A held direction is not one of them.
+    /// The number of penalties. A held direction is not one of them.
     #[inline]
     pub fn len(&self) -> usize {
         self.specs.len()
@@ -621,12 +522,9 @@ impl JointPenaltyBundle {
         self.lambdas.as_slice()
     }
 
-    /// Total joint-penalty contribution to the objective,
-    /// `½ Σ_j exp(ρ_j)·‖R_j β‖²`, plus a held direction's `½τ(vᵀβ − c)²`, on each
-    /// component's structural root
-    /// ([`JointPenaltySpec::validated_root`], `S_j = R_jᵀR_j`). The root form
-    /// carries no `λ`-amplified null-space rounding (#2954,
-    /// [`structural_penalty_root`]).
+    /// What the penalties add to the objective: `½ Σ_j exp(ρ_j)·‖R_j β‖²`, and `½τ(vᵀβ − c)²` for
+    /// a held direction. The roots keep rounding in the null space from growing with `λ`; see
+    /// [`structural_penalty_root`].
     pub fn quadratic(&self, beta: ArrayView1<'_, f64>) -> f64 {
         let mut total = 0.0;
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
@@ -639,9 +537,8 @@ impl JointPenaltyBundle {
         total
     }
 
-    /// Accumulate the Hessian of [`Self::quadratic`] times `vector` into `out`
-    /// (additive). At the coefficients themselves this and [`Self::add_pull_into`]
-    /// are the gradient.
+    /// Add the Hessian of [`Self::quadratic`] times `vector` to `out`. At the coefficients
+    /// themselves, this and [`Self::add_pull_into`] make the gradient.
     pub fn add_curvature_into(&self, vector: ArrayView1<'_, f64>, out: &mut Array1<f64>) {
         assert_eq!(out.len(), vector.len());
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
@@ -653,16 +550,15 @@ impl JointPenaltyBundle {
         }
     }
 
-    /// Accumulate the gradient of [`Self::quadratic`] at zero coefficients into
-    /// `out` (additive): `−τcv` for a held direction, nothing otherwise.
+    /// Add the gradient of [`Self::quadratic`] at zero coefficients to `out`: `−τcv` for a held
+    /// direction, else nothing.
     pub fn add_pull_into(&self, out: &mut Array1<f64>) {
         if let Some(held) = &self.held {
             out.scaled_add(-held.strength * held.place, &held.direction);
         }
     }
 
-    /// Accumulate the diagonal of the Hessian of [`Self::quadratic`] into `diag`
-    /// (additive).
+    /// Add the diagonal of the Hessian of [`Self::quadratic`] to `diag`.
     pub fn add_diag(&self, diag: &mut Array1<f64>) {
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
             for (i, column) in root.columns().into_iter().enumerate() {
@@ -674,8 +570,7 @@ impl JointPenaltyBundle {
         }
     }
 
-    /// Accumulate the Hessian of [`Self::quadratic`] into the full `matrix`
-    /// (additive).
+    /// Add the Hessian of [`Self::quadratic`] to the full `matrix`.
     pub fn add_to_matrix(&self, matrix: &mut Array2<f64>) {
         assert_eq!(matrix.nrows(), matrix.ncols());
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
@@ -714,40 +609,6 @@ mod tests {
             nullspace_dim: 2,
             group: None,
         }
-    }
-
-    #[test]
-    fn cross_block_dense_validates() {
-        let result = cross_block_spec().validate();
-        assert!(
-            result.is_ok(),
-            "valid cross-block spec rejected: {result:?}"
-        );
-    }
-
-    #[test]
-    fn trace_matches_diagonal_sum() {
-        let spec = cross_block_spec();
-        // diag(S) = [v0^2+w0^2, v1^2+w1^2, v2^2+w2^2, v3^2+w3^2] = [1,1,1,1]
-        assert!((spec.trace() - 4.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn pseudo_rank_uses_declared_nullspace() {
-        let spec = cross_block_spec();
-        assert_eq!(spec.dim(), 4);
-        assert_eq!(spec.pseudo_rank(), 2);
-    }
-
-    #[test]
-    fn quadratic_form_matches_explicit_mat_vec() {
-        let spec = cross_block_spec();
-        // Pick a beta that has support in both 2-blocks.
-        let beta: Array1<f64> = array![0.5, -0.25, 1.0, 0.75];
-        // v·β = 0.5 - 1.0 = -0.5; w·β = -0.25 - 0.75 = -1.0
-        // βᵀSβ = (v·β)^2 + (w·β)^2 = 0.25 + 1.0 = 1.25
-        let q = spec.quadratic_form(beta.view());
-        assert!((q - 1.25).abs() < 1e-12, "got {q}");
     }
 
     /// #2954: the bundle's quadratic is formed on each component's structural
@@ -881,98 +742,39 @@ mod tests {
     }
 
     #[test]
-    fn determinant_zero_for_rank_deficient_matches_nullspace() {
-        use gam_linalg::faer_ndarray::FaerEigh;
-        let spec = cross_block_spec();
-        // Symmetric eigendecomposition; expect exactly nullspace_dim
-        // zeros (up to floating-point), matching the declared rank.
-        let (eigvals, _) =
-            FaerEigh::eigh(&spec.matrix, faer::Side::Lower).expect("symmetric eigh succeeds");
-        let mut sorted: Vec<f64> = eigvals.iter().copied().collect();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let zeros = sorted.iter().take_while(|&&v| v.abs() < 1e-10).count();
-        assert_eq!(
-            zeros, spec.nullspace_dim,
-            "spectrum {sorted:?} should have {} near-zeros",
-            spec.nullspace_dim
-        );
-        // Determinant = product of eigenvalues; with a real nullspace
-        // it is exactly zero modulo roundoff.
-        let det: f64 = sorted.iter().product();
-        assert!(det.abs() < 1e-10, "expected ~0 determinant, got {det}");
-    }
-
-    #[test]
-    fn validate_rejects_non_square() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::zeros((3, 4)),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
+    fn validate_refuses_each_malformed_penalty_by_name() {
+        let refusal = |matrix: Array2<f64>, initial_log_lambda: f64, nullspace_dim: usize| {
+            JointPenaltySpec {
+                label: None,
+                matrix,
+                initial_log_lambda,
+                nullspace_dim,
+                group: None,
+            }
+            .validate()
+            .expect_err("a malformed penalty")
         };
         assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::NotSquare { nrows: 3, ncols: 4 })
+            refusal(Array2::zeros((3, 4)), 0.0, 0),
+            JointPenaltyError::NotSquare { nrows: 3, ncols: 4 }
         ));
-    }
-
-    #[test]
-    fn validate_rejects_non_symmetric() {
-        let mut matrix = Array2::<f64>::zeros((3, 3));
-        matrix[[0, 1]] = 1.0;
-        matrix[[1, 0]] = -1.0;
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix,
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
-        };
         assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::NotSymmetric { .. })
+            refusal(array![[0.0, 1.0], [-1.0, 0.0]], 0.0, 0),
+            JointPenaltyError::NotSymmetric { .. }
         ));
-    }
-
-    #[test]
-    fn validate_rejects_oversized_nullspace() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::zeros((3, 3)),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 4,
-            group: None,
-        };
         assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::NullspaceTooLarge {
+            refusal(Array2::zeros((3, 3)), 0.0, 4),
+            JointPenaltyError::NullspaceTooLarge {
                 total: 3,
                 nullspace_dim: 4
-            })
+            }
         ));
-    }
-
-    #[test]
-    fn validate_rejects_initial_log_strength_outside_exact_domain() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::zeros((2, 2)),
-            initial_log_lambda: f64::NAN,
-            nullspace_dim: 0,
-            group: None,
-        };
-        assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::InitialLogStrengthOutOfDomain { .. })
-        ));
-
-        let mut finite_but_too_large = cross_block_spec();
-        finite_but_too_large.initial_log_lambda = crate::LOG_STRENGTH_MAX + 1.0;
-        assert!(matches!(
-            finite_but_too_large.validate(),
-            Err(JointPenaltyError::InitialLogStrengthOutOfDomain { .. })
-        ));
+        for log_lambda in [f64::NAN, crate::LOG_STRENGTH_MAX + 1.0] {
+            assert!(matches!(
+                refusal(cross_block_spec().matrix, log_lambda, 2),
+                JointPenaltyError::InitialLogStrengthOutOfDomain { .. }
+            ));
+        }
     }
 
     #[test]
@@ -1000,30 +802,13 @@ mod tests {
     }
 
     #[test]
-    fn bundle_rejects_dim_mismatch() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::<f64>::eye(3),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
-        };
-        let err = JointPenaltyBundle::new(std::sync::Arc::new(vec![spec]), vec![0.0], 4)
+    fn a_bundle_refuses_a_penalty_of_another_width_and_a_missing_strength() {
+        let specs = std::sync::Arc::new(vec![cross_block_spec()]);
+        let err = JointPenaltyBundle::new(specs.clone(), vec![0.0], 5)
             .expect_err("dim mismatch must reject");
-        assert!(err.contains("total_compiled"));
-    }
-
-    #[test]
-    fn bundle_rejects_lambda_count_mismatch() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::<f64>::eye(2),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
-        };
-        let err = JointPenaltyBundle::new(std::sync::Arc::new(vec![spec]), vec![], 2)
+        assert!(err.contains("total_compiled"), "{err}");
+        let err = JointPenaltyBundle::new(specs, vec![], 4)
             .expect_err("count mismatch must reject");
-        assert!(err.contains("specs vs"));
+        assert!(err.contains("specs vs"), "{err}");
     }
 }

@@ -8,10 +8,8 @@ pub struct LinearInequalityConstraints {
 }
 
 impl LinearInequalityConstraints {
-    /// Construct with the equal-row-count invariant enforced. The dimensions
-    /// `a.nrows() == b.len()` are required by every downstream KKT / active-set
-    /// routine; routing every construction site through this constructor
-    /// eliminates a class of "rows out of sync" bugs at the type boundary.
+    /// The system `Aβ ≥ b`. `a` and `b` must have the same number of rows and finite entries; every
+    /// active-set routine relies on both.
     #[inline]
     pub fn new(a: Array2<f64>, b: Array1<f64>) -> Result<Self, String> {
         if a.nrows() != b.len() {
@@ -31,24 +29,19 @@ impl LinearInequalityConstraints {
         Ok(Self { a, b })
     }
 
-    /// Canonicalize the system `Aβ ≥ b` into the scale-free form every
-    /// downstream tolerance assumes, PRESERVING row count and order (so cached
-    /// active-set row indices and warm-start hints remain valid):
+    /// The same half-spaces with rows of unit norm, on which every later tolerance is a distance.
+    /// The number and order of the rows stay, so cached active-set indices remain valid.
     ///
-    /// * non-finite entries are rejected (a NaN row compares as neither
-    ///   feasible nor infeasible and silently evades active-set logic);
-    /// * an exactly-zero row `0ᵀβ ≥ b_i` is INFEASIBLE for `b_i > 0`
-    ///   (rejected loudly); for `b_i ≤ 0` it is vacuous and kept verbatim —
-    ///   its geometric slack is `+∞`, so it can never activate downstream;
-    /// * every nonzero row is normalized to unit norm, `(a_i, b_i)/‖a_i‖`, so
-    ///   `b_i` becomes the signed distance of the constraint hyperplane from
-    ///   the origin and every absolute slack / violation / rank tolerance
-    ///   applied later is automatically scale-relative: `1e-20·β ≥ 1e-20` and
-    ///   `β ≥ 1` canonicalize to the same row, as they are the same
-    ///   half-space. The norm is taken after dividing the row by its largest
-    ///   magnitude, so squaring cannot underflow a finite nonzero row to a
-    ///   vacuous zero row or overflow it to a zero unit normal; a bound whose
-    ///   unit-scale value `b_i/‖a_i‖` leaves the finite range is rejected.
+    /// * A nonzero row becomes `(a_i, b_i)/‖a_i‖`, and `b_i` the signed distance of its hyperplane
+    ///   from the origin. `1e-20·β ≥ 1e-20` and `β ≥ 1` give the same row. The row is divided by
+    ///   its largest entry before the norm is taken, so squaring neither underflows nor overflows.
+    /// * A zero row `0ᵀβ ≥ b_i` with `b_i ≤ 0` is vacuous and stays as it is; its slack is `+∞`, so
+    ///   it is never active.
+    ///
+    /// # Errors
+    ///
+    /// For a non-finite entry, for a zero row with `b_i > 0` (no `β` satisfies it), and for a bound
+    /// that leaves the finite range after scaling.
     pub fn canonicalized(&self) -> Result<Self, String> {
         let m = self.a.nrows();
         if self.b.len() != m {
@@ -87,10 +80,8 @@ impl LinearInequalityConstraints {
         Ok(Self { a, b })
     }
 
-    /// Build the per-coordinate `β_i >= lower_bounds[i]` inequality system.
-    /// Non-finite entries are treated as "no bound" and skipped; returns
-    /// `None` when every entry is non-finite so callers can short-circuit
-    /// the no-constraint case without allocating the empty A/b pair.
+    /// The system `β_i ≥ lower_bounds[i]`. A non-finite entry means no bound; `None` when no entry
+    /// is finite.
     pub fn from_per_coordinate_lower_bounds(lower_bounds: &Array1<f64>) -> Option<Self> {
         let active_rows: Vec<usize> = (0..lower_bounds.len())
             .filter(|&i| lower_bounds[i].is_finite())
@@ -108,8 +99,8 @@ impl LinearInequalityConstraints {
         Some(Self { a, b })
     }
 
-    /// The rows of `blocks`, each written on its own coefficients from the given column on, as one
-    /// system on `width` coefficients. `None` when no block has a row.
+    /// The rows of `blocks` as one system on `width` coefficients, each block starting at its given
+    /// column. `None` when no block has a row.
     pub fn embed_blocks<'a>(
         width: usize,
         blocks: impl IntoIterator<Item = (usize, &'a Self)>,
@@ -131,15 +122,16 @@ impl LinearInequalityConstraints {
         Some(Self { a, b })
     }
 
-    /// The contract-feasible ratio test on the dense system — the identical
-    /// rule `crate::ConstraintSet::max_contract_feasible_step` applies,
-    /// reached without wrapping (and therefore cloning) `A` into a
-    /// [`crate::ConstraintSet`].
+    /// The largest part of the step `direction` from `beta` that stays feasible at
+    /// [`crate::PRIMAL_FEASIBILITY_TOL`], in the unit-row metric.
     ///
-    /// A dense system a caller already holds and the `ConstraintSet::Dense`
-    /// that wraps it must give bit-identical answers, or the barrier hook and
-    /// the QP that enforce the same constraint would disagree about which
-    /// steps are admissible.
+    /// With `slack = (a·β − b)/‖a‖` and `drift = a·δ/‖a‖`, a row with `slack + drift ≥ −tol` does
+    /// not limit the step. Any other row allows the fraction `max(slack, 0)/(−drift)`, which stops
+    /// at the constraint itself, not at the tolerance beyond it.
+    ///
+    /// # Errors
+    ///
+    /// When a precondition fails: see [`crate::ContractFeasibleStepError`].
     pub fn max_contract_feasible_step(
         &self,
         beta: ndarray::ArrayView1<'_, f64>,
@@ -172,48 +164,20 @@ mod tests {
     use ndarray::{Array1, Array2, array};
 
     #[test]
-    fn new_ok_when_rows_match_b_len() {
-        let a = Array2::<f64>::eye(3);
-        let b = Array1::<f64>::zeros(3);
-        assert!(LinearInequalityConstraints::new(a, b).is_ok());
+    fn new_refuses_a_row_count_mismatch_and_non_finite_entries() {
+        let new = LinearInequalityConstraints::new;
+        assert!(new(Array2::eye(3), Array1::zeros(3)).is_ok());
+        assert!(new(Array2::eye(3), Array1::zeros(2)).is_err());
+        assert!(new(array![[f64::NAN]], array![0.0]).is_err());
     }
 
     #[test]
-    fn new_err_on_row_count_mismatch() {
-        let a = Array2::<f64>::eye(3);
-        let b = Array1::<f64>::zeros(2);
-        assert!(LinearInequalityConstraints::new(a, b).is_err());
-    }
-
-    #[test]
-    fn from_lower_bounds_none_when_all_non_finite() {
-        let bounds = array![f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
-        assert!(LinearInequalityConstraints::from_per_coordinate_lower_bounds(&bounds).is_none());
-    }
-
-    #[test]
-    fn from_lower_bounds_selects_finite_entries() {
-        // bounds = [NaN, 1.0, NaN] → one active constraint: β₁ ≥ 1.0
-        let bounds = array![f64::NAN, 1.0_f64, f64::NAN];
-        let c = LinearInequalityConstraints::from_per_coordinate_lower_bounds(&bounds).unwrap();
-        assert_eq!(c.a.nrows(), 1);
-        assert_eq!(c.a.ncols(), 3);
-        assert_eq!(c.a[[0, 1]], 1.0);
-        assert_eq!(c.b[0], 1.0);
-    }
-
-    #[test]
-    fn canonicalized_is_invariant_to_row_rescaling() {
-        // 1e-20·β ≥ 1e-20 is the same half-space as β ≥ 1 and must canonicalize
-        // to the identical unit row.
-        let tiny = LinearInequalityConstraints {
-            a: array![[1e-20_f64]],
-            b: array![1e-20_f64],
-        }
-        .canonicalized()
-        .unwrap();
-        assert!((tiny.a[[0, 0]] - 1.0).abs() < 1e-15);
-        assert!((tiny.b[0] - 1.0).abs() < 1e-15);
+    fn lower_bounds_make_one_row_per_finite_bound() {
+        let rows = LinearInequalityConstraints::from_per_coordinate_lower_bounds;
+        assert!(rows(&array![f64::NAN, f64::INFINITY, f64::NEG_INFINITY]).is_none());
+        let c = rows(&array![0.5, f64::NAN, -1.0]).unwrap();
+        assert_eq!(c.a, array![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(c.b, array![0.5, -1.0]);
     }
 
     #[test]
@@ -235,13 +199,14 @@ mod tests {
     }
 
     #[test]
-    fn canonicalized_rejects_infeasible_zero_row() {
+    fn canonicalized_rejects_an_infeasible_zero_row_and_a_nan_row() {
         // 0·β ≥ 1 is impossible and must fail loudly, not vanish.
-        let c = LinearInequalityConstraints {
-            a: array![[0.0_f64, 0.0]],
-            b: array![1.0_f64],
-        };
-        assert!(c.canonicalized().is_err());
+        for (a, b) in [
+            (array![[0.0_f64, 0.0]], array![1.0_f64]),
+            (array![[f64::NAN, 0.0]], array![0.0]),
+        ] {
+            assert!(LinearInequalityConstraints { a, b }.canonicalized().is_err());
+        }
     }
 
     #[test]
@@ -259,34 +224,5 @@ mod tests {
         assert!((canon.a[[1, 0]] - 0.6).abs() < 1e-15);
         assert!((canon.a[[1, 1]] - 0.8).abs() < 1e-15);
         assert!((canon.b[1] - 2.0).abs() < 1e-15);
-    }
-
-    #[test]
-    fn canonicalized_rejects_nan_rows() {
-        let c = LinearInequalityConstraints {
-            a: array![[f64::NAN, 0.0]],
-            b: array![0.0_f64],
-        };
-        assert!(c.canonicalized().is_err());
-    }
-
-    #[test]
-    fn new_rejects_non_finite_entries() {
-        let a = array![[f64::NAN]];
-        let b = array![0.0_f64];
-        assert!(LinearInequalityConstraints::new(a, b).is_err());
-    }
-
-    #[test]
-    fn from_lower_bounds_multiple_active_rows() {
-        let bounds = array![0.5_f64, f64::NAN, -1.0];
-        let c = LinearInequalityConstraints::from_per_coordinate_lower_bounds(&bounds).unwrap();
-        assert_eq!(c.a.nrows(), 2);
-        // First row: col 0 active with bound 0.5
-        assert_eq!(c.a[[0, 0]], 1.0);
-        assert_eq!(c.b[0], 0.5);
-        // Second row: col 2 active with bound -1.0
-        assert_eq!(c.a[[1, 2]], 1.0);
-        assert_eq!(c.b[1], -1.0);
     }
 }

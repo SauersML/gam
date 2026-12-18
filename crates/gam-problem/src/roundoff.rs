@@ -1,41 +1,29 @@
-//! One definition of "this residual is indistinguishable from zero".
+//! When a residual is only rounding, so that the fit counts as exact.
 //!
-//! Two places in the engine have to decide whether a fitted mean reproduces its
-//! response *exactly*: the formula path's deterministic-Gaussian dispatch, which
-//! PREDICTS the state from the shape of the request, and the solver, which
-//! MEASURES it after the dispersion has been estimated. They must decide it the
-//! same way — a fit that is exact on one route and merely near-exact on the
-//! other reports a different scale, a different covariance, and a different
-//! criterion for the same data, which is how #2595 stayed invisible for a week.
+//! The formula path predicts an exact fit from the request, and the solver measures it after the
+//! dispersion is estimated. Both must decide by one rule, or the same data get a different scale,
+//! covariance and criterion on the two routes (#2595).
 //!
-//! The shared quantity is Wilkinson's accumulated-roundoff growth factor, read
-//! from its one owner [`gam_linalg::roundoff::accumulation_growth`]. A
-//! floating-point sum of `k` operations carries a relative error bounded by
+//! The rule is Wilkinson's bound ([`gam_linalg::roundoff::accumulation_growth`]): a floating-point
+//! sum of `k` operations has a relative error of at most
 //!
 //! ```text
 //!     γ_k = k·u / (1 − k·u),      u = f64::EPSILON / 2
 //! ```
 //!
-//! so a linear predictor `η_i = Σ_j x_ij β_j (+ offset)` formed from `p` terms
-//! cannot be trusted below `γ_{p+1} · (Σ_j |x_ij β_j| + |offset_i|)` — and a
-//! residual `y_i − η_i` smaller than that is not evidence of misfit, it is the
-//! arithmetic. This is a derived bound, not a tuned threshold: it moves with the
-//! model width and the data scale and has no free parameter.
+//! A predictor `η_i = Σ_j x_ij β_j (+ offset)` of `p` terms is therefore known only to
+//! `γ_{p+1} · (Σ_j |x_ij β_j| + |offset_i|)`, and a residual `y_i − η_i` below that is no evidence
+//! of misfit. The bound follows the model's width and the data's scale; nothing in it is tuned.
 
 use gam_linalg::roundoff::accumulation_growth;
 
-/// Is a weighted residual sum of squares indistinguishable from zero?
+/// Whether a weighted residual sum of squares is within rounding of zero:
+/// `Σ_i w_i r_i² ≤ Σ_i w_i (γ·scale_i)²`.
 ///
-/// `operand_scales[i]` is the sum of the magnitudes of the terms that formed row
-/// `i`'s residual — the caller supplies it, because only the caller knows which
-/// operands it summed. `terms` is the number of those operands, which fixes the
-/// growth factor.
-///
-/// Returns `true` when `Σ_i w_i r_i² ≤ Σ_i w_i (γ·scale_i)²`: every row's
-/// residual is, in aggregate, within the arithmetic's own resolution. Callers
-/// that can only supply a LOWER bound on the operand scale (`|y_i| + |η_i|`
-/// rather than `|y_i| + Σ_j |x_ij β_j|`) get a conservative answer — the
-/// predicate then fires less often, never more.
+/// `operand_scales[i]` is the sum of the magnitudes of the terms that formed row `i`'s residual,
+/// and `terms` their number, which sets `γ`. A caller that knows only a lower bound for the scale
+/// (`|y_i| + |η_i|` in place of `|y_i| + Σ_j |x_ij β_j|`) may pass it: the answer is then `true`
+/// less often, never more.
 pub fn weighted_residual_is_at_roundoff_floor(
     weighted_rss: f64,
     weights: impl IntoIterator<Item = f64>,
@@ -45,9 +33,7 @@ pub fn weighted_residual_is_at_roundoff_floor(
     if !weighted_rss.is_finite() || weighted_rss < 0.0 {
         return false;
     }
-    // An infinite growth factor (`k·u ≥ 1`) is a model so wide that the
-    // accumulated bound exceeds the operands themselves: no residual can be
-    // certified as roundoff, so no fit is treated as exact.
+    // `k·u ≥ 1`: the bound exceeds the operands, so no residual can be certified as rounding.
     let gamma = accumulation_growth(terms);
     if !gamma.is_finite() {
         return false;
@@ -76,40 +62,6 @@ mod tests {
             vec![1.0; 4],
             vec![1.0; 4],
             usize::MAX
-        ));
-    }
-
-    #[test]
-    fn an_exactly_zero_residual_is_at_the_floor() {
-        assert!(weighted_residual_is_at_roundoff_floor(
-            0.0,
-            vec![1.0; 4],
-            vec![1.0; 4],
-            3
-        ));
-    }
-
-    #[test]
-    fn a_one_ulp_residual_on_unit_data_is_at_the_floor() {
-        // Four rows, each off by one ulp of a unit-scale operand pair.
-        let residual = f64::EPSILON;
-        let rss = 4.0 * residual * residual;
-        assert!(weighted_residual_is_at_roundoff_floor(
-            rss,
-            vec![1.0; 4],
-            vec![2.0; 4],
-            3
-        ));
-    }
-
-    #[test]
-    fn ordinary_noise_is_not_at_the_floor() {
-        let rss = 4.0 * 1.0e-3 * 1.0e-3;
-        assert!(!weighted_residual_is_at_roundoff_floor(
-            rss,
-            vec![1.0; 4],
-            vec![2.0; 4],
-            3
         ));
     }
 

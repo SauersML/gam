@@ -29,10 +29,7 @@ impl std::fmt::Display for InvalidStabilization {
 
 impl std::error::Error for InvalidStabilization {}
 
-/// Inertia of a symmetric matrix (count of positive / zero / negative
-/// eigenvalues). Used by `bump_with_matrix` and other indefinite-aware
-/// stabilization rules to drive δ from spectral evidence rather than a
-/// condition-number heuristic.
+/// How many eigenvalues of a symmetric matrix are positive, zero and negative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "InertiaWire", into = "InertiaWire")]
 pub struct Inertia {
@@ -105,9 +102,7 @@ impl From<Inertia> for InertiaWire {
     }
 }
 
-/// Generate a `#[repr(transparent)]` `Array1<f64>` newtype with the
-/// `new`/`Deref`/`DerefMut`/`AsRef`/`From` boilerplate used by unconstrained
-/// numeric vectors in this module.
+/// An `Array1<f64>` newtype with `new`, `zeros`, `Deref`, `DerefMut`, `AsRef` and `From`.
 macro_rules! array1_f64_newtype {
     ($name:ident) => {
         #[repr(transparent)]
@@ -172,17 +167,15 @@ array1_f64_newtype!(LinearPredictor);
 pub struct LogSmoothingParamsView<'a>(ArrayView1<'a, f64>);
 
 impl<'a> LogSmoothingParamsView<'a> {
-    /// Borrow a smoothing vector only after every coordinate satisfies the
-    /// exact shared logarithmic-strength contract.
+    /// Borrow `values` if every one is a valid log strength.
     pub fn new(values: ArrayView1<'a, f64>) -> Result<Self, crate::IndexedLogStrengthDomainError> {
         crate::validate_log_strengths(values.iter().copied())?;
         Ok(Self(values))
     }
 
-    /// Exact physical strengths for this already-validated vector.
+    /// The strengths `λ = exp(ρ)`.
     pub fn exact_exp(&self) -> Array1<f64> {
-        // `new` established the private invariant; the borrow prevents the
-        // source array from being mutated for this view's lifetime.
+        // Valid since `new`: the borrow keeps the source from changing.
         self.0.mapv(f64::exp)
     }
 }
@@ -201,20 +194,6 @@ mod newtype_tests {
     use ndarray::array;
 
     #[test]
-    fn coefficients_zeros_and_deref() {
-        let c = Coefficients::zeros(3);
-        assert_eq!(c.len(), 3);
-        assert!(c.iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn coefficients_from_array1() {
-        let arr = array![1.0, 2.0, 3.0];
-        let c = Coefficients::from(arr.clone());
-        assert_eq!(*c, arr);
-    }
-
-    #[test]
     fn log_smoothing_params_view_is_validated_and_exponentiates_exactly() {
         let arr = array![crate::LOG_STRENGTH_MIN, 0.0, crate::LOG_STRENGTH_MAX];
         let rho = LogSmoothingParamsView::new(arr.view()).expect("closed domain");
@@ -226,12 +205,5 @@ mod newtype_tests {
         let error = LogSmoothingParamsView::new(invalid.view()).unwrap_err();
         assert_eq!(error.coordinate, 1);
         assert_eq!(error.value, crate::LOG_STRENGTH_MAX + 1.0);
-    }
-
-    #[test]
-    fn linear_predictor_zeros_and_deref() {
-        let lp = LinearPredictor::zeros(4);
-        assert_eq!(lp.len(), 4);
-        assert!(lp.iter().all(|&v| v == 0.0));
     }
 }

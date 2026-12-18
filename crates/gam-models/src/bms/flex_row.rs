@@ -28,7 +28,7 @@
 //!
 //! A law is a list of weighted nodes. A finite law brings its own. The standard
 //! normal's are the Gauss–Legendre nodes of its cells, as many on each as its integrand
-//! needs to be exact to rounding ([`exact_kernel::visit_polynomial_log_quadrature`]).
+//! needs to be exact to rounding ([`visit_polynomial_log_quadrature`]).
 //! A cell sums its nodes once, at the row's root, into the moments `E[φ(η)·t^k]/N`;
 //! its index is a polynomial in `t`, so every table above, at every order of
 //! differentiation, is algebra on those moments ([`FlexRow::cell_law`]).
@@ -43,13 +43,15 @@
 //! is [`FlexRow::third_trace`].
 
 use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
-use super::exact_kernel;
 use super::family::{BernoulliMarginalLinkMap, BernoulliMarginalSlopeFamily};
 use super::flex_index::score_edges;
 use super::hessian_paths::{
     BernoulliMarginalSlopeFlexRowScratch, BernoulliMarginalSlopeRowExactContext,
 };
 use super::{DeviationRuntime, EmpiricalZGrid};
+use crate::index_quadrature::{
+    interval_probe_point, shifted_polynomial, visit_polynomial_log_quadrature,
+};
 use crate::latent_anchor::CalibrationUnit;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
@@ -834,7 +836,7 @@ impl<'a> FlexRow<'a> {
             deviations.map(|runtime| runtime.into_iter().flat_map(DeviationRuntime::breakpoints));
         for ends in score_edges(warp, link, self.a, self.b).windows(2) {
             let ends = [ends[0], ends[1]];
-            let inside = exact_kernel::interval_probe_point(ends[0], ends[1])?;
+            let inside = interval_probe_point(ends[0], ends[1])?;
             let cell = self.enter(deviations, inside)?;
             if let Some(before) = before
                 && self.cells[before].link != self.cells[cell].link
@@ -842,7 +844,7 @@ impl<'a> FlexRow<'a> {
                 let [third_before, third] = [before, cell].map(|cell| {
                     let cell = &self.cells[cell];
                     let at = self.a + self.b * ends[0] - self.link_spans[cell.link].left;
-                    6.0 * exact_kernel::shifted_polynomial(cell.w, at)[3]
+                    6.0 * shifted_polynomial(cell.w, at)[3]
                 });
                 let log_density = -0.5 * (ends[0] * ends[0] + std::f64::consts::TAU.ln());
                 let density = unit.weighted_density(log_density, self.index(cell, ends[0]));
@@ -856,8 +858,8 @@ impl<'a> FlexRow<'a> {
             let left = self.score_spans[*score].left;
             let index = self.cell_point(cell, *h, *w, self.a, self.b).index(self.scale);
             // From powers of `t = z − left` to powers of `z`.
-            let index = exact_kernel::shifted_polynomial(index, -left).map(|c| sign * c);
-            exact_kernel::visit_polynomial_log_quadrature(ends, index, self.degree, |z, log_weight| {
+            let index = shifted_polynomial(index, -left).map(|c| sign * c);
+            visit_polynomial_log_quadrature(ends, index, self.degree, |z, log_weight| {
                 self.add_node(cell, unit, z, log_weight);
             })?;
         }
@@ -1286,6 +1288,68 @@ impl<'a> FlexRow<'a> {
             .iter()
             .map(|gradient| -gradient.d[0])
             .collect()
+    }
+
+    /// Visits `d(−∇ℓ)/dz_k` for every node `k` of a finite law, in the law's order.
+    ///
+    /// The node moves the row through its intercept alone: `∂ℓ/∂z_k = c·F_k` with
+    /// `c = −ℓ′·η_a/F_a` read at the observed score and `F_k = ω_k·φ(η_k)·η_z(z_k)/N`, the
+    /// calibration's own derivative in the node. Differentiated along the primaries with the
+    /// intercept following, `D = ∂_x + a_x·∂_a`, that is `Dc·F_k + c·DF_k`.
+    pub(super) fn node_sensitivities(
+        &self,
+        mut visit: impl FnMut(usize, &[f64]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let [_, l1, l2, ..] = self.loss;
+        let (s, b, point) = (self.scale, self.b, self.at_root());
+        let calibration = self.calibration(&point, true);
+        let observed = self.observed(&point);
+        let inverse = calibration.inverse_a();
+        let a_x = self.intercept_gradient(&calibration);
+        let carried = -(l1 * observed.a * inverse);
+        let carried_x: Vec<f64> = (0..self.r)
+            .map(|i| {
+                let eta = observed.x[i] + observed.a * a_x[i];
+                let eta_a = observed.ax[i] + observed.aa * a_x[i];
+                let f_a = calibration.ax[i] + calibration.aa * a_x[i];
+                -inverse * (l2 * eta * observed.a + l1 * eta_a + carried * f_a)
+            })
+            .collect();
+        let (h, w) = (self.h(), self.w());
+        // `Dη` and `Dη_z` at the node, then the node's row.
+        let mut eta_x = vec![0.0; self.r];
+        let mut slope_x = vec![0.0; self.r];
+        let mut out = vec![0.0; self.r];
+        for cell in &self.cells {
+            let (score, link) = (&self.score_spans[cell.score], &self.link_spans[cell.link]);
+            for k in cell.nodes.clone() {
+                let Node { z, t, eta, density } = self.nodes[k];
+                let t = power_derivatives(t);
+                let sigma = power_derivatives(self.a + b * z - link.left);
+                // `η = s·(u + b·h(z) + w(u))`, so `η_a = s·(1 + w′)` and `η_z = s·b·(1 + w′ + h′)`.
+                let along_a = 1.0 + dot_terms(&cell.w, &sigma[1]);
+                let bend = dot_terms(&cell.w, &sigma[2]);
+                let warp = dot_terms(&cell.h, &t[0]);
+                let along_z = along_a + dot_terms(&cell.h, &t[1]);
+                let slope = s * b * along_z;
+                for (i, &a) in a_x.iter().enumerate() {
+                    eta_x[i] = s * along_a * a;
+                    slope_x[i] = s * b * bend * a;
+                }
+                eta_x[1] += s * (along_a * z + warp);
+                slope_x[1] += s * (along_z + b * z * bend);
+                score.lift(&t[0].map(|power| s * b * power), &mut eta_x[h.clone()]);
+                score.lift(&t[1].map(|power| s * b * power), &mut slope_x[h.clone()]);
+                link.lift(&sigma[0].map(|power| s * power), &mut eta_x[w.clone()]);
+                link.lift(&sigma[1].map(|power| s * b * power), &mut slope_x[w.clone()]);
+                for (i, out) in out.iter_mut().enumerate() {
+                    let moved = slope_x[i] - eta * slope * eta_x[i];
+                    *out = -density * (carried_x[i] * slope + carried * moved);
+                }
+                visit(k, &out)?;
+            }
+        }
+        Ok(())
     }
 
     /// `∂³ℓ[d, ·, ·]` for each direction.

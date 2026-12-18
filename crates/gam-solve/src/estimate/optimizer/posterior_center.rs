@@ -11,9 +11,11 @@
 //! ```
 //!
 //! `u` the score of a row and `w` its curvature. Under a canonical link and an unpenalized intercept
-//! the averaged means then add up to the response exactly.
+//! the averaged means then add up to the response exactly. A separated fit has the Jeffreys prior beside
+//! its likelihood, whose averaged gradient and curvature enter both ([`JeffreysPrior`]).
 
 use super::inference::{AcceptedFit, CoefficientCovariance, ModeFactors};
+use super::jeffreys_average::{JeffreysPrior, PriorLaw};
 use super::*;
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::model_types::{CovarianceRoots, PosteriorCenter};
@@ -53,15 +55,80 @@ pub(super) fn posterior_center(
     covariance_scale: f64,
 ) -> PosteriorCenter {
     let state = fit.state;
-    let found = row_spreads(fit, factors, covariance.conditional.as_ref(), covariance_scale)
+    let factor = &factors.transformed;
+    let found = row_spreads(fit, factor, covariance.conditional.as_ref(), covariance_scale)
         .map_err(|error| error.to_string())
-        .and_then(|spread| move_from_mode(fit, factors, covariance, spread, covariance_scale));
+        .and_then(|spreads| {
+            let root = covariance.roots.conditional.as_ref();
+            nearest_law(fit, factor, spreads, root, covariance_scale)
+        })
+        .and_then(|law| {
+            let roots = roots_beside(fit, covariance, &law, covariance_scale)?;
+            Ok((law.shift, roots))
+        });
     match found {
         Ok((shift, roots)) => PosteriorCenter::Shifted { shift, roots },
         Err(reason) => PosteriorCenter::NotFound(format!(
             "no posterior mean can be computed from {}: {reason}",
             evidence(&fit.pirls.likelihood.spec.response, state.y, state.weights)
         )),
+    }
+}
+
+/// Roots of the covariances of `law` and of its average over the strengths, `None` where those at the
+/// mode are near enough.
+fn roots_beside(
+    fit: &AcceptedFit<'_, '_>,
+    published: &CoefficientCovariance,
+    law: &NearestLaw<'_>,
+    covariance_scale: f64,
+) -> Result<Option<CovarianceRoots>, String> {
+    let Some([at_mode, root]) = &law.roots else {
+        return Ok(None);
+    };
+    let root = fast_ab(law.qs, root);
+    let corrected = match (&published.roots.corrected, &published.factorized_correction) {
+        (Some(at_the_mode), _) => Some(match &published.averaged {
+            Some(averaged) => averaged.root_about_the_centre(fit, law, covariance_scale)?,
+            None => law.carry(at_the_mode)?,
+        }),
+        (None, Some(correction)) => {
+            let factors = &correction.factors;
+            let seen = fast_ab(&fast_atb(&factors.narrowing, law.qs), at_mode);
+            let narrowed = narrowed_root(&root, &(seen / covariance_scale.sqrt()));
+            Some(root_of_the_sum(narrowed * factors.noise.sqrt(), &law.carry(&factors.spread)?))
+        }
+        // Nothing was smoothed.
+        (None, None) if fit.rho.is_empty() => Some(root.clone()),
+        (None, None) => None,
+    };
+    Ok(Some(CovarianceRoots { conditional: Some(root), corrected }))
+}
+
+/// The normal nearest to a fit's posterior, beside the one at its mode.
+pub(super) struct NearestLaw<'f> {
+    qs: &'f Array2<f64>,
+    /// The centre less the mode, in the basis of the fit's design.
+    pub(super) shift: Array1<f64>,
+    /// Roots of the covariances at the mode and here in the transformed basis. `None` where the one at
+    /// the mode is near enough, or where there is no memory for the search.
+    roots: Option<[Array2<f64>; 2]>,
+}
+
+impl<'f> NearestLaw<'f> {
+    pub(super) fn at_the_mode(fit: &AcceptedFit<'f, '_>) -> Self {
+        let qs = &fit.pirls.reparam_result.qs;
+        Self { qs, shift: Array1::zeros(qs.nrows()), roots: None }
+    }
+
+    /// [`carried`] from the mode to this law, in the basis of the fit's design.
+    pub(super) fn carry(&self, part: &Array2<f64>) -> Result<Array2<f64>, String> {
+        match &self.roots {
+            Some([mode, here]) => {
+                carried(mode, here, &fast_atb(self.qs, part)).map(|part| fast_ab(self.qs, &part))
+            }
+            None => Ok(part.clone()),
+        }
     }
 }
 
@@ -91,9 +158,9 @@ fn evidence(response: &ResponseFamily, y: ArrayView1<'_, f64>, w: ArrayView1<'_,
 
 /// The posterior standard deviation of every training row's linear predictor, zero for a row
 /// without weight.
-fn row_spreads(
+pub(super) fn row_spreads(
     fit: &AcceptedFit<'_, '_>,
-    factors: &ModeFactors<'_>,
+    factor: &InferenceHessianFactor,
     conditional: Option<&Array2<f64>>,
     covariance_scale: f64,
 ) -> Result<Array1<f64>, EstimationError> {
@@ -111,7 +178,7 @@ fn row_spreads(
                     .try_row_chunk(start..end)
                     .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
                     .dot(&fit.pirls.reparam_result.qs);
-                let solved = factors.transformed.certified_solve(
+                let solved = factor.certified_solve(
                     &fit.pirls.stabilizedhessian_transformed,
                     &block.t().to_owned(),
                     "posterior spread of the training rows",
@@ -129,15 +196,15 @@ fn row_spreads(
     Ok(variance)
 }
 
-/// The centre less the mode and roots of the covariances, in the basis of the fit's design. Without
-/// roots the covariances at the mode are near enough, or there is no memory for the search.
-fn move_from_mode(
-    fit: &AcceptedFit<'_, '_>,
-    factors: &ModeFactors<'_>,
-    published: &CoefficientCovariance,
+/// The normal nearest to the posterior of `fit`, from the spreads of the rows `at_the_mode` and, where
+/// there is one, a `root` of the covariance there.
+pub(super) fn nearest_law<'f>(
+    fit: &AcceptedFit<'f, '_>,
+    factor: &InferenceHessianFactor,
     at_the_mode: Array1<f64>,
+    root: Option<&Array2<f64>>,
     covariance_scale: f64,
-) -> Result<(Array1<f64>, Option<CovarianceRoots>), String> {
+) -> Result<NearestLaw<'f>, String> {
     let (state, pirls) = (fit.state, fit.pirls);
     let (x, qs) = (state.x(), &pirls.reparam_result.qs);
     let penalty = &pirls.reparam_result.e_transformed;
@@ -158,28 +225,45 @@ fn move_from_mode(
         Ok(rows.into_iter().map(|row| -row.eta_score).collect::<Array1<f64>>())
     };
     let mode = pirls.final_eta.to_owned();
+    let prior = state.config.firth_bias_reduction.then(|| JeffreysPrior::of(state, &link));
+    let prior = prior.transpose().map_err(said)?;
     // The mode's own gradient is zero, so only the change of each score enters.
-    let score_at_mode = score(&mode).map_err(said)?;
+    let mut score_at_mode = score(&mode).map_err(said)?;
+    if let Some(prior) = &prior {
+        score_at_mode += &prior.score(&mode).map_err(said)?;
+    }
     let weights_at_mode = pirls.finalweights.to_owned();
     let family = &pirls.likelihood.spec;
     let steeply = grows_steeply(family);
     // At a covariance, by its products: its centre, and every row's averaged curvature there.
     let centre = |spread: Array1<f64>,
                   from: Array1<f64>,
+                  of_prior: Option<(&JeffreysPrior, &PriorLaw)>,
                   covariance: &dyn Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>| {
         let law = RowLaw::new(spread, steeply, family.eta_feasibility());
         shift_to_center(
             from,
             |shift| {
                 let center = &mode + &x.dot(&qs.dot(shift));
-                let [mean, slope] = law.averages(&center, &score)?;
+                let [mut mean, slope] = law.averages(&center, &score)?;
+                let bend = match of_prior {
+                    Some((prior, law)) => {
+                        let (score, bend) = prior.averages(&center, law)?;
+                        mean += &score;
+                        Some(bend)
+                    }
+                    None => None,
+                };
                 let gradient = qs.t().dot(&x.transpose_vector_multiply(&(mean - &score_at_mode)));
                 let gradient = (gradient - penalty.t().dot(&penalty.dot(shift))) / covariance_scale;
-                Ok([gradient, law.weights(slope, &weights_at_mode)])
+                Ok((gradient, (law.weights(slope, &weights_at_mode), bend)))
             },
-            |weights, way| {
+            |(weights, bend), way| {
                 let rows = x.dot(&qs.dot(way)) * weights;
-                let likelihood = qs.t().dot(&x.transpose_vector_multiply(&rows));
+                let mut likelihood = qs.t().dot(&x.transpose_vector_multiply(&rows));
+                if let (Some((_, law)), Some(bend)) = (of_prior, bend) {
+                    likelihood -= &law.along(bend, way);
+                }
                 (likelihood + penalty.t().dot(&penalty.dot(way))) / covariance_scale
             },
             covariance,
@@ -188,7 +272,7 @@ fn move_from_mode(
     let solved = |rhs: &Array2<f64>| {
         let label = "the posterior's nearest normal";
         let solved =
-            factors.transformed.certified_solve(&pirls.stabilizedhessian_transformed, rhs, label)?;
+            factor.certified_solve(&pirls.stabilizedhessian_transformed, rhs, label)?;
         Ok::<_, EstimationError>(solved * covariance_scale)
     };
 
@@ -203,7 +287,7 @@ fn move_from_mode(
     );
     let held = match workspace {
         Ok(held) => held,
-        Err(refused) if narrowed => return Err(refused.to_string()),
+        Err(refused) if narrowed || prior.is_some() => return Err(refused.to_string()),
         Err(refused) => {
             log::warn!(
                 "Predictions average over the covariance at the mode, which is too wide where the \
@@ -212,8 +296,8 @@ fn move_from_mode(
             let by_solve = |gradient: &Array1<f64>| {
                 Ok(solved(&gradient.clone().insert_axis(Axis(1)))?.column(0).to_owned())
             };
-            let (shift, _) = centre(at_the_mode, Array1::zeros(size), &by_solve)?;
-            return Ok((qs.dot(&shift), None));
+            let (shift, _) = centre(at_the_mode, Array1::zeros(size), None, &by_solve)?;
+            return Ok(NearestLaw { qs, shift: qs.dot(&shift), roots: None });
         }
     };
     // `Rᵀ Xᵀ W X R` of a root `R` in the basis of the design.
@@ -229,16 +313,24 @@ fn move_from_mode(
         let variance = DenseDesignOperator::quadratic_form_diag(x, &fast_abt(&seen, &seen))?;
         let spread = variance.mapv(|variance| variance.max(0.0).sqrt()) * &averaged;
         let by_root = |gradient: &Array1<f64>| Ok(root.dot(&root.t().dot(gradient)));
-        let (shift, weights) = centre(spread, from.clone(), &by_root)?;
+        let of_prior = match &prior {
+            Some(prior) => Some((prior, prior.law(qs, &root)?)),
+            None => None,
+        };
+        let of_prior = of_prior.as_ref().map(|(prior, law)| (*prior, law));
+        let (shift, (weights, bend)) = centre(spread, from.clone(), of_prior, &by_root)?;
         let bent = penalty.dot(&root);
-        let ratio = information(&weights, &seen)? + fast_atb(&bent, &bent);
+        let mut ratio = information(&weights, &seen)? + fast_atb(&bent, &bent);
+        if let Some(bend) = bend {
+            ratio -= &bend;
+        }
         Normal::new(root, shift, ratio / covariance_scale)
     };
-    let at_mode = match &published.roots.conditional {
+    let at_mode = match root {
         Some(root) => fast_atb(qs, root),
         None => root_at_mode(
             &pirls.dense_stabilizedhessian_transformed("the posterior's nearest normal").map_err(said)?,
-            matches!(factors.transformed, InferenceHessianFactor::Identified(_)),
+            matches!(factor, InferenceHessianFactor::Identified(_)),
             covariance_scale,
         )?,
     };
@@ -251,29 +343,12 @@ fn move_from_mode(
         start = Normal::new(start, Array1::zeros(size), ratio)?.stepped(1.0);
     }
     let (normal, moved) = nearest_normal(start, look)?;
-    let roots = if moved || narrowed {
-        let root = fast_ab(qs, &normal.root);
-        let moved = |part: &Array2<f64>| {
-            carried(&at_mode, &normal.root, &fast_atb(qs, part)).map(|part| fast_ab(qs, &part))
-        };
-        let corrected = match (&published.roots.corrected, &published.factorized_correction) {
-            (Some(corrected), _) => Some(moved(corrected)?),
-            (None, Some(correction)) => {
-                let factors = &correction.factors;
-                let seen = fast_ab(&fast_atb(&factors.narrowing, qs), &at_mode);
-                let narrowed = narrowed_root(&root, &(seen / covariance_scale.sqrt()));
-                Some(root_of_the_sum(narrowed * factors.noise.sqrt(), &moved(&factors.spread)?))
-            }
-            // Nothing was smoothed.
-            (None, None) if fit.rho.is_empty() => Some(root.clone()),
-            (None, None) => None,
-        };
-        Some(CovarianceRoots { conditional: Some(root), corrected })
-    } else {
-        None
-    };
     drop(held);
-    Ok((qs.dot(&normal.shift), roots))
+    Ok(NearestLaw {
+        qs,
+        shift: qs.dot(&normal.shift),
+        roots: (moved || narrowed).then_some([at_mode, normal.root]),
+    })
 }
 
 /// `J·B` with `J` the map that takes the law of the root `from` to that of `to`, `J·from = to`.
@@ -283,16 +358,20 @@ fn move_from_mode(
 /// there and of 2 here, and an average that leaves a third of the first variance would then leave
 /// less than nothing of the second.
 fn carried(from: &Array2<f64>, to: &Array2<f64>, part: &Array2<f64>) -> Result<Array2<f64>, String> {
+    Ok(fast_ab(to, &fast_ab(&pseudo_inverse(from)?, part)))
+}
+
+/// `R⁺` of the `root` of a covariance.
+pub(super) fn pseudo_inverse(root: &Array2<f64>) -> Result<Array2<f64>, String> {
     let (Some(left), widths, Some(right)) =
-        from.svd(true, true).map_err(|error| format!("{error:?}"))?
+        root.svd(true, true).map_err(|error| format!("{error:?}"))?
     else {
-        return Err("a decomposition of the covariance at the mode has no directions".to_string());
+        return Err("a decomposition of a covariance has no directions".to_string());
     };
     let widest = widths.fold(0.0_f64, |widest, &width| widest.max(width));
-    let floor = accumulation_growth(from.nrows()) * widest;
+    let floor = accumulation_growth(root.nrows()) * widest;
     let flat = widths.mapv(|width| if width > floor { width.recip() } else { 0.0 });
-    let along = fast_atb(&left, part) * &flat.insert_axis(Axis(1));
-    Ok(fast_ab(to, &fast_atb(&right, &along)))
+    Ok(fast_atb(&(right * &flat.insert_axis(Axis(1))), &left.t()))
 }
 
 /// `R` with `R·Rᵀ = scale·H⁻¹`, on the directions that `H` identifies.
@@ -406,7 +485,7 @@ fn nearest_normal(
 
 /// The displacement at which the gradient of the averaged log posterior vanishes, by Newton's method.
 ///
-/// It starts at `shift`. `averaged` gives that gradient and the weights of its curvature, which are
+/// It starts at `shift`. `averaged` gives that gradient and what its curvature consists of, which is
 /// returned beside the displacement, `curvature` the product of the curvature with a direction, and
 /// `covariance` that of the law's own.
 ///
@@ -415,29 +494,29 @@ fn nearest_normal(
 /// gradient in every metric, and a step that is short enough is therefore always taken. The first one
 /// is no longer than one posterior spread: a level without events would otherwise carry the others to
 /// where their scores no longer change. The next may be twice as long as the last.
-fn shift_to_center(
+fn shift_to_center<C>(
     mut shift: Array1<f64>,
-    averaged: impl Fn(&Array1<f64>) -> Result<[Array1<f64>; 2], EstimationError>,
-    curvature: impl Fn(&Array1<f64>, &Array1<f64>) -> Array1<f64>,
+    averaged: impl Fn(&Array1<f64>) -> Result<(Array1<f64>, C), EstimationError>,
+    curvature: impl Fn(&C, &Array1<f64>) -> Array1<f64>,
     covariance: impl Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
-) -> Result<(Array1<f64>, Array1<f64>), String> {
+) -> Result<(Array1<f64>, C), String> {
     let look_at = |shift: &Array1<f64>| {
-        let [gradient, weights] = averaged(shift)?;
+        let (gradient, bends) = averaged(shift)?;
         let solved = covariance(&gradient)?;
         let square = gradient.dot(&solved);
         if !square.is_finite() {
             crate::bail_invalid_estim!("the averaged log posterior is not finite");
         }
-        Ok((gradient, weights, solved, square.max(0.0).sqrt()))
+        Ok((gradient, bends, solved, square.max(0.0).sqrt()))
     };
     let said = |error: EstimationError| error.to_string();
-    let (mut gradient, mut weights, mut solved, mut distance) = look_at(&shift).map_err(said)?;
+    let (mut gradient, mut bends, mut solved, mut distance) = look_at(&shift).map_err(said)?;
     let mut reach = 1.0_f64;
     loop {
         let NewtonStep { step, width, left } =
-            newton_step(gradient, solved, |way| curvature(&weights, way), &covariance).map_err(said)?;
+            newton_step(gradient, solved, |way| curvature(&bends, way), &covariance).map_err(said)?;
         if width <= SETTLED {
-            return Ok((shift + step, weights));
+            return Ok((shift + step, bends));
         }
         let mut length = f64::min(1.0, reach / width);
         loop {
@@ -446,7 +525,7 @@ fn shift_to_center(
                 // A tenth of what the step would gain on a straight gradient.
                 Ok(next) if next.3 < (1.0 - 0.1 * length * (1.0 - left)) * distance => {
                     shift = trial;
-                    (gradient, weights, solved, distance) = next;
+                    (gradient, bends, solved, distance) = next;
                     break;
                 }
                 refused if length * width < SETTLED * SETTLED => {
@@ -730,7 +809,7 @@ mod tests {
                 Array1::zeros(1),
                 |shift| {
                     let [found, slope] = averaged(shift[0]);
-                    Ok([(mean - found) * rows, slope * rows])
+                    Ok(((mean - found) * rows, slope * rows))
                 },
                 |weights, way| weights * way,
                 |gradient| Ok(gradient * variance),
@@ -752,7 +831,7 @@ mod tests {
                 Array1::zeros(curvatures.len()),
                 |at| {
                     looks.set(looks.get() + 1);
-                    Ok([0.5 - &curvatures * at, curvatures.clone()])
+                    Ok((0.5 - &curvatures * at, curvatures.clone()))
                 },
                 |weights, way| weights * way,
                 |step| Ok(step.clone()),
@@ -797,7 +876,7 @@ mod tests {
             |shift| {
                 let [mean, turned] = averaged(shift);
                 let weights = law.weights(-&rows * turned, &weights_at_mode);
-                Ok([slope(&(&mode + shift), &mean), weights])
+                Ok((slope(&(&mode + shift), &mean), weights))
             },
             |weights, way| x.t().dot(&(x.dot(way) * weights)) + &prior * way,
             |gradient| Ok(covariance.dot(gradient)),
@@ -831,7 +910,7 @@ mod tests {
             if at[0] >= 1.0 {
                 crate::bail_invalid_estim!("past the wall");
             }
-            Ok([row(0.9 - at[0]), row(0.5)])
+            Ok((row(0.9 - at[0]), row(0.5)))
         };
         let (shift, _) = shift_to_center(
             Array1::zeros(1),

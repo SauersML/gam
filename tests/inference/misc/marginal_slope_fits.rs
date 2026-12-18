@@ -241,6 +241,31 @@ fn hard_fits_have_a_covariance_2718() {
     assert_covariance(&fit(&formula, &four_points(), &settings).fit);
 }
 
+/// The rest of the score is skewed, so the fit takes the law of the scores themselves. A row with a
+/// flexible link or a warp of the score had no derivative in that law, and such a fit had no
+/// covariance (#2484).
+#[test]
+fn a_flexible_fit_on_the_law_of_its_scores_has_a_covariance_2484() {
+    let mut rng = TestRng::new(2484);
+    let [mut x, mut z, mut y] = [(); 3].map(|()| Vec::new());
+    for _ in 0..400 {
+        let (at, rest) = (2.0 * rng.unit() - 1.0, -rng.unit().ln() - 1.0);
+        x.push(at);
+        z.push(0.8 * at + rest);
+        y.push(f64::from(rng.unit() < normal_cdf(-0.3 + 0.5 * at + 0.6 * rest)));
+    }
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    let settings = FitConfig {
+        latent_measure: Some("conditional-location-scale".to_string()),
+        ..settings("1 + linkwiggle(internal_knots=3)")
+    };
+    let model = saved("y ~ x + linkwiggle(internal_knots=3)", &data, &settings);
+    let measure = &model.latent_measure;
+    assert!(matches!(measure, Some(LatentMeasureKind::GlobalEmpirical { .. })), "{measure:?}");
+    assert!(model.latent_z_conditional_calibration.is_some(), "the score was left as it is");
+    assert_covariance(model.fit_result.as_ref().expect("a fit"));
+}
+
 /// Which rows are independent is for the user to say, so there are no folds by default.
 #[test]
 fn survival_ctn_requires_explicit_independence_groups_or_folds() {

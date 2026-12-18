@@ -364,53 +364,16 @@ fn build_duchon_basis_uncached(
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
     let hybrid_length_scale = spec.hybrid_length_scale()?;
-    if let Some((_start, _end, period)) = spec.boundary.period() {
-        // A 1-D cyclic boundary is the formula-DSL spelling of periodicity.
-        // Normalize it onto `spec.periodic` so ALL periodic 1-D Duchon terms
-        // share the single Bernoulli Green's-function construction
-        // (`build_periodic_duchon_basis_1d`): the exact periodic kernel of
-        // `(d²/dx²)^m` with the exact RKHS Gram penalty `ω = zᵀK_centers z`.
-        // The former wrapped-min-distance kernel + coefficient-difference
-        // penalty path was both a SPEC 5 violation (penalty on coefficients,
-        // not the function) and a live forward/derivative desync: every
-        // derivative/jet consumer (the log-κ derivative builders,
-        // `FixedDuchonBasis`) reconstructs
-        // the Bernoulli design, never the wrapped-distance one. Only the
-        // period LENGTH matters — the periodic kernel depends on cyclic
-        // distance mod period, so the boundary's absolute phase anchor is
-        // immaterial (the wrap anchor is re-derived deterministically from
-        // the frozen center set at fit and predict time alike).
-        if data.ncols() != 1 {
-            crate::bail_invalid_basis!(
-                "cyclic-boundary Duchon smooths require exactly one covariate"
-            );
-        }
-        let mut spec_periodic = spec.clone();
-        spec_periodic.boundary = crate::basis::OneDimensionalBoundary::Open;
-        spec_periodic.periodic = Some(vec![Some(period)]);
-        let centers = select_centers_by_strategy(data, &spec_periodic.center_strategy)?;
-        assert_spatial_centers_below_large_scale_cap(data.ncols(), centers.view())?;
-        return build_periodic_duchon_basis_1d(data, &spec_periodic, centers, workspace);
-    }
     let centers = select_centers_by_strategy(data, &spec.center_strategy)?;
     assert_spatial_centers_below_large_scale_cap(data.ncols(), centers.view())?;
-    if let Some(periodic) = spec.periodic.as_ref() {
-        if periodic.len() != data.ncols() {
-            crate::bail_invalid_basis!(
-                "periodic must have length d={}, got {}",
-                data.ncols(),
-                periodic.len()
-            );
-        }
-        if data.ncols() > 1 && periodic.iter().any(Option::is_some) {
-            let flags = periodic.iter().map(Option::is_some).collect::<Vec<_>>();
-            let periods = periodic
-                .iter()
-                .map(|axis| axis.unwrap_or(1.0))
-                .collect::<Vec<_>>();
-            return build_duchon_basis_mixed_periodicity(data, spec, centers, &flags, &periods);
-        }
-        return build_periodic_duchon_basis_1d(data, spec, centers, workspace);
+    // A cyclic boundary is a closed axis. Only its length matters, because the kernel depends on
+    // the distance around the circle.
+    let periods = match spec.boundary.period() {
+        Some((_, _, period)) => vec![Some(period)],
+        None => spec.periodic.clone().unwrap_or_default(),
+    };
+    if periods.iter().any(Option::is_some) {
+        return build_closed_duchon_basis(data, spec, centers, &periods);
     }
     // `spec.power` is the LITERAL Duchon spectral power `s` at the basis layer.
     // The kernel exponent is `2(p+s) − d`, so `power = 0` means `s = 0` — the
@@ -880,64 +843,6 @@ fn build_duchon_basis_uncached(
     })
 }
 
-/// The penalties of the cold build at another `length_scale`, in the chart
-/// `identifiability_transform` names, from the frozen geometry alone. It reads no
-/// data rows: the κ-loop skips the n-row `reset_surface` and needs `S(ψ)` at each
-/// trial length scale (#1033).
-pub(crate) fn duchon_penalty_set_at_length_scale(
-    centers: ArrayView2<'_, f64>,
-    identifiability_transform: Option<&Array2<f64>>,
-    operator_collocation_points: Option<ArrayView2<'_, f64>>,
-    operator_penalties: &DuchonOperatorPenaltySpec,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    radial_reparam: Option<&Array2<f64>>,
-    length_scale: Option<f64>,
-    workspace: &mut BasisWorkspace,
-) -> Result<FilteredPenalties, BasisError> {
-    let aniso = centered_aniso_contrasts(aniso_log_scales);
-    // n-free kernel-constraint nullspace (from centers; cached on the workspace).
-    let mut kernel_transform =
-        kernel_constraint_nullspace(centers, nullspace_order, &mut workspace.cache)?;
-    // #1355: fold the frozen data-metric reparam `Z' = Z·V` so the κ-trial
-    // penalty `Z'ᵀ K_CC(ψ) Z' = diag(μ(ψ))` matches the rotated design.
-    if let Some(v) = radial_reparam {
-        if v.nrows() != kernel_transform.ncols() {
-            crate::bail_dim_basis!(
-                "Duchon frozen radial reparam shape {:?} does not match constrained kernel dimension {}",
-                v.dim(),
-                kernel_transform.ncols()
-            );
-        }
-        kernel_transform = fast_ab(&kernel_transform, v);
-    }
-    let mut candidates = duchon_native_penalty_candidates(
-        centers,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso.as_deref(),
-        &kernel_transform,
-        identifiability_transform,
-    )?;
-    if let Some(points) = operator_collocation_points {
-        candidates.extend(duchon_operator_penalty_candidates(
-            points,
-            centers,
-            operator_penalties,
-            length_scale,
-            power,
-            nullspace_order,
-            aniso.is_some(),
-            identifiability_transform,
-            radial_reparam,
-            workspace,
-        )?);
-    }
-    filter_penalty_candidates(candidates)
-}
-
 /// Materialise the polynomial null-space block for a Duchon basis.
 ///
 /// Returns an `(n, C(d+r, r))` matrix whose columns are all monomials of total
@@ -986,74 +891,7 @@ pub(crate) fn polynomial_block_from_order(
 /// own — hence a multiplier rather than a second literal.
 const RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF: f64 = 100.0;
 
-/// Range-floor the reparam'd Duchon Primary curvature block so its numerical
-/// null space is exactly the polynomial null space, not inflated by the
-/// ill-conditioned kernel Gram's low-curvature tail.
-///
-/// The default duchon adopts the data-metric radial reparam `V`, so the Primary
-/// penalty kernel block is `Vᵀ Ω_c V` — diagonal in the `μ` (generalized
-/// curvature) eigenvalues. The Duchon polyharmonic Gram is extremely
-/// ill-conditioned (cond ≫ 1e10 at k=20), so most `μ` fall far below the
-/// numerical-rank cutoff [`spectral_tolerance`] that
-/// [`analyze_penalty_block`] uses to partition range vs null. Those genuine
-/// low-curvature directions are then mis-classified as UNPENALIZED null:
-/// retained in the design (they clear the SEPARATE `k·ε` design-support floor)
-/// but shrinkable by NO `λ`, so the smooth cannot collapse toward the null on an
-/// irrelevant covariate (measured `nulldim = 19` vs the affine `{1,x} = 2`
-/// expected on the gam#1815 null-recovery fixture) and REML over-selects EDF.
-///
-/// Lift the smallest eigenvalues to a relative floor
-/// [`RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF`] times that cutoff, evaluated at
-/// the EMBEDDED penalty dimension (kernel+poly), so the floor clears the
-/// tolerance the assembled block is scored against and every retained mode is a
-/// genuine — if weak — penalized `Range` direction; REML's `λ→∞` tail then
-/// collapses them. The floor is far below the
-/// statistical scale and lifts only the lowest-curvature (near-linear) modes, so
-/// signal recovery (e.g. the sin8 centers=50 escape) is unchanged — the
-/// high-curvature signal modes sit orders of magnitude above the floor.
-pub(crate) fn duchon_range_floor_curvature(
-    omega: &Array2<f64>,
-    embedded_penalty_dim: usize,
-) -> Result<Array2<f64>, BasisError> {
-    let n = omega.nrows();
-    if n == 0 {
-        return Ok(omega.clone());
-    }
-    let sym = symmetrize_penalty(omega);
-    let (mut evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
-    let lam_max = evals.iter().copied().fold(0.0_f64, |a, v| a.max(v.abs()));
-    if !lam_max.is_finite() || lam_max <= 0.0 {
-        return Ok(sym);
-    }
-    let floor = duchon_range_floor(embedded_penalty_dim.max(n), &evals);
-    let mut floored = false;
-    for v in evals.iter_mut() {
-        if v.is_finite() && *v < floor {
-            *v = floor;
-            floored = true;
-        }
-    }
-    if !floored {
-        return Ok(sym);
-    }
-    // Reconstruct `U diag(evals) Uᵀ` with the floored spectrum.
-    let mut out = Array2::<f64>::zeros((n, n));
-    for j in 0..n {
-        let lam = evals[j];
-        for a in 0..n {
-            let ua = evecs[[a, j]];
-            if ua == 0.0 {
-                continue;
-            }
-            for b in 0..n {
-                out[[a, b]] += ua * lam * evecs[[b, j]];
-            }
-        }
-    }
-    Ok(symmetrize_penalty(&out))
-}
-
-/// The eigenvalue [`duchon_range_floor_curvature`] lifts a spectrum's low
+/// The eigenvalue [`duchon_curvature_factor`] lifts a spectrum's low
 /// modes to: [`RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF`] times the rank cutoff
 /// `analyze_penalty_block` scores the block with, at the embedded dimension.
 ///
@@ -3940,8 +3778,8 @@ mod range_floor_psi_jet_tests {
         let jet =
             duchon_range_floor_curvature_psi_jet(&o0, &b0, &c0, dim).expect("range-floor psi jet");
 
-        // The floored value must equal the standalone range-floor.
-        let direct = duchon_range_floor_curvature(&o0, dim).expect("range floor");
+        // The floored value must equal the penalty's own.
+        let direct = fast_ata(&duchon_curvature_factor(&o0, dim).expect("range floor"));
         let val_err = (&jet.value - &direct)
             .iter()
             .map(|v| v * v)
@@ -4031,11 +3869,11 @@ mod range_floor_psi_jet_tests {
         let omega = ndarray::array![[1.0, 0.0], [0.0, 1.0e-10]];
         let omega_psi = ndarray::array![[0.3, 0.2], [0.2, 0.7]];
         let omega_psi_psi = ndarray::array![[0.1, -0.05], [-0.05, 0.4]];
-        let floored = duchon_range_floor_curvature(&omega, EMBEDDED_DIM).expect("range floor");
-        assert_eq!(
-            floored,
-            symmetrize_penalty(&omega),
-            "the fixture's low mode must sit above the value's floor"
+        let factor = duchon_curvature_factor(&omega, EMBEDDED_DIM).expect("range floor");
+        let low = fast_ata(&factor)[[1, 1]];
+        assert!(
+            (low / omega[[1, 1]] - 1.0).abs() < 1e-12,
+            "the fixture's low mode must sit above the value's floor, and is {low:e}"
         );
         let jet = duchon_range_floor_curvature_psi_jet(
             &omega,
@@ -4076,8 +3914,9 @@ mod range_floor_psi_jet_tests {
         omega[[1, 1]] = 1.0e-14;
         omega[[2, 2]] = 1.0e-15;
 
-        let floored = duchon_range_floor_curvature(&omega, embedded)
+        let factor = duchon_curvature_factor(&omega, embedded)
             .expect("a finite PSD diagonal must range-floor");
+        let floored = fast_ata(&factor);
         let (evals, _) =
             FaerEigh::eigh(&floored, Side::Lower).expect("floored block must eigendecompose");
 
@@ -4105,7 +3944,3 @@ mod range_floor_psi_jet_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod sum_to_zero_projector_idempotence_tests;
-

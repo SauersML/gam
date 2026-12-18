@@ -2,6 +2,7 @@ use super::exact_eval_cache::*;
 
 use super::family::*;
 use super::flex_index::{FlexIndex, ScoreLaw};
+use super::flex_row::TERMS;
 use super::flex_row_program::{
     BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
 };
@@ -83,7 +84,7 @@ fn shared_exact_cache_store() -> &'static Mutex<SharedExactCacheStore> {
 }
 
 /// The exact-cache store `family` reuses from: its own search's in a parallel
-/// multistart (gnomon#2359), else the process-wide one.
+/// multistart, else the process-wide one.
 fn exact_cache_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedExactCacheStore> {
     match family.search.as_deref() {
         Some(member) => &member.exact_caches,
@@ -204,7 +205,7 @@ impl BernoulliMarginalSlopeFamily {
     /// ```
     ///
     /// The marginal target enters only through the link derivatives
-    /// `μ'(m) = marginal.mu1`, `μ''(m) = marginal.mu2`, so this stays correct
+    /// `μ'(m)` and `μ''(m)`, so this stays correct
     /// for any marginal link, not just probit. The observed index is
     /// `η = a + s·g·z`, hence `η_m = a_m`, `η_g = a_g + s·z`, and the
     /// second-order observed derivatives equal the intercept's (`s·g·z` is
@@ -249,7 +250,7 @@ impl BernoulliMarginalSlopeFamily {
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` to the order-`n−1` identity and
     /// solving for the top term `D·a_{(i,j)}` (`D = G_a`). The needed CDF
     /// derivatives are `Φ' = φ`, `Φ'' = −η·φ`, `Φ''' = (η²−1)·φ`. The marginal
-    /// link enters only as `μ', μ'', μ'''` (`marginal.mu1/mu2/mu3`), so this is
+    /// link enters only as `μ', μ'', μ'''`, so this is
     /// correct for any marginal link. The negative-log-likelihood chain reuses
     /// the standard-normal signed-probit scalar kernel (`u1=s·k1`, `u2=k2`,
     /// `u3=s·k3`).
@@ -285,8 +286,8 @@ impl BernoulliMarginalSlopeFamily {
     /// total operators `Dm(G_{p,r}) = G_{p+1,r}·a_m` and
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` and isolating `D·a_{(i,j)}`.
     /// Needed CDF derivatives: `Φ'=φ`, `Φ''=−ηφ`, `Φ'''=(η²−1)φ`,
-    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`
-    /// (`marginal.mu1..mu4`). The ℓ-chain uses the shared signed-probit kernel
+    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`.
+    /// The ℓ-chain uses the shared signed-probit kernel
     /// (`u1=s·k1, u2=k2, u3=s·k3, u4=k4`).
     pub(super) fn empirical_rigid_fourth_full_closed_form(
         &self,
@@ -312,19 +313,14 @@ impl BernoulliMarginalSlopeFamily {
         Ok(jet.t4)
     }
 
-    /// Row negative-log-likelihood jet of the rigid empirical-grid kernel in the
-    /// primaries `(m = marginal η, g = slope)`, evaluated in any [`JetScalar`]
-    /// `S` (#932 — doc §11 "generic implicit-lift operator", §14.3 "BMS
-    /// empirical rigid"). The grid intercept `a(q, s·g)` solving the anchoring
-    /// equation `Σ_k π_k Φ(a + s·g·x_k) = Φ(q)` is lifted DIRECTLY in `S` from
-    /// the anchor's Taylor table ([`AnchorTaylor`]) — no dense extra-variable
-    /// tower and no hand-written intercept-derivative formulas — then the
-    /// observed signed-probit NLL is composed on top. Reading `(value, g, H)`
-    /// off `Order2<2>` serves `primary_grad_hess`; reading `.t3` / `.t4` off
-    /// `Tower4<2>` serves `third_full` / `fourth_full`.
+    /// The intercept `a(q, s·g)` of an ordinary row on a finite law as a jet in the primaries
+    /// `(m, g)`, marginal index and slope, and the anchor's Taylor table it is lifted from, for a
+    /// caller that needs the fifth order.
     ///
-    /// The row's Taylor table comes back beside the lift, so a caller that
-    /// needs the intercept's fifth order reads it from the same solve.
+    /// The anchoring equation `Σ_k π_k Φ(a + s·g·x_k) = Φ(q)` is solved and differentiated on its
+    /// smaller tail in log space, in units of the law's density. No probability is formed, so the
+    /// table stays finite where every node's density underflows, and the lift keeps the exact
+    /// gradient (gam#2978).
     fn empirical_rigid_intercept_jet<S: gam_math::jet_scalar::JetScalar<2>>(
         &self,
         row: usize,
@@ -334,125 +330,7 @@ impl BernoulliMarginalSlopeFamily {
         measure_weights: &[f64],
     ) -> Result<(S, AnchorTaylor), String> {
         let observed_slope = S::variable(slope, 1).scale(self.probit_frailty_scale());
-        self.empirical_rigid_intercept_lift_and_table(
-            row,
-            marginal,
-            &S::variable(marginal.eta, 0),
-            &observed_slope,
-            nodes,
-            measure_weights,
-        )
-    }
-
-    fn empirical_rigid_row_nll_jet<S: gam_math::jet_scalar::JetScalar<2>>(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<S, String> {
-        let observed_slope = S::variable(slope, 1).scale(self.probit_frailty_scale());
-        self.empirical_rigid_row_nll_lift(
-            row,
-            marginal,
-            &S::variable(marginal.eta, 0),
-            &observed_slope,
-            nodes,
-            measure_weights,
-        )
-    }
-
-    /// The empirical-grid rigid row NLL at the anchored intercept, from the
-    /// marginal-index jet `m` and the OBSERVED slope jet `s·g`. The kernel reads
-    /// the frailty scale only through the observed slope, so a caller whose
-    /// observed-slope jet also carries a frailty-scale seed receives the exact
-    /// σ derivatives of the finite-law objective (gam#3059).
-    fn empirical_rigid_row_nll_lift<S: gam_math::jet_scalar::JetScalar<2>>(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        m_jet: &S,
-        observed_slope: &S,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<S, String> {
-        let a_jet = self.empirical_rigid_intercept_lift(
-            row,
-            marginal,
-            m_jet,
-            observed_slope,
-            nodes,
-            measure_weights,
-        )?;
-
-        // Observed signed-probit NLL: η = a(m, g) + s·g·z, r = (2y−1)·η,
-        // ℓ = −w·logΦ(r), through the SAME signed-probit scalar kernel the
-        // standard-normal path uses.
-        let z = self.z[row];
-        let eta = a_jet.add(&observed_slope.scale(z));
-        let sign = 2.0 * self.y[row] - 1.0;
-        let signed = eta.scale(sign);
-        let m_signed = gam_math::nested_dual::JetField::value(&signed);
-        if !(m_signed.is_finite() || m_signed == f64::INFINITY) {
-            return Err(format!(
-                "empirical rigid jet: non-finite signed margin {m_signed} at row {row}"
-            ));
-        }
-        let stack = signed_probit_neglog_unary_stack(m_signed, self.weights[row]);
-        if !stack[0].is_finite() {
-            return Err(format!(
-                "empirical rigid jet: non-finite log Φ at row {row}"
-            ));
-        }
-        Ok(signed.compose_unary(stack))
-    }
-
-    /// The anchored intercept `a(q, s·g)` of the empirical-grid rigid kernel
-    /// lifted into `S`, from the marginal-index jet `m_jet` and the OBSERVED
-    /// slope jet `observed_slope = s·g`.
-    ///
-    /// The anchoring equation `Σ_k π_k Φ(a + (s·g)·x_k) = Φ(q)` is the latent
-    /// anchor's equation with `α = a` (the weights sum to one), so the row's
-    /// Taylor table at the root — solved and differentiated on the smaller
-    /// tail in log space and normalized by the grid density — composes with
-    /// the index jet `q(m)` and the observed-slope increment directly. No
-    /// probability is formed: at a tail index whose every node density
-    /// underflows, the table stays finite and the lift keeps the exact
-    /// gradient (gam#2978).
-    fn empirical_rigid_intercept_lift<S: gam_math::jet_scalar::JetScalar<2>>(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        m_jet: &S,
-        observed_slope: &S,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<S, String> {
-        Ok(self
-            .empirical_rigid_intercept_lift_and_table(
-                row,
-                marginal,
-                m_jet,
-                observed_slope,
-                nodes,
-                measure_weights,
-            )?
-            .0)
-    }
-
-    /// [`Self::empirical_rigid_intercept_lift`] together with the row's anchor
-    /// Taylor table the lift composed.
-    fn empirical_rigid_intercept_lift_and_table<S: gam_math::jet_scalar::JetScalar<2>>(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        m_jet: &S,
-        observed_slope: &S,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<(S, AnchorTaylor), String> {
-        let observed_slope_value = gam_math::nested_dual::JetField::value(observed_slope);
+        let observed_slope_value = gam_math::nested_dual::JetField::value(&observed_slope);
         let taylor = match self
             .intercept_warm_starts
             .as_ref()
@@ -470,8 +348,43 @@ impl BernoulliMarginalSlopeFamily {
                 AnchorTaylor::solve(marginal.q, observed_slope_value, grid.view())?
             }
         };
-        let q_jet = m_jet.compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
+        let q_jet = S::variable(marginal.eta, 0)
+            .compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
         Ok((taylor.lift(&q_jet, &observed_slope.with_value(0.0)), taylor))
+    }
+
+    /// The negative log-likelihood of an ordinary row on a finite law as a jet in `(m, g)`: the
+    /// signed probit kernel at `η = a(m, g) + s·g·z`. Every order of the row's derivatives is read
+    /// off it (gam#932).
+    fn empirical_rigid_row_nll_jet<S: gam_math::jet_scalar::JetScalar<2>>(
+        &self,
+        row: usize,
+        marginal: BernoulliMarginalLinkMap,
+        slope: f64,
+        nodes: &[f64],
+        measure_weights: &[f64],
+    ) -> Result<S, String> {
+        let (a_jet, _) =
+            self.empirical_rigid_intercept_jet::<S>(row, marginal, slope, nodes, measure_weights)?;
+        let observed_slope = S::variable(slope, 1).scale(self.probit_frailty_scale());
+
+        let z = self.z[row];
+        let eta = a_jet.add(&observed_slope.scale(z));
+        let sign = 2.0 * self.y[row] - 1.0;
+        let signed = eta.scale(sign);
+        let m_signed = gam_math::nested_dual::JetField::value(&signed);
+        if !(m_signed.is_finite() || m_signed == f64::INFINITY) {
+            return Err(format!(
+                "empirical rigid jet: non-finite signed margin {m_signed} at row {row}"
+            ));
+        }
+        let stack = signed_probit_neglog_unary_stack(m_signed, self.weights[row]);
+        if !stack[0].is_finite() {
+            return Err(format!(
+                "empirical rigid jet: non-finite log Φ at row {row}"
+            ));
+        }
+        Ok(signed.compose_unary(stack))
     }
 }
 
@@ -571,52 +484,27 @@ impl BernoulliMarginalSlopeFamily {
         slope: f64,
         z: f64,
     ) -> Result<BmsFlexIndexProgram, String> {
-        let score_values = if let Some(range) = primary.h.as_ref() {
+        let mut score_values = vec![0.0; primary.h.as_ref().map_or(0, |range| range.len())];
+        if primary.h.is_some() {
             let runtime = self.score_warp.as_ref().ok_or_else(|| {
                 "empirical BMS score-warp primary range without runtime".to_string()
             })?;
-            let mut values = vec![0.0; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                z,
-                "empirical BMS score-warp plan",
-                |local, _, cubic| {
-                    values[local] = cubic.evaluate(z);
-                    Ok(())
-                },
-            )?;
-            values
-        } else {
-            Vec::new()
-        };
-
-        let link_stacks = if let Some(range) = primary.w.as_ref() {
+            runtime.for_each_basis_polynomial_at::<TERMS>(z, |basis, span| {
+                [score_values[basis]] = span.derivatives(z);
+                Ok(())
+            })?;
+        }
+        let mut link_stacks = vec![[0.0; 5]; primary.w.as_ref().map_or(0, |range| range.len())];
+        if primary.w.is_some() {
             let runtime = self.link_dev.as_ref().ok_or_else(|| {
                 "empirical BMS link-deviation primary range without runtime".to_string()
             })?;
             let u = intercept + slope * z;
-            let mut stacks = vec![[0.0; 5]; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                u,
-                "empirical BMS link-deviation plan",
-                |local, _, cubic| {
-                    stacks[local] = [
-                        cubic.evaluate(u),
-                        cubic.first_derivative(u),
-                        cubic.second_derivative(u),
-                        6.0 * cubic.c3,
-                        0.0,
-                    ];
-                    Ok(())
-                },
-            )?;
-            stacks
-        } else {
-            Vec::new()
-        };
+            runtime.for_each_basis_polynomial_at::<TERMS>(u, |basis, span| {
+                link_stacks[basis] = span.derivatives(u);
+                Ok(())
+            })?;
+        }
         Ok(BmsFlexIndexProgram {
             z,
             score_values,
@@ -1093,99 +981,74 @@ impl BernoulliMarginalSlopeFamily {
         })
     }
 
-    fn sigma_scale_derivatives(
-        &self,
-    ) -> Result<crate::survival::lognormal_kernel::ProbitFrailtyScaleJet, String> {
-        let sigma = self.gaussian_frailty_sd.ok_or_else(|| {
-            "bernoulli marginal-slope log-sigma auxiliary requested without GaussianShift sigma"
-                .to_string()
-        })?;
-        Ok(crate::survival::lognormal_kernel::ProbitFrailtyScaleJet::from_log_sigma(sigma.ln()))
-    }
-
-    /// Evaluate the row's rigid kernel on its own latent law with the slope
-    /// already lifted through a jet-valued frailty scale: the observed slope
-    /// `s·g` carries the frailty-scale seed, and both kernels read the scale only
-    /// through it. The standard-normal program runs at `probit_scale = 1`, which
-    /// prevents a second scale application inside the single row expression; an
-    /// empirical grid lifts its anchored intercept at the same observed slope
-    /// (gam#3059), so a learned σ is differentiated on the finite law the fit
-    /// anchors on.
-    fn row_neglog_canonical_scale_jet<S: gam_math::jet_scalar::JetScalar<2>>(
+    /// The ordinary row's negative log-likelihood in its marginal index and its slope, on its own
+    /// latent law.
+    fn rigid_row_jet<S: gam_math::jet_scalar::JetScalar<2>>(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        primaries: &[S; 2],
-        scale: &S,
     ) -> Result<S, String> {
-        let marginal = self.marginal_link_map(block_states[0].eta[row])?;
-        let observed_slope = primaries[1].mul(scale);
+        let (index, slope) = (block_states[0].eta[row], block_states[1].eta[row]);
+        let marginal = self.marginal_link_map(index)?;
         match self.training_row_grid(row)? {
             None => rigid_standard_normal_row_nll_generic(
-                &[primaries[0], observed_slope],
+                &[S::variable(index, 0), S::variable(slope, 1)],
                 marginal,
                 self.z[row],
                 self.y[row],
                 self.weights[row],
-                1.0,
+                self.probit_frailty_scale(),
             ),
-            Some(grid) => {
-                self.empirical_rigid_row_nll_lift(
-                    row,
-                    marginal,
-                    &primaries[0],
-                    &observed_slope,
-                    &grid.nodes,
-                    &grid.weights,
-                )
-            }
+            Some(grid) => self.empirical_rigid_row_nll_jet(
+                row,
+                marginal,
+                slope,
+                &grid.nodes,
+                &grid.weights,
+            ),
         }
     }
 
+    /// The first derivative in the log frailty scale of the row's value, gradient and Hessian, or
+    /// with `second` the second. The slope is the second primary, so an index counts the
+    /// derivatives in it.
     pub(super) fn row_sigma_primary_terms(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        second_sigma: bool,
+        second: bool,
     ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        let primaries = [block_states[0].eta[row], block_states[1].eta[row]];
-        let scale = self.sigma_scale_derivatives()?;
-        let terms = if second_sigma {
-            second_parameter_order2_terms(
-                primaries,
-                scale.s,
-                scale.ds,
-                scale.d2s,
-                |variables, parameter| {
-                    self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
-                },
-            )?
-        } else {
-            first_parameter_order2_terms(primaries, scale.s, scale.ds, |variables, parameter| {
-                self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
-            })?
-        };
-        Ok((terms.objective, terms.grad, terms.hess))
+        let along = LogFrailtyDerivative::new(self.gaussian_frailty_sd, second)?;
+        let g = block_states[1].eta[row];
+        let gam_math::jet_tower::Tower4 { v, g: d1, h: d2, t3: d3, t4: d4 } =
+            self.rigid_row_jet::<gam_math::jet_tower::Tower4<2>>(row, block_states)?;
+        Ok((
+            along.of(0, v, g * d1[1], g * g * d2[1][1]),
+            Array1::from_shape_fn(2, |a| {
+                along.of(a, d1[a], g * d2[a][1], g * g * d3[a][1][1])
+            }),
+            Array2::from_shape_fn((2, 2), |(a, b)| {
+                along.of(a + b, d2[a][b], g * d3[a][b][1], g * g * d4[a][b][1][1])
+            }),
+        ))
     }
 
+    /// The first derivative in the log frailty scale of the row's Hessian, differentiated along
+    /// `direction`, which moves the slope that the scale multiplies too.
     pub(super) fn row_sigma_primary_directional_hessian(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         direction: &[f64; 2],
     ) -> Result<Array2<f64>, String> {
-        let primaries = [block_states[0].eta[row], block_states[1].eta[row]];
-        let scale = self.sigma_scale_derivatives()?;
-        let terms = first_parameter_directional_order2_terms(
-            primaries,
-            direction,
-            scale.s,
-            scale.ds,
-            |variables, parameter| {
-                self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
-            },
-        )?;
-        Ok(terms.hess)
+        let along = LogFrailtyDerivative::new(self.gaussian_frailty_sd, false)?;
+        let g = block_states[1].eta[row];
+        let jet = self.rigid_row_jet::<gam_math::jet_tower::Tower4<2>>(row, block_states)?;
+        let moved = |by: &[f64; 2]| by[0] * direction[0] + by[1] * direction[1];
+        Ok(Array2::from_shape_fn((2, 2), |(a, b)| {
+            let (third, fourth) = (&jet.t3[a][b], &jet.t4[a][b][1]);
+            along.of(a + b, moved(third), direction[1] * third[1] + g * moved(fourth), 0.0)
+        }))
     }
 
     #[inline]
@@ -1356,29 +1219,6 @@ impl BernoulliMarginalSlopeFamily {
         Ok(())
     }
 
-    #[inline]
-    pub(super) fn for_each_deviation_basis_cubic_at<F>(
-        runtime: &DeviationRuntime,
-        primary_range: &std::ops::Range<usize>,
-        value: f64,
-        label: &str,
-        mut visit: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(usize, usize, exact_kernel::LocalSpanCubic) -> Result<(), String>,
-    {
-        if primary_range.len() != runtime.basis_dim() {
-            return Err(format!(
-                "{label} primary range length {} does not match deviation basis dimension {}",
-                primary_range.len(),
-                runtime.basis_dim()
-            ));
-        }
-        runtime.for_each_basis_cubic_at(value, |local_idx, basis_span| {
-            visit(local_idx, primary_range.start + local_idx, basis_span)
-        })
-    }
-
     /// The moving-law certificate's `(ln P, ln(1 − P))` of the row's anchor at
     /// intercept `a` under one arm's law of the score (gam#2926, gam#4028):
     /// `P = E[Φ(η(U))]` for `η` the row's index.
@@ -1441,7 +1281,7 @@ impl BernoulliMarginalSlopeFamily {
         self.score_warp.is_some() || self.link_dev.is_some()
     }
 
-    /// The denested exact path is active whenever either deviation runtime is
+    /// The flexible row is active whenever either deviation runtime is
     /// configured. Zero coefficient vectors still keep the flexible geometry
     /// live so derivatives with respect to those coefficients remain available.
     pub(super) fn effective_flex_active(
@@ -1714,90 +1554,83 @@ mod empirical_rigid_jet_oracle_tests {
         EmpiricalZGrid::new(nodes, weights, "empirical rigid jet oracle").expect("valid grid")
     }
 
-    /// gam#3059: the log-sigma derivatives of the row's (objective, primary
-    /// gradient, primary Hessian) on a finite law are those of the anchored
-    /// finite-law kernel itself — central differences in `t = log σ` of the
-    /// production grid channels, at a re-anchored intercept for every `σ`.
+    /// gam#3059: the derivatives in `t = log σ` of an ordinary row's value, gradient and Hessian, and
+    /// the first one of its Hessian along a direction, are the central differences of the row's own
+    /// kernel, whose intercept is solved again for every `σ`. Under the normal law and a finite one.
     #[test]
-    fn empirical_rigid_log_sigma_terms_match_the_finite_law_difference_3059() {
+    fn log_sigma_terms_match_the_differences_of_the_row_3059() {
         let sigma = 0.6_f64;
-        let family = empirical_family(
+        let finite = empirical_family(
             vec![1.0, 0.0],
             vec![0.9, -0.4],
             vec![1.0, 0.8],
             Some(sigma),
             test_grid(),
         );
-        let states = [
-            ParameterBlockState {
-                beta: Array1::zeros(1),
-                eta: Array1::from_vec(vec![0.3, -0.5]),
-            },
-            ParameterBlockState {
-                beta: Array1::zeros(1),
-                eta: Array1::from_vec(vec![0.7, 1.1]),
-            },
-        ];
-        let grid = test_grid();
-        let channels = |row: usize, t: f64| {
-            let mut shifted = family.clone();
-            shifted.gaussian_frailty_sd = Some(sigma * t.exp());
-            let marginal = shifted
-                .marginal_link_map(states[0].eta[row])
-                .expect("marginal link map");
-            let (value, grad, hess) = shifted
-                .empirical_rigid_primary_grad_hess_closed_form(
-                    row,
-                    marginal,
-                    states[1].eta[row],
-                    &grid.nodes,
-                    &grid.weights,
-                )
-                .expect("finite-law channels");
-            [
-                value, grad[0], grad[1], hess[0][0], hess[0][1], hess[1][0], hess[1][1],
-            ]
+        let normal = BernoulliMarginalSlopeFamily {
+            latent_measure: LatentMeasureKind::StandardNormal,
+            ..finite.clone()
         };
-        let h = 1e-3;
-        for row in 0..2 {
-            let (d_value, d_grad, d_hess) = family
-                .row_sigma_primary_terms(row, &states, false)
-                .expect("first log-sigma terms");
-            let (dd_value, dd_grad, dd_hess) = family
-                .row_sigma_primary_terms(row, &states, true)
-                .expect("second log-sigma terms");
-            let jet_first = [
-                d_value,
-                d_grad[0],
-                d_grad[1],
-                d_hess[[0, 0]],
-                d_hess[[0, 1]],
-                d_hess[[1, 0]],
-                d_hess[[1, 1]],
-            ];
-            let jet_second = [
-                dd_value,
-                dd_grad[0],
-                dd_grad[1],
-                dd_hess[[0, 0]],
-                dd_hess[[0, 1]],
-                dd_hess[[1, 0]],
-                dd_hess[[1, 1]],
-            ];
-            let (plus, centre, minus) = (channels(row, h), channels(row, 0.0), channels(row, -h));
-            for k in 0..7 {
-                let fd_first = (plus[k] - minus[k]) / (2.0 * h);
-                let fd_second = (plus[k] - 2.0 * centre[k] + minus[k]) / (h * h);
-                assert!(
-                    (jet_first[k] - fd_first).abs() <= 1e-6 * (1.0 + fd_first.abs()),
-                    "row {row} channel {k}: d/dlogσ jet {} vs finite-law difference {fd_first}",
-                    jet_first[k]
-                );
-                assert!(
-                    (jet_second[k] - fd_second).abs() <= 1e-4 * (1.0 + fd_second.abs()),
-                    "row {row} channel {k}: d²/dlogσ² jet {} vs finite-law difference {fd_second}",
-                    jet_second[k]
-                );
+        let etas = [[0.3, -0.5], [0.7, 1.1]];
+        let states = |etas: [[f64; 2]; 2]| {
+            etas.map(|eta| ParameterBlockState {
+                beta: Array1::zeros(1),
+                eta: Array1::from_vec(eta.to_vec()),
+            })
+        };
+        let flat = |(value, gradient, hessian): (f64, Array1<f64>, Array2<f64>)| {
+            let mut all = vec![value];
+            all.extend(gradient);
+            all.extend(hessian);
+            all
+        };
+        let (h, direction) = (3e-4, [0.4, -0.7]);
+        for (law, family) in [("finite", &finite), ("normal", &normal)] {
+            for row in 0..2 {
+                let at = |t: f64| {
+                    let mut shifted = family.clone();
+                    shifted.gaussian_frailty_sd = Some(sigma * t.exp());
+                    let marginal = shifted.marginal_link_map(etas[0][row]).expect("a link map");
+                    let (value, gradient, hessian) = shifted
+                        .rigid_row_kernel_eval(row, marginal, etas[1][row])
+                        .expect("the row");
+                    flat((value, Array1::from_vec(gradient.to_vec()), ndarray::arr2(&hessian)))
+                };
+                let along = |by: f64| {
+                    let mut etas = etas;
+                    etas[0][row] += by * direction[0];
+                    etas[1][row] += by * direction[1];
+                    let (.., hessian) = family
+                        .row_sigma_primary_terms(row, &states(etas), false)
+                        .expect("the first derivative");
+                    hessian.into_iter().collect::<Vec<_>>()
+                };
+                let (plus, centre, minus) = (at(h), at(0.0), at(-h));
+                let terms = |second: bool| {
+                    flat(family.row_sigma_primary_terms(row, &states(etas), second).expect("terms"))
+                };
+                let drift = family
+                    .row_sigma_primary_directional_hessian(row, &states(etas), &direction)
+                    .expect("the drift");
+                let once = |plus: &[f64], minus: &[f64]| -> Vec<f64> {
+                    plus.iter().zip(minus).map(|(plus, minus)| (plus - minus) / (2.0 * h)).collect()
+                };
+                let twice = (0..centre.len())
+                    .map(|k| (plus[k] - 2.0 * centre[k] + minus[k]) / (h * h))
+                    .collect();
+                for (what, exact, difference, share) in [
+                    ("first", terms(false), once(&plus, &minus), 1e-6),
+                    ("second", terms(true), twice, 1e-4),
+                    ("drift", drift.into_iter().collect(), once(&along(h), &along(-h)), 1e-5),
+                ] {
+                    assert_eq!(exact.len(), difference.len());
+                    for (k, (exact, difference)) in exact.iter().zip(&difference).enumerate() {
+                        assert!(
+                            (exact - difference).abs() <= share * (1.0 + difference.abs()),
+                            "{law} law, row {row}, {what} derivative, entry {k}: {exact} against {difference}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -3407,10 +3240,9 @@ mod empirical_flex_jet_oracle_tests {
                              (band {band:e})",
                             tail.log_tail
                         );
-                        let slope = tail.density_slope_ratio.expect("P''/T is read");
                         for (name, got, want) in [
                             ("P'/T", tail.density_ratio, mills / s),
-                            ("P''/T", slope, -sign * h * mills / (s * s)),
+                            ("P''/T", tail.density_slope_ratio, -sign * h * mills / (s * s)),
                         ] {
                             assert!(
                                 (got - want).abs() <= band * want.abs(),

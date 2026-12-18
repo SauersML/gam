@@ -635,9 +635,9 @@ pub(crate) fn payload_for_bernoulli_marginal_slope(
 
 /// The saved model of a location-scale fit. A family without `base_link` has the identity link.
 ///
-/// A link wiggle is saved with its knots, in the units of the response, and the record of its
-/// penalties. They are there together or not at all; its coefficients are the fit's `LinkWiggle`
-/// block and are not stored twice.
+/// A link wiggle is saved with its knots, in the units of the response, and their degree. They are
+/// there together or not at all; its coefficients are the fit's `LinkWiggle` block and are not
+/// stored twice.
 fn location_scale_payload(
     formula: String,
     dataset: &EncodedDataset,
@@ -646,7 +646,7 @@ fn location_scale_payload(
     likelihood: LikelihoodSpec,
     base_link: Option<InverseLink>,
     result: BlockwiseTermFitResult,
-    wiggle: (Option<Array1<f64>>, Option<usize>, Option<WigglePenaltyMetadata>),
+    wiggle: (Option<Array1<f64>>, Option<usize>),
 ) -> Result<FittedModelPayload, String> {
     result
         .fit
@@ -662,10 +662,9 @@ fn location_scale_payload(
     payload.formula_noise = Some(noise_formula);
     payload.resolved_termspec = Some(mean);
     payload.resolved_termspec_noise = Some(noise);
-    if let (Some(knots), Some(degree), Some(penalties)) = wiggle {
+    if let (Some(knots), Some(degree)) = wiggle {
         payload.linkwiggle_knots = Some(knots.to_vec());
         payload.linkwiggle_degree = Some(degree);
-        payload.linkwiggle_penalty_metadata = Some(penalties);
     }
     Ok(payload)
 }
@@ -688,7 +687,7 @@ pub fn payload_for_gaussian_location_scale(
         LikelihoodSpec::gaussian_identity(),
         None,
         result.fit,
-        (result.wiggle_knots, result.wiggle_degree, result.wiggle_penalty_metadata),
+        (result.wiggle_knots, result.wiggle_degree),
     )?;
     payload.gaussian_response_scale = Some(result.response_scale);
     payload.gaussian_sigma_floor = Some(result.sigma_floor);
@@ -735,7 +734,7 @@ pub(crate) fn payload_for_binomial_location_scale(
         likelihood,
         Some(link),
         result.fit,
-        (result.wiggle_knots, result.wiggle_degree, result.wiggle_penalty_metadata),
+        (result.wiggle_knots, result.wiggle_degree),
     )
 }
 
@@ -756,7 +755,7 @@ pub(crate) fn payload_for_dispersion_location_scale(
         kind.likelihood_spec(),
         Some(kind.base_link()),
         result.fit,
-        (None, None, None),
+        (None, None),
     )
 }
 

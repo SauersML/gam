@@ -458,6 +458,7 @@ fn assert_blocks_aligned(traces: usize, ranks: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_linalg::faer_ndarray::FaerCholesky;
 
     fn structural(blocks: usize) -> Vec<EdfRankBound> {
         vec![EdfRankBound::Certified(EdfRankCertificate::Structural); blocks]
@@ -764,11 +765,8 @@ mod tests {
     fn a_semidefinite_difference_with_a_zero_eigenvalue_certifies_where_cholesky_refuses_2901() {
         let hessian = ndarray::array![[2.0, 1.0], [1.0, 2.0]];
         let penalty = ndarray::array![[1.0, 0.0], [0.0, 1.0]];
-        let difference =
-            faer::Mat::<f64>::from_fn(2, 2, |i, j| hessian[[i, j]] - penalty[[i, j]]);
         assert!(
-            gam_linalg::faer_ndarray::FaerLlt::new(difference.as_ref(), faer::Side::Lower)
-                .is_err(),
+            (&hessian - &penalty).cholesky(faer::Side::Lower).is_err(),
             "Cholesky refuses the zero eigenvalue of [[1, 1], [1, 1]]"
         );
         match numerical_rank_bound(hessian.view(), penalty.view(), 0, MemoryGovernor::global())

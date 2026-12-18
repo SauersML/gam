@@ -286,6 +286,12 @@ fn cauchit_rational_factors(eta: f64) -> (f64, f64) {
     }
 }
 
+/// `−log π − log(1+η²)`.
+#[inline]
+fn cauchit_log_density(eta: f64) -> f64 {
+    -std::f64::consts::PI.ln() - 2.0 * eta.hypot(1.0).ln()
+}
+
 /// Multiply a degree-at-most-five Hermite factor by the normal density.
 /// A subnormal density can regain representable digits after multiplication;
 /// include the factor before exponentiation in that tail.
@@ -757,7 +763,7 @@ fn probit_fisher_weight_jet5(eta: f64) -> (f64, f64, f64, f64, f64) {
 
 /// The outcome of a Bernoulli row: its probability is `μ(η)` or `1 − μ(η)`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum BernoulliSide {
+pub enum BernoulliSide {
     Success,
     Failure,
 }
@@ -774,11 +780,11 @@ pub(crate) enum BernoulliSide {
 /// `1−μ` underflow together, as in a `y = 1` cloglog row at `η = 6.65`.
 ///
 /// Accuracy is relative wherever a side's probability is not small, everywhere for logit and
-/// the cloglog/loglog side `−e^{±η}`, and for probit from four deviations out, where its
-/// continued fraction starts. Elsewhere the higher derivatives
-/// are small differences of terms of size `ρ^m`, `ρ` the side's first derivative (`1` for
-/// the cloglog probability at `η ≪ 0`), so the error there is absolute, `~ε·ρ^m`.
-pub(crate) fn bernoulli_log_jet6_for_inverse_link(
+/// the cloglog/loglog side `−e^{±η}`, for probit from four deviations out, where its
+/// continued fraction starts, and for a cloglog probability below a hundredth, which has a
+/// series. Elsewhere the higher derivatives are small differences of terms of size `ρ^m`,
+/// `ρ` the side's first derivative, so the error there is absolute, `~ε·ρ^m`.
+pub fn bernoulli_log_jet6_for_inverse_link(
     link: &InverseLink,
     eta: f64,
     side: BernoulliSide,
@@ -836,6 +842,67 @@ pub(crate) fn bernoulli_log_jet6_from_inverse_link_jet(
         *coefficient /= factorial * probability;
     }
     Ok(log_of_normalized_series6(series))
+}
+
+/// `log μ′(η)` and its first five derivatives: a law's log-density, for the likelihood
+/// of an observed time or value.
+///
+/// The probability links have closed forms, which stay representable where `μ′` underflows;
+/// every other link takes the Taylor logarithm of `μ′(η+t)/μ′(η) = Σ μ^(m+1)/(m!·μ′)·t^m`.
+/// Where the density is zero the jet isn't finite.
+pub fn log_density_jet_for_inverse_link(
+    link: &InverseLink,
+    eta: f64,
+) -> Result<[f64; 6], EstimationError> {
+    let standard = match link {
+        InverseLink::Standard(standard) => standard_component(*standard),
+        _ => None,
+    };
+    Ok(match standard {
+        Some(LinkComponent::Probit) => {
+            let log_normalizer = 0.5 * (2.0 * std::f64::consts::PI).ln();
+            [-0.5 * eta * eta - log_normalizer, -eta, -1.0, 0.0, 0.0, 0.0]
+        }
+        Some(LinkComponent::Logit) => {
+            // μ′ = μ(1−μ), so (log μ′)′ = (1−μ) − μ.
+            let [d1, d2, d3, d4] = component_derivatives(LinkComponent::Logit, eta);
+            let first = component_complement(LinkComponent::Logit, eta)
+                - component_mean(LinkComponent::Logit, eta);
+            let value = -gam_math::special::softplus(eta) - gam_math::special::softplus(-eta);
+            [value, first, -2.0 * d1, -2.0 * d2, -2.0 * d3, -2.0 * d4]
+        }
+        Some(LinkComponent::CLogLog) => {
+            let t = eta.exp();
+            [eta - t, 1.0 - t, -t, -t, -t, -t]
+        }
+        Some(LinkComponent::LogLog) => {
+            let t = (-eta).exp();
+            [-eta - t, t - 1.0, -t, t, -t, t]
+        }
+        Some(LinkComponent::Cauchit) => {
+            // log(1+η²) = 2·Re log(η+i), whose m-th derivative is
+            // 2·(−1)^(m−1)·(m−1)!·Re z^m with z = 1/(η+i) = r − i·q.
+            let (q, r) = cauchit_rational_factors(eta);
+            let mut jet = [cauchit_log_density(eta); 6];
+            let (mut re, mut im) = (1.0, 0.0);
+            let mut factor = -2.0;
+            for (m, derivative) in jet.iter_mut().enumerate().skip(1) {
+                (re, im) = (re * r + im * q, im * r - re * q);
+                *derivative = factor * re;
+                factor *= -(m as f64);
+            }
+            jet
+        }
+        None => {
+            let [density, higher @ ..]: [f64; 6] = inverse_link_derivatives(link, eta)?;
+            let mut series = [0.0; 6];
+            for (m, derivative) in higher.into_iter().enumerate() {
+                series[m] = derivative / (SERIES_FACTORIALS6[m] * density);
+            }
+            let [d1, d2, d3, d4, d5, _] = log_of_normalized_series6(series);
+            [density.ln(), d1, d2, d3, d4, d5]
+        }
+    })
 }
 
 /// `f(−η)`'s derivative jet from `f`'s jet evaluated at `−η`:
@@ -917,8 +984,8 @@ fn symmetric_log_cdf_jet6(cdf: SymmetricBernoulliCdf, x: f64) -> [f64; 6] {
         }
         SymmetricBernoulliCdf::Cauchy => {
             let (q, r) = cauchit_rational_factors(x);
-            let log_density = -std::f64::consts::PI.ln() - 2.0 * x.hypot(1.0).ln();
-            let ratio = (log_density - component_mean(LinkComponent::Cauchit, x).ln()).exp();
+            let log_mean = component_mean(LinkComponent::Cauchit, x).ln();
+            let ratio = (cauchit_log_density(x) - log_mean).exp();
             log_of_normalized_series6(density_ratio_series6(ratio, cauchit_density_ratios(q, r)))
         }
     }
@@ -927,6 +994,21 @@ fn symmetric_log_cdf_jet6(cdf: SymmetricBernoulliCdf, x: f64) -> [f64; 6] {
 /// Derivatives of `log μ(η)` for `μ = 1 − exp(−e^η)`.
 fn cloglog_log_mean_jet6(eta: f64) -> [f64; 6] {
     let u = eta.exp();
+    if u <= 0.01 {
+        // log(1 − e^{−u}) = log u − u/2 + u²/24 − u⁴/2880 + u⁶/181440 − …, and every
+        // η-derivative multiplies the term in u^k by k. The first term left out is below
+        // rounding here, where the density ratios cancel `−u/2` out of terms of size one.
+        let terms = [
+            (1.0_f64, -u / 2.0),
+            (2.0, u.powi(2) / 24.0),
+            (4.0, -u.powi(4) / 2880.0),
+            (6.0, u.powi(6) / 181_440.0),
+        ];
+        return std::array::from_fn(|m| {
+            let log_u = if m == 0 { 1.0 } else { 0.0 };
+            log_u + terms.iter().map(|(k, term)| k.powi(m as i32 + 1) * term).sum::<f64>()
+        });
+    }
     let survival = (-u).exp();
     let series = if 1.0 - survival == 1.0 {
         // μ rounds to 1, so dividing by it is exact to rounding and each
@@ -955,11 +1037,6 @@ pub struct MixtureJetWithRhoPartials {
     pub d2mu_drho2: Array2<f64>,
     /// Exact symmetric Hessian of `d1 = dmu/deta` in the free-logit coordinates.
     pub d2d1_drho2: Array2<f64>,
-    /// Exact symmetric Hessian of `d2 = d2mu/deta2` in the free-logit
-    /// coordinates. Required by the outer link-parameter Hessian: the observed
-    /// working weight `W_obs` depends on `d2`, so its second parameter
-    /// derivative cannot be formed without this block (#2665).
-    pub d2d2_drho2: Array2<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -973,11 +1050,6 @@ pub struct SasJetWithParamPartials {
     pub d2mu_dparams2: Array2<f64>,
     /// Exact symmetric Hessian of `d1 = dmu/deta` in the same parameter order.
     pub d2d1_dparams2: Array2<f64>,
-    /// Exact symmetric Hessian of `d2 = d2mu/deta2` in the same parameter
-    /// order. Required by the outer link-parameter Hessian: the observed
-    /// working weight `W_obs` depends on `d2`, so its second parameter
-    /// derivative cannot be formed without this block (#2665).
-    pub d2d2_dparams2: Array2<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1682,7 +1754,6 @@ pub(crate) fn mixture_inverse_link_jetwith_rho_partials(
     // certification receives an exactly symmetric matrix.
     let mut d2mu_drho2 = Array2::<f64>::zeros((m, m));
     let mut d2d1_drho2 = Array2::<f64>::zeros((m, m));
-    let mut d2d2_drho2 = Array2::<f64>::zeros((m, m));
     for j in 0..m {
         for k in j..m {
             let diagonal = if j == k { 1.0 } else { 0.0 };
@@ -1690,14 +1761,10 @@ pub(crate) fn mixture_inverse_link_jetwith_rho_partials(
                 - state.pi[j] * djet_drho[k].mu;
             let d1 = (diagonal - state.pi[k]) * djet_drho[j].d1
                 - state.pi[j] * djet_drho[k].d1;
-            let d2 = (diagonal - state.pi[k]) * djet_drho[j].d2
-                - state.pi[j] * djet_drho[k].d2;
             d2mu_drho2[[j, k]] = mu;
             d2mu_drho2[[k, j]] = mu;
             d2d1_drho2[[j, k]] = d1;
             d2d1_drho2[[k, j]] = d1;
-            d2d2_drho2[[j, k]] = d2;
-            d2d2_drho2[[k, j]] = d2;
         }
     }
     MixtureJetWithRhoPartials {
@@ -1705,7 +1772,6 @@ pub(crate) fn mixture_inverse_link_jetwith_rho_partials(
         djet_drho,
         d2mu_drho2,
         d2d1_drho2,
-        d2d2_drho2,
     }
 }
 
@@ -2121,7 +2187,6 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
         djet_dlog_delta: partial(1),
         d2mu_dparams2: ndarray::arr2(&mu.h),
         d2d1_dparams2: ndarray::arr2(&d1.h),
-        d2d2_dparams2: ndarray::arr2(&d2.h),
     }
 }
 
@@ -2326,22 +2391,21 @@ pub fn sas_inverse_link_jetwith_param_partials(
                 + (kappa_squared + chain.log_delta.d2) * chain.core_times(1, k)
         }
     };
-    let mut hessians: [Array2<f64>; 3] = std::array::from_fn(|_| Array2::zeros((2, 2)));
+    let mut hessians: [Array2<f64>; 2] = std::array::from_fn(|_| Array2::zeros((2, 2)));
     for (pair, (row, column)) in [(0, 0), (0, 1), (1, 1)].into_iter().enumerate() {
-        let [d1, d2] = chain.along_eta(|k| second(pair, k));
-        for (hessian, value) in hessians.iter_mut().zip([second(pair, 0), d1, d2]) {
+        let [d1] = chain.along_eta(|k| second(pair, k));
+        for (hessian, value) in hessians.iter_mut().zip([second(pair, 0), d1]) {
             hessian[[row, column]] = value;
             hessian[[column, row]] = value;
         }
     }
-    let [d2mu_dparams2, d2d1_dparams2, d2d2_dparams2] = hessians;
+    let [d2mu_dparams2, d2d1_dparams2] = hessians;
     Ok(SasJetWithParamPartials {
         jet: chain.jet(|k| chain.f(k)),
         djet_depsilon: chain.jet(|k| chain.f(k + 1)),
         djet_dlog_delta: chain.jet(|k| kappa * chain.core_times(1, k)),
         d2mu_dparams2,
         d2d1_dparams2,
-        d2d2_dparams2,
     })
 }
 
@@ -2377,7 +2441,8 @@ mod tests {
     ];
 
     /// Every derivative of every link is the slope of the one below it, through the sixth,
-    /// which the exact outer Hessian reads (#3203), and the jet holds the first three.
+    /// which the exact outer Hessian reads (#3203), and the jet holds the first three. So is
+    /// every derivative of the log-density.
     #[test]
     fn each_derivative_of_a_link_is_the_slope_of_the_one_below_it_3203() {
         let latent = gam_problem::types::LatentCLogLogState::new(0.4).expect("valid latent SD");
@@ -2411,11 +2476,28 @@ mod tests {
                     inverse_link_derivatives::<6>(&link, eta).expect("derivatives");
                 [mu, d1, d2, d3, d4, d5, d6]
             };
+            let log_density = |eta: f64| {
+                log_density_jet_for_inverse_link(&link, eta).expect("a log-density")
+            };
+            let step = h / 10.0;
             for eta in [-2.3, -1.1, -0.2, 0.35, 0.6, 1.7] {
                 let (below, at, above) = (ladder(eta - h), ladder(eta), ladder(eta + h));
                 let jet = link.jet(eta).expect("a jet");
                 let slopes = (1..=top).map(|k| (k, (above[k - 1] - below[k - 1]) / (2.0 * h), 1e-6));
                 let held = [(1, jet.d1, 1e-12), (2, jet.d2, 1e-12), (3, jet.d3, 1e-12)];
+                let [low, density, high] = [eta - step, eta, eta + step].map(log_density);
+                let mut density_checks = vec![(0, at[1].ln(), 1e-12)];
+                density_checks.extend(
+                    (1..top).map(|k| (k, (high[k - 1] - low[k - 1]) / (2.0 * step), 1e-6)),
+                );
+                for (order, other, share) in density_checks {
+                    if !((density[order] - other).abs() <= share * (1.0 + density[order].abs())) {
+                        failures.push(format!(
+                            "{link:?} at {eta}, log-density order {order}: {:e} against {other:e}",
+                            density[order]
+                        ));
+                    }
+                }
                 for (order, other, share) in slopes.chain(held) {
                     if !((at[order] - other).abs() <= share * (1.0 + at[order].abs())) {
                         failures.push(format!(
@@ -2430,7 +2512,7 @@ mod tests {
     }
 
     /// The first partials in the shape parameters, of the jet and of the density's third
-    /// derivative (#2904), and the second ones of `μ`, `d1` and `d2` (#2665), are the slopes of
+    /// derivative (#2904), and the second ones of `μ` and `d1` (#2665), are the slopes of
     /// what they are partials of. A link without shape parameters has none.
     #[test]
     fn the_shape_partials_of_a_link_are_slopes_2665() {
@@ -2458,15 +2540,15 @@ mod tests {
                 inverse_link_pdfthird_derivative_for_inverse_link(link, eta).expect("finite eta");
             [jet.mu, jet.d1, jet.d2, jet.d3, fourth]
         };
-        let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 3]) {
+        let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 2]) {
             let (first, second) =
                 match link.param_partials(eta).expect("finite eta").expect("shape parameters") {
                     LinkParamPartials::Sas(out) => (
                         vec![out.djet_depsilon, out.djet_dlog_delta],
-                        [out.d2mu_dparams2, out.d2d1_dparams2, out.d2d2_dparams2],
+                        [out.d2mu_dparams2, out.d2d1_dparams2],
                     ),
                     LinkParamPartials::Mixture(out) => {
-                        (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2, out.d2d2_drho2])
+                        (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2])
                     }
                 };
             let fourth = inverse_link_pdfthird_derivative_param_partials(link, eta)
@@ -2807,7 +2889,7 @@ mod tests {
                     let link = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)
                         .expect("a jet");
                     let first = [link.jet, link.djet_depsilon, link.djet_dlog_delta];
-                    let second = [&link.d2mu_dparams2, &link.d2d1_dparams2, &link.d2d2_dparams2];
+                    let second = [&link.d2mu_dparams2, &link.d2d1_dparams2];
                     let third =
                         sas_inverse_link_pdfthird_derivative_param_partials(eta, epsilon, log_delta)
                             .expect("the partials");

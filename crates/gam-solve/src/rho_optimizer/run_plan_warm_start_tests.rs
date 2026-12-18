@@ -17,9 +17,7 @@ fn cached_beta_binds_only_to_its_bitwise_matching_generated_seed() {
                 hessian: Derivative::Unavailable,
                 n_params: 2,
                 psi_dim: 0,
-                fixed_point_available: false,
                 prefer_gradient_only: false,
-                disable_fixed_point: false,
             }
         }
 
@@ -104,9 +102,7 @@ fn a_warm_start_installs_its_mode_before_the_first_evaluation() {
                 hessian: Derivative::Analytic,
                 n_params: 2,
                 psi_dim: 0,
-                fixed_point_available: false,
                 prefer_gradient_only: false,
-                disable_fixed_point: false,
             }
         }
         fn eval_cost(&mut self, theta: &Array1<f64>) -> Result<f64, EstimationError> {

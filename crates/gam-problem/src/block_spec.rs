@@ -1,10 +1,6 @@
-//! Data model for the blockwise carrier (subset moved down to `gam-problem`):
-//! parameter-block specs, the effective-Jacobian abstraction, per-block working sets and states, and the block geometry
-//! directional derivative.
-//!
-//! The label and prior types, `custom_family_block_role`, and the blockspec
-//! validators remain in the family crate because they depend on
-//! `RhoPrior`/`BlockRole`/`CustomFamilyError`.
+//! What a family tells the solver about one parameter block: its specification, its Jacobian where
+//! that depends on β, its working quantities at the current β, and whether its coefficients may be
+//! reparameterised.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -14,71 +10,45 @@ use ndarray::{Array1, Array2};
 use crate::{LinearInequalityConstraints, PenaltyMatrix};
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 
-/// β-linearization state passed to [`BlockEffectiveJacobian::effective_jacobian_at`].
+/// The point at which [`BlockEffectiveJacobian::effective_jacobian_at`] linearizes.
 ///
-/// At pre-fit initialization, pass `beta = &[]` / zeros and `family_scalars = None`.
-/// Families that need β-dependent scalars (e.g. survival marginal-slope's q0, q1,
-/// g, c, z) store them in `family_scalars` as a concrete type behind
-/// `Arc<dyn Any + Send + Sync>` and downcast inside their impl.
+/// Before the fit, pass `beta` empty or zero and `family_scalars = None`.
 pub struct FamilyLinearizationState<'a> {
     pub beta: &'a [f64],
-    /// Optional family-shared scalars at this β linearization.
-    /// Downcast via `state.family_scalars.as_ref().and_then(|a| a.downcast_ref::<T>())`.
+    /// Family scalars that depend on β (e.g. survival marginal-slope's q0, q1, g, c, z), as a
+    /// concrete type. Read them with
+    /// `state.family_scalars.as_ref().and_then(|a| a.downcast_ref::<T>())`.
     pub family_scalars: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// Probit frailty scale factor `s_f = 1/√(1+σ²)`.
+    /// Probit frailty scale `s_f = 1/√(1+σ²)`; `1.0` without frailty.
     ///
-    /// For survival marginal-slope families the slope η contribution is
-    /// `s_f · g · z`, so any Jacobian callback that depends on g or z must
-    /// read `s_f` from here rather than from a captured-at-construction value.
-    /// When σ = 0 (no frailty) or for non-frailty families, set this to 1.0.
-    ///
-    /// Since σ is always **fixed** (not jointly optimised with β) in the
-    /// survival family, `s_f` is a static scalar for the entire inner fit;
-    /// `∂s_f/∂σ` never appears in the β-Jacobian.  The field is nonetheless
-    /// carried through state so that Jacobian callbacks are not required to
-    /// capture `s_f` at spec-construction time — they can read it at
-    /// evaluation time and thus stay correct across outer-loop σ updates.
+    /// In the survival marginal-slope families the slope contributes `s_f · g · z` to η. A callback
+    /// that depends on g or z reads `s_f` here and does not capture it at construction, so it
+    /// follows the outer loop's σ. σ is fixed during an inner fit, so `∂s_f/∂σ` never enters the
+    /// β-Jacobian.
     pub probit_frailty_scale: f64,
 }
 
-/// β-dependent Jacobian callback for a parameter block.
+/// How a parameter block moves the stacked linear predictor at a given β: `J(β) = ∂η/∂β_block`, of
+/// shape `(n_rows · n_outputs) × p_block`.
 ///
-/// Principled long-term contract for expressing how a block contributes to
-/// the stacked linear predictor at a given β:
-///
-/// ```text
-/// J(β) ∈ ℝ^{n_rows · n_outputs × p_block}
-/// ```
-///
-/// - Single-output linear block: returns `design.clone()`.
-/// - Multi-output block (e.g. survival marginal-slope with η0, η1, ad1):
-///   stacks `∂eta_r/∂β_k` for `r ∈ 0..n_outputs`, row-major ordering.
-///
-/// The default impl on [`ParameterBlockSpec::effective_jacobian_at`] is:
-/// - `jacobian_callback = None` → `design.clone()`.
-/// - `jacobian_callback = Some(cb)` → delegates to `cb.effective_jacobian_at`.
+/// Rows are **channel-major**: rows `r * n_rows .. (r + 1) * n_rows` belong to output `r`, so
+/// `J[r * n_rows + i, j]` is observation `i`'s entry for output `r` and coefficient `j`. Every
+/// consumer that takes the matrix apart (audit, canonicaliser, fit) relies on this layout. A linear
+/// block with one output returns its design.
 pub trait BlockEffectiveJacobian: Send + Sync {
-    /// Stacked multi-output Jacobian for a contiguous observation row range.
+    /// The Jacobian of a contiguous range of observations, shape
+    /// `(rows.len() * n_outputs, p_block)`: row `channel * rows.len() + local_row` is observation
+    /// `rows.start + local_row`.
     ///
-    /// Shape: `(rows.len() * n_outputs, p_block)`, with the same channel-major
-    /// layout as [`Self::effective_jacobian_at`]: row
-    /// `channel * rows.len() + local_row` is `rows.start + local_row` in that
-    /// output channel. Implementations should keep this as the single source of
-    /// row math so large construction-time audits can stream chunks instead of
-    /// materialising all `n * p * K` entries at once.
+    /// The row formula lives here alone, so an audit can stream chunks and never hold all
+    /// `n * p * K` entries at once.
     fn effective_jacobian_rows(
         &self,
         state: &FamilyLinearizationState<'_>,
         rows: Range<usize>,
     ) -> Result<Array2<f64>, String>;
 
-    /// Stacked multi-output Jacobian at the current β.
-    ///
-    /// Shape: `(n_rows * n_outputs, p_block)`, **channel-major**: rows
-    /// `r * n_rows .. (r + 1) * n_rows` carry output channel `r`'s row
-    /// Jacobian, so `stacked[r * n_rows + i, j]` is observation `i`'s row at
-    /// output `r` and coefficient column `j`.  Every consumer that destacks
-    /// this matrix (audit, canonicaliser, fit) relies on this layout.
+    /// The Jacobian of all observations.
     fn effective_jacobian_at(
         &self,
         state: &FamilyLinearizationState<'_>,
@@ -92,44 +62,28 @@ pub trait BlockEffectiveJacobian: Send + Sync {
         1
     }
 
-    /// Whether the identifiability canonicaliser must keep this block at its
-    /// full raw column width instead of column-reducing it.
+    /// Whether the identifiability canonicaliser must keep this block at its raw column width.
     ///
-    /// The `#933` reduction path wraps a `jacobian_callback` block in a
-    /// gauge-composed Jacobian so the family fits in a reduced section — sound
-    /// only when the family's effective geometry is DERIVED from the callback
-    /// (marginal-slope slope). It is NOT sound for a callback whose
-    /// effective Jacobian is a **fixed nonlinear functional basis** recomputed
-    /// at the raw coefficient width on every evaluation (the survival
-    /// marginal-slope monotone time-wiggle time block), nor for one that merely
-    /// DECLARES an output channel for a family that materialises its own
-    /// raw-width design (the multinomial softmax, whose every assembly reads the
-    /// `X` it captured at construction — #2744): such a family's downstream
-    /// likelihood reads raw-width internal designs and asserts
-    /// `beta.len() == p_raw`, so a reduced β desynchronises that layout — the
-    /// same failure mode the competing-risks dead-column veto already guards.
-    /// Such a block returns `true` so the canonicaliser keeps it at raw width
-    /// (its own penalty nullspace regularises the weak directions instead).
+    /// The canonicaliser reduces a callback block by wrapping it in [`GaugeComposedJacobian`]
+    /// (#933). That is sound only when the family takes its geometry from the callback. Return
+    /// `true` when the likelihood reads a design of raw width by another way and expects
+    /// `beta.len() == p_raw`:
+    /// - a fixed nonlinear basis recomputed at raw width on every evaluation (the survival
+    ///   marginal-slope monotone time-wiggle block);
+    /// - a callback that only declares an output channel for a family with its own raw design (the
+    ///   multinomial softmax, #2744).
     ///
-    /// Defaults to `false`: every existing callback reduces safely.
+    /// Such a block's penalty regularises its weak directions instead.
     fn locks_raw_width_reduction(&self) -> bool {
         false
     }
 }
 
-/// A [`BlockEffectiveJacobian`] for any block that contributes linearly to
-/// exactly one output of a multi-output family.
+/// The Jacobian of a block that contributes linearly to exactly one output of a multi-output
+/// family: `design` in the rows of output `own_output` (zero-based), zero in all others.
 ///
-/// `own_output` is the zero-based output index that this block drives.
-/// `n_family_outputs` is the total number of outputs (e.g. 2 for location-scale).
-/// `design` is the block's effective design matrix (n × p_block). It is shared,
-/// so blocks that drive different outputs through one design (the causes of a
-/// competing-risks fit, the classes of a multinomial fit) hold one allocation
-/// rather than a row-scaled copy each.
-///
-/// The returned Jacobian has shape `(n_family_outputs * n, p_block)`:
-/// rows `own_output * n .. (own_output + 1) * n` contain `design`,
-/// all other rows are zero.
+/// `design` is shared, so blocks that drive different outputs through one design (the causes of a
+/// competing-risks fit, the classes of a multinomial fit) hold one allocation.
 pub struct AdditiveBlockJacobian {
     pub design: Arc<Array2<f64>>,
     pub own_output: usize,
@@ -145,8 +99,7 @@ impl BlockEffectiveJacobian for AdditiveBlockJacobian {
         let n = self.design.nrows();
         let p = self.design.ncols();
         let rows = clamp_jacobian_rows(rows, n);
-        // Additive (linear) block: Jacobian is β-independent — design does
-        // not depend on state.beta. Verify beta contains no NaN when provided.
+        // The Jacobian does not depend on β; a NaN in it is still refused.
         if !state.beta.is_empty() && state.beta.iter().any(|v| v.is_nan()) {
             return Err(
                 "AdditiveBlockJacobian::effective_jacobian_at: beta contains NaN".to_string(),
@@ -172,37 +125,24 @@ pub(crate) fn clamp_jacobian_rows(rows: Range<usize>, n: usize) -> Range<usize> 
     start..end.max(start)
 }
 
-/// A [`BlockEffectiveJacobian`] that composes an inner callback's raw-width
-/// effective Jacobian with a fixed reduced→raw block transform `T_b`
-/// (`p_raw × r_reduced`), so the family sees the **reduced** coordinates by
-/// construction (#933).
+/// An inner callback's Jacobian in the reduced coordinates of a gauge (#933): `J_raw · T_b`.
 ///
-/// The inner callback emits its row Jacobian in the raw coordinate system
-/// (`(rows · k) × p_raw`), the layout every `BlockEffectiveJacobian` impl
-/// produces — channel-major rows, raw columns. Post-multiplying each row by
-/// `T_b` rotates those raw columns into the reduced section: the effective
-/// reduced Jacobian is `J_raw · T_b`, with `r_reduced` columns. On the model
-/// `η = J_raw · β_raw = (J_raw · T_b) · θ` this is the exact reduced operator
-/// for the reduced coefficient θ, and the family lifts θ back to β_raw through
-/// the SAME `T_b` via the one [`Gauge`](crate::Gauge).
+/// With `β_raw = T_b · θ`, `η = J_raw · β_raw = (J_raw · T_b) · θ`, so this is the Jacobian for the
+/// reduced coefficients `θ`. The family lifts `θ` back through the same `T_b` in
+/// [`Gauge`](crate::Gauge). Wrapping the callback gives the family a design of the reduced width; a
+/// raw-width callback beside a reduced spec would fail its column checks. A zero/one `T_b` drops
+/// columns, an orthonormal one is any other section of the gauge.
 ///
-/// This is the inversion #933 calls for: instead of forwarding a raw-width
-/// callback alongside a column-selection `T_i` (which leaves the family
-/// asserting raw column counts on a reduced spec and panicking), the callback
-/// is wrapped so its output already has the reduced width — the family captures
-/// the reduced design and its row-Hessian column-count assertions hold by
-/// construction. A column-selection `T_b` (zero/one entries) makes this exactly
-/// the audit's drop; a general orthonormal `T_b` makes it any gauge section.
+/// `state.beta` is this block's own, of raw or reduced width, or empty for zero. Any other length
+/// is refused; a joint coefficient vector cannot be cut to the block here.
 pub struct GaugeComposedJacobian {
     inner: Arc<dyn BlockEffectiveJacobian>,
-    /// Reduced→raw block transform `T_b`, shape `(p_raw × r_reduced)`.
+    /// Shape `(p_raw × r_reduced)`.
     t_block: Arc<Array2<f64>>,
 }
 
 impl GaugeComposedJacobian {
-    /// Wrap `inner` so its effective Jacobian is post-multiplied by `t_block`
-    /// (`p_raw × r_reduced`). `t_block.nrows()` must equal the inner callback's
-    /// raw column count.
+    /// `t_block.nrows()` must equal the raw column count of `inner`.
     pub fn new(inner: Arc<dyn BlockEffectiveJacobian>, t_block: Arc<Array2<f64>>) -> Self {
         Self { inner, t_block }
     }
@@ -273,6 +213,7 @@ mod gauge_composed_jacobian_tests {
     use super::*;
     use ndarray::array;
 
+    /// Takes raw coefficients only, and depends on them.
     struct BetaScaledJacobian {
         design: Array2<f64>,
     }
@@ -283,12 +224,12 @@ mod gauge_composed_jacobian_tests {
             state: &FamilyLinearizationState<'_>,
             rows: Range<usize>,
         ) -> Result<Array2<f64>, String> {
-            let n = self.design.nrows();
-            let rows = rows.start.min(n)..rows.end.min(n);
+            if state.beta.len() != self.design.ncols() {
+                return Err(format!("expected a raw beta, got length {}", state.beta.len()));
+            }
             let mut out = self.design.slice(ndarray::s![rows, ..]).to_owned();
-            for col in 0..out.ncols() {
-                let scale = 1.0 + state.beta.get(col).copied().unwrap_or(0.0);
-                out.column_mut(col).mapv_inplace(|v| v * scale);
+            for (mut column, &beta) in out.columns_mut().into_iter().zip(state.beta) {
+                column.mapv_inplace(|v| v * (1.0 + beta));
             }
             Ok(out)
         }
@@ -298,169 +239,68 @@ mod gauge_composed_jacobian_tests {
         }
     }
 
+    /// The inner callback sees `T·θ`, also where the reduced coefficients are
+    /// zero; coefficients of neither width are refused, not guessed at.
     #[test]
     fn gauge_composed_jacobian_lifts_reduced_block_beta_before_delegating() {
         let inner: Arc<dyn BlockEffectiveJacobian> = Arc::new(BetaScaledJacobian {
             design: array![[2.0, 3.0], [5.0, 7.0]],
         });
-        let t_block = Arc::new(array![[0.0], [1.0]]);
-        let wrapped = GaugeComposedJacobian::new(inner, Arc::clone(&t_block));
-
-        let theta = [4.0];
-        let reduced_state = FamilyLinearizationState {
-            beta: &theta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
-        };
-        let reduced = wrapped
-            .effective_jacobian_rows(&reduced_state, 0..2)
-            .expect("reduced beta should be lifted through T before inner callback");
-
-        let raw_beta = [0.0, 4.0];
-        let raw_state = FamilyLinearizationState {
-            beta: &raw_beta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
-        };
-        let raw = wrapped
-            .effective_jacobian_rows(&raw_state, 0..2)
-            .expect("raw beta state remains valid");
-
-        assert_eq!(reduced, raw);
-        assert_eq!(reduced, array![[15.0], [35.0]]);
-    }
-
-    struct StrictRawWidthJacobian {
-        design: Array2<f64>,
-    }
-
-    impl BlockEffectiveJacobian for StrictRawWidthJacobian {
-        fn effective_jacobian_rows(
-            &self,
-            state: &FamilyLinearizationState<'_>,
-            rows: Range<usize>,
-        ) -> Result<Array2<f64>, String> {
-            if state.beta.len() != self.design.ncols() {
-                return Err(format!(
-                    "StrictRawWidthJacobian expected raw beta len {}, got {}",
-                    self.design.ncols(),
-                    state.beta.len(),
-                ));
-            }
-            Ok(self.design.slice(ndarray::s![rows, ..]).to_owned())
-        }
-    }
-
-    #[test]
-    fn gauge_composed_jacobian_lifts_zero_reduced_beta_before_delegating() {
-        let inner: Arc<dyn BlockEffectiveJacobian> = Arc::new(StrictRawWidthJacobian {
-            design: array![[2.0, 3.0], [5.0, 7.0]],
-        });
         let wrapped = GaugeComposedJacobian::new(inner, Arc::new(array![[0.0], [1.0]]));
-
-        let theta = [0.0];
-        let reduced_state = FamilyLinearizationState {
-            beta: &theta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
+        let at = |beta: &[f64]| {
+            wrapped.effective_jacobian_rows(
+                &FamilyLinearizationState {
+                    beta,
+                    family_scalars: None,
+                    probit_frailty_scale: 1.0,
+                },
+                0..2,
+            )
         };
-
-        let reduced = wrapped
-            .effective_jacobian_rows(&reduced_state, 0..2)
-            .expect("zero reduced beta must still be lifted to raw width");
-
-        assert_eq!(reduced, array![[3.0], [7.0]]);
-    }
-
-    #[test]
-    fn gauge_composed_jacobian_rejects_nonzero_unknown_beta_layout() {
-        let inner: Arc<dyn BlockEffectiveJacobian> = Arc::new(BetaScaledJacobian {
-            design: array![[2.0, 3.0]],
-        });
-        let wrapped = GaugeComposedJacobian::new(inner, Arc::new(array![[0.0], [1.0]]));
-        let joint_like_beta = [1.0, 0.0, 0.0];
-        let state = FamilyLinearizationState {
-            beta: &joint_like_beta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
-        };
-
-        let err = wrapped
-            .effective_jacobian_rows(&state, 0..1)
-            .expect_err("nonzero joint-layout beta cannot be inferred from one block T");
-        assert!(
-            err.contains("cannot infer a block slice"),
-            "unexpected error: {err}"
-        );
+        assert_eq!(at(&[4.0]).expect("reduced beta"), array![[15.0], [35.0]]);
+        assert_eq!(at(&[0.0, 4.0]).expect("raw beta"), array![[15.0], [35.0]]);
+        assert_eq!(at(&[0.0]).expect("zero reduced beta"), array![[3.0], [7.0]]);
+        let err = at(&[1.0, 0.0, 0.0]).expect_err("a joint-layout beta");
+        assert!(err.contains("cannot infer a block slice"), "{err}");
     }
 }
 
-/// Static specification for one parameter block in a custom family.
+/// One parameter block of a custom family, as it is before the fit.
 ///
-/// `design` and `stacked_design` are two structurally distinct operators:
-///
-/// * `design` is the **canonical, single-channel, n-observation operator**.
-///   `design.nrows()` ALWAYS equals `n_obs` (one row per training
-///   observation).  This is the matrix the identifiability audit, the
-///   shape policy, and every "what shape is this block?" reader inspect.
-///   For most blocks `design` is also the eta-producing operator used by
-///   the solver — see [`Self::solver_design`].
-/// * `stacked_design`, when `Some`, is the **multi-channel eta-producing
-///   operator** used by the solver.  Survival time-varying blocks stack
-///   `[exit; entry; deriv]` into a `(3·n × p)` operator here so the
-///   solver can produce a `3·n`-long `eta` in one mat-vec; the audit
-///   never sees this matrix.  When `None`, the solver uses `design` (the
-///   single-channel default).
-///
-/// The single contract that downstream code can rely on:
-/// `design.nrows() == n_obs`.  No more dual semantics on `design`.
-///
-/// Read access:
-/// * Audit / canonicalize / "n_obs is the row count" code → `&spec.design`.
-/// * Eta-producing solver code → [`Self::solver_design`].
+/// `design` has one row per training observation, always. The identifiability audit, the shape
+/// policy and every reader of the block's shape look at it. A block with several channels gives the
+/// solver a second operator in `stacked_design`; code that forms η goes through
+/// [`Self::solver_design`] and [`Self::solver_offset`], everything else reads `design`.
 #[derive(Clone)]
 pub struct ParameterBlockSpec {
     pub name: String,
     pub design: DesignMatrix,
     pub offset: Array1<f64>,
-    /// Block-local penalty matrices (all p_block x p_block).
+    /// Penalty matrices, each `p_block × p_block`.
     pub penalties: Vec<PenaltyMatrix>,
-    /// Structural nullspace dimension of each penalty matrix (same length as `penalties`).
-    /// Used by the penalty pseudo-logdet to determine rank without numerical thresholds.
-    /// If empty, falls back to eigenvalue-based rank detection.
+    /// Nullspace dimension of each penalty, known from its construction, so that the pseudo-logdet
+    /// needs no numerical threshold for the rank. If empty, the rank is read from the eigenvalues.
     pub nullspace_dims: Vec<usize>,
-    /// Initial log-smoothing parameters for this block (same length as `penalties`).
+    /// Initial log-smoothing parameters, one per penalty.
     pub initial_log_lambdas: Array1<f64>,
-    /// Optional initial coefficients (defaults to zeros if omitted).
+    /// Initial coefficients; zeros when `None`.
     pub initial_beta: Option<Array1<f64>>,
-    /// Gauge ownership priority. Higher = more likely to retain a
-    /// redundant direction during canonical-gauge reparameterisation.
-    /// Defaults to 100. Set higher for blocks that should "own" shared
-    /// affine/null-space directions (e.g. baseline time in survival).
+    /// Which block keeps a direction that several share: the higher priority, default 100. Raise it
+    /// for a block that should own shared affine or null-space directions, such as the baseline
+    /// time in survival.
     pub gauge_priority: u8,
-    /// Full β-dependent Jacobian callback.  When `Some`, this is the
-    /// authoritative source for `effective_jacobian_at`.
+    /// The block's Jacobian where it isn't `design`; it then decides
+    /// [`Self::effective_jacobian_at`].
     pub jacobian_callback: Option<Arc<dyn BlockEffectiveJacobian>>,
-    /// Optional multi-channel eta-producing operator used by the solver.
+    /// The operator that produces η when the block has several channels: `(k·n × p)`, e.g.
+    /// survival's `[exit; entry; deriv]` with `k = 3`, so that one product gives all of them.
+    /// `None` for a single-channel block.
     ///
-    /// When `Some`, the solver consumes this matrix (typically
-    /// `(k·n × p)` for `k` stacked channels — e.g. survival
-    /// `[exit; entry; deriv]` with `k = 3`) to evaluate `eta = stacked · β + stacked_offset`.
-    /// The audit and shape policy NEVER read this field; they only ever
-    /// inspect `design` (which always has `n_obs` rows).
-    ///
-    /// When `None`, the solver falls back to `design` — the correct
-    /// behavior for every single-channel block (i.e. all non-survival
-    /// time-varying blocks).
-    ///
-    /// Read this field via [`Self::solver_design`], never directly.
-    ///
-    /// Invariant: when `stacked_design = Some(_)`, `stacked_offset` MUST
-    /// also be `Some(_)` and its length MUST equal `stacked_design.nrows()`.
+    /// Read it through [`Self::solver_design`]. When it is `Some`, `stacked_offset` must be `Some`
+    /// too, with `stacked_design.nrows()` entries.
     pub stacked_design: Option<DesignMatrix>,
-    /// Optional offset paired with [`Self::stacked_design`]. Same Option
-    /// state as `stacked_design` (both `Some` or both `None`).
-    /// Read via [`Self::solver_offset`].
+    /// The offset of `stacked_design`; `Some` exactly when that is. Read it through
+    /// [`Self::solver_offset`].
     pub stacked_offset: Option<Array1<f64>>,
     /// The rows `Aβ ≥ b` that the block's terms ask for: a coefficient's bound, a smooth's
     /// shape. A family with rows of its own answers `block_linear_constraints` itself.
@@ -490,10 +330,8 @@ impl std::fmt::Debug for ParameterBlockSpec {
 }
 
 impl ParameterBlockSpec {
-    /// Returns a ParameterBlockSpec with sensible defaults for all optional
-    /// fields. Callers using struct literal syntax can use
-    /// `..ParameterBlockSpec::defaults()` to fill in any fields added after
-    /// the literal was written.
+    /// An empty block with every optional field at its default, for
+    /// `..ParameterBlockSpec::defaults()` in a struct literal.
     pub fn defaults() -> Self {
         Self {
             name: String::new(),
@@ -513,36 +351,21 @@ impl ParameterBlockSpec {
         }
     }
 
-    /// Returns the eta-producing operator used by the solver.
+    /// The operator `D` of `η = D · β + solver_offset()`: `stacked_design` if there is one, else
+    /// `design`.
     ///
-    /// Resolution order:
-    ///   1. `stacked_design = Some(d)` → return `d` (multi-channel
-    ///      operator, e.g. `(3n × p)` for survival time-varying blocks).
-    ///   2. otherwise → return `&self.design` (the single-channel default).
-    ///
-    /// Solver code that needs `eta = D · β` MUST call this accessor;
-    /// reading `&self.design` directly silently breaks multi-channel
-    /// (survival LS time-varying) blocks because `self.design.nrows()`
-    /// always equals `n_obs`, never `3·n_obs`.
+    /// Solver code must use this and not `design`, whose row count is `n_obs` even for a block with
+    /// several channels.
     pub fn solver_design(&self) -> &DesignMatrix {
         self.stacked_design.as_ref().unwrap_or(&self.design)
     }
 
-    /// Returns the offset paired with [`Self::solver_design`]. When
-    /// `stacked_offset = Some(o)` this returns `&o`; otherwise it falls
-    /// back to `&self.offset`.
+    /// The offset that belongs to [`Self::solver_design`].
     pub fn solver_offset(&self) -> &Array1<f64> {
         self.stacked_offset.as_ref().unwrap_or(&self.offset)
     }
 
-    /// Returns the effective design `D_eff` for this block at β = 0 with no
-    /// family scalars — a convenience wrapper around [`Self::effective_jacobian_at`]
-    /// for the single-output (n_outputs = 1) case.
-    ///
-    /// Callers that need multi-output Jacobians or β-dependent scalars should
-    /// call `effective_jacobian_at` directly with the appropriate state.
-    ///
-    /// Returns `Err` if the design cannot be densified.
+    /// [`Self::effective_jacobian_at`] at β = 0, without family scalars or frailty.
     pub fn effective_design(&self, caller: &str) -> Result<ndarray::Array2<f64>, String> {
         let p = self.design.ncols();
         let zeros = vec![0.0f64; p];
@@ -554,16 +377,12 @@ impl ParameterBlockSpec {
         self.effective_jacobian_at(caller, &state)
     }
 
-    /// Returns the β-dependent stacked Jacobian `J(β)` for this block.
+    /// The block's Jacobian at `state`, in the layout of [`BlockEffectiveJacobian`]: the callback's
+    /// if there is one, else `design`.
     ///
-    /// Shape: `(n_rows * n_outputs, p_block)`.  For most blocks `n_outputs = 1`
-    /// and the result is the familiar `(n_rows, p_block)` effective design.
+    /// # Errors
     ///
-    /// Dispatch order:
-    ///   1. `jacobian_callback = Some(cb)` → `cb.effective_jacobian_at(state)`.
-    ///   2. `jacobian_callback = None` → `design.clone()` (ignores `beta` and `family_scalars`).
-    ///
-    /// Returns `Err` if the design cannot be densified.
+    /// When the callback fails or the design cannot be densified; `caller` names the asker.
     pub fn effective_jacobian_at(
         &self,
         caller: &str,
@@ -590,73 +409,50 @@ pub struct ParameterBlockState {
 
 #[derive(Clone)]
 pub struct BlockGeometryDirectionalDerivative {
-    /// Directional derivative of the block design matrix along a coefficient-space direction.
+    /// Derivative of the block's design along a direction in coefficient space.
     pub d_design: Option<Array2<f64>>,
-    /// Directional derivative of the block offset along the same direction.
+    /// Derivative of the block's offset along the same direction.
     pub d_offset: Array1<f64>,
 }
 
-/// Working quantities supplied by a custom family for one block.
+/// The score and curvature of one block at the current β, as the family supplies them.
 ///
-/// # Observed vs expected information (see response.md Section 3)
-///
-/// For the outer REML/LAML criterion, the Hessian used in log|H| and trace terms
-/// must be the **observed** (actual) Hessian at the mode, not the expected Fisher.
-///
-/// - `ExactNewton`: provides -nabla^2 log L directly, which is the observed Hessian
-///   by construction. This is always correct.
-///
-/// - `Diagonal`: provides IRLS working weights W such that the per-block Hessian
-///   is X'WX. For canonical links (logit-Binomial, log-Poisson), W_obs = W_Fisher.
-///   For supported non-canonical diagonal links, W must be the observed weight
-///   W_obs = W_Fisher - (y-mu)*B so the outer REML uses the exact Laplace
-///   Hessian. The matching `CustomFamily::diagonalworking_weights_directional_derivative`
-///   callback must differentiate the same observed W surface; silently using Fisher
-///   weights or zero `dW` would change the criterion into a PQL-type surrogate.
+/// The curvature must be the **observed** information, not the expected (Fisher) one: the `log|H|`
+/// and trace terms of the REML/LAML criterion are a Laplace approximation, which takes the Hessian
+/// at the mode. The two agree for canonical links (logit-binomial, log-Poisson).
 #[derive(Clone, Debug)]
 pub enum BlockWorkingSet {
-    /// Standard IRLS/GLM-style diagonal working set for eta-space updates.
+    /// Diagonal IRLS form: the block's Hessian is `XᵀWX`.
     Diagonal {
         /// IRLS pseudo-response for this block's linear predictor.
         working_response: Array1<f64>,
-        /// IRLS working curvature for this block (finite signed values, length n).
+        /// Finite signed values, length `n`.
         ///
-        /// For the inner solver, Fisher or observed weights both find the same mode.
-        /// For the outer REML/LAML log|H| term, observed weights are the correct
-        /// Laplace choice (see response.md Section 3). Canonical-link families need
-        /// no correction since observed = Fisher.
+        /// For a non-canonical link this is `W_obs = W_Fisher − (y−μ)·B`. Fisher weights would find
+        /// the same mode but turn the outer criterion into a PQL-type surrogate.
+        /// `CustomFamily::diagonalworking_weights_directional_derivative` must differentiate these
+        /// same weights.
         working_weights: Array1<f64>,
     },
-    /// Exact natural-coordinate score and observed curvature for a separable
-    /// likelihood block.
-    ///
-    /// Unlike [`Self::Diagonal`], this representation does not divide the row
-    /// score by curvature to manufacture an IRLS pseudo-response.  That
-    /// distinction is load-bearing in valid likelihood tails where
-    /// `-d²ℓ/dη² = 0` while `dℓ/dη != 0`: the natural pair remains
-    /// finite and exact, whereas `z = η + score / curvature` does not exist.
-    /// The coefficient-space quantities are
+    /// Row score and observed curvature with respect to η, for a separable likelihood:
     ///
     /// ```text
     /// gradient = Xᵀ score
     /// hessian  = Xᵀ diag(observed_curvature) X.
     /// ```
     ///
-    /// Curvature is signed because a non-canonical link need not be globally
-    /// log-concave.  Stabilization and saddle handling belong to the solver,
-    /// not to the likelihood carrier.
+    /// Unlike [`Self::Diagonal`] it does not divide the score by the curvature. In a likelihood
+    /// tail where `−d²ℓ/dη² = 0` and `dℓ/dη ≠ 0` this pair is finite, while the pseudo-response
+    /// `z = η + score / curvature` does not exist.
+    ///
+    /// The curvature is signed, because a non-canonical link need not be log-concave everywhere.
+    /// Stabilization and saddle handling belong to the solver.
     NaturalDiagonal {
         score: Array1<f64>,
         observed_curvature: Array1<f64>,
     },
-    /// Exact Newton block update in coefficient space.
-    ///
-    /// `gradient` is nabla log L wrt block coefficients.
-    /// `hessian` is -nabla^2 log L wrt block coefficients (positive semidefinite near optimum).
-    ///
-    /// This is the observed Hessian by construction (actual second derivative of the
-    /// log-likelihood), which is the correct quantity for the outer REML Laplace
-    /// approximation.
+    /// `gradient = ∇ log L` and `hessian = −∇² log L` in the block's coefficients: the observed
+    /// information, positive semidefinite near the optimum.
     ExactNewton {
         gradient: Array1<f64>,
         hessian: SymmetricMatrix,
@@ -664,9 +460,8 @@ pub enum BlockWorkingSet {
 }
 
 impl BlockWorkingSet {
-    /// Construct a `Diagonal` working set with its length and finite-value
-    /// invariants enforced at the type boundary. Signed observed curvature is
-    /// preserved exactly; stabilization belongs to the assembled matrix.
+    /// A `Diagonal` working set whose two vectors have equal length and finite values. The sign of
+    /// the curvature is kept; stabilization belongs to the assembled matrix.
     #[inline]
     pub fn diagonal_checked(
         working_response: Array1<f64>,
@@ -696,64 +491,39 @@ impl BlockWorkingSet {
     }
 }
 
-/// What a parameter block's COEFFICIENT COORDINATE is, as opposed to what its
-/// column space is (#2748).
+/// Whether a block's coefficients may be reparameterised (#2748).
 ///
-/// # The distinction, and why one bit is needed to state it
+/// For most blocks the coefficients are an arbitrary basis: any `V` with `X V` spanning `range(X)`
+/// gives the same model. The identifiability canonicaliser may then change `β ↦ Vᵀβ`, pull the
+/// penalties back as `VᵀSV`, and let [`crate::Gauge`] lift the answer home. That removes a confound
+/// between blocks exactly, without a ridge.
 ///
-/// For most blocks the coefficients are an arbitrary basis: any `V` with
-/// `X V` spanning `range(X)` gives the same model, so the identifiability
-/// canonicaliser is free to reparameterise `β ↦ Vᵀβ`, pull the penalties back
-/// as `VᵀSV`, and let [`crate::Gauge`] lift the answer home. That freedom is
-/// what lets it remove a cross-block structural confound EXACTLY instead of
-/// ridging it away.
+/// Other blocks fix the coordinate. The monotone link-wiggle warp imposes `β_w ≥ 0` on its own
+/// coefficients, because an I-spline with non-negative coefficients is monotone. `β ↦ Vᵀβ` maps
+/// that cone to `{V β̃ ≥ 0}`, but the family builds its constraints
+/// (`CustomFamily::block_linear_constraints`) and its projection (`post_update_block_beta`) from
+/// the block's width alone. They would constrain the rotated coefficients, and the link would
+/// silently stop being monotone.
 ///
-/// Some blocks are not like that. The monotone link-wiggle warp is the
-/// canonical case: its family imposes `β_w ≥ 0` **componentwise on those very
-/// coefficients**, because an I-spline with non-negative coefficients is what
-/// makes the learned link monotone. `β ↦ Vᵀβ` maps that cone to
-/// `{A V β̃ ≥ 0}`, and the hook that produces it
-/// (`CustomFamily::block_linear_constraints`) is a function of the block's
-/// WIDTH — it cannot express `A V`, so after a reparameterisation it would
-/// return a cone in rotated coordinates that means nothing, and the
-/// coordinatewise projection beside it (`post_update_block_beta`) would enforce
-/// that nothing. The model would silently stop being monotone.
+/// [`ParameterBlockSpec::gauge_priority`] does not answer this question. It is an order among
+/// blocks, which says who gives up a shared direction; it is no licence to rotate a block.
 ///
-/// So "may this block be reparameterised?" is a property of the block's
-/// coordinate, and it is NOT the question [`ParameterBlockSpec::gauge_priority`]
-/// answers. A priority answers "if a shared direction must be given up, whose
-/// is it?" — an ordering AMONG blocks. Reading an ordering as a licence to
-/// rotate is how gam#2748 broke: giving the warp a strictly lower priority
-/// (correctly, so a cross-block alias stops being *unfittable*) also lifted the
-/// canonicaliser's equal-priority guard and authorised rotating the one block
-/// that cannot be rotated.
-///
-/// # Fail-closed
-///
-/// [`Spanning`](Self::Spanning) is the default because it is the common case,
-/// but every DERIVATION of this value must resolve doubt toward
-/// [`Structural`](Self::Structural): declining a reparameterisation always
-/// preserves the model (the canonicaliser falls through to the audit gate,
-/// which is where it lived before the orthogonalisation pass existed), while
-/// performing one on a structural coordinate silently changes it.
+/// When in doubt, choose [`Structural`](Self::Structural): declining a reparameterisation always
+/// preserves the model, while performing one on a structural coordinate silently changes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CoefficientCoordinate {
-    /// Only the block's column SPACE is model content. Any basis of it is the
-    /// same model, so a reparameterisation `β ↦ Vᵀβ` with the penalties and the
-    /// warm start pulled back is exact.
+    /// Only the column space matters: a change of basis, with the penalties and the warm start
+    /// pulled back, is exact.
     #[default]
     Spanning,
-    /// The coordinate ITSELF is model content — a componentwise sign cone, a
-    /// monotonicity ordering, a box the family projects onto, or a geometry the
-    /// family rebuilds at this exact width. No change of basis preserves the
-    /// model, and no change of width preserves the family's own rebuild.
+    /// The coordinates themselves matter: a componentwise sign cone, a monotone ordering, a box the
+    /// family projects onto, or a geometry it rebuilds at this width. No change of basis or width
+    /// preserves the model.
     Structural,
 }
 
 impl CoefficientCoordinate {
 
-    /// Does this coordinate carry model structure a reparameterisation would
-    /// destroy?
     pub fn is_structural(self) -> bool {
         matches!(self, Self::Structural)
     }

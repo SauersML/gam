@@ -1,16 +1,53 @@
 ## Unreleased
 
-- **`mjs()` is gone; use `duchon()`.** The measure-jet smooth was for points near a curve or a sheet in a
-  larger space. On five such shapes, a plane and a line, `matern()` with a suitable number of centers came
-  closer to the truth every time, and the default `mjs()` missed the spiral, the rolled sheet and the plane
-  by at least twice as much as the default `duchon()`. A formula with `mjs` is refused with the name to use
-  instead, `gamfit.smooth.MeasureJet` no longer exists, and a saved model with such a term has to be
-  refitted.
+- **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
+  prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
+  events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
+  posterior, as in every other fit with a curved mean, and the prior counts in it.
+- **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
+  parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
+  all.
+- **`gamfit.reml.gaussian_reml_fit_blocks_orthogonal` is gone; use `gaussian_reml_fit_blocks`.** It gives the
+  same fit for blocks that are orthogonal, with one array of coefficients, block after block, and a `state`
+  for gradients. With hundreds of blocks it is slower.
+- **A default `matern(x, z)` has as many centers as its surface needs.** It kept its first size, 14 for
+  300 rows, where `duchon(x, z)` and `s(x, z)` grow. On one period of a sine wave across a cosine, with a
+  noise of 0.15, its error was 0.14, three times that of `duchon(x, z)`. It now doubles its centers while its
+  residuals follow finer ones and the evidence is better with them, in up to three
+  variables. `centers=` still sets the number.
+- **Default thin-plate, Duchon and curved smooths compare fewer sizes.** Bases twice and four times as
+  large as needed were built twice, which took most of the time of a Duchon smooth of three
+  variables on 5,000 rows. A test of the residuals now decides whether to look at larger sizes at all.
+- **A `duchon()` on a cylinder charges as much for bending around it as along it.** With `period=` on one
+  of several variables, the closed direction was penalized 24 times less than the open one under
+  the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
+- **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
+  rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
+- **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
+  differ in their last digit became one group, where the same table as CSV had two. `-0.0` and `0.0` are now
+  one level.
+- **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
+  web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
+  In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best
+  size. The default `mjs()` missed the spiral, the rolled sheet and the plane by at least twice as much as
+  the default `duchon()`, which is the name the refusal of a formula with `mjs` gives.
+  `gamfit.smooth.MeasureJet` no longer exists, and a saved model with such a term has to be refitted.
+- **The shape of a `sas`, `beta-logistic` or `blended(...)` link is chosen by a criterion with a lower
+  limit.** The old one kept falling along shapes that only stretch the linear predictor, and along shapes
+  that bend the link until the curvature of the likelihood cancels. The search followed them away from the
+  data, and many fits with `sas` ended in an error. The criterion now reads the expected curvature, and
+  the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
+  `reml_score` of these fits change.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
   `method` is `"hmc"`. A fit whose events are separated by a covariate keeps the approximation. An event
   code the model was not fitted to is refused.
+- **`sample()` draws from the exact posterior of a model with a `noise_formula` and of a location-scale
+  survival model.** These models drew from a normal approximation, cut at their constraints. They now
+  draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
+  low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
+  separated by a covariate keeps the approximation, and so does a joint expectile fit.
 - **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with
   a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link drew from a
   normal distribution cut at the constraint, unless it was Gaussian, where that is exact. All of them
@@ -22,6 +59,11 @@
   residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
   bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
   bounds leave free, as in all other fits.
+- **A smooth with more functions than `x` has values is no longer refused by chance.** What rounding
+  leaves of a bend that no row sees was read as data, about 1e-17 of it, and the smoothing was then also
+  tried at a strength of 1e-50. `s(x, bs="ps", k=5)` on two values of `x` could end in "positive-definite
+  Hessian required" or in a variance of -7e52. A search that also chooses a length scale, and that of the
+  survival marginal-slope model, now reads penalties on the same columns together, as all others do.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two

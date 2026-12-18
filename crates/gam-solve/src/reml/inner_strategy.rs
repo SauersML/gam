@@ -42,6 +42,10 @@ impl<'a> RemlState<'a> {
             // matrix, so a sparse factorization has nothing to gain.
             return Ok(dense_backend("firth_bias_reduction_active", None, None));
         }
+        if self.link_has_shape() {
+            // Its shape coordinates move every row, so their drifts are dense `p × p` matrices.
+            return Ok(dense_backend("learned_link", None, None));
+        }
         if has_dense_constraints {
             return Ok(dense_backend("constraints_present", None, None));
         }
@@ -56,7 +60,7 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let stats = SparsePenalizedSystemStats::new(x_sparse, &s_lambda)?;
+        let stats = SparsePenalizedSystemStats::new(x_sparse, &s_lambda);
         Ok(if stats.density < Self::SPARSE_HESSIAN_MAX_DENSITY && block_count > 0 {
             SparseRemlDecision {
                 geometry: RemlGeometry::SparseExactSpd,

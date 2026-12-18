@@ -3,7 +3,8 @@
 //! Extracted from `gamlss.rs` (issue #780); this module now owns the
 //! dispersion-channel joint-curvature corrections.
 
-use super::weighted_design_products::{mirror_upper_to_lower, xt_diag_x_design, xt_diag_y_design};
+use super::channel_rows::ChannelRow;
+use super::likelihood_rows::{self, ChannelRowFamily, LikelihoodRows, joint_hessian_hooks};
 use super::{
     BlockwiseTermFitResult, GamlssLambdaLayout, LOCATION_SCALE_N_OUTPUTS,
     LocationScaleFamilyBuilder, build_location_scale_block, fit_location_scale_terms,
@@ -13,18 +14,20 @@ use crate::fit_orchestration::FitFailure;
 use crate::block_layout::block_count::validate_block_count;
 use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative,
-    FamilyEvaluation, ParameterBlockSpec, ParameterBlockState,
+    ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
+    ParameterBlockSpec, ParameterBlockState,
 };
 use crate::gamlss::GamlssError;
 use crate::model_types::UnifiedFitResult;
-use gam_linalg::matrix::{DesignMatrix, LinearOperator};
+use gam_linalg::matrix::LinearOperator;
 use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, TermCollectionDesign, TermCollectionSpec,
 };
 use gam_row_macros::row_program;
 use gam_math::special::{ln_1p_and_remainder, log1p_minus_x};
-use ndarray::{Array1, Array2, s};
+use ndarray::{Array1, Array2};
 use statrs::function::gamma::ln_gamma;
+use std::sync::Arc;
 
 // ============================================================================
 // #913: dispersion-channel GAMLSS location-scale families.
@@ -66,11 +69,8 @@ use statrs::function::gamma::ln_gamma;
 // which is generically nonzero. Block-cyclic Fisher-scoring IRLS is still a
 // valid block coordinate solve for the point estimate, but joint-curvature
 // consumers (`log|H|`, coefficient covariance, posterior draws) must receive
-// Beta's off-diagonal coefficient block. Smoothing-parameter selection still
-// runs through the engine's first-order (gradient-only) outer path: the family
-// declines the dense outer Hessian capability because its working weights
-// couple the two blocks (`W_μ` depends on the precision and vice-versa), which
-// the block-local diagonal-drift hook cannot represent exactly.
+// the off-diagonal coefficient block, which the observed joint Hessian and its
+// derivatives carry for every member.
 // ============================================================================
 
 /// The genuine-dispersion mean family whose precision (overdispersion) channel
@@ -99,6 +99,19 @@ impl DispersionFamilyKind {
             DispersionFamilyKind::Gamma => FAMILY_GAMMA_LOCATION_SCALE,
             DispersionFamilyKind::Beta => FAMILY_BETA_LOCATION_SCALE,
             DispersionFamilyKind::Tweedie { .. } => FAMILY_TWEEDIE_LOCATION_SCALE,
+        }
+    }
+
+    /// The member of this response family, or `None` for one without a dispersion of its own to
+    /// model (#913).
+    pub fn of_response(response: &gam_problem::ResponseFamily) -> Option<Self> {
+        use gam_problem::ResponseFamily;
+        match response {
+            ResponseFamily::NegativeBinomial { .. } => Some(Self::NegativeBinomial),
+            ResponseFamily::Gamma => Some(Self::Gamma),
+            ResponseFamily::Beta { .. } => Some(Self::Beta),
+            ResponseFamily::Tweedie { p } => Some(Self::Tweedie { p: *p }),
+            _ => None,
         }
     }
 
@@ -317,249 +330,6 @@ fn validate_dispersion_row_kernel_output(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod test_support {
-    use super::*;
-    use crate::gamlss::test_support::{
-        log1p_minus_x_jet_stack, order2_ln_gamma, stirling_gap_jet_stack, tweedie_log_series_jet,
-    };
-    use gam_math::jet_scalar::JetScalar;
-    use gam_math::nested_dual::JetField;
-
-    /// Test-oracle NB2 row NLL over a generic [`JetScalar<2>`], seeded on the
-    /// natural parameters `(μ, θ)`.
-    #[inline]
-    pub(super) fn dispersion_nb_nll_generic<S: gam_math::jet_scalar::JetScalar<2>>(
-        yi: f64,
-        mu_value: f64,
-        theta_value: f64,
-        wi: f64,
-    ) -> S {
-        let mu = S::variable(mu_value, 0);
-        let theta = S::variable(theta_value, 1);
-        let tpm = theta.add(&mu);
-        // (theta + yi).ln_gamma() - theta.ln_gamma() - ln_gamma(yi+1)
-        //   + theta*theta.ln() - theta*tpm.ln() + mu.ln()*yi - tpm.ln()*yi
-        let loglik = theta
-            .add(&S::constant(yi))
-            .ln_gamma()
-            .sub(&theta.ln_gamma())
-            .sub(&S::constant(ln_gamma(yi + 1.0)))
-            .add(&theta.mul(&theta.ln()))
-            .sub(&theta.mul(&tpm.ln()))
-            .add(&mu.ln().scale(yi))
-            .sub(&tpm.ln().scale(yi));
-        loglik.scale(-wi)
-    }
-
-    /// Test-oracle Gamma row NLL over a generic [`JetScalar<2>`], seeded on
-    /// `(μ, ν)`.
-    #[inline]
-    pub(super) fn dispersion_gamma_nll_generic<S: gam_math::jet_scalar::JetScalar<2>>(
-        yi: f64,
-        mu_value: f64,
-        nu_value: f64,
-        wi: f64,
-    ) -> S {
-        let mu = S::variable(mu_value, 0);
-        let nu = S::variable(nu_value, 1);
-        // nu*nu.ln() - nu*mu.ln() - nu.ln_gamma() + (nu-1)*yi.ln() - nu*(mu.recip()*yi)
-        let loglik = nu
-            .mul(&nu.ln())
-            .sub(&nu.mul(&mu.ln()))
-            .sub(&nu.ln_gamma())
-            .add(&nu.sub(&S::constant(1.0)).scale(yi.ln()))
-            .sub(&nu.mul(&mu.recip().scale(yi)));
-        loglik.scale(-wi)
-    }
-
-    /// Test-oracle Beta row NLL over a generic [`JetScalar<2>`], seeded on
-    /// `(μ, φ)`.
-    #[inline]
-    pub(super) fn dispersion_beta_nll_generic<S: gam_math::jet_scalar::JetScalar<2>>(
-        yi: f64,
-        mu_value: f64,
-        phi_value: f64,
-        wi: f64,
-    ) -> S {
-        let mu = S::variable(mu_value, 0);
-        let phi = S::variable(phi_value, 1);
-        let one_minus_mu = S::constant(1.0).sub(&mu);
-        let yc = yi;
-        let a = mu.mul(&phi);
-        let b = one_minus_mu.mul(&phi);
-        // phi.ln_gamma() - a.ln_gamma() - b.ln_gamma()
-        //   + (a-1)*yc.ln() + (b-1)*(1-yc).ln()
-        let loglik = phi
-            .ln_gamma()
-            .sub(&a.ln_gamma())
-            .sub(&b.ln_gamma())
-            .add(&a.sub(&S::constant(1.0)).scale(yc.ln()))
-            .add(&b.sub(&S::constant(1.0)).scale((-yc).ln_1p()));
-        loglik.scale(-wi)
-    }
-
-    /// #1591 jet-prune oracle: full `Order2<2>` (value/grad/Hessian) NB2 row NLL.
-    ///
-    /// The NB row kernel reads its scores from the negative binomial row program
-    /// in [`dispersion_row_kernel`], so this `K=2` form survives only as the
-    /// dense-`Tower4<2>` oracle pin (`order2_matches_dense_tower_all_channels`).
-    #[inline]
-    pub(super) fn dispersion_nb_nll_order2(
-        yi: f64,
-        mu_value: f64,
-        theta_value: f64,
-        wi: f64,
-    ) -> gam_math::jet_scalar::Order2<2> {
-        type O2 = gam_math::jet_scalar::Order2<2>;
-
-        let mu = O2::variable(mu_value, 0);
-        let theta = O2::variable(theta_value, 1);
-        let tpm = theta.add(&mu);
-        let theta_plus_y = theta.add(&O2::constant(yi));
-        let loglik = order2_ln_gamma(&theta_plus_y)
-            .sub(&order2_ln_gamma(&theta))
-            .sub(&O2::constant(ln_gamma(yi + 1.0)))
-            .add(&theta.mul(&theta.ln()))
-            .sub(&theta.mul(&tpm.ln()))
-            .add(&mu.ln().scale(yi))
-            .sub(&tpm.ln().scale(yi));
-        loglik.scale(-wi)
-    }
-
-    /// #1591 jet-prune oracle: full `Order2<2>` Gamma row NLL in the
-    /// Stirling-gap form `ℓ = g(ν) + ν·L₁((y − μ)/μ) − ln y` (#4252), with
-    /// `g(ν) = ν ln ν − ν − ln Γ(ν)` and `L₁(x) = ln(1 + x) − x`. Its value
-    /// channel is evaluated in the same operation order as
-    /// `gamma_row_program`, so the two agree bit for bit; the lnΓ-form
-    /// [`dispersion_gamma_nll_generic`] is the independent algebraic oracle.
-    #[inline]
-    pub(super) fn dispersion_gamma_nll_order2(
-        yi: f64,
-        mu_value: f64,
-        nu_value: f64,
-        wi: f64,
-    ) -> gam_math::jet_scalar::Order2<2> {
-        type O2 = gam_math::jet_scalar::Order2<2>;
-
-        let mu = O2::variable(mu_value, 0);
-        let nu = O2::variable(nu_value, 1);
-        let fit = O2::constant(yi)
-            .sub(&mu)
-            .mul(&mu.recip())
-            .compose_unary(log1p_minus_x_jet_stack((yi - mu_value) * (1.0 / mu_value)));
-        let loglik = nu
-            .compose_unary(stirling_gap_jet_stack(nu_value))
-            .add(&nu.mul(&fit))
-            .sub(&O2::constant(yi.ln()));
-        loglik.scale(-wi)
-    }
-
-    /// Full `Order2<2>` Beta row NLL seeded on `(μ, φ)`, in the Stirling-gap
-    /// form `ℓ = g(a) + g(b) − g(φ) − φ·K − ln y − ln(1 − y)` (#4252), with
-    /// `a = μφ`, `b = (1 − μ)φ` and the mean divergence
-    /// `K = −μ·L₁((y − μ)/μ) − (1 − μ)·L₁((μ − y)/(1 − μ))`. Its value channel
-    /// follows `beta_row_program`'s operation order. The row kernel
-    /// reads the Beta score from its row program; this tower is its oracle
-    /// (`row_kernel_closed_form_dispersion_channels_match_the_towers`) and the
-    /// dense-tower pin's subject.
-    #[inline]
-    pub(super) fn dispersion_beta_nll_order2(
-        yi: f64,
-        mu_value: f64,
-        phi_value: f64,
-        wi: f64,
-    ) -> gam_math::jet_scalar::Order2<2> {
-        type O2 = gam_math::jet_scalar::Order2<2>;
-
-        let mu = O2::variable(mu_value, 0);
-        let phi = O2::variable(phi_value, 1);
-        let one_minus_mu_value = 1.0 - mu_value;
-        let one_minus_mu = O2::constant(1.0).sub(&mu);
-        let (t_value, s_value) = beta_divergence_ratios(yi, mu_value, one_minus_mu_value);
-        let t = O2::constant(yi)
-            .sub(&mu)
-            .mul(&mu.recip())
-            .compose_unary(log1p_minus_x_jet_stack(t_value));
-        let s = mu
-            .sub(&O2::constant(yi))
-            .mul(&one_minus_mu.recip())
-            .compose_unary(log1p_minus_x_jet_stack(s_value));
-        let divergence = mu.mul(&t).neg().sub(&one_minus_mu.mul(&s));
-        let a = mu.mul(&phi);
-        let b = one_minus_mu.mul(&phi);
-        let loglik = a
-            .compose_unary(stirling_gap_jet_stack(mu_value * phi_value))
-            .add(&b.compose_unary(stirling_gap_jet_stack(one_minus_mu_value * phi_value)))
-            .sub(&phi.compose_unary(stirling_gap_jet_stack(phi_value)))
-            .sub(&phi.mul(&divergence))
-            .sub(&O2::constant(yi.ln() + (-yi).ln_1p()));
-        loglik.scale(-wi)
-    }
-
-    /// Pruned single-axis Gamma dispersion tower: `ν` is the sole jet variable
-    /// (axis 0), `μ` a constant. Consumed channels match
-    /// `dispersion_gamma_nll_order2` index-1 bit-for-bit, and the row kernel's
-    /// row-program dispersion score and closed-form information match this tower.
-    #[inline]
-    pub(super) fn dispersion_gamma_disp_order2(
-        yi: f64,
-        mu_value: f64,
-        nu_value: f64,
-        wi: f64,
-    ) -> gam_math::jet_scalar::Order2<1> {
-        type O1 = gam_math::jet_scalar::Order2<1>;
-
-        let (_, excess) = gamma_response_ratio(yi, mu_value);
-        let nu = O1::variable(nu_value, 0);
-        let loglik = nu
-            .compose_unary(stirling_gap_jet_stack(nu_value))
-            .add(&nu.scale(log1p_minus_x(excess)))
-            .sub(&O1::constant(yi.ln()));
-        loglik.scale(-wi)
-    }
-
-    /// Pruned single-axis Tweedie dispersion tower seeded on the predictor `η_d`
-    /// (axis 0), with `η_μ` a constant (so `μ = exp(η_μ)` carries no jet). The
-    /// exact density's `κ = exp(η_d)` precision and its series `ln W(y, η_d)`
-    /// are carried exactly as in `dispersion_tweedie_nll_generic`;
-    /// `value`/`g[0]`/`h[0][0]` match that program's `value`/`g[1]`/`h[1][1]`
-    /// bit-for-bit.
-    #[inline]
-    pub(super) fn dispersion_tweedie_disp_order2(
-        yi: f64,
-        eta_mu: f64,
-        eta_d: f64,
-        p: f64,
-        wi: f64,
-    ) -> gam_math::jet_scalar::Order2<1> {
-        type O1 = gam_math::jet_scalar::Order2<1>;
-
-        let one_minus_p = 1.0 - p;
-        let two_minus_p = 2.0 - p;
-        let mu = O1::constant(eta_mu).exp();
-        let eta_d = O1::variable(eta_d, 0);
-        if yi > 0.0 {
-            let kappa = eta_d.exp();
-            let kernel = mu
-                .powf(two_minus_p)
-                .scale(1.0 / two_minus_p)
-                .sub(&mu.powf(one_minus_p).scale(yi / one_minus_p));
-            let loglik = kappa
-                .mul(&kernel)
-                .neg()
-                .add(&tweedie_log_series_jet::<O1, 1>(&eta_d, yi, p))
-                .sub(&O1::constant(yi.ln()));
-            loglik.scale(-wi)
-        } else {
-            let phi = eta_d.scale(-1.0).exp();
-            let c = mu.powf(two_minus_p).scale(1.0 / two_minus_p);
-            let loglik = c.mul(&phi.recip()).scale(-1.0);
-            loglik.scale(-wi)
-        }
-    }
 }
 
 /// `log(numerator / (numerator + other))` without forming the potentially
@@ -1296,97 +1066,67 @@ impl DispersionRowStacks {
     }
 }
 
-/// Per-row log-likelihood derivatives in the predictor coordinates `(η_μ, η_d)`
-/// through second order, `([ℓ_μ, ℓ_d], [ℓ_μμ, ℓ_μd, ℓ_dd])`, from the member's row
-/// program.
+/// One row's loss in its predictors `(η_μ, η_d)`: its member's row program at the
+/// row's stacks, times `−` the prior weight. A row without weight is zero.
 ///
 /// The mean-link and precision-link chains, the inverse-link second-derivative
-/// terms and the mean/dispersion cross curvature are all included, so `−w` times
-/// this is the exact per-row OBSERVED Hessian rather than the expected (Fisher)
-/// working weights. Example: Gamma with log links at `y = 4, μ = 2, ν = 3` has
+/// terms and the mean/dispersion cross curvature are all included, so the Hessian
+/// is the exact per-row OBSERVED one rather than the expected (Fisher) working
+/// weights. Example: Gamma with log links at `y = 4, μ = 2, ν = 3` has
 /// `∂²NLL/∂η_μ² = νy/μ = 6` and `∂²NLL/∂η_μ∂η_ν = ν(1 − y/μ) = −3`, where the
-/// Fisher working weights give `ν = 3` and `0`. The oracle is
-/// `crate::gamlss::test_support::dispersion_eta_nll_order2`.
-#[inline]
-fn dispersion_eta_loglik_second(
-    kind: DispersionFamilyKind,
-    yi: f64,
-    em: f64,
-    ed: f64,
-) -> ([f64; 2], [f64; 3]) {
-    let (_, gradient, hessian) = DispersionRowStacks::at(kind, yi, em, ed, 2).order2();
-    (gradient, [hessian[0][0], hessian[0][1], hessian[1][1]])
+/// Fisher working weights give `ν = 3` and `0`. The oracles are
+/// `dispersion_eta_nll_order2` and `dispersion_eta_nll_order3` in
+/// `crate::gamlss::test_support`.
+#[derive(Clone, Copy)]
+pub(crate) struct DispersionRow {
+    stacks: Option<DispersionRowStacks>,
+    scale: f64,
 }
 
-/// Per-row observed `(∂²NLL/∂η_μ², ∂²NLL/∂η_μ∂η_d, ∂²NLL/∂η_d²)` weights for
-/// the exact joint Hessian at the supplied predictors.
-pub(crate) fn dispersion_row_observed_hessian_weights(
-    kind: DispersionFamilyKind,
-    yi: f64,
-    eta_mu: f64,
-    eta_d: f64,
-    prior_weight: f64,
-) -> (f64, f64, f64) {
-    if prior_weight <= 0.0 {
-        return (0.0, 0.0, 0.0);
+impl DispersionRow {
+    /// The row for the derivatives of the loss through `order`, from two to four.
+    pub(crate) fn at(
+        kind: DispersionFamilyKind,
+        yi: f64,
+        eta_mu: f64,
+        eta_d: f64,
+        prior_weight: f64,
+        order: usize,
+    ) -> Self {
+        let counts = prior_weight > 0.0;
+        Self {
+            stacks: counts.then(|| DispersionRowStacks::at(kind, yi, eta_mu, eta_d, order)),
+            scale: -prior_weight,
+        }
     }
-    let (_, [l_mm, l_md, l_dd]) = dispersion_eta_loglik_second(kind, yi, eta_mu, eta_d);
-    (
-        -prior_weight * l_mm,
-        -prior_weight * l_md,
-        -prior_weight * l_dd,
-    )
+
+    fn scaled(&self, surface: impl FnOnce(DispersionRowStacks) -> [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+        match self.stacks {
+            Some(stacks) => surface(stacks).map(|line| line.map(|entry| self.scale * entry)),
+            None => [[0.0; 2]; 2],
+        }
+    }
 }
 
-/// Per-row directional derivative of the observed η-space Hessian channels
-/// `(∂²NLL/∂η_μ², ∂²NLL/∂η_μ∂η_d, ∂²NLL/∂η_d²)` along the per-row η-motion
-/// `(du_mu, du_d)`: the member's contracted third surface. The oracle is
-/// `crate::gamlss::test_support::dispersion_eta_nll_order3`.
-pub(crate) fn dispersion_row_observed_hessian_directional(
-    kind: DispersionFamilyKind,
-    yi: f64,
-    eta_mu: f64,
-    eta_d: f64,
-    prior_weight: f64,
-    du_mu: f64,
-    du_d: f64,
-) -> (f64, f64, f64) {
-    if prior_weight <= 0.0 {
-        return (0.0, 0.0, 0.0);
+impl ChannelRow<2> for DispersionRow {
+    fn gradient_hessian(&self) -> ([f64; 2], [[f64; 2]; 2]) {
+        let Some(stacks) = self.stacks else {
+            return ([0.0; 2], [[0.0; 2]; 2]);
+        };
+        let (_, gradient, hessian) = stacks.order2();
+        (
+            gradient.map(|entry| self.scale * entry),
+            hessian.map(|line| line.map(|entry| self.scale * entry)),
+        )
     }
-    let drift =
-        DispersionRowStacks::at(kind, yi, eta_mu, eta_d, 3).third_contracted(&[du_mu, du_d]);
-    let scale = -prior_weight;
-    (
-        scale * drift[0][0],
-        scale * drift[0][1],
-        scale * drift[1][1],
-    )
-}
 
-/// Per-row second directional derivative of the observed η-space Hessian
-/// channels `(∂²NLL/∂η_μ², ∂²NLL/∂η_μ∂η_d, ∂²NLL/∂η_d²)` along the per-row
-/// η-motions `(du_mu, du_d)` and `(dv_mu, dv_d)`: the member's contracted fourth
-/// surface, `Σ_cd (∂⁴NLL/∂η_a∂η_b∂η_c∂η_e) du_c dv_e`.
-pub(crate) fn dispersion_row_observed_hessian_second_directional(
-    kind: DispersionFamilyKind,
-    yi: f64,
-    eta_mu: f64,
-    eta_d: f64,
-    prior_weight: f64,
-    du: [f64; 2],
-    dv: [f64; 2],
-) -> (f64, f64, f64) {
-    if prior_weight <= 0.0 {
-        return (0.0, 0.0, 0.0);
+    fn third(&self, z: &[f64; 2]) -> [[f64; 2]; 2] {
+        self.scaled(|stacks| stacks.third_contracted(z))
     }
-    let drift = DispersionRowStacks::at(kind, yi, eta_mu, eta_d, 4).fourth_contracted(&du, &dv);
-    let scale = -prior_weight;
-    (
-        scale * drift[0][0],
-        scale * drift[0][1],
-        scale * drift[1][1],
-    )
+
+    fn fourth(&self, z: &[f64; 2], w: &[f64; 2]) -> [[f64; 2]; 2] {
+        self.scaled(|stacks| stacks.fourth_contracted(z, w))
+    }
 }
 
 /// Exact row-local geometry consumed by saved-model case deletion.
@@ -1418,18 +1158,9 @@ pub fn dispersion_alo_row_geometry(
     prior_weight: f64,
 ) -> Result<DispersionAloRowGeometry, String> {
     validate_dispersion_row_geometry_inputs(kind, row, y, eta_mu, eta_d, prior_weight)?;
-    if prior_weight == 0.0 {
-        return Ok(DispersionAloRowGeometry {
-            nll_score: [0.0; 2],
-            observed_hessian: [[0.0; 2]; 2],
-        });
-    }
-    let ([l_m, l_d], [l_mm, l_md, l_dd]) = dispersion_eta_loglik_second(kind, y, eta_mu, eta_d);
-    let scale = -prior_weight;
-    let geometry = DispersionAloRowGeometry {
-        nll_score: [scale * l_m, scale * l_d],
-        observed_hessian: [[scale * l_mm, scale * l_md], [scale * l_md, scale * l_dd]],
-    };
+    let (nll_score, observed_hessian) =
+        DispersionRow::at(kind, y, eta_mu, eta_d, prior_weight, 2).gradient_hessian();
+    let geometry = DispersionAloRowGeometry { nll_score, observed_hessian };
     if geometry
         .nll_score
         .iter()
@@ -1690,6 +1421,25 @@ impl DispersionGlmLocationScaleFamily {
         Ok((eta_mu, eta_d))
     }
 
+    /// The weighted log-likelihood and its slopes in `(η_μ, η_d)` at every row.
+    pub(super) fn log_likelihood_and_scores(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<(f64, [Array1<f64>; 2]), String> {
+        let value = self.log_likelihood_only(block_states)?;
+        let (eta_mu, eta_d) = self.predictors(block_states, "score")?;
+        let rows = self.map_rows(|i| {
+            let weight = self.weights[i];
+            if weight <= 0.0 {
+                return [0.0; 2];
+            }
+            let stacks = DispersionRowStacks::at(self.kind, self.y[i], eta_mu[i], eta_d[i], 1);
+            let (_, slopes, _) = stacks.order2();
+            slopes.map(|slope| weight * slope)
+        });
+        Ok((value, [0, 1].map(|predictor| rows.iter().map(|row| row[predictor]).collect())))
+    }
+
     /// `row(i)` for every row, in row order. A row reads nothing of another and nothing is summed here,
     /// so one thread and many give the same bits.
     fn map_rows<T: Send>(&self, row: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -1701,93 +1451,37 @@ impl DispersionGlmLocationScaleFamily {
             (0..n).map(&row).collect()
         }
     }
+}
 
-    /// Both designs `(X_μ, X_d)`, with one row per response.
-    fn designs<'a>(
-        &self,
-        specs: &'a [ParameterBlockSpec],
-        what: &str,
-    ) -> Result<(&'a DesignMatrix, &'a DesignMatrix), String> {
-        if specs.len() != 2 {
-            return Err(format!(
-                "{} {what} expects 2 specs, got {}",
-                self.kind.family_tag(),
-                specs.len()
-            ));
-        }
-        let mean = &specs[Self::BLOCK_MEAN].design;
-        let disp = &specs[Self::BLOCK_DISP].design;
-        let n = self.y.len();
-        if mean.nrows() != n || disp.nrows() != n {
-            return Err(format!(
-                "{} {what} design row mismatch: y={n}, mean rows={}, precision rows={}",
-                self.kind.family_tag(),
-                mean.nrows(),
-                disp.nrows()
-            ));
-        }
-        Ok((mean, disp))
-    }
+/// The joint curvature is the exact observed `−∇² log L` of every member, not the
+/// Fisher-scoring working weights that `evaluate` returns. Expected information is
+/// a legitimate preconditioner of the inner solve, whose optimum it leaves alone,
+/// but the LAML/REML log-determinants, the Jeffreys corrections, the EDF and the
+/// joint posterior covariance all need the observed Hessian. NB2, Gamma and
+/// Tweedie have no EXPECTED mean/dispersion cross information, yet their observed
+/// cross curvature is not zero, so the Hessian is coupled for every member (#1119).
+///
+/// Its first directional derivative feeds the Jeffreys term's gradient, which
+/// otherwise loses the motion of the merit it belongs to (#1561), and the second
+/// one the exact outer Hessian.
+impl ChannelRowFamily<2> for DispersionGlmLocationScaleFamily {
+    type Row = DispersionRow;
+    const PREDICTORS: usize = 2;
 
-    /// The motion `(X_μ u_μ, X_d u_d)` of the predictors along the coefficient direction `u`. The offsets
-    /// do not depend on the coefficients.
-    fn predictor_motion(
+    fn likelihood_rows(
         &self,
-        (mean, disp): (&DesignMatrix, &DesignMatrix),
-        direction: &Array1<f64>,
-        what: &str,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let p_mean = mean.ncols();
-        let total = p_mean + disp.ncols();
-        if direction.len() != total {
-            return Err(format!(
-                "{} {what} direction length mismatch: got {}, expected {total}",
-                self.kind.family_tag(),
-                direction.len()
-            ));
+        block_states: &[ParameterBlockState],
+        directions: usize,
+    ) -> Result<LikelihoodRows<DispersionRow>, String> {
+        if directions > 2 {
+            return Err("the dispersion location-scale row ends at its fourth derivative".to_string());
         }
-        let u_mu = direction.slice(s![0..p_mean]).to_owned();
-        let u_d = direction.slice(s![p_mean..total]).to_owned();
-        Ok((mean.apply(&u_mu), disp.apply(&u_d)))
-    }
-
-    /// `Xᵀ diag(·) X` over both blocks in `[mean | log-precision]` order. `row(i)` gives the row's mean,
-    /// cross and precision entry; `names` names the three in the error for an entry that is not finite.
-    fn joint_matrix(
-        &self,
-        (mean, disp): (&DesignMatrix, &DesignMatrix),
-        (eta_mu, eta_d): (&Array1<f64>, &Array1<f64>),
-        names: [&'static str; 3],
-        row: impl Fn(usize) -> (f64, f64, f64) + Sync,
-    ) -> Result<Array2<f64>, String> {
-        let rows = self.map_rows(row);
-        for (i, &(h_mm, h_md, h_dd)) in rows.iter().enumerate() {
-            for (name, eta, value) in [
-                (names[0], eta_mu[i], h_mm),
-                (names[1], eta_mu[i], h_md),
-                (names[2], eta_d[i], h_dd),
-            ] {
-                if !value.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, name, eta, value));
-                }
-            }
-        }
-        let n = rows.len();
-        let mean_block = xt_diag_x_design(mean, &Array1::from_shape_fn(n, |i| rows[i].0))?;
-        let cross_block = xt_diag_y_design(mean, &Array1::from_shape_fn(n, |i| rows[i].1), disp)?;
-        let disp_block = xt_diag_x_design(disp, &Array1::from_shape_fn(n, |i| rows[i].2))?;
-        let p_mean = mean.ncols();
-        let total = p_mean + disp.ncols();
-        let mut joint = Array2::<f64>::zeros((total, total));
-        joint.slice_mut(s![0..p_mean, 0..p_mean]).assign(&mean_block);
-        joint
-            .slice_mut(s![0..p_mean, p_mean..total])
-            .assign(&cross_block);
-        joint
-            .slice_mut(s![p_mean..total, p_mean..total])
-            .assign(&disp_block);
-        mirror_upper_to_lower(&mut joint);
-        Ok(joint)
+        let (eta_mu, eta_d) = self.predictors(block_states, "joint curvature")?;
+        let rows = self.map_rows(|i| {
+            let (y, weight) = (self.y[i], self.weights[i]);
+            DispersionRow::at(self.kind, y, eta_mu[i], eta_d[i], weight, 2 + directions)
+        });
+        Ok(LikelihoodRows { rows, basis: Vec::new() })
     }
 }
 
@@ -1957,154 +1651,7 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
         Ok(ll)
     }
 
-    /// Exact joint coefficient-space Hessian `H_L = -∇²log L` in flattened
-    /// `[mean | log-precision]` block order.
-    ///
-    /// All four members assemble `Xᵀ diag(W) X` blocks from the per-row
-    /// OBSERVED η-space second derivatives
-    /// (`dispersion_row_observed_hessian_weights`): the full mean-link and
-    /// precision-link chains, the inverse-link second-derivative terms, and
-    /// the mean/dispersion cross curvature are all carried exactly by the
-    /// member's row program. This is deliberately NOT the Fisher-scoring
-    /// working-weight matrix that `evaluate` returns for the inner IRLS —
-    /// expected information is a legitimate inner-solve preconditioner (the
-    /// working response keeps the exact score, so the optimum is unchanged),
-    /// but LAML/REML log-determinants, Jeffreys corrections, EDF, and the
-    /// joint posterior covariance all require the observed Hessian. The
-    /// Fisher-orthogonal members (NB2 / Gamma / Tweedie) have EXPECTED cross
-    /// information zero, yet their per-row observed cross curvature is
-    /// nonzero (Gamma at `y=4, μ=2, ν=3`: `∂²NLL/∂η_μ∂η_ν = −3`), so the
-    /// assembled `H_L` is genuinely coupled for every member.
-    ///
-    /// Returning this dense `H_L` — rather than `None` — is what lets the
-    /// multi-block outer-REML path (`joint_outer_evaluate`) and the joint posterior covariance
-    /// (`compute_joint_covariance`) run for these families instead of failing
-    /// the "multi-block families must provide a joint outer path" gate and
-    /// silently escalating to a degraded ρ-seed fit with no covariance/EDF
-    /// (gam#1119).
-    fn exact_newton_joint_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let what = "exact joint Hessian";
-        let eta = self.predictors(block_states, what)?;
-        let designs = self.designs(specs, what)?;
-        let (p_mean, p_disp) = (designs.0.ncols(), designs.1.ncols());
-        if block_states[Self::BLOCK_MEAN].beta.len() != p_mean
-            || block_states[Self::BLOCK_DISP].beta.len() != p_disp
-        {
-            return Err(format!(
-                "{} {what} beta/design mismatch: mean beta {} vs cols {p_mean}, precision beta {} vs cols {p_disp}",
-                self.kind.family_tag(),
-                block_states[Self::BLOCK_MEAN].beta.len(),
-                block_states[Self::BLOCK_DISP].beta.len()
-            ));
-        }
-        let names = [
-            "dispersion-family observed mean curvature",
-            "dispersion-family observed cross curvature",
-            "dispersion-family observed precision curvature",
-        ];
-        self.joint_matrix(designs, eta, names, |i| {
-            dispersion_row_observed_hessian_weights(
-                self.kind,
-                self.y[i],
-                eta.0[i],
-                eta.1[i],
-                self.weights[i],
-            )
-        })
-        .map(Some)
-    }
-
-    /// Exact β-directional derivative of the observed joint Hessian,
-    /// `D_β H_L[u]`, assembled row-wise from each member's contracted third
-    /// row-program surface (`dispersion_row_observed_hessian_directional`): with per-row η-motion
-    /// `du_μ = X_μ u_μ`, `du_d = X_d u_d`, each Hessian channel drifts by the
-    /// exact tensor contraction `dW_ab = Σ_c (∂³NLL/∂η_a∂η_b∂η_c) du_c`, and
-    /// the blocks are the same `Xᵀ diag(dW) X` grams the Hessian itself uses.
-    ///
-    /// Supplying this hook (instead of the previous silent `None`) is
-    /// load-bearing twice over:
-    ///  * the inner Firth/Jeffreys term `joint_jeffreys_term` builds its
-    ///    `∇Φ`/`H_Φ` from `Hdot[e_k]`; with `None` it degrades to `(Φ, 0, 0)`,
-    ///    so the inner merit contains a β-dependent `−Φ` the KKT gradient
-    ///    cannot see — the objective↔gradient desync behind the flat-residual
-    ///    inner stall (and, post rail-face certification, the λ=∞ null-model
-    ///    collapse) on Beta/NB/Tweedie dispersion location-scale fits (#1561);
-    ///  * the outer profiled-Laplace mode-response correction
-    ///    (`dot H_k = A_k + D_β H_L[u_k]`) consumes the same object.
-    fn exact_newton_joint_hessian_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let what = "joint Hessian directional derivative";
-        let eta = self.predictors(block_states, what)?;
-        let designs = self.designs(specs, what)?;
-        let (du_mu, du_d) = self.predictor_motion(designs, d_beta_flat, what)?;
-        let names = [
-            "dispersion-family directional mean curvature drift",
-            "dispersion-family directional cross curvature drift",
-            "dispersion-family directional precision curvature drift",
-        ];
-        self.joint_matrix(designs, eta, names, |i| {
-            dispersion_row_observed_hessian_directional(
-                self.kind,
-                self.y[i],
-                eta.0[i],
-                eta.1[i],
-                self.weights[i],
-                du_mu[i],
-                du_d[i],
-            )
-        })
-        .map(Some)
-    }
-
-    /// Exact second β-directional derivative of the observed joint Hessian,
-    /// `D²_β H_L[u, v]`, assembled row-wise from each member's contracted fourth
-    /// row-program surface (`dispersion_row_observed_hessian_second_directional`):
-    /// with per-row η-motions `du = (X_μ u_μ, X_d u_d)` and `dv = (X_μ v_μ, X_d v_d)`,
-    /// each Hessian channel moves by `Σ_ce (∂⁴NLL/∂η_a∂η_b∂η_c∂η_e) du_c dv_e`, and
-    /// the blocks are the same `Xᵀ diag(·) X` grams the Hessian uses.
-    ///
-    /// This is the term the exact outer ρ-Hessian needs beyond `D_β H_L`:
-    /// `ddot H_{k,l} = B_{k,l} + D_β H_L[u_{k,l}] + D²_β H_L[u_l, u_k]`. The trait
-    /// default delegates to a block-diagonal-from-blocks derivative, which drops the
-    /// mean/precision cross curvature every member carries.
-    fn exact_newton_joint_hessian_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let what = "joint Hessian second directional derivative";
-        let eta = self.predictors(block_states, what)?;
-        let designs = self.designs(specs, what)?;
-        let (du_mu, du_d) = self.predictor_motion(designs, d_beta_u_flat, what)?;
-        let (dv_mu, dv_d) = self.predictor_motion(designs, d_betav_flat, what)?;
-        let names = [
-            "dispersion-family second directional mean curvature drift",
-            "dispersion-family second directional cross curvature drift",
-            "dispersion-family second directional precision curvature drift",
-        ];
-        self.joint_matrix(designs, eta, names, |i| {
-            dispersion_row_observed_hessian_second_directional(
-                self.kind,
-                self.y[i],
-                eta.0[i],
-                eta.1[i],
-                self.weights[i],
-                [du_mu[i], du_d[i]],
-                [dv_mu[i], dv_d[i]],
-            )
-        })
-        .map(Some)
-    }
+    joint_hessian_hooks!();
 
     /// The joint likelihood Hessian is NOT block-diagonal for any member:
     /// even the Fisher-orthogonal parameterizations — NB2 `(μ, θ)`, Gamma
@@ -2119,9 +1666,8 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
         false
     }
 
-    /// `exact_newton_joint_hessian_with_specs` above returns the true coupled
-    /// observed joint Hessian for every member, so mark it explicit for the
-    /// outer-REML trust dispatch.
+    /// The joint Hessian is the true coupled observed one for every member, so mark
+    /// it explicit for the outer-REML trust dispatch.
     fn has_explicit_joint_hessian(&self) -> bool {
         true
     }
@@ -2658,16 +2204,8 @@ mod tests_row_program_932;
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{
-        dispersion_beta_nll_order2, dispersion_gamma_disp_order2, dispersion_gamma_nll_order2,
-        dispersion_nb_nll_order2, dispersion_tweedie_disp_order2,
-    };
     use super::*;
-    use crate::gamlss::test_support::{
-        dispersion_eta_nll_order2, dispersion_eta_nll_order3, dispersion_tweedie_nll_generic,
-        order2_ln_gamma,
-    };
-    use gam_math::nested_dual::JetField;
+    use crate::gamlss::test_support::dispersion_row_observed_hessian_weights;
 
     #[test]
     fn saved_alo_gamma_row_geometry_matches_closed_form_and_keeps_meat_distinct() {
@@ -2726,35 +2264,6 @@ mod tests {
             geometry.observed_hessian, score_meat,
             "the deletion curvature must not be replaced by score covariance"
         );
-    }
-
-    /// Pruned single-axis NB2 dispersion tower: `θ` is the sole jet variable
-    /// (axis 0), `μ` a constant. `value`/`g[0]`/`h[0][0]` reproduce the consumed
-    /// `value`/`g[1]`/`h[1][1]` of `dispersion_nb_nll_order2` bit-for-bit. The
-    /// `Order2` oracle pin for `prune_towers_match_dense_all_channels`.
-    #[inline]
-    fn dispersion_nb_disp_order2(
-        yi: f64,
-        mu_value: f64,
-        theta_value: f64,
-        wi: f64,
-    ) -> gam_math::jet_scalar::Order2<1> {
-        use gam_math::jet_scalar::JetScalar;
-        use statrs::function::gamma::ln_gamma;
-        type O1 = gam_math::jet_scalar::Order2<1>;
-
-        let mu = O1::constant(mu_value);
-        let theta = O1::variable(theta_value, 0);
-        let tpm = theta.add(&mu);
-        let theta_plus_y = theta.add(&O1::constant(yi));
-        let loglik = order2_ln_gamma(&theta_plus_y)
-            .sub(&order2_ln_gamma(&theta))
-            .sub(&O1::constant(ln_gamma(yi + 1.0)))
-            .add(&theta.mul(&theta.ln()))
-            .sub(&theta.mul(&tpm.ln()))
-            .add(&mu.ln().scale(yi))
-            .sub(&tpm.ln().scale(yi));
-        loglik.scale(-wi)
     }
 
     pub(crate) fn assert_close(label: &str, got: f64, want: f64, tol: f64) {
@@ -2862,202 +2371,6 @@ mod tests {
         .expect("enabled spatial optimization is irrelevant without spatial coordinates");
     }
 
-    /// #932 oracle: the production `Order2<2>` evaluation of each dispersion
-    /// row NLL must reproduce, channel-for-channel (value/grad/Hessian), the
-    /// dense `Tower4<2>` evaluation of the same row expression.
-    #[test]
-    pub(crate) fn order2_matches_dense_tower_all_channels() {
-        use gam_math::jet_scalar::Order2;
-        use gam_math::jet_tower::Tower4;
-
-        fn check_o2_vs_tower4(label: &str, o2: Order2<2>, t4: Tower4<2>) {
-            let band = |a: f64, b: f64| 1e-9 + 1e-9 * a.abs().max(b.abs());
-            assert!(
-                (o2.value() - t4.v).abs() <= band(o2.value(), t4.v),
-                "{label} value: {} vs {}",
-                o2.value(),
-                t4.v
-            );
-            for a in 0..2 {
-                assert!(
-                    (o2.g()[a] - t4.g[a]).abs() <= band(o2.g()[a], t4.g[a]),
-                    "{label} grad[{a}]: {} vs {}",
-                    o2.g()[a],
-                    t4.g[a]
-                );
-                for b in 0..2 {
-                    assert!(
-                        (o2.h()[a][b] - t4.h[a][b]).abs() <= band(o2.h()[a][b], t4.h[a][b]),
-                        "{label} hess[{a}][{b}]: {} vs {}",
-                        o2.h()[a][b],
-                        t4.h[a][b]
-                    );
-                }
-            }
-        }
-
-        let wi = 1.7_f64;
-        // NB2: (μ, θ).
-        for &(yi, mu, theta) in &[(0.0, 1.2, 3.0), (4.0, 2.5, 0.7), (10.0, 0.6, 5.0)] {
-            check_o2_vs_tower4(
-                "nb",
-                dispersion_nb_nll_order2(yi, mu, theta, wi),
-                test_support::dispersion_nb_nll_generic::<Tower4<2>>(yi, mu, theta, wi),
-            );
-        }
-        // Gamma: (μ, ν).
-        for &(yi, mu, nu) in &[
-            (0.5_f64, 1.1_f64, 2.0_f64),
-            (3.0, 4.0, 0.9),
-            (1.0, 0.3, 6.0),
-        ] {
-            check_o2_vs_tower4(
-                "gamma",
-                dispersion_gamma_nll_order2(yi, mu, nu, wi),
-                test_support::dispersion_gamma_nll_generic::<Tower4<2>>(yi, mu, nu, wi),
-            );
-        }
-        // Beta: (μ, φ).
-        for &(yi, mu, phi) in &[(0.3, 0.4, 5.0), (0.9, 0.6, 12.0), (0.01, 0.2, 3.0)] {
-            check_o2_vs_tower4(
-                "beta",
-                dispersion_beta_nll_order2(yi, mu, phi, wi),
-                test_support::dispersion_beta_nll_generic::<Tower4<2>>(yi, mu, phi, wi),
-            );
-        }
-        // Tweedie: (η_μ, η_d), both density branches.
-        for &(yi, eta_mu, eta_d, p) in &[
-            (0.0, 0.4, -0.3, 1.5),
-            (2.5, -0.2, 0.5, 1.3),
-            (0.0, 1.0, 0.1, 1.7),
-            (5.0, 0.7, -0.6, 1.6),
-        ] {
-            check_o2_vs_tower4(
-                "tweedie",
-                dispersion_tweedie_nll_generic::<Order2<2>>(yi, eta_mu, eta_d, p, wi),
-                dispersion_tweedie_nll_generic::<Tower4<2>>(yi, eta_mu, eta_d, p, wi),
-            );
-        }
-    }
-
-    /// #1591 prune oracle: the pruned single-axis (`K=1`) dispersion towers
-    /// reproduce, `to_bits`-exactly, the CONSUMED channels (`value`, dispersion-
-    /// axis `g`/`h`) of the full `Order2<2>` towers — across ≥2000 randomized
-    /// rows per family (both Tweedie density branches). This is the bit-identity guarantee that the K-prune changes no
-    /// observable float. The Tweedie value-only path is the one exception: it
-    /// sums the positive-row series in its own certified order, so it is pinned
-    /// to the tower value within a derived roundoff band instead.
-    #[test]
-    pub(crate) fn pruned_disp_towers_bit_identical_to_full_order2() {
-        use gam_math::jet_scalar::Order2;
-
-        // Deterministic LCG so the sweep is reproducible without an rng dep.
-        let mut state: u64 = 0x9E3779B97F4A7C15;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64)
-        };
-        let bits = |x: f64| x.to_bits();
-
-        let n_per = 600; // 600 rows × 4 families (Tweedie ×2 branches) > 2000.
-        for _ in 0..n_per {
-            let wi = 0.25 + 3.0 * next();
-            let yi_count = (next() * 12.0).floor();
-
-            // NB: full O2<2> seeds (μ, θ); pruned seeds θ only.
-            {
-                let (em, ed) = ((0.05 + 4.0 * next()).ln(), (0.05 + 6.0 * next()).ln());
-                let (mu, theta) = (em.exp(), ed.exp());
-                let full = dispersion_nb_nll_order2(yi_count, mu, theta, wi);
-                let prn = dispersion_nb_disp_order2(yi_count, mu, theta, wi);
-                assert_eq!(bits(full.value()), bits(prn.value()), "nb value");
-                assert_eq!(bits(full.g()[1]), bits(prn.g()[0]), "nb grad");
-                assert_eq!(bits(full.h()[1][1]), bits(prn.h()[0][0]), "nb hess");
-                assert_close(
-                    "nb row log-likelihood",
-                    dispersion_row_loglik(DispersionFamilyKind::NegativeBinomial, yi_count, em, ed, wi),
-                    -prn.value(),
-                    1e-12,
-                );
-            }
-            // Gamma: seeds (μ, ν) / ν.
-            {
-                let (em, ed) = ((0.05 + 4.0 * next()).ln(), (0.05 + 6.0 * next()).ln());
-                let (mu, nu) = (em.exp(), ed.exp());
-                let yi = 0.01 + 8.0 * next();
-                let full = dispersion_gamma_nll_order2(yi, mu, nu, wi);
-                let prn = dispersion_gamma_disp_order2(yi, mu, nu, wi);
-                assert_eq!(bits(full.value()), bits(prn.value()), "gamma value");
-                assert_eq!(bits(full.g()[1]), bits(prn.g()[0]), "gamma grad");
-                assert_eq!(bits(full.h()[1][1]), bits(prn.h()[0][0]), "gamma hess");
-                assert_eq!(
-                    bits(dispersion_row_loglik(DispersionFamilyKind::Gamma, yi, em, ed, wi)),
-                    bits(-prn.value()),
-                    "gamma row log-likelihood"
-                );
-            }
-            // Beta: value only.
-            {
-                let (em, ed) = (-14.0 + 28.0 * next(), (0.05 + 20.0 * next()).ln());
-                let mu = gam_solve::mixture_link::logit_inverse_link_jet5(em).mu;
-                let phi = ed.exp();
-                let yi = next();
-                let full = dispersion_beta_nll_order2(yi, mu, phi, wi);
-                assert_eq!(
-                    bits(dispersion_row_loglik(DispersionFamilyKind::Beta, yi, em, ed, wi)),
-                    bits(-full.value()),
-                    "beta row log-likelihood"
-                );
-            }
-            // Tweedie: seeds (η_μ, η_d) / η_d, both density branches.
-            for &(yi, eta_mu, eta_d, p) in &[
-                (
-                    0.0_f64,
-                    -4.0 + 8.0 * next(),
-                    -4.0 + 8.0 * next(),
-                    1.1 + 0.8 * next(),
-                ),
-                (
-                    0.01 + 9.0 * next(),
-                    -4.0 + 8.0 * next(),
-                    -4.0 + 8.0 * next(),
-                    1.1 + 0.8 * next(),
-                ),
-                (3.0, -8.0, 8.0, 1.5),
-            ] {
-                let em = eta_mu;
-                let ed = eta_d;
-                let full = dispersion_tweedie_nll_generic::<Order2<2>>(yi, em, ed, p, wi);
-                let prn = dispersion_tweedie_disp_order2(yi, em, ed, p, wi);
-                assert_eq!(bits(full.value()), bits(prn.value()), "tweedie value");
-                assert_eq!(bits(full.g()[1]), bits(prn.g()[0]), "tweedie grad");
-                assert_eq!(bits(full.h()[1][1]), bits(prn.h()[0][0]), "tweedie hess");
-                // The production value path sums the series `ln W` outward
-                // from its mode with a certified tail, while the oracle sums
-                // the same terms left to right and forms each exponent in a
-                // different order, so the two agree to roundoff rather than
-                // bit-for-bit. Both call the same `ln_gamma`, so the only
-                // difference is the rounding of `z_j = j c − ln Γ(j+1) − ln Γ(jα)`,
-                // a few ε·|j c|. A log-sum-exp moves by at most the largest
-                // exponent error, and at the mode `j c / z_j ≈ (ln j + α ln(jα))/(1+α)`,
-                // at most ~15 for the budgeted `j`, so the gap is ≲ 100 ε·|ln W|
-                // plus the ε·|ℓ| of the final sums. The band below is ~4.5e4 ε
-                // on that scale.
-                let value_only =
-                    dispersion_row_loglik(DispersionFamilyKind::Tweedie { p }, yi, em, ed, wi);
-                let oracle = -prn.value();
-                let log_series = tweedie_row_series(yi, p, ed).map_or(0.0, |s| s.log_series);
-                let band = 1e-11 * wi * (1.0 + oracle.abs() / wi + log_series.abs());
-                assert!(
-                    (value_only - oracle).abs() <= band,
-                    "tweedie value-only: {value_only:.17e} vs oracle {oracle:.17e}"
-                );
-            }
-        }
-    }
-
     /// Audit finding 34 pin: the exact joint Hessian consumes OBSERVED
     /// per-row η-space curvature, not expected (Fisher) information. Gamma
     /// with log links at `y = 4, μ = 2, ν = 3` has closed-form per-row NLL
@@ -3143,277 +2456,5 @@ mod tests {
         let log_share = log_positive_share((-700.0_f64).exp(), 700.0_f64.exp());
         assert!(log_share.is_finite());
         assert!((log_share + 1400.0).abs() < 1.0e-12);
-    }
-
-    /// Speed-path guard (#932): `evaluate` / `log_likelihood_only` materialize
-    /// the row-kernel map in parallel for large `n`, then reduce SERIALLY in
-    /// index order. This pins the parallel output (log-likelihood + both
-    /// blocks' working response/weight vectors) to a hand-rolled serial
-    /// reference so CI catches any reassociation or row-misindex regression.
-    /// `n` sits well above `DISPERSION_PARALLEL_ROW_THRESHOLD`, and the test
-    /// runs on the main thread (not a rayon worker), so the parallel branch is
-    /// the one exercised. Because the reduction order is preserved the match is
-    /// in fact bit-exact; the `1e-9` band is the contract floor.
-    #[test]
-    pub(crate) fn parallel_evaluate_matches_serial_reference() {
-        let n = DISPERSION_PARALLEL_ROW_THRESHOLD * 3 + 7;
-        // Deterministic LCG row data (no rng dependency).
-        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64)
-        };
-
-        for kind in [
-            DispersionFamilyKind::NegativeBinomial,
-            DispersionFamilyKind::Gamma,
-            DispersionFamilyKind::Beta,
-            DispersionFamilyKind::Tweedie { p: 1.5 },
-        ] {
-            let y = Array1::from_shape_fn(n, |_| match kind {
-                DispersionFamilyKind::Beta => 1e-3 + (1.0 - 2e-3) * next(),
-                DispersionFamilyKind::NegativeBinomial => (next() * 12.0).floor(),
-                _ => 0.05 + 8.0 * next(),
-            });
-            let weights = Array1::from_shape_fn(n, |_| 0.25 + 2.0 * next());
-            let eta_mu = Array1::from_shape_fn(n, |_| -1.0 + 2.0 * next());
-            let eta_d = Array1::from_shape_fn(n, |_| -1.0 + 2.0 * next());
-
-            let family = DispersionGlmLocationScaleFamily {
-                kind,
-                y: y.clone(),
-                weights: weights.clone(),
-                jeffreys_armed: true,
-            };
-            let states = vec![
-                ParameterBlockState {
-                    beta: Array1::zeros(0),
-                    eta: eta_mu.clone(),
-                },
-                ParameterBlockState {
-                    beta: Array1::zeros(0),
-                    eta: eta_d.clone(),
-                },
-            ];
-
-            // Serial reference, computed exactly as the pre-parallel loop did.
-            let mut ll_ref = 0.0;
-            let mut mw_ref = Array1::<f64>::zeros(n);
-            let mut mr_ref = Array1::<f64>::zeros(n);
-            let mut dw_ref = Array1::<f64>::zeros(n);
-            let mut dr_ref = Array1::<f64>::zeros(n);
-            for i in 0..n {
-                let row = dispersion_row_kernel(kind, y[i], eta_mu[i], eta_d[i], weights[i]);
-                ll_ref += row.loglik;
-                mw_ref[i] = row.mean_weight;
-                mr_ref[i] = row.mean_response;
-                dw_ref[i] = row.disp_weight;
-                dr_ref[i] = row.disp_response;
-            }
-
-            let eval = family.evaluate(&states).expect("parallel evaluate");
-            assert_close(
-                &format!("{kind:?} evaluate log-likelihood"),
-                eval.log_likelihood,
-                ll_ref,
-                1e-9,
-            );
-
-            let BlockWorkingSet::Diagonal {
-                working_response: mr,
-                working_weights: mw,
-            } = &eval.blockworking_sets[0]
-            else {
-                panic!("mean block not diagonal");
-            };
-            let BlockWorkingSet::Diagonal {
-                working_response: dr,
-                working_weights: dw,
-            } = &eval.blockworking_sets[1]
-            else {
-                panic!("dispersion block not diagonal");
-            };
-            for i in 0..n {
-                assert_close("mean weight", mw[i], mw_ref[i], 1e-9);
-                assert_close("mean response", mr[i], mr_ref[i], 1e-9);
-                assert_close("disp weight", dw[i], dw_ref[i], 1e-9);
-                assert_close("disp response", dr[i], dr_ref[i], 1e-9);
-            }
-
-            // `log_likelihood_only` takes the same parallel-then-serial-sum
-            // path; its value-only kernel is bit-identical to evaluate's loglik.
-            let ll_only = family
-                .log_likelihood_only(&states)
-                .expect("parallel log_likelihood_only");
-            assert_close(
-                &format!("{kind:?} log_likelihood_only"),
-                ll_only,
-                ll_ref,
-                1e-9,
-            );
-        }
-    }
-
-    /// #932: the row kernel reads the Gamma, Beta and Tweedie dispersion scores
-    /// from the row programs and forms their information in closed form. Its
-    /// working sets must match the ones the pruned jet towers produce, across
-    /// randomized rows and both Tweedie density branches.
-    #[test]
-    fn row_kernel_closed_form_dispersion_channels_match_the_towers() {
-        let mut state: u64 = 0x2901_D15C_0A11_0001;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64)
-        };
-        let close = |label: &str, hand: f64, tower: f64| {
-            let band = 1e-10 * (1.0 + hand.abs().max(tower.abs()));
-            assert!(
-                (hand - tower).abs() <= band,
-                "{label}: row program {hand:.17e} vs tower {tower:.17e}"
-            );
-        };
-        for _ in 0..500 {
-            let wi = 0.25 + 3.0 * next();
-            let em = -3.0 + 6.0 * next();
-            let ed = -3.0 + 6.0 * next();
-
-            let yi = 0.01 + 8.0 * next();
-            let row = dispersion_row_kernel(DispersionFamilyKind::Gamma, yi, em, ed, wi);
-            let (mu, nu) = (em.exp(), ed.exp());
-            let tower = dispersion_gamma_disp_order2(yi, mu, nu, wi);
-            let s_nu = -tower.g()[0] / wi;
-            let info_nu = tower.h()[0][0] / wi;
-            close("gamma loglik", row.loglik, -tower.value());
-            close("gamma disp weight", row.disp_weight, wi * nu * nu * info_nu);
-            close(
-                "gamma disp response",
-                row.disp_response,
-                ed + s_nu / (nu * info_nu),
-            );
-
-            let yi = 0.005 + 0.99 * next();
-            let em_beta = -2.5 + 5.0 * next();
-            let ed_beta = -1.0 + 4.0 * next();
-            let row = dispersion_row_kernel(DispersionFamilyKind::Beta, yi, em_beta, ed_beta, wi);
-            let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em_beta);
-            let (mu, phi) = (logit.mu, ed_beta.exp());
-            let tower = dispersion_beta_nll_order2(yi, mu, phi, wi);
-            let score_mu = -tower.g()[0] / wi;
-            let s_phi = -tower.g()[1] / wi;
-            let tri_a = gam_math::special::trigamma(mu * phi);
-            let tri_b = gam_math::special::trigamma((1.0 - mu) * phi);
-            let info_mu = phi * phi * (tri_a + tri_b);
-            let info_phi = mu * mu * tri_a + (1.0 - mu) * (1.0 - mu) * tri_b
-                - gam_math::special::trigamma(phi);
-            close("beta loglik", row.loglik, -tower.value());
-            close(
-                "beta mean response",
-                row.mean_response,
-                em_beta + score_mu / (logit.d1 * info_mu),
-            );
-            close(
-                "beta disp response",
-                row.disp_response,
-                ed_beta + s_phi / (phi * info_phi),
-            );
-
-            let p = 1.1 + 0.8 * next();
-            for yi in [0.0, 0.01 + 9.0 * next()] {
-                let row = dispersion_row_kernel(DispersionFamilyKind::Tweedie { p }, yi, em, ed, wi);
-                let tower = dispersion_tweedie_disp_order2(yi, em, ed, p, wi);
-                let s_eta = -tower.g()[0] / wi;
-                let curvature_eta = if yi > 0.0 {
-                    0.5
-                } else {
-                    tower.h()[0][0] / wi
-                };
-                close("tweedie loglik", row.loglik, -tower.value());
-                close("tweedie disp weight", row.disp_weight, wi * curvature_eta);
-                close(
-                    "tweedie disp response",
-                    row.disp_response,
-                    ed + s_eta / curvature_eta,
-                );
-            }
-        }
-    }
-
-    /// #932: the observed η-space Hessian, its directional derivative and the
-    /// saved-model ALO geometry come from each member's row program. They must
-    /// match the independent jet towers, on randomized rows of every member and
-    /// both Tweedie density branches.
-    #[test]
-    fn eta_space_row_program_derivatives_match_the_towers() {
-        let mut state: u64 = 0x2901_E7A5_0A11_0002;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64)
-        };
-        let close = |label: &str, hand: f64, tower: f64| {
-            let band = 1e-9 * (1.0 + hand.abs().max(tower.abs()));
-            assert!(
-                (hand - tower).abs() <= band,
-                "{label}: row program {hand:.17e} vs tower {tower:.17e}"
-            );
-        };
-        for _ in 0..400 {
-            let wi = 0.25 + 3.0 * next();
-            let em = -2.5 + 5.0 * next();
-            let ed = -2.0 + 4.0 * next();
-            let du_mu = -1.0 + 2.0 * next();
-            let du_d = -1.0 + 2.0 * next();
-            let p = 1.1 + 0.8 * next();
-            let rows = [
-                (DispersionFamilyKind::NegativeBinomial, (next() * 12.0).floor()),
-                (DispersionFamilyKind::Gamma, 0.01 + 8.0 * next()),
-                (DispersionFamilyKind::Beta, 0.005 + 0.99 * next()),
-                (DispersionFamilyKind::Tweedie { p }, 0.0),
-                (DispersionFamilyKind::Tweedie { p }, 0.01 + 9.0 * next()),
-            ];
-            for (kind, yi) in rows {
-                let label = format!("{kind:?} y={yi} em={em} ed={ed}");
-                let tower2 = dispersion_eta_nll_order2(kind, yi, em, ed, wi);
-                let g2 = tower2.g();
-                let h2 = tower2.h();
-                let (h_mm, h_md, h_dd) =
-                    dispersion_row_observed_hessian_weights(kind, yi, em, ed, wi);
-                close(&format!("{label} h_mm"), h_mm, h2[0][0]);
-                close(&format!("{label} h_md"), h_md, h2[0][1]);
-                close(&format!("{label} h_dd"), h_dd, h2[1][1]);
-                let geometry = dispersion_alo_row_geometry(kind, 0, yi, em, ed, wi)
-                    .expect("finite dispersion row geometry");
-                close(&format!("{label} score_mu"), geometry.nll_score[0], g2[0]);
-                close(&format!("{label} score_d"), geometry.nll_score[1], g2[1]);
-                close(
-                    &format!("{label} alo cross"),
-                    geometry.observed_hessian[1][0],
-                    h2[1][0],
-                );
-                let t3 = dispersion_eta_nll_order3(kind, yi, em, ed, wi).t3;
-                let (d_mm, d_md, d_dd) =
-                    dispersion_row_observed_hessian_directional(kind, yi, em, ed, wi, du_mu, du_d);
-                close(
-                    &format!("{label} dH_mm"),
-                    d_mm,
-                    t3[0][0][0] * du_mu + t3[0][0][1] * du_d,
-                );
-                close(
-                    &format!("{label} dH_md"),
-                    d_md,
-                    t3[0][1][0] * du_mu + t3[0][1][1] * du_d,
-                );
-                close(
-                    &format!("{label} dH_dd"),
-                    d_dd,
-                    t3[1][1][0] * du_mu + t3[1][1][1] * du_d,
-                );
-            }
-        }
     }
 }

@@ -169,33 +169,8 @@ impl DenseDesignOperator for ReparamOperator {
                 context: "ReparamOperator::row_chunk_into shape mismatch",
             });
         }
-        match &self.x_original {
-            DesignMatrix::Dense(x) => {
-                let chunk = x.try_row_chunk(rows)?;
-                out.assign(&fast_ab(&chunk, &self.qs));
-            }
-            DesignMatrix::Sparse(sdm) => {
-                // Extract rows directly from CSR without densifying the full matrix.
-                let csr = sdm
-                    .to_csr_arc()
-                    .ok_or(MatrixMaterializationError::MissingRowChunk {
-                        context: "ReparamOperator::row_chunk_into: failed to obtain CSR view",
-                    })?;
-                let sym = csr.symbolic();
-                let row_ptr = sym.row_ptr();
-                let col_idx = sym.col_idx();
-                let vals = csr.val();
-                let chunk_rows = rows.end - rows.start;
-                let p_inner = sdm.ncols();
-                let mut chunk = Array2::<f64>::zeros((chunk_rows, p_inner));
-                for (local, global) in (rows.start..rows.end).enumerate() {
-                    for ptr in row_ptr[global]..row_ptr[global + 1] {
-                        chunk[[local, col_idx[ptr]]] = vals[ptr];
-                    }
-                }
-                out.assign(&fast_ab(&chunk, &self.qs));
-            }
-        }
+        let chunk = self.x_original.try_row_chunk(rows)?;
+        out.assign(&fast_ab(&chunk, &self.qs));
         Ok(())
     }
 }

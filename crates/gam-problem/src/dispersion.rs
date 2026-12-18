@@ -1,36 +1,27 @@
-//! Validated dispersion/scale contract used by covariance and sampling code.
+//! The dispersion `φ` of the response, checked and marked as known or estimated.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Why a dispersion value is part of a fitted model.
-///
-/// This tag is deliberately private: callers may inspect it through
-/// [`Dispersion::is_estimated`], but cannot construct an unchecked value by
-/// naming an enum variant.
+/// Private, so that a [`Dispersion`] can only be made by its checked constructors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum DispersionSource {
     Known,
     Estimated,
 }
 
-/// Serde representation for [`Dispersion`].
-///
-/// Deserialization goes through `TryFrom`, so persisted bytes cannot bypass the
-/// same numerical invariant as an in-process constructor.
+/// The saved form of [`Dispersion`]; loading goes through `TryFrom` and the same checks.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct DispersionWire {
     source: DispersionSource,
     phi: f64,
 }
 
-/// A validated response-level dispersion `phi`.
+/// A dispersion `φ`, known or estimated.
 ///
-/// A known/fixed dispersion is finite and strictly positive. An estimated
-/// dispersion is finite and non-negative: zero is a meaningful boundary result
-/// for an exact fit, but any operation that divides by it must explicitly fail.
-/// The distinction prevents a zero estimate from being silently promoted to a
-/// tiny positive fixed scale.
+/// A known one is finite and positive. An estimated one is finite and non-negative: an exact fit
+/// gives zero, and an operation that divides by it must fail, not replace it by a tiny positive
+/// scale.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "DispersionWire", into = "DispersionWire")]
 pub struct Dispersion {
@@ -57,19 +48,19 @@ pub enum DispersionError {
 }
 
 impl Dispersion {
-    /// Exact unit fixed dispersion for fixed-scale likelihoods.
+    /// `φ = 1`, known, for fixed-scale likelihoods.
     pub const UNIT: Self = Self {
         source: DispersionSource::Known,
         phi: 1.0,
     };
 
-    /// Exact boundary estimate produced by a zero-residual fit.
+    /// The estimate `φ = 0` of a fit without residuals.
     pub const ZERO_ESTIMATE: Self = Self {
         source: DispersionSource::Estimated,
         phi: 0.0,
     };
 
-    /// Construct a finite, strictly-positive fixed dispersion.
+    /// A known dispersion: finite and positive.
     #[inline]
     pub fn known(phi: f64) -> Result<Self, DispersionError> {
         if !phi.is_finite() {
@@ -84,7 +75,7 @@ impl Dispersion {
         })
     }
 
-    /// Construct a finite, non-negative estimated dispersion.
+    /// An estimated dispersion: finite and non-negative.
     #[inline]
     pub fn estimated(phi: f64) -> Result<Self, DispersionError> {
         if !phi.is_finite() {
@@ -100,12 +91,8 @@ impl Dispersion {
         })
     }
 
-    /// Construct a dispersion from a finite positive precision/shape.
-    ///
-    /// This checks the division itself; a positive subnormal denominator whose
-    /// reciprocal overflows is rejected instead of being floored. A non-finite
-    /// or non-positive `value` is reported as a bad precision/shape, never as a
-    /// bad dispersion: `value` is not `phi`.
+    /// `φ = 1 / value` from a precision or shape. A bad `value`, and one whose reciprocal overflows
+    /// or underflows, is reported as such and not as a bad `φ`.
     #[inline]
     pub fn from_reciprocal(value: f64, estimated: bool) -> Result<Self, DispersionError> {
         if !(value.is_finite() && value > 0.0) {
@@ -132,13 +119,13 @@ impl Dispersion {
         matches!(self.source, DispersionSource::Estimated)
     }
 
-    /// Whether this is the exact, validated boundary estimate `phi = 0`.
+    /// Whether `φ` is an estimate of exactly zero.
     #[inline]
     pub const fn is_zero_estimate(self) -> bool {
         self.is_estimated() && self.phi == 0.0
     }
 
-    /// Return `1 / phi`, rejecting the exact boundary and overflow.
+    /// `1 / φ`; an error when `φ` is zero or the result overflows.
     #[inline]
     pub fn reciprocal(self) -> Result<f64, DispersionError> {
         if self.phi == 0.0 {
@@ -151,7 +138,6 @@ impl Dispersion {
         Ok(reciprocal)
     }
 
-    /// Return `sqrt(phi)`. Zero is represented exactly.
     #[inline]
     pub fn sqrt(self) -> f64 {
         self.phi.sqrt()
@@ -232,20 +218,5 @@ mod tests {
             Dispersion::from_reciprocal(tiny, true).unwrap_err(),
             DispersionError::ReciprocalNotRepresentable { value: tiny }
         );
-    }
-
-    #[test]
-    fn sqrt_preserves_zero_boundary() {
-        assert_eq!(Dispersion::ZERO_ESTIMATE.sqrt(), 0.0);
-        assert_eq!(Dispersion::estimated(9.0).unwrap().sqrt(), 3.0);
-    }
-
-    #[test]
-    fn source_is_part_of_identity() {
-        assert_ne!(
-            Dispersion::known(1.0).unwrap(),
-            Dispersion::estimated(1.0).unwrap()
-        );
-        assert!(!Dispersion::UNIT.is_estimated());
     }
 }

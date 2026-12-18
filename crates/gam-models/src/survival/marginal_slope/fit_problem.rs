@@ -1093,8 +1093,8 @@ fn rho_seed_and_domain(
         spec.timewiggle_block.as_ref().map_or(0, |wiggle| wiggle.ncols),
     )
     .map_err(FitFailure::input)?;
-    let (mut lower, mut upper) =
-        penalized_block_rho_domain(&acting_exit, spec.time_block.penalties.iter());
+    let (lower, upper) = penalized_block_rho_domain(&acting_exit, &spec.time_block.penalties);
+    let (mut lower, mut upper) = (lower.to_vec(), upper.to_vec());
     for surface in [marginal_design, slope_design] {
         seed.extend(
             block_log_lambda_seeds(
@@ -1112,7 +1112,7 @@ fn rho_seed_and_domain(
         upper.extend(hi.iter().copied());
     }
     for (design, penalties) in &extra.penalized_designs() {
-        let (lo, hi) = penalized_block_rho_domain(design, penalties.iter());
+        let (lo, hi) = penalized_block_rho_domain(design, penalties);
         lower.extend(lo);
         upper.extend(hi);
         seed.extend(penalties.iter().map(|_| 0.0));

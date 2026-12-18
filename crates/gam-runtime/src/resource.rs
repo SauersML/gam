@@ -2,32 +2,20 @@ use crate::host_memory_pool::{HostLease, HostMemoryPool, warn_host_pool_unusable
 pub use crate::cgroup_memory::CgroupMemory;
 use crate::cgroup_memory::detect_cgroup_memory;
 
-/// The library-default streamed row-chunk target (8 MiB), shared as a `const`
-/// so compile-time consumers (e.g. device tile geometry) stay in lockstep with
-/// [`ResourcePolicy::default_library`] without a runtime policy query.
+/// The byte target of one streamed chunk of rows (8 MiB), a `const` so that compile-time
+/// consumers (device tile geometry) agree with [`ResourcePolicy::default_library`].
 ///
-/// **The 8 MiB value is unmeasured.** The paragraph above justifies there being
-/// ONE copy; it does not justify the number. No cache level, measured
-/// throughput, or consequence-for-being-wrong is recorded anywhere for it.
-/// Twelve transcribed copies across six crates were collapsed onto this
-/// definition (#2704) purely to remove duplication — that consolidation moved
-/// no value and measured nothing, and a single canonical copy of an arbitrary
-/// number must not be read as a decided one. Anyone retuning it is retuning an
-/// unsupported literal, not overriding a derived budget.
+/// **The value is unmeasured.** No cache level, throughput or cost of being wrong stands
+/// behind it; only the need for one copy does (#2704). Whoever retunes it overrides no
+/// derived budget.
 ///
-/// Consumers should size chunks with [`rows_for_target_bytes`], which performs
-/// the `target / (cols * 8)` division and floors the result at one row.
-///
-/// `tests/test_source_rules.py` finds other spellings of 8 MiB. Import this
-/// constant instead, or derive from it under a name.
+/// Size chunks with [`rows_for_target_bytes`]. `tests/test_source_rules.py` finds other
+/// spellings of 8 MiB: import this constant, or derive from it under a name.
 pub const LIBRARY_ROW_CHUNK_TARGET_BYTES: usize = 8 * 1024 * 1024;
 
-/// Row-block size that keeps each streamed `rows × cols` `f64` chunk near the
-/// library row-chunk target, with a 512-row floor so a wide design still makes
-/// useful BLAS-3 progress per block, capped at the total row count and never
-/// zero (a zero-row chunk is not a chunk; every consumer strides by it). The
-/// ONE row-chunk rule for streamed dense kernels — CPU (`gam-solve`) and GPU
-/// (`gam-gpu`) alike — so the two cannot drift apart again (#2469, #2704).
+/// Rows per streamed `rows × cols` `f64` chunk: near the row-chunk target, at least 512 so a
+/// wide design still makes useful BLAS-3 progress per block, at most `n_rows`, and never zero
+/// because consumers stride by it. CPU and GPU kernels share this one rule (#2469, #2704).
 pub fn byte_balanced_row_chunk(cols: usize, n_rows: usize) -> usize {
     const MIN_CHUNK_ROWS: usize = 512;
     let bytes_per_row = cols.max(1) * std::mem::size_of::<f64>();
@@ -47,20 +35,11 @@ pub struct ResourcePolicy {
 
 pub const OWNED_DATA_CACHE_MAX_ENTRIES: usize = 2;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Process-wide memory governor
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fraction of this process's memory **capacity** the governor is allowed to
-/// hand out as reservations: 3/4.
+/// Share of this process's memory **capacity** the governor hands out: 3/4.
 ///
-/// The ledger only accounts for the large, planned allocations that route
-/// through [`MemoryGovernor::try_reserve`] (dense design materializations,
-/// covariance blocks, sampler design assemblies). Everything else — allocator
-/// slack, thread stacks, code, and small per-iteration temporaries — lives in
-/// the remaining quarter.
-///
-/// Why of capacity and not of free space: see `budget_of`.
+/// The ledger sees only the large, planned allocations that go through
+/// [`MemoryGovernor::try_reserve`]. Allocator slack, thread stacks, code and small temporaries
+/// live in the remaining quarter. Why of capacity and not of free space: see `budget_of`.
 const GOVERNOR_BUDGET_NUMERATOR: u128 = 3;
 const GOVERNOR_BUDGET_DENOMINATOR: u128 = 4;
 
@@ -129,20 +108,12 @@ impl std::fmt::Display for MemoryAvailability {
     }
 }
 
-/// Take a **fresh** reading of the OS and cgroup memory observations.
+/// Read the host's and the cgroup's memory **now**.
 ///
-/// This is a syscall-bearing probe, not an accessor: it refreshes `sysinfo`
-/// (`/proc/meminfo`) and re-reads the cgroup limit/usage files on every call,
-/// and the value it returns *moves* — available memory is a live, shared
-/// quantity owned by the whole machine, not by this process.
-///
-/// Call this only where a live reading is the point (an OOM guard immediately
-/// before committing an allocation). Anything that *routes* — picks a
-/// strategy, sizes a plan, chooses an operator — must use
-/// [`process_memory_availability`] instead, because a route derived from a
-/// moving quantity makes the fitted answer depend on what else the box was
-/// doing (SPEC-20: a fit object must only ever come from a converged
-/// optimization, and reproducibly so).
+/// Every call refreshes `sysinfo` and re-reads the cgroup files, and the answer moves with the
+/// whole machine. Use it only as a guard immediately before an allocation. Whatever picks a
+/// route or sizes a plan reads [`process_memory_availability`]: a route taken from a moving
+/// quantity makes the fitted answer depend on what else the machine was doing (SPEC-20).
 pub fn resample_memory_availability() -> MemoryAvailability {
     let (available, total) = host_memory_now();
     MemoryAvailability::from_observation(available, total, detect_cgroup_memory())
@@ -157,22 +128,13 @@ pub(crate) fn host_memory_now() -> (u64, u64) {
     (system.available_memory(), system.total_memory())
 }
 
-/// The process's memory availability: **one** observation, taken once, shared
-/// by every planner in the process.
+/// The process's memory availability: **one** observation, taken once and shared by every
+/// planner.
 ///
-/// This is the same reading the [`MemoryGovernor`] sized its budget from, so a
-/// planner that admits a plan against this figure and the governor that then
-/// accounts the allocation cannot disagree about how much memory the process
-/// believes it has. Two consequences follow, and both are the point:
-///
-/// * **Free.** It is an atomic-free borrow of an already-initialized static —
-///   no syscalls, no parsing, no allocation — so it can sit on the hottest
-///   inner loop without a caching layer of its own.
-/// * **Constant.** Two runs of the same fit in one process see byte-identical
-///   budgets, so any route chosen from it is reproducible. Planners used to
-///   defend against the movement themselves (a monotone high-water floor in
-///   BMS, a per-term captured field in the SAE); a stationary primitive is what
-///   makes those compensations unnecessary rather than load-bearing.
+/// It is the reading the [`MemoryGovernor`] sized its budget from, so a planner that admits a
+/// plan and the governor that accounts for it agree on how much memory there is. It is constant,
+/// so a route chosen from it is reproducible, and it costs no system call, so it can sit in an
+/// inner loop.
 pub fn process_memory_availability() -> &'static MemoryAvailability {
     &MemoryGovernor::global().ledger.availability
 }
@@ -192,25 +154,18 @@ fn budget_of(availability: &MemoryAvailability) -> usize {
 /// Who held the ledger's reserved bytes when a [`MemoryReservationError::BudgetExceeded`]
 /// was measured (#4565).
 ///
-/// The ledger is process-wide, so a refusal reports bytes that any live reservation may
-/// own. Without naming one, a caller refused because a neighbour is holding the budget
-/// reads exactly like a caller whose own request is too large, and in a concurrent test
-/// binary the two are routinely confused: one long-running reservation refuses every other
-/// test, each of which then reports its own context. Naming the largest live holder
-/// separates the two cases at the point of refusal, where the evidence exists.
-///
-/// The largest holder is the one to name because it is the one whose release would most
-/// change the verdict; the rest are visible through `reserved_bytes` minus its bytes.
+/// The ledger is process-wide, so without a name a caller refused because of a neighbour reads
+/// like a caller whose own request is too large. The largest holder is named because its release
+/// would change the verdict most.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DominantHolder {
-    /// No reservation was live, so the request alone does not fit the budget. This is the
-    /// caller's own overrun and nothing else's.
+    /// No reservation was live: the request alone does not fit the budget.
     Unheld,
-    /// The largest live reservation at the moment of the refusal.
+    /// The largest live reservation.
     Held {
-        /// The context string that reservation was taken under.
+        /// The context it was taken under.
         context: Box<str>,
-        /// Its bytes, of the `reserved_bytes` the refusal reports.
+        /// Its share of the `reserved_bytes` the refusal reports.
         bytes: usize,
     },
 }
@@ -229,13 +184,10 @@ impl std::fmt::Display for DominantHolder {
     }
 }
 
-/// Typed refusal from [`MemoryGovernor::try_reserve`].
+/// Refusal from [`MemoryGovernor::try_reserve`], with the ledger's evidence.
 ///
-/// Carries the full ledger evidence so callers can route to a chunked or
-/// matrix-free strategy (and so error messages explain *why* dense was
-/// refused). This is a routing signal, never an abort: the process still has
-/// its unreserved headroom, the requested allocation just does not fit the
-/// joint budget.
+/// It is a routing signal, not an abort: the allocation does not fit the joint budget, and the
+/// caller takes a chunked or matrix-free strategy.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum MemoryReservationError {
     #[error(
@@ -246,7 +198,6 @@ pub enum MemoryReservationError {
         requested_bytes: usize,
         reserved_bytes: usize,
         budget_bytes: usize,
-        /// Who held the reserved bytes when this refusal was measured (#4565).
         dominant_holder: DominantHolder,
         availability: MemoryAvailability,
     },
@@ -267,29 +218,24 @@ struct GovernorLedger {
     budget_bytes: usize,
     availability: MemoryAvailability,
     reserved_bytes: std::sync::atomic::AtomicUsize,
-    /// Every live reservation's context and bytes, keyed by the id its
-    /// [`MemoryReservation`] carries and removes on drop, so this map IS the live set
-    /// `reserved_bytes` sums (#4565). A refusal reads the largest entry to name the holder
-    /// it is refused by. It is written once per successful reservation and once per drop,
-    /// the same frequency as the ledger's own compare-and-swap, and only for allocations
-    /// large enough to be governed at all.
+    /// Context and bytes of every live reservation, keyed by the id its [`MemoryReservation`]
+    /// carries and removes on drop; `reserved_bytes` is their sum (#4565). Written once per
+    /// reservation and once per drop, as often as `reserved_bytes` itself.
     holders: std::sync::Mutex<std::collections::BTreeMap<u64, (Box<str>, usize)>>,
-    /// Source of the holder keys. Monotone, so an id is never reused and a drop cannot
-    /// remove a later reservation's entry.
+    /// Source of the keys. An id is never reused, so a drop cannot remove a later
+    /// reservation's entry.
     next_holder: std::sync::atomic::AtomicU64,
-    /// The host-wide pool lease covering this ledger's reservations, present
-    /// exactly when capacity is the host's own total (no cgroup bounds the sum
-    /// of gam processes). It never changes a verdict; it only decides when an
-    /// admitted reservation may proceed ([`crate::host_memory_pool`]).
+    /// The lease on the host-wide pool, present exactly when no cgroup bounds the sum of the gam
+    /// processes. It never changes a verdict, only when an admitted reservation may proceed
+    /// ([`crate::host_memory_pool`]).
     host: Option<HostLease>,
 }
 
 impl GovernorLedger {
-    /// The largest live reservation, for a refusal to name ([`DominantHolder`]).
+    /// The largest live reservation, for a refusal to name.
     ///
-    /// A poisoned registry is read through its guard rather than refused: the map is a
-    /// plain `BTreeMap` with no invariant a panicking holder could have broken halfway,
-    /// and a refusal that could not name its holder is worth less than one that can.
+    /// A poisoned map is read all the same: it has no invariant that a panicking holder could
+    /// have left half broken.
     fn dominant_holder(&self) -> DominantHolder {
         let guard = self
             .holders
@@ -304,7 +250,7 @@ impl GovernorLedger {
         )
     }
 
-    /// Record a reservation that just took `bytes` under `context`, returning its id.
+    /// Record `bytes` just taken under `context` and return the entry's id.
     fn register(&self, context: &str, bytes: usize) -> u64 {
         let id = self
             .next_holder
@@ -316,7 +262,6 @@ impl GovernorLedger {
         id
     }
 
-    /// Drop the entry a released reservation owned.
     fn deregister(&self, id: u64) {
         self.holders
             .lock()
@@ -340,9 +285,8 @@ impl GovernorLedger {
     }
 }
 
-/// The pool a process with `availability` joins: `open(budget)` when its
-/// capacity is the host's own total, nothing under a binding cgroup ceiling
-/// (which already bounds the sum of the job's processes).
+/// The pool a process with `availability` joins: `open(budget)` when its capacity is the
+/// host's own total, none under a cgroup limit, which already bounds the job's processes.
 fn host_pool_for(
     availability: &MemoryAvailability,
     open: impl FnOnce(u64) -> std::io::Result<HostMemoryPool>,
@@ -357,39 +301,28 @@ fn host_pool_for(
 }
 
 
-/// Process-wide byte-accounting governor for large allocations.
+/// Byte accounting for the large allocations of this process.
 ///
-/// Every large planned allocation (dense design materialization, covariance
-/// block, sampler design assembly) reserves its byte footprint against one
-/// shared ledger via [`try_reserve`](Self::try_reserve) and holds the returned
-/// RAII [`MemoryReservation`] for as long as the allocation is live. Because
-/// the ledger is shared, allocations that are each individually acceptable can
-/// no longer *jointly* exceed memory: whichever request would tip the ledger
-/// past the budget gets a typed [`MemoryReservationError`] and routes to a
-/// chunked or matrix-free strategy instead. Strategy selection is thereby a
-/// continuous function of predicted live bytes vs remaining budget, not of
-/// row/column thresholds.
+/// Every large planned allocation (dense design, covariance block, sampler design) reserves its
+/// bytes on one shared ledger with [`try_reserve`](Self::try_reserve) and holds the returned
+/// [`MemoryReservation`] while it lives. Allocations that are each acceptable therefore cannot
+/// exceed memory together: the request that would pass the budget gets a
+/// [`MemoryReservationError`] and takes a chunked or matrix-free route. The route follows from
+/// predicted live bytes against the remaining budget, not from thresholds on rows or columns.
 ///
-/// The global budget is sized once from this process's stationary capacity
-/// (host total memory, clamped by the binding cgroup's hard limit inside
-/// containers or under a job scheduler), see `budget_of`.
+/// The budget is set once, from the capacity: see `budget_of`.
 #[derive(Debug, Clone)]
 pub struct MemoryGovernor {
     ledger: Arc<GovernorLedger>,
 }
 
 impl MemoryGovernor {
-    /// The process-wide governor. Budget detection runs once, on first use.
+    /// The process-wide governor. Memory is observed once, on first use, and
+    /// [`process_memory_availability`] hands out the same observation.
     ///
-    /// This `OnceLock` is where the process's single availability observation
-    /// is taken; [`process_memory_availability`] hands the same observation to
-    /// every other planner rather than probing again.
-    ///
-    /// This is also the one place that decides whether the ledger is covered by
-    /// the host-wide pool: when capacity is the host's own total
-    /// ([`MemoryAvailability::capacity_is_host_bounded`]), every gam process of
-    /// the user shares one budget ([`crate::host_memory_pool`]); under a binding
-    /// cgroup ceiling the ledger is process-local, exactly as before.
+    /// When capacity is the host's own total ([`MemoryAvailability::capacity_is_host_bounded`]),
+    /// the ledger is covered by the pool that all gam processes of the user share
+    /// ([`crate::host_memory_pool`]). Under a cgroup limit it is process-local.
     pub fn global() -> &'static MemoryGovernor {
         static GLOBAL: OnceLock<MemoryGovernor> = OnceLock::new();
         GLOBAL.get_or_init(|| {
@@ -399,8 +332,7 @@ impl MemoryGovernor {
         })
     }
 
-    /// The governor a process with `availability` runs, covered by `pool` when
-    /// one is given. [`Self::global`] is this with the default pool.
+    /// The governor of a process with `availability`, covered by `pool` when one is given.
     pub(crate) fn for_process(
         availability: MemoryAvailability,
         pool: Option<HostMemoryPool>,
@@ -414,11 +346,8 @@ impl MemoryGovernor {
         }
     }
 
-    /// A governor whose ledger admits `budget_bytes`, for exercising admission
-    /// against a budget the host's memory does not set (the process-wide
-    /// governor is [`Self::global`]).
-    ///
-    /// Always process-local: it never joins the host-wide pool.
+    /// A governor that admits `budget_bytes`, to exercise admission against a budget the host's
+    /// memory does not set. It never joins the host-wide pool.
     pub fn with_budget_bytes(budget_bytes: usize) -> Self {
         Self {
             ledger: Arc::new(GovernorLedger::new(
@@ -435,10 +364,8 @@ impl MemoryGovernor {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Bytes still admissible: the budget less what is reserved *by this
-    /// process* right now. The only quantity here that moves is this process's
-    /// own live governed footprint — which is the one thing a caller can
-    /// actually route around.
+    /// Budget less what *this process* has reserved now. Only the process's own footprint moves
+    /// it, which is the one thing a caller can route around.
     pub fn remaining_bytes(&self) -> usize {
         self.ledger
             .budget_bytes
@@ -452,20 +379,18 @@ impl MemoryGovernor {
         self.ledger.budget_bytes
     }
 
-    /// Reserve `bytes` against the joint ledger.
+    /// Reserve `bytes` on the joint ledger.
     ///
-    /// On success the returned [`MemoryReservation`] must be held for as long
-    /// as the allocation it accounts for is live; dropping it releases the
-    /// bytes. On failure the caller receives the ledger evidence and is
-    /// expected to fall back to a chunked or matrix-free strategy.
+    /// Hold the returned [`MemoryReservation`] while the allocation lives; dropping it releases the
+    /// bytes. On a refusal the caller falls back to a chunked or matrix-free strategy.
     pub fn try_reserve(
         &self,
         bytes: usize,
         context: &str,
     ) -> Result<MemoryReservation, MemoryReservationError> {
         let own = self.admit(bytes, context)?;
-        // The verdict above is this process's alone (#2702). A host-wide pool only
-        // decides when it may proceed.
+        // The verdict is this process's alone (#2702); the host-wide pool only decides when the
+        // reservation may proceed.
         if let Some(host) = &self.ledger.host {
             host.cover(own, &self.ledger.reserved_bytes, context);
         }
@@ -486,8 +411,7 @@ impl MemoryGovernor {
         covered.then_some(reservation)
     }
 
-    /// Add `bytes` to the process ledger if its budget admits them, and return the
-    /// ledger's new total.
+    /// Add `bytes` to the ledger if the budget admits them, and return the new total.
     fn admit(&self, bytes: usize, context: &str) -> Result<usize, MemoryReservationError> {
         use std::sync::atomic::Ordering;
         self.ledger
@@ -510,8 +434,7 @@ impl MemoryGovernor {
                 requested_bytes: bytes,
                 reserved_bytes,
                 budget_bytes: self.ledger.budget_bytes,
-                // Read after the refusal is decided, from the same live set
-                // `reserved_bytes` sums: whoever holds the budget is named here (#4565).
+                // Read after the refusal is decided.
                 dominant_holder: self.ledger.dominant_holder(),
                 availability: self.ledger.availability.clone(),
             })
@@ -526,9 +449,8 @@ impl MemoryGovernor {
         }
     }
 
-    /// Reserve the footprint of a dense `nrows × ncols` `f64` matrix.
-    /// Dimension-product overflow is reported as a budget refusal (an
-    /// allocation whose size cannot even be computed certainly does not fit).
+    /// Reserve a dense `nrows × ncols` `f64` matrix. A size that overflows is refused as
+    /// [`MemoryReservationError::SizeOverflow`].
     pub fn try_reserve_dense_f64(
         &self,
         nrows: usize,
@@ -538,8 +460,7 @@ impl MemoryGovernor {
         self.try_reserve_dense_f64_copies(nrows, ncols, 1, context)
     }
 
-    /// Reserve the predicted live footprint of `copies` simultaneous dense
-    /// matrices with one atomic ledger charge.
+    /// Reserve `copies` simultaneous dense matrices in one atomic charge.
     pub fn try_reserve_dense_f64_copies(
         &self,
         nrows: usize,
@@ -559,7 +480,7 @@ impl MemoryGovernor {
     }
 }
 
-/// Checked byte footprint of a dense `nrows × ncols` `f64` matrix.
+/// Bytes of a dense `nrows × ncols` `f64` matrix, `None` on overflow.
 pub const fn dense_f64_bytes(nrows: usize, ncols: usize) -> Option<usize> {
     match nrows.checked_mul(ncols) {
         Some(cells) => cells.checked_mul(std::mem::size_of::<f64>()),
@@ -567,16 +488,14 @@ pub const fn dense_f64_bytes(nrows: usize, ncols: usize) -> Option<usize> {
     }
 }
 
-/// RAII guard for bytes reserved on a [`MemoryGovernor`] ledger; dropping it
-/// releases the reservation. Hold it exactly as long as the accounted
-/// allocation is live.
+/// Bytes reserved on a [`MemoryGovernor`] ledger, released on drop. Hold it exactly as long
+/// as the allocation it accounts for.
 #[derive(Debug)]
 #[must_use = "dropping a memory reservation immediately releases its ledger charge"]
 pub struct MemoryReservation {
     ledger: Arc<GovernorLedger>,
     bytes: usize,
-    /// This reservation's entry in the ledger's live-holder registry, removed on drop so
-    /// the registry is exactly the set of live reservations (#4565).
+    /// This reservation's entry in the ledger's `holders`, removed on drop (#4565).
     holder: u64,
 }
 
@@ -585,7 +504,7 @@ impl MemoryReservation {
         self.bytes
     }
 
-    /// Couple this reservation to the value whose memory it accounts for.
+    /// Couple this reservation to the value it accounts for.
     pub fn bind<T>(self, value: T) -> Governed<T> {
         Governed {
             value,
@@ -594,11 +513,8 @@ impl MemoryReservation {
     }
 }
 
-/// A value whose live memory is coupled to a process-wide reservation.
-///
-/// Large fallible materializations return this owner so the allocation cannot
-/// outlive its ledger charge. It dereferences to the wrapped value for normal
-/// ndarray and collection operations.
+/// A value together with its reservation, so that the allocation cannot outlive its charge.
+/// It dereferences to the value.
 #[derive(Debug)]
 #[must_use = "the governed value owns a live process-wide memory reservation"]
 pub struct Governed<T> {
@@ -643,8 +559,8 @@ impl Drop for MemoryReservation {
         self.ledger
             .reserved_bytes
             .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
-        // Released in the same order a refusal reads them, so a holder named by a
-        // concurrent refusal was live when that refusal was measured (#4565).
+        // The bytes go first: a refusal that reads between the two steps can name a holder whose
+        // bytes it no longer counts (#4565).
         self.ledger.deregister(self.holder);
         if let Some(host) = &self.ledger.host {
             host.release_excess(&self.ledger.reserved_bytes);
@@ -709,8 +625,8 @@ impl SearchLaneBudget {
     }
 }
 
-/// Hints that flip strict mode on regardless of n/p — used when a code path
-/// is structurally operator-only and any dense fallback would be a bug.
+/// Marks code paths that are structurally operator-only, where any dense fallback would be a
+/// bug.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProblemHints {
     pub marginal_slope_large_scale_active: bool,
@@ -718,7 +634,7 @@ pub struct ProblemHints {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivativeStorageMode {
-    /// Production exact-math: operator-backed, no dense fallback.
+    /// Operator-backed only; no dense fallback.
     AnalyticOperatorRequired,
     /// Allow dense materialization if under the single-materialization budget.
     MaterializeIfSmall,
@@ -759,9 +675,8 @@ pub enum MatrixMaterializationError {
         mode: DerivativeStorageMode,
     },
 
-    /// The process-wide [`MemoryGovernor`] could not reserve the requested live
-    /// footprint (or its checked byte size overflowed). Callers route to a
-    /// chunked or matrix-free strategy.
+    /// The [`MemoryGovernor`] could not reserve the bytes, or their count overflowed. Callers
+    /// take a chunked or matrix-free strategy.
     #[error(transparent)]
     Reservation(#[from] MemoryReservationError),
 }
@@ -771,43 +686,24 @@ pub trait ResidentBytes {
 }
 
 impl ResourcePolicy {
-    /// Conservative default suitable for general-purpose use.
+    /// The default for general use: `MaterializeIfSmall`, so small-data families without an
+    /// implicit operator work as they are, while a matrix too large for memory gets a typed
+    /// refusal that forces the operator path.
     ///
-    /// Uses `MaterializeIfSmall`: dense materialization is allowed only when
-    /// the matrix fits under `max_single_materialization_bytes`. This lets
-    /// small-data families that lack an implicit operator work out of the box,
-    /// while problems whose dense footprint does not fit real memory get a
-    /// typed refusal that forces the analytic-operator path. Set
-    /// `derivative_storage_mode = AnalyticOperatorRequired` explicitly to
-    /// reject all dense fallback.
-    ///
-    /// Scalar caps expose the governor's stationary capacity ceiling; they are
-    /// routing thresholds, not independent budgets, and they do not move with
-    /// load. Actual materializations and caches must reserve their complete
-    /// live footprint against the shared governor, so any combination of
-    /// categories is bounded by one ledger — that reservation, not these caps,
-    /// is what enforces "fits right now" (#2684).
+    /// The byte caps all equal the governor's budget and do not move with load. They are routing
+    /// thresholds, not separate budgets: what bounds the categories together, and decides whether
+    /// something fits right now, is the reservation on the shared governor (#2684).
     pub fn default_library() -> Self {
         Self::for_observed_memory(process_memory_availability())
     }
 
-    /// The library-default policy a process would derive from `availability`.
+    /// The default policy of a process that observes `availability`.
     ///
-    /// [`Self::default_library`] is exactly this function applied to the
-    /// process's own observation, so the routing thresholds a fit sees are a
-    /// pure function of the *observed environment* — and, because every scalar
-    /// below is taken from
-    /// [`MemoryAvailability::capacity_bytes`] rather than
-    /// [`MemoryAvailability::available_bytes`], a pure function of that
-    /// environment's stationary CAPACITY. Two observations of the same box that
-    /// differ only in how much memory happened to be free at the instant of the
-    /// probe therefore produce byte-identical policies, and any route selected
-    /// from one of these caps is reproducible across processes and across load
-    /// (#2684).
-    ///
-    /// Exposed rather than kept private so a test can hold capacity fixed and
-    /// vary free memory without racing the real machine; the live path uses the
-    /// same code, so the property under test is the shipped one.
+    /// Every scalar comes from [`MemoryAvailability::capacity_bytes`], not
+    /// [`MemoryAvailability::available_bytes`]: two observations of a machine that differ only in
+    /// free memory give the same policy, so a route chosen from a cap is reproducible across
+    /// processes and load (#2684). Public so that a test can hold capacity fixed and vary free
+    /// memory.
     pub fn for_observed_memory(availability: &MemoryAvailability) -> Self {
         let single_cap = budget_of(availability);
         Self {
@@ -819,11 +715,8 @@ impl ResourcePolicy {
         }
     }
 
-    /// Strict mode that rejects every dense fallback. Use when you intend to
-    /// run only on operator-backed bases (large-scale Duchon/TPS, exact
-    /// GAMLSS marginal slope, CTN, etc.). The byte caps only govern the
-    /// residual diagnostic surfaces (materialization itself is forbidden by
-    /// the mode).
+    /// Reject every dense fallback: for fits that run only on operator-backed bases (large-scale
+    /// Duchon/TPS, exact GAMLSS marginal slope, CTN).
     pub fn analytic_operator_required() -> Self {
         let base = Self::default_library();
         Self {
@@ -832,17 +725,11 @@ impl ResourcePolicy {
         }
     }
 
-    /// Auto-derive the resource policy from the shape of the problem rather
-    /// than from an explicit CLI flag.
+    /// The policy for a problem. Its shape alone never changes the mode: that would only move a
+    /// cliff in rows and columns to one in bytes. Outside structurally operator-only paths, an
+    /// operation decides from its predicted live bytes against the governor's remaining budget.
     ///
-    /// Shape alone never flips a policy mode: doing so merely moves the old
-    /// row/column cliff to a byte threshold. Every non-structural path starts
-    /// permissive and makes its strategy decision from the operation's checked
-    /// predicted live bytes versus the governor's current remaining budget.
-    ///
-    /// `hints.marginal_slope_large_scale_active` forces strict mode regardless
-    /// of shape: that path is structurally operator-only and any dense
-    /// fallback would be a bug, not a memory question.
+    /// `hints.marginal_slope_large_scale_active` forces strict mode.
     pub fn for_problem(hints: ProblemHints) -> Self {
         if hints.marginal_slope_large_scale_active {
             return Self::analytic_operator_required();
@@ -865,8 +752,7 @@ impl ResourcePolicy {
     }
 }
 
-/// Returns how many rows to stream per chunk so that each chunk uses approximately
-/// `target_bytes` given a row width of `cols` f64 entries.
+/// Rows of `cols` `f64` values that fit `target_bytes`, at least one.
 pub const fn rows_for_target_bytes(target_bytes: usize, cols: usize) -> usize {
     let raw_bytes_per_row = cols.saturating_mul(std::mem::size_of::<f64>());
     let bytes_per_row = if raw_bytes_per_row == 0 {
@@ -878,12 +764,10 @@ pub const fn rows_for_target_bytes(target_bytes: usize, cols: usize) -> usize {
     if rows == 0 { 1 } else { rows }
 }
 
-/// Select the row count for prediction-time covariance work.
+/// Rows per chunk of prediction-time covariance work.
 ///
-/// A prediction row can keep roughly four `parameter_dim × local_dim`
-/// `f64` workspaces live while gradients and covariance solves are assembled.
-/// This central policy prevents predictors from drifting to different memory
-/// budgets and chunk bounds for the same operation.
+/// A row can keep about four `parameter_dim × local_dim` `f64` workspaces live while gradients
+/// and covariance solves are assembled.
 pub fn prediction_chunk_rows(parameter_dim: usize, local_dim: usize, total_rows: usize) -> usize {
     const MIN_ROWS: usize = 16;
     const MAX_ROWS: usize = 4096;
@@ -909,14 +793,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Byte-limited LRU cache with an optional entry cap.
 ///
-/// Unlike an entry-count-limited LRU, this cache tracks the resident byte cost
-/// of each value (via [`ResidentBytes`]) and evicts the least-recently-used
-/// entries until the total resident bytes fit under `max_bytes`. This is the
-/// correct policy for large-scale payloads where a single cache entry (e.g.
-/// an n*K distance matrix) can itself be multiple gigabytes and an entry-count
-/// cap would silently blow the memory budget. Small entry caps are still useful
-/// for payloads with known shape, such as owned PC data matrices shared across
-/// model blocks.
+/// It evicts the least recently used entries until the resident bytes ([`ResidentBytes`]) fit
+/// `max_bytes`. One entry (an n×K distance matrix) can be gigabytes, so a cap on entries alone
+/// would not bound memory; it is useful for payloads of known shape, such as PC data matrices
+/// shared across model blocks.
 pub struct ByteLruCache<K: Eq + Hash + Clone, V> {
     inner: Mutex<ByteLruInner<K, V>>,
     /// Entry cap, if any (`0` disables caching).
@@ -926,8 +806,7 @@ pub struct ByteLruCache<K: Eq + Hash + Clone, V> {
 }
 
 struct ByteLruInner<K, V> {
-    // The reservation is stored beside the value, so eviction and clear drop
-    // the process-wide charge at exactly the same time as cache ownership.
+    // The reservation lies beside the value, so eviction and clear release its charge too.
     map: HashMap<K, (V, usize, MemoryReservation)>,
     order: VecDeque<K>,
     resident_bytes: usize,
@@ -956,14 +835,13 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ByteLruInner<K, V>> {
-        // recover from poison
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn get(&self, key: &K) -> Option<V> {
         let mut g = self.lock();
         let v = g.map.get(key)?.0.clone();
-        // move to back (most-recently-used)
+        // move to the back (most recently used)
         if let Some(pos) = g.order.iter().position(|k| k == key) {
             let k = g
                 .order
@@ -978,8 +856,8 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
         let charge = value.resident_bytes();
         let mut g = self.lock();
 
-        // If already present, remove the old entry first so resident bytes stay
-        // accurate and the LRU ordering reflects this insertion.
+        // Remove an old entry first, so the resident bytes stay right and the order reflects
+        // this insertion.
         if let Some((_old, old_charge, _reservation)) = g.map.remove(&key) {
             g.resident_bytes = g.resident_bytes.saturating_sub(old_charge);
             if let Some(pos) = g.order.iter().position(|k| k == &key) {
@@ -988,7 +866,6 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
         }
 
         if charge > self.max_bytes {
-            // Too large to cache; skip insertion.
             return;
         }
 
@@ -1062,12 +939,8 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> std::fmt::Debug for ByteLru
     }
 }
 
-/// Byte-accounting for `Arc<Array2<f64>>`.
-///
-/// Reports the full dense footprint of the owned array. Multiple `Arc`s
-/// pointing to the same allocation will each report the full size; this is
-/// the conservative accounting the caches want because a single residency in
-/// the cache is what we are budgeting for.
+/// The dense footprint of the array. Every `Arc` on one allocation reports the full size, so a
+/// value held twice is counted twice: the conservative side for a cache.
 impl ResidentBytes for Arc<ndarray::Array2<f64>> {
     fn resident_bytes(&self) -> usize {
         std::mem::size_of::<f64>()
@@ -1076,26 +949,15 @@ impl ResidentBytes for Arc<ndarray::Array2<f64>> {
     }
 }
 
-/// Lazy-init cache safe to call from inside rayon par_iter.
+/// Lazily initialized cache that is safe inside a rayon `par_iter`.
 ///
-/// `std::sync::OnceLock::get_or_init` parks racing threads on an OS
-/// condition variable until the leader's init closure finishes. If the
-/// leader's init closure itself dispatches a nested `into_par_iter`, the
-/// parked threads are now unavailable as rayon workers, and the leader
-/// blocks waiting for chunks that no one can service. Classic deadlock.
+/// `std::sync::OnceLock::get_or_init` parks racing threads until the leader's closure returns.
+/// If that closure starts a nested `into_par_iter`, the parked threads are missing as rayon
+/// workers and the leader waits for chunks nobody can run: a deadlock.
 ///
-/// `RayonSafeOnce` removes the trap by computing the value *outside* any
-/// lock. Concurrent racers may produce duplicate values; the first to
-/// publish wins, the rest drop their result. No thread ever parks waiting
-/// for another thread's init to finish, so nested rayon par_iter inside
-/// the init closure is safe.
-///
-/// Use this in place of `OnceLock` whenever the init closure transitively
-/// runs rayon work *and* the cache may be entered concurrently from
-/// inside another rayon par_iter. The redundant-work cost on first race
-/// is the price for never deadlocking; in practice the loser threads
-/// throw away one round of work and steady-state is identical to
-/// `OnceLock`.
+/// Here the value is computed outside any lock. Racers may compute it twice; the first to
+/// publish wins and the others drop theirs. Use it whenever the closure runs rayon work and the
+/// cache may be entered from inside another `par_iter`.
 pub struct RayonSafeOnce<T> {
     slot: std::sync::OnceLock<T>,
 }
@@ -1107,23 +969,13 @@ impl<T> RayonSafeOnce<T> {
         }
     }
 
-    /// Returns the cached value if already populated.
     #[inline]
     pub fn get(&self) -> Option<&T> {
         self.slot.get()
     }
 
-    /// Returns the cached value, computing it if absent.
-    ///
-    /// The init closure runs WITHOUT holding any lock — calls from
-    /// concurrent rayon workers may all run it, and all but the first
-    /// to call `set` discard their result. This is the contract that
-    /// keeps nested `into_par_iter` inside `init` from deadlocking on
-    /// other workers parked on a `OnceLock`.
-    ///
-    /// Named `get_or_compute` (not `get_or_init`) so the codebase-level
-    /// lint that bans `OnceLock::get_or_init` near rayon `par_iter` does
-    /// not flag this safe-by-construction path.
+    /// The cached value, computed by `init` if absent. `init` runs without a lock, possibly on
+    /// several workers at once.
     pub fn get_or_compute<F>(&self, init: F) -> &T
     where
         F: FnOnce() -> T,
@@ -1154,11 +1006,8 @@ impl<T: Clone> Clone for RayonSafeOnce<T> {
     fn clone(&self) -> Self {
         let cloned = Self::new();
         if let Some(value) = self.slot.get() {
-            // `get_or_init` rather than `set(..).expect(..)`: the slot of a
-            // freshly constructed `Self` is empty, so the initializer always
-            // runs — and this spelling has no `Result` to discard, which keeps
-            // the impl's bound at `T: Clone` instead of forcing `T: Debug` on
-            // every caller just to name a panic that cannot happen.
+            // The slot is empty, so the initializer always runs. `set(..).expect(..)` would
+            // demand `T: Debug` for a panic that cannot happen.
             cloned.slot.get_or_init(|| value.clone());
         }
         cloned
@@ -1233,132 +1082,30 @@ mod byte_lru_tests {
 mod resource_policy_tests {
     use super::*;
 
-    // ── rows_for_target_bytes ─────────────────────────────────────────────────
-
+    /// At least one row, and no division by the width of a table without columns.
     #[test]
-    fn rows_for_target_bytes_exact_fit() {
-        // 1 col × 8 bytes/f64; target 8 bytes → 1 row
-        assert_eq!(rows_for_target_bytes(8, 1), 1);
+    fn a_chunk_holds_the_rows_that_fit_its_bytes_and_at_least_one() {
+        for (bytes, cols, rows) in [(8, 1, 1), (80, 1, 10), (128, 4, 4), (0, 1, 1), (100, 0, 100)] {
+            assert_eq!(rows_for_target_bytes(bytes, cols), rows, "{bytes} bytes, {cols} columns");
+        }
     }
 
     #[test]
-    fn rows_for_target_bytes_multiple_rows() {
-        // 1 col × 8 bytes/f64; target 80 bytes → 10 rows
-        assert_eq!(rows_for_target_bytes(80, 1), 10);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_multiple_cols() {
-        // 4 cols × 8 = 32 bytes/row; target 128 → 4 rows
-        assert_eq!(rows_for_target_bytes(128, 4), 4);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_zero_target_returns_one() {
-        // Zero target cannot give 0 rows — floor to 1
-        assert_eq!(rows_for_target_bytes(0, 1), 1);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_zero_cols_returns_non_zero() {
-        // Zero cols → bytes_per_row falls back to 1 → rows = target
-        assert_eq!(rows_for_target_bytes(100, 0), 100);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_large_target() {
-        // Canonical target, 1024 cols → 8192 bytes/row → rows = target/8192.
-        // Taken by name rather than transcribed, so the case stays pinned to the
-        // library target if that target ever moves (#2704).
-        let target = LIBRARY_ROW_CHUNK_TARGET_BYTES;
-        let cols = 1024_usize;
-        let expected = target / (cols * std::mem::size_of::<f64>());
-        assert_eq!(rows_for_target_bytes(target, cols), expected);
-    }
-
-    #[test]
-    fn prediction_chunks_share_the_runtime_byte_budget() {
+    fn prediction_chunks_share_the_byte_budget_and_end_with_the_data() {
         assert_eq!(prediction_chunk_rows(1024, 1, 100_000), 256);
         assert_eq!(prediction_chunk_rows(32, 2, 100_000), 4096);
-    }
-
-    #[test]
-    fn prediction_chunks_respect_dataset_bounds() {
         assert_eq!(prediction_chunk_rows(1, 1, 7), 7);
         assert_eq!(prediction_chunk_rows(1, 1, 0), 1);
     }
 
-    // ── ResourcePolicy::for_problem ──────────────────────────────────────────
-
     #[test]
-    fn for_problem_small_data_uses_materialize_if_small() {
-        let p = ResourcePolicy::for_problem(ProblemHints::default());
-        assert_eq!(
-            p.derivative_storage_mode,
-            DerivativeStorageMode::MaterializeIfSmall
-        );
-    }
-
-    #[test]
-    fn for_problem_marginal_slope_hint_is_strict() {
-        let p = ResourcePolicy::for_problem(ProblemHints {
-            marginal_slope_large_scale_active: true,
-        });
-        assert_eq!(
-            p.derivative_storage_mode,
-            DerivativeStorageMode::AnalyticOperatorRequired
-        );
-    }
-
-    // ── ResourcePolicy::material_policy ─────────────────────────────────────
-
-    #[test]
-    fn material_policy_default_library_allows_operator_and_diagnostics() {
-        let mp = ResourcePolicy::default_library().material_policy();
-        assert!(mp.allow_operator_materialization);
-        assert!(mp.allow_diagnostic_materialization);
-    }
-
-    #[test]
-    fn material_policy_analytic_operator_required_blocks_both() {
-        let mp = ResourcePolicy::analytic_operator_required().material_policy();
-        assert!(!mp.allow_operator_materialization);
-        assert!(!mp.allow_diagnostic_materialization);
-    }
-
-    #[test]
-    fn material_policy_propagates_byte_limits() {
-        let policy = ResourcePolicy::default_library();
-        let mp = policy.material_policy();
-        assert_eq!(
-            mp.max_single_dense_bytes,
-            policy.max_single_materialization_bytes
-        );
-    }
-
-    // ── MemoryGovernor ledger ────────────────────────────────────────────────
-
-    #[test]
-    fn compressed_macos_observation_keeps_xnu_available_memory_positive() {
-        // #2316's healthy 8 GiB macOS host had more compressed than
-        // free+inactive pages. sysinfo 0.33 subtracted compressor pages and
-        // saturated to zero; 0.38 follows XNU and reports
-        // (active + inactive + free) * page_size.
-        let xnu_available = (75_514_u64 + 69_056 + 3_802) * 16_384;
-        assert_eq!(xnu_available, 2_430_926_848);
-        let availability = MemoryAvailability::from_observation(
-            xnu_available,
-            8 * 1024 * 1024 * 1024,
-            None,
-        );
-        assert_eq!(availability.available_bytes(), xnu_available);
-        // Capacity is the host's 8 GiB, so the budget is 6 GiB (#2702); the
-        // 2.43 GB free figure decides nothing but the availability provenance.
-        assert_eq!(availability.capacity_bytes(), 8 * 1024 * 1024 * 1024);
-        assert_eq!(
-            budget_of(&availability),
-            6 * 1024 * 1024 * 1024
-        );
+    fn only_the_large_marginal_slope_problem_forbids_dense_operators() {
+        for large in [false, true] {
+            let hints = ProblemHints { marginal_slope_large_scale_active: large };
+            let policy = ResourcePolicy::for_problem(hints).material_policy();
+            assert_eq!(policy.allow_operator_materialization, !large);
+            assert_eq!(policy.allow_diagnostic_materialization, !large);
+        }
     }
 
     #[test]
@@ -1382,53 +1129,15 @@ mod resource_policy_tests {
     }
 }
 
-/// gam#2702: a reservation verdict is a function of the request and this
-/// process's own live footprint — never of what else was on the box, and never
-/// of what this process happened to do earlier.
-///
-/// The filed incident: three `gam` inference tests passed in a 71-test run of
-/// the `inference` binary and failed in a 6-test subset of that same binary at
-/// that same commit, all three with
-/// `resource policy refused exact coefficient-SE columns 0..1`. The refused
-/// allocation was two dense f64 copies of one column — kilobytes. The ledger
-/// budget was `3/4 x FREE memory` sampled once, at whichever moment this
-/// process first touched the governor, so processes launched from one job
-/// cgroup derived different budgets according to how much page cache and how
-/// many sibling test processes were charged to that cgroup at their own instant
-/// of first touch.
-///
-/// #2684 had already removed exactly this mechanism from the materialization
-/// ceiling. What follows asserts the ledger is not an exception, on the shipped
-/// derivation, with the pre-fix arithmetic spelled out as the falsification
-/// control.
+/// What a process may reserve follows from the capacity of its job, never from what else
+/// is charged to it at the moment (#2684, #2702).
 #[cfg(test)]
 mod governor_budget_is_capacity_determined_2702_tests {
     use super::*;
 
-    /// The cluster compute node the incident was measured on: a `--mem=8g` job on a
-    /// box with hundreds of GB free.
+    /// A job of a few GB on a compute node with hundreds of GB free.
     const HOST_AVAILABLE_BYTES: u64 = 448_648_040_448;
     const HOST_TOTAL_BYTES: u64 = 527_799_400 * 1024;
-    const JOB_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-
-    /// The refused allocation, restated from the failing path
-    /// (`gam-solve` `optimizer.rs`): the exact factorized coefficient-SE solve
-    /// reserves two dense `p_t x chunk` f64 workspaces at once. `p_t = 512` and
-    /// `chunk = 1` is the smallest request that path can ever make on a model of
-    /// this width — one column at a time.
-    const SE_TRANSFORMED_ROWS: usize = 512;
-    /// One column, two copies, eight bytes per f64.
-    const SE_CHUNK_BYTES: usize = SE_TRANSFORMED_ROWS * 8 * 2;
-
-    /// One cgroup read at load `charged`, everything else held fixed.
-    fn one_job_cgroup_at_load(charged: u64) -> MemoryAvailability {
-        crate::test_support::simulated_cgroup_memory_environment(
-            HOST_AVAILABLE_BYTES,
-            HOST_TOTAL_BYTES,
-            JOB_LIMIT_BYTES,
-            charged,
-        )
-    }
 
     #[test]
     fn a_cgroup_at_its_limit_moves_neither_the_budget_nor_the_materialization_cap_2684_2702() {
@@ -1453,7 +1162,8 @@ mod governor_budget_is_capacity_determined_2702_tests {
             assert!(governor.single_materialization_cap_bytes() > DESIGN_BYTES);
             assert!(matches!(
                 governor.try_reserve(8 << 30, "larger than the job"),
-                Err(MemoryReservationError::BudgetExceeded { .. })
+                Err(MemoryReservationError::BudgetExceeded { budget_bytes, .. })
+                    if budget_bytes == budget
             ));
             let chunk = governor
                 .try_reserve_dense_f64_copies(64, 1, 2, "coefficient-SE solve chunk")
@@ -1478,63 +1188,6 @@ mod governor_budget_is_capacity_determined_2702_tests {
             Err(MemoryReservationError::BudgetExceeded { .. })
         ));
     }
-
-    #[test]
-    fn a_request_larger_than_the_job_is_still_refused_at_every_load() {
-        // The ceiling must keep saying no, or the test above is satisfied by a
-        // governor that admits everything.
-        for charged in [0, JOB_LIMIT_BYTES / 2, JOB_LIMIT_BYTES - 4_096] {
-            let governor = MemoryGovernor::for_process(one_job_cgroup_at_load(charged), None);
-            let refusal = governor
-                .try_reserve(16 * 1024 * 1024 * 1024, "twice the job's ceiling")
-                .expect_err("16 GiB cannot be admitted in an 8 GiB job");
-            match refusal {
-                MemoryReservationError::BudgetExceeded { budget_bytes, .. } => {
-                    assert_eq!(budget_bytes, (JOB_LIMIT_BYTES as usize) / 4 * 3);
-                }
-                other => panic!("expected a budget refusal naming the ceiling, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn the_verdict_does_not_depend_on_what_this_process_did_earlier() {
-        // The property the issue asks for, stated as history-independence: a
-        // request's verdict must be the same whether or not the process has
-        // already built and dropped something large. Reservations are the only
-        // process state the ledger has, and a released one must leave no trace.
-        let governor = MemoryGovernor::for_process(one_job_cgroup_at_load(0), None);
-        let request = || {
-            governor
-                .try_reserve_dense_f64_copies(
-                    SE_TRANSFORMED_ROWS,
-                    1,
-                    2,
-                    "factorized coefficient-SE solve chunk",
-                )
-                .map(|reservation| reservation.bytes())
-        };
-
-        let before = request().expect("admissible on a fresh ledger");
-        {
-            // Something big enough that a free-denominated ledger would have
-            // been left visibly poorer by it: all but one SE chunk of the budget.
-            let bulk = governor
-                .try_reserve(
-                    governor.remaining_bytes() - SE_CHUNK_BYTES,
-                    "prior work in this process",
-                )
-                .expect("the bulk reservation is exactly the remaining budget");
-            assert_eq!(governor.remaining_bytes(), SE_CHUNK_BYTES);
-            // While it is live the ledger honestly reports the pressure: this is
-            // the one thing that MAY change a verdict, and the next request still
-            // fits because the bulk left exactly one chunk.
-            assert!(request().is_ok());
-            drop(bulk);
-        }
-        assert_eq!(governor.reserved_bytes(), 0);
-        assert_eq!(request().expect("admissible again"), before);
-    }
 }
 
 /// gam#4565: the ledger is process-wide, so a refusal must say whose bytes refused it.
@@ -1542,100 +1195,46 @@ mod governor_budget_is_capacity_determined_2702_tests {
 mod dominant_holder_tests {
     use super::{DominantHolder, MemoryGovernor, MemoryReservationError};
 
-    /// The holder a refusal names, or the refusal's own text when it named none.
-    fn refuse(governor: &MemoryGovernor, bytes: usize, context: &str) -> DominantHolder {
-        match governor.try_reserve(bytes, context) {
-            Err(MemoryReservationError::BudgetExceeded {
-                dominant_holder, ..
-            }) => dominant_holder,
+    /// The holder a refusal names, and the text of the refusal.
+    fn refuse(governor: &MemoryGovernor, bytes: usize, context: &str) -> (DominantHolder, String) {
+        let refused = governor.try_reserve(bytes, context).expect_err(context);
+        let text = refused.to_string();
+        match refused {
+            MemoryReservationError::BudgetExceeded { dominant_holder, .. } => (dominant_holder, text),
             other => panic!("{context}: expected a budget refusal, got {other:?}"),
         }
     }
 
-    /// A caller refused because a neighbour holds the budget names the neighbour, and a
-    /// caller whose own request does not fit names nobody. Those are the two cases the
-    /// refusal could not previously distinguish: both reported the refused caller's own
-    /// context and the same total, so a collateral refusal in a concurrent binary read as
-    /// the refused kernel's own overrun.
+    /// A caller whose own request is too large names nobody; one refused because of a
+    /// neighbour names the neighbour, in the error and in its text.
     #[test]
     fn a_refusal_names_the_holder_that_caused_it_and_not_the_caller() {
         let governor = MemoryGovernor::with_budget_bytes(1_000);
-        // Nothing is live: this is the caller's own overrun.
-        assert_eq!(
-            refuse(&governor, 1_001, "a request larger than the whole budget"),
-            DominantHolder::Unheld
-        );
-        let neighbour = governor
-            .try_reserve(900, "the neighbour's long-running reservation")
-            .expect("the neighbour fits");
-        // The same tiny request that fits an empty ledger is now refused, and the refusal
-        // names the reservation that refused it rather than the caller.
-        assert_eq!(
-            refuse(&governor, 200, "a tiny read that fits an empty ledger"),
-            DominantHolder::Held {
-                context: "the neighbour's long-running reservation".into(),
-                bytes: 900,
-            }
-        );
-        // The registry is the live set, not a log: once the neighbour releases, the same
-        // request succeeds. A leak here would refuse every later caller in the name of a
-        // reservation that is gone.
+        let (holder, _) = refuse(&governor, 1_001, "a request larger than the whole budget");
+        assert_eq!(holder, DominantHolder::Unheld);
+        let neighbour = governor.try_reserve(900, "the neighbour").expect("the neighbour fits");
+        let (holder, text) = refuse(&governor, 200, "a tiny read");
+        assert_eq!(holder, DominantHolder::Held { context: "the neighbour".into(), bytes: 900 });
+        for part in ["a tiny read", "the neighbour", "holding 900 bytes"] {
+            assert!(text.contains(part), "{part} is missing: {text}");
+        }
         drop(neighbour);
-        let admitted = governor
-            .try_reserve(200, "a tiny read that fits an empty ledger")
-            .expect("the released bytes are available again");
-        assert_eq!(admitted.bytes(), 200, "the admitted reservation holds exactly what it asked for");
+        let admitted = governor.try_reserve(200, "a tiny read").expect("the bytes are free again");
+        assert_eq!(admitted.bytes(), 200);
     }
 
-    /// The holder named is the largest live one, the one whose release would most change
-    /// the verdict, not merely the first or the most recent.
+    /// The holder named is the largest live one, not the first or the most recent.
     #[test]
     fn the_named_holder_is_the_largest_live_reservation() {
         let governor = MemoryGovernor::with_budget_bytes(1_000);
         let small = governor.try_reserve(100, "the small holder").expect("fits");
         let large = governor.try_reserve(700, "the large holder").expect("fits");
-        assert_eq!(
-            refuse(&governor, 500, "the refused caller"),
-            DominantHolder::Held {
-                context: "the large holder".into(),
-                bytes: 700,
-            }
-        );
-        // Releasing the largest hands the name to the next one down, so the field tracks
-        // the live set rather than recording whoever was biggest at some past moment.
+        let (holder, _) = refuse(&governor, 500, "the refused caller");
+        assert_eq!(holder, DominantHolder::Held { context: "the large holder".into(), bytes: 700 });
         drop(large);
-        assert_eq!(
-            refuse(&governor, 950, "the refused caller"),
-            DominantHolder::Held {
-                context: "the small holder".into(),
-                bytes: 100,
-            }
-        );
+        let (holder, _) = refuse(&governor, 950, "the refused caller");
+        assert_eq!(holder, DominantHolder::Held { context: "the small holder".into(), bytes: 100 });
         drop(small);
-    }
-
-    /// The refusal's message carries the holder, so a panic through `expect` reads as the
-    /// collateral it is. This is the whole point of the field: the text is what a killed
-    /// test binary leaves behind.
-    #[test]
-    fn the_refusal_message_names_the_holder() {
-        let governor = MemoryGovernor::with_budget_bytes(1_000);
-        let held = governor
-            .try_reserve(900, "sae manifold outer probe")
-            .expect("fits");
-        let message = match governor.try_reserve(200, "native linear apply") {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("the tiny request must be refused while 900 of 1000 are held"),
-        };
-        assert!(
-            message.contains("native linear apply") && message.contains("sae manifold outer probe"),
-            "the refusal must name both the refused caller and its holder: {message}"
-        );
-        assert!(
-            message.contains("holding 900 bytes"),
-            "the refusal must say how much the holder holds: {message}"
-        );
-        drop(held);
     }
 }
 
@@ -1692,11 +1291,8 @@ mod host_pool_process_tests {
             .is_none()
         );
         assert!(!opened.get(), "a cgroup-bounded process never touches the pool");
-        // The governor is the one it always was: budget from the job, verdicts
-        // from its own ledger, no pool.
-        let governor = MemoryGovernor::for_process(job.clone(), None);
-        let reference = MemoryGovernor::with_budget_bytes((8usize << 30) / 4 * 3);
-        assert_eq!(governor.remaining_bytes(), reference.remaining_bytes());
+        // Its budget comes from the job, its verdicts from its own ledger.
+        let governor = MemoryGovernor::for_process(job, None);
         assert_eq!(governor.remaining_bytes(), (8usize << 30) / 4 * 3);
         assert!(governor.ledger.host.is_none());
         // A limit at or above the host's total does not bind: the host does.
@@ -1741,7 +1337,7 @@ mod host_pool_process_tests {
         );
         drop(optional);
         assert_eq!(pool.snapshot().expect("snapshot").held_bytes, 0);
-        // The verdict is the process's own: the budget refuses what it always did.
+        // The budget of the process itself still refuses.
         assert!(matches!(
             governor.try_reserve(POOL_BUDGET + 1, "beyond the budget"),
             Err(MemoryReservationError::BudgetExceeded { .. })

@@ -30,7 +30,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_outer_options_bind_analytic_and_efs_lanes_to_one_row_measure() {
+    fn exact_outer_options_bind_every_lane_to_one_row_measure() {
         let mut options = crate::custom_family::BlockwiseFitOptions::default();
         options.auto_outer_subsample = true;
         options.outer_score_subsample = Some(std::sync::Arc::new(

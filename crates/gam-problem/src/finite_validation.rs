@@ -1,4 +1,4 @@
-//! Shared finite-value validation helpers for estimation/result contracts.
+//! Checks that a number or a sequence is finite, by the error they return.
 
 use crate::EstimationError;
 use ndarray::Array1;
@@ -27,21 +27,12 @@ where
     Ok(())
 }
 
-/// Same check as [`validate_all_finite_estimation`], for a quantity whose
-/// non-finiteness is a statement about THIS TRIAL POINT rather than about the
-/// configuration.
+/// [`validate_all_finite_estimation`] for a quantity that is non-finite because of the trial point,
+/// not the configuration.
 ///
-/// An inference-only matrix derived from `H⁻¹` at the fitted mode -- the
-/// frequentist covariance, the influence matrix, the weighted Gram -- goes
-/// non-finite when the curvature at this rho is singular or unstable. That
-/// becomes true or false by moving rho, so the outer search should retreat from
-/// the point rather than abort, and the difference is carried by the variant
-/// instead of being recovered downstream by matching `"must be finite"` against
-/// a list of field names (#2593).
-///
-/// The rendered message is identical to `validate_all_finite_estimation`'s --
-/// `TrialPointRefused` displays the bare reason -- so nothing that reads the
-/// text sees a change.
+/// A matrix derived from `H⁻¹` at the mode (the covariance, the influence matrix, the weighted
+/// Gram) is non-finite where the curvature at this ρ is singular. Another ρ can cure that, so the
+/// error is `TrialPointRefused` and the outer search retreats instead of aborting (#2593).
 pub fn validate_all_finite_trial_point<I>(label: &str, values: I) -> Result<(), EstimationError>
 where
     I: IntoIterator<Item = f64>,
@@ -66,12 +57,12 @@ pub fn bail_if_cached_beta_non_finite(beta: &Array1<f64>) -> Result<(), Estimati
     Ok(())
 }
 
-/// Public wrapper returning `String` errors for use outside the estimation module.
+/// [`ensure_finite_scalar_estimation`] with the error as text.
 pub fn ensure_finite_scalar(name: &str, value: f64) -> Result<(), String> {
     ensure_finite_scalar_estimation(name, value).map_err(|err| err.to_string())
 }
 
-/// Public wrapper returning `String` errors for use outside the estimation module.
+/// [`validate_all_finite_estimation`] with the error as text.
 pub fn validate_all_finite<I: IntoIterator<Item = f64>>(
     label: &str,
     values: I,
@@ -84,51 +75,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ensure_finite_scalar_ok_for_finite() {
-        assert!(ensure_finite_scalar("x", 0.0).is_ok());
-        assert!(ensure_finite_scalar("x", -1.5).is_ok());
+    fn a_non_finite_value_is_refused_by_name_and_index() {
         assert!(ensure_finite_scalar("x", f64::MIN).is_ok());
-    }
-
-    #[test]
-    fn ensure_finite_scalar_err_for_nan() {
-        let e = ensure_finite_scalar("my_value", f64::NAN).unwrap_err();
-        assert!(e.contains("my_value"), "error should mention the name: {e}");
-    }
-
-    #[test]
-    fn ensure_finite_scalar_err_for_inf() {
-        assert!(ensure_finite_scalar("v", f64::INFINITY).is_err());
-        assert!(ensure_finite_scalar("v", f64::NEG_INFINITY).is_err());
-    }
-
-    #[test]
-    fn validate_all_finite_ok_for_finite_slice() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let e = ensure_finite_scalar("my_value", bad).unwrap_err();
+            assert!(e.contains("my_value"), "{e}");
+            let e = validate_all_finite("arr", [1.0, bad, 3.0]).unwrap_err();
+            assert!(e.contains("arr[1]"), "{e}");
+        }
         assert!(validate_all_finite("vec", [1.0, 2.0, 3.0]).is_ok());
         assert!(validate_all_finite("empty", std::iter::empty()).is_ok());
-    }
-
-    #[test]
-    fn validate_all_finite_err_reports_index() {
-        let e = validate_all_finite("arr", [1.0, f64::NAN, 3.0]).unwrap_err();
-        assert!(e.contains("arr[1]"), "error should mention arr[1]: {e}");
-    }
-
-    #[test]
-    fn validate_all_finite_err_reports_inf() {
-        let e = validate_all_finite("data", [0.0, f64::INFINITY]).unwrap_err();
-        assert!(e.contains("data[1]"), "error should mention data[1]: {e}");
-    }
-
-    #[test]
-    fn bail_if_cached_beta_ok_for_finite() {
-        let beta = ndarray::array![1.0, -2.0, 3.0];
-        assert!(bail_if_cached_beta_non_finite(&beta).is_ok());
-    }
-
-    #[test]
-    fn bail_if_cached_beta_err_for_nan() {
-        let beta = ndarray::array![1.0, f64::NAN];
-        assert!(bail_if_cached_beta_non_finite(&beta).is_err());
+        assert!(bail_if_cached_beta_non_finite(&ndarray::array![1.0, -2.0]).is_ok());
+        assert!(bail_if_cached_beta_non_finite(&ndarray::array![1.0, f64::NAN]).is_err());
     }
 }

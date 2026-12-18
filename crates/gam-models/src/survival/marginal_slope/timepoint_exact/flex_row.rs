@@ -18,13 +18,15 @@
 //! row's value, gradient and Hessian are evaluated over numbers with one `ε`, `ε² = 0`, for each
 //! direction ([`Along`]): the coefficient of their product is the contraction. At a node the index
 //! depends on `(a, x)` through a gradient and a Hessian that only the intercept, the slope and one
-//! line of basis values enter, so a contraction costs one symmetric update per node.
+//! line of basis values enter, so a contraction costs one symmetric update per node. Contractions
+//! that differ in their last direction only share that pass ([`Fan`]).
 
 use super::flex_index::{FlexIndex, Piece, TERMS, derivatives};
 use super::*;
 use smallvec::SmallVec;
 use std::ops::{Add, Mul, Sub};
 
+pub(crate) mod scores;
 pub(crate) mod trace;
 
 /// A row's Hessian integrates `φ(z)·φ(η)` times a polynomial in `z` of at most this degree:
@@ -35,15 +37,25 @@ const NODE_DEGREE: usize = 24;
 /// mass that a moving edge passes would enter the row's higher derivatives.
 pub(crate) const LINK_DEGREE: usize = 5;
 
-/// A number along the directions of a contraction: `f64` without one, [`Dual`] with one more.
+/// How many directions, or pairs of them, one pass over a row's nodes carries.
+pub(crate) const LANES: usize = 8;
+
+/// A row's motion along the directions of a pass: two shared ones and the lanes at most.
+type Motion = SmallVec<[f64; LANES + 2]>;
+
+/// A number along the directions of a contraction: `f64` without one, [`Fan`] along each of
+/// several, [`Dual`] along one more than the number it is made of.
 trait Along: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> {
+    /// The order of a contraction.
     const DIRECTIONS: usize;
-    /// `value + Σ_i ε_i·motion_i`.
+    /// How many contractions it carries, which differ in their last direction.
+    const WIDTH: usize;
+    /// `value + Σ_i ε_i·motion_i`. A direction past the end of `motion` leaves the number at rest.
     fn moving(value: f64, motion: &[f64]) -> Self;
     fn scale(self, factor: f64) -> Self;
     fn value(self) -> f64;
-    /// The derivative along every direction at once.
-    fn contraction(self) -> f64;
+    /// The derivative along every direction at once, for the last direction `lane`.
+    fn contraction(self, lane: usize) -> f64;
 
     fn constant(value: f64) -> Self {
         Self::moving(value, &[0.0; 3][..Self::DIRECTIONS])
@@ -64,6 +76,7 @@ trait Along: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self>
 
 impl Along for f64 {
     const DIRECTIONS: usize = 0;
+    const WIDTH: usize = 1;
     fn moving(value: f64, _: &[f64]) -> Self {
         value
     }
@@ -73,8 +86,63 @@ impl Along for f64 {
     fn value(self) -> f64 {
         self
     }
-    fn contraction(self) -> f64 {
+    fn contraction(self, _: usize) -> f64 {
         self
+    }
+}
+
+/// `x + Σ_l ε_l·y_l` with `ε_l·ε_m = 0` for all `l` and `m`: a number along each of [`LANES`]
+/// directions by itself.
+#[derive(Clone, Copy)]
+struct Fan(f64, [f64; LANES]);
+
+impl Add for Fan {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        Self(self.0 + other.0, std::array::from_fn(|lane| self.1[lane] + other.1[lane]))
+    }
+}
+
+impl Sub for Fan {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        Self(self.0 - other.0, std::array::from_fn(|lane| self.1[lane] - other.1[lane]))
+    }
+}
+
+impl Mul for Fan {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, other: Self) -> Self {
+        let lane = |lane: usize| self.0 * other.1[lane] + self.1[lane] * other.0;
+        Self(self.0 * other.0, std::array::from_fn(lane))
+    }
+}
+
+impl Along for Fan {
+    const DIRECTIONS: usize = 1;
+    const WIDTH: usize = LANES;
+    #[inline(always)]
+    fn moving(value: f64, motion: &[f64]) -> Self {
+        let mut lanes = [0.0; LANES];
+        for (lane, &motion) in lanes.iter_mut().zip(motion) {
+            *lane = motion;
+        }
+        Self(value, lanes)
+    }
+    #[inline(always)]
+    fn scale(self, factor: f64) -> Self {
+        Self(self.0 * factor, self.1.map(|motion| motion * factor))
+    }
+    #[inline(always)]
+    fn value(self) -> f64 {
+        self.0
+    }
+    #[inline(always)]
+    fn contraction(self, lane: usize) -> f64 {
+        self.1[lane]
     }
 }
 
@@ -108,6 +176,7 @@ impl<T: Along> Mul for Dual<T> {
 
 impl<T: Along> Along for Dual<T> {
     const DIRECTIONS: usize = T::DIRECTIONS + 1;
+    const WIDTH: usize = T::WIDTH;
     #[inline(always)]
     fn moving(value: f64, motion: &[f64]) -> Self {
         Self(T::moving(value, &motion[1..]), T::constant(motion[0]))
@@ -121,8 +190,8 @@ impl<T: Along> Along for Dual<T> {
         self.0.value()
     }
     #[inline(always)]
-    fn contraction(self) -> f64 {
-        self.1.contraction()
+    fn contraction(self, lane: usize) -> f64 {
+        self.1.contraction(lane)
     }
 }
 
@@ -280,7 +349,7 @@ struct Position<'d, T> {
 }
 
 impl<T> Position<'_, T> {
-    fn motion(&self, along: impl Fn(&Array1<f64>) -> f64) -> SmallVec<[f64; 3]> {
+    fn motion(&self, along: impl Fn(&Array1<f64>) -> f64) -> Motion {
         self.directions.iter().map(|&direction| along(direction)).collect()
     }
 }
@@ -579,6 +648,8 @@ struct TimepointJets<T> {
     chi: Jet<T>,
     /// `∂F/∂a` over the target.
     density: Option<Jet<T>>,
+    /// The intercept's gradient.
+    root: Vec<T>,
 }
 
 impl Timepoint {
@@ -617,7 +688,7 @@ impl Timepoint {
         }
         let [eta, chi] = self.observed.index(&position).map(|jet| jet.on_primaries(&root, g));
         let density = density.map(|jet| jet.on_primaries(&root, g));
-        TimepointJets { eta, chi, density }
+        TimepointJets { eta, chi, density, root: root.gradient }
     }
 }
 
@@ -665,33 +736,61 @@ impl FlexRow {
 
     /// `∇³ℓ[u]`.
     pub(crate) fn third(&self, u: &Array1<f64>) -> Array2<f64> {
-        self.contracted::<Dual<f64>>(&[u])
+        self.contracted::<Dual<f64>>(&[], &[u]).remove(0)
+    }
+
+    /// `∇³ℓ[u]` for every `u`.
+    pub(crate) fn thirds(&self, along: &[&Array1<f64>]) -> Vec<Array2<f64>> {
+        match along {
+            [u] => vec![self.third(u)],
+            _ => self.contracted::<Fan>(&[], along),
+        }
+    }
+
+    /// `∇³ℓ[e_k]` for every primary `k`.
+    pub(crate) fn third_axes(&self) -> Vec<Array2<f64>> {
+        self.over_axes::<Fan>(&[])
     }
 
     /// `∇⁴ℓ[u, v]`.
     pub(crate) fn fourth(&self, u: &Array1<f64>, v: &Array1<f64>) -> Array2<f64> {
-        self.contracted::<Dual<Dual<f64>>>(&[u, v])
+        self.contracted::<Dual<Dual<f64>>>(&[u], &[v]).remove(0)
     }
 
     /// `∇⁴ℓ[u, e_k]` for every primary `k`.
     pub(crate) fn fourth_axes(&self, u: &Array1<f64>) -> Vec<Array2<f64>> {
-        self.axes().map(|axis| self.fourth(u, &axis)).collect()
+        self.over_axes::<Dual<Fan>>(&[u])
     }
 
     /// `∇⁵ℓ[u, v, e_k]` for every primary `k`.
     pub(crate) fn fifth_axes(&self, u: &Array1<f64>, v: &Array1<f64>) -> Vec<Array2<f64>> {
-        self.axes().map(|axis| self.contracted::<Dual<Dual<Dual<f64>>>>(&[u, v, &axis])).collect()
+        self.over_axes::<Dual<Dual<Fan>>>(&[u, v])
     }
 
-    fn axes(&self) -> impl Iterator<Item = Array1<f64>> {
-        let p = self.exit.primaries;
-        (0..p).map(move |k| Array1::from_shape_fn(p, |i| if i == k { 1.0 } else { 0.0 }))
+    /// The contractions along `shared` and every primary axis.
+    fn over_axes<T: Along>(&self, shared: &[&Array1<f64>]) -> Vec<Array2<f64>> {
+        let axes: Vec<_> = unit_vectors(self.exit.primaries).collect();
+        self.contracted::<T>(shared, &axes.iter().collect::<Vec<_>>())
     }
 
-    fn contracted<T: Along>(&self, directions: &[&Array1<f64>]) -> Array2<f64> {
+    /// The contractions along `shared` and each of `last`.
+    fn contracted<T: Along>(
+        &self,
+        shared: &[&Array1<f64>],
+        last: &[&Array1<f64>],
+    ) -> Vec<Array2<f64>> {
         let p = self.exit.primaries;
-        let hessian = self.jet::<T>(directions).hessian;
-        Array2::from_shape_fn((p, p), |(i, j)| hessian[at(i.max(j), i.min(j))].contraction())
+        let mut out = Vec::with_capacity(last.len());
+        for last in last.chunks(T::WIDTH) {
+            let hessian = self.jet::<T>(&[shared, last].concat()).hessian;
+            for lane in 0..last.len() {
+                let entry = |(i, j): (usize, usize)| {
+                    hessian[at(i.max(j), i.min(j))].contraction(lane)
+                };
+                out.push(Array2::from_shape_fn((p, p), entry));
+            }
+        }
+        out
     }
 
     /// The derivatives of the event's `½q₁²`.
@@ -711,7 +810,7 @@ impl FlexRow {
             nll.add_composed(&exit.chi, chi_stack);
             nll.add_composed(density, density_stack);
             let moving = |value: f64, axis: usize| {
-                let motion: SmallVec<[f64; 3]> = directions.iter().map(|d| d[axis]).collect();
+                let motion: Motion = directions.iter().map(|d| d[axis]).collect();
                 T::moving(value, &motion)
             };
             for (value, axis, stack) in [

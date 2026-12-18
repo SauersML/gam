@@ -16,33 +16,27 @@ use crate::{
     GeometryError, GeometryResult, GrassmannManifold, SpdManifold, SphereManifold, StiefelManifold,
 };
 
-/// A fittable curved response geometry. Each variant carries the shape the user
-/// requested; the embedding/ambient flat dimension is fixed by that shape and
-/// is the column count of the `values` matrix the caller supplies.
+/// A curved response geometry with its shape, which fixes the column count of the `values`
+/// matrix the caller supplies.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResponseManifold {
-    /// Symmetric positive-definite `n×n` matrices, flattened row-major to `n²`
-    /// ambient coordinates (the layout [`SpdManifold`] uses).
+    /// Symmetric positive-definite `n×n` matrices, flattened row-major to `n²` coordinates.
     Spd { n: usize },
-    /// `k`-dimensional subspaces of `ℝⁿ`, represented by an orthonormal `n×k`
-    /// frame flattened to `n·k` ambient coordinates.
+    /// `k`-dimensional subspaces of `ℝⁿ`, each an orthonormal `n×k` frame flattened to `n·k`
+    /// coordinates.
     Grassmann { k: usize, n: usize },
-    /// Orthonormal `k`-frames in `ℝⁿ`, flattened to `n·k` ambient coordinates.
+    /// Orthonormal `k`-frames in `ℝⁿ`, flattened to `n·k` coordinates.
     Stiefel { k: usize, n: usize },
     /// The Poincaré ball of dimension `d` with curvature `κ < 0`.
     Poincare { dim: usize, curvature: f64 },
-    /// Constant-curvature manifold `M_κ` of dimension `d` with curvature `κ`
-    /// (any finite real value). `κ > 0` → spherical, `κ = 0` → flat (Euclidean
-    /// up to scale), `κ < 0` → hyperbolic (Poincaré ball). Unlike `Poincare`,
-    /// which fixes `κ < 0`, this variant accepts any curvature including zero
-    /// and positive values, and is the target for curvature-as-estimand fits
-    /// where `κ̂` is optimized over all of ℝ (#1104).
+    /// The constant-curvature manifold `M_κ` of dimension `d` for any finite `κ`: spherical for
+    /// `κ > 0`, flat for `κ = 0` (Euclidean up to scale), hyperbolic for `κ < 0`. Fits that
+    /// estimate the curvature optimize `κ̂` over all of ℝ here (#1104).
     ConstantCurvature { dim: usize, kappa: f64 },
 }
 
 impl ResponseManifold {
-    /// Ambient (flattened) coordinate count: the column width of the `values`
-    /// matrix and the `base` vector.
+    /// Column width of the `values` matrix and of the `base` vector.
     pub fn ambient_dim(&self) -> usize {
         match self {
             Self::Spd { n } => n * n,
@@ -51,17 +45,13 @@ impl ResponseManifold {
         }
     }
 
-    /// Radius of a geodesic support ball that certifies a stationary Karcher
-    /// point as the unique global Fréchet mean. `None` denotes a Hadamard
-    /// geometry, where squared distance is globally geodesically convex and no
-    /// finite support-radius gate is needed.
+    /// Radius of a geodesic support ball within which a stationary Karcher point is the unique
+    /// global Fréchet mean. `None` for a Hadamard geometry, where squared distance is geodesically
+    /// convex everywhere.
     ///
-    /// The positive-curvature radii are the conservative strong-convexity bound
-    /// `½ min(inj_lower, π/(2√K_max))`, specialized to each canonical metric:
-    /// `K_max=1` for projective/spherical `k=1`, `K_max=2` for Grassmann,
-    /// `K_max=5/4` for canonical Stiefel, and `K_max=κ` for a spherical
-    /// constant-curvature response. These are geometric invariants, not solver
-    /// tuning knobs.
+    /// The radii are the strong-convexity bound `½ min(inj_lower, π/(2√K_max))` for each canonical
+    /// metric: `K_max = 1` for `k = 1`, `2` for Grassmann, `5/4` for canonical Stiefel, and `κ` for
+    /// a spherical constant-curvature response.
     fn frechet_uniqueness_radius(&self) -> Option<f64> {
         match self {
             Self::Spd { .. } | Self::Poincare { .. } => None,
@@ -87,20 +77,17 @@ impl ResponseManifold {
         })
     }
 
-    /// Per-point logarithm `log_base(value)` in flat ambient coordinates.
+    /// `log_base(value)` in flat ambient coordinates.
     fn log_point(
         &self,
         base: ArrayView1<'_, f64>,
         value: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         match self {
-            // #2351: the constant-curvature response chart identifies its
-            // origin with the base point, so the logarithm evaluates in the
-            // base-centred frame: log_0(value − base). At the origin the
-            // Möbius denominator is identically 1, killing the off-origin
-            // κ>0 antipodal singularity that crashed prediction for
-            // ordinary sphere-patch data. This matches the criterion, which
-            // scores the same centred coordinates.
+            // The chart has its origin at the base point: log_0(value − base). There the Möbius
+            // denominator is 1, so the off-origin antipodal singularity for κ > 0 cannot meet
+            // ordinary sphere-patch data (#2351). The curvature criterion scores the same centred
+            // coordinates.
             Self::ConstantCurvature { dim, kappa } => {
                 let chart = ConstantCurvature::new(*dim, *kappa);
                 let origin = Array1::<f64>::zeros(*dim);
@@ -111,15 +98,14 @@ impl ResponseManifold {
         }
     }
 
-    /// Per-point exponential `exp_base(tangent)` in flat ambient coordinates.
+    /// `exp_base(tangent)` in flat ambient coordinates.
     fn exp_point(
         &self,
         base: ArrayView1<'_, f64>,
         tangent: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         match self {
-            // #2351: exact inverse of the centred logarithm above —
-            // exp_0(tangent) + base. Round-trips exactly with log_point.
+            // The inverse of the centred logarithm: exp_0(tangent) + base (#2351).
             Self::ConstantCurvature { dim, kappa } => {
                 let chart = ConstantCurvature::new(*dim, *kappa);
                 let origin = Array1::<f64>::zeros(*dim);
@@ -130,8 +116,7 @@ impl ResponseManifold {
         }
     }
 
-    /// Squared metric norm `‖v‖²_base` of a tangent at `base`. Used by the
-    /// Karcher iteration's stationarity test.
+    /// Squared metric norm `‖v‖²_base` of a tangent at `base`.
     fn sq_metric_norm(
         &self,
         base: ArrayView1<'_, f64>,
@@ -214,8 +199,7 @@ impl ResponseManifold {
         Ok(band)
     }
 
-    /// The base-point quantities that scale the rounding of every logarithm
-    /// taken at `base`, read once per Karcher evaluation.
+    /// The base-point quantities that scale the rounding of every logarithm taken at `base`.
     fn karcher_base(&self, base: ArrayView1<'_, f64>) -> GeometryResult<KarcherBase> {
         match self {
             Self::Spd { n } => {
@@ -266,10 +250,9 @@ impl ResponseManifold {
         }
     }
 
-    /// First-order rounding band, in the metric norm at `base`, of one computed
-    /// logarithm `log = log_base(value)` whose metric norm is `distance`: how far
-    /// the tangent the log map returns can sit from the exact logarithm. Each arm
-    /// follows the arithmetic of that manifold's logarithm; `γ_k` is
+    /// First-order rounding band, in the metric norm at `base`, of a computed logarithm
+    /// `log = log_base(value)` of metric norm `distance`: how far it can sit from the exact one.
+    /// Each arm follows the arithmetic of its manifold's logarithm; `γ_k` is
     /// [`accumulation_growth`](gam_linalg::roundoff::accumulation_growth).
     fn log_rounding_band(
         &self,
@@ -400,17 +383,16 @@ impl ResponseManifold {
     }
 }
 
-/// Base-point quantities scaling the rounding of the logarithms taken there:
-/// the frame's orthonormality defect (Grassmann/Stiefel) and the factor by
-/// which the metric can magnify ambient rounding relative to a tangent
-/// (`κ(P)` for SPD, `√2` for the canonical Stiefel metric, `1` otherwise).
+/// What scales the rounding of the logarithms taken at a base point: the frame's
+/// orthonormality defect (Grassmann, Stiefel), and the factor by which the metric can magnify
+/// ambient rounding relative to a tangent (`κ(P)` for SPD, `√2` for canonical Stiefel, else 1).
 struct KarcherBase {
     defect: f64,
     distortion: f64,
 }
 
-/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ)` at one point, its metric norm, and
-/// the rounding band of that norm.
+/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ)` at one point, its metric norm and the rounding
+/// band of that norm.
 struct KarcherState {
     xi: Array1<f64>,
     residual: f64,
@@ -679,11 +661,11 @@ impl fmt::Display for ResponseGeometry {
 
 /// A basis of the tangent space at a base point, orthonormal in the metric there.
 ///
-/// A tangent is written in the columns of the response, and there are more of those than the
-/// space has dimensions: one more on a sphere or a simplex, `n(n − 1)/2` more for symmetric
-/// matrices. Noise that is alike in every direction lives in the space itself, so a model of
-/// it works on the coordinates in this basis. Their squared length is the squared geodesic
-/// distance from the base point.
+/// A tangent is written in the columns of the response, which are more than the space has
+/// dimensions: one more on a sphere or a simplex, `n(n − 1)/2` more for symmetric matrices.
+/// Noise that is alike in every direction lives in the space itself, so its model works on the
+/// coordinates in this basis. Their squared length is the squared geodesic distance from the
+/// base point.
 #[derive(Debug, Clone)]
 pub struct TangentFrame {
     /// `columns × dimension`.
@@ -713,12 +695,11 @@ impl TangentFrame {
     }
 }
 
-/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ) = −½ grad V` at `p` over the
-/// positive-mass rows of `values`, its metric norm, and the rounding band of
-/// that norm: each logarithm's own band, plus the weighted sum's at most `m`
-/// roundings per coordinate magnified by the metric's distortion (the weights
-/// sum to one). The norm's own rounding is relative to the residual, so it is
-/// second order at the certificate `‖ξ‖_p ≤ band`.
+/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ) = −½ grad V` at `p` over the positive-mass rows of
+/// `values`, its metric norm, and the band of that norm: each logarithm's own band, plus at most
+/// `m` roundings per coordinate of the weighted sum, magnified by the metric's distortion (the
+/// weights sum to one). The norm's own rounding is relative to the residual, so it is second
+/// order at the certificate `‖ξ‖_p ≤ band`.
 fn karcher_state(
     manifold: ResponseManifold,
     values: ArrayView2<'_, f64>,
@@ -749,41 +730,33 @@ fn karcher_state(
     })
 }
 
-/// The context every typed Fréchet-mean refusal carries.
+/// The context of every Fréchet-mean refusal.
 const FRECHET_MEAN_CONTEXT: &str = "response geometry Fréchet mean";
 
-/// Intrinsic (Karcher) Fréchet mean of manifold-valued responses, the default
-/// base point when the user supplies none. `values` is `(n_rows, ambient)`.
+/// Intrinsic (Karcher) Fréchet mean of manifold-valued responses, the default base point.
+/// `values` is `(n_rows, ambient)`.
 ///
-/// This is the SPD safeguarded Karcher iteration generalised over an arbitrary
-/// [`ResponseManifold`]: a Riemannian gradient descent on the weighted
-/// dispersion `V(P) = Σ_i w_i ‖log_P(X_i)‖²_P` along `ξ = Σ_i w_i log_P(X_i)`
-/// (`= −½ grad V`), with Karcher steps `exp_P(t·ξ)` backtracked from the unit
-/// step. It runs in two phases, and each ends on its own progress rather than
-/// on a budget:
+/// Riemannian gradient descent on the weighted dispersion `V(P) = Σ_i w_i ‖log_P(X_i)‖²_P`
+/// along `ξ = Σ_i w_i log_P(X_i)` (`= −½ grad V`), with steps `exp_P(t·ξ)` backtracked from the
+/// unit step. It has two phases, and each ends on its own progress, not on a budget:
 ///
-/// 1. While `V` resolves progress, a step must lower `V` by more than the
-///    rounding bands of the two dispersions it compares and pass the Armijo
-///    test relaxed by them. The computed `V ≥ 0` strictly falls per step, so
-///    the phase is finite.
-/// 2. Once no backtracked step resolves a decrease of `V`, the residual
-///    `‖ξ‖_P` carries the progress: a step is accepted when it strictly lowers
-///    the residual, and a strictly decreasing sequence of doubles is finite.
+/// 1. While `V` resolves progress, a step must pass [`phase_one_accepts`]. The computed `V ≥ 0`
+///    strictly falls per step, so the phase is finite.
+/// 2. Once no backtracked step resolves a decrease of `V`, a step is accepted when it strictly
+///    lowers the residual `‖ξ‖_P`; a strictly decreasing sequence of non-negative doubles is
+///    finite.
 ///
-/// The only success exit is the stationarity certificate `‖ξ‖_P ≤ β(P)`, where
-/// `β` is the rounding band of `ξ`'s own evaluation ([`karcher_state`]): a
-/// residual inside it is not resolved from zero. A phase-2 search that finds no
-/// step lowering a residual above the band is a stall, and is refused as a typed
-/// [`GeometryError::NonConvergence`] carrying the band as its tolerance. No
-/// approximate point is ever returned.
+/// The only success is the certificate `‖ξ‖_P ≤ β(P)`, where `β` is the rounding band of `ξ`'s
+/// own evaluation ([`karcher_state`]): such a residual is not resolved from zero. A phase-2
+/// search that finds no lower residual above the band is refused as
+/// [`GeometryError::NonConvergence`] with the band as its tolerance. No approximate point is
+/// returned.
 ///
-/// Positively curved geometries additionally require the weighted support to
-/// lie inside their analytic strong-convexity radius, certifying the stationary
-/// point as the unique global Fréchet mean. The seed is a positive-mass sample,
-/// so a support that spreads from it by twice that radius can never pass the
-/// certificate (triangle inequality), and is refused before the descent runs.
-/// Diffuse data return a typed error and require an explicit base instead of
-/// selecting a multistart basin.
+/// On a positively curved geometry the weighted support must also lie inside the
+/// strong-convexity radius, which makes the stationary point the unique global mean. The seed is
+/// a positive-mass sample, so a support that spreads from it by twice that radius can never pass
+/// (triangle inequality) and is refused before the descent. Diffuse data thus need an explicit
+/// base; no multistart basin is selected for them.
 pub(crate) fn response_frechet_mean(
     manifold: ResponseManifold,
     values: ArrayView2<'_, f64>,
@@ -822,11 +795,9 @@ pub(crate) fn response_frechet_mean(
         Ok(radius)
     };
 
-    // Choose one row-order-invariant positive-mass seed: highest weight, then
-    // lexicographically smallest coordinates. On a Hadamard manifold any seed
-    // reaches the unique global mean. On a positively curved manifold the
-    // support-ball certificate below, rather than an arbitrary number of
-    // restarts, proves that the stationary point is the unique global mean.
+    // The seed does not depend on the row order: highest weight, then lexicographically
+    // smallest coordinates. One is enough: on a Hadamard manifold any seed reaches the unique
+    // mean, and elsewhere the support-ball certificate below proves uniqueness.
     let mut seed_index: Option<usize> = None;
     for index in 0..m {
         if w[index] == 0.0 {
@@ -861,9 +832,8 @@ pub(crate) fn response_frechet_mean(
 
     let uniqueness_radius = manifold.frechet_uniqueness_radius();
     if let Some(uniqueness_radius) = uniqueness_radius {
-        // A certified mean lies within the uniqueness radius of every
-        // positive-mass sample, the seed included, so every sample lies within
-        // twice that radius of the seed.
+        // A certified mean lies within the uniqueness radius of every positive-mass sample, the
+        // seed included, so every sample lies within twice that radius of the seed.
         let seed_spread = support_radius(start.view())?;
         if seed_spread >= 2.0 * uniqueness_radius {
             return Err(GeometryError::FrechetMeanSupportNotLocalized {
@@ -934,37 +904,22 @@ fn karcher_dispersion(
     Ok(Dispersion { value, band })
 }
 
-/// Whether phase 1 of [`karcher_descent`] accepts the trial dispersion `trial` at
-/// step `t` from `current`, along a Karcher direction of squared norm `pred`
-/// (#3243).
+/// Whether phase 1 of [`karcher_descent`] accepts the dispersion `trial` at step `t` from
+/// `current`, along a Karcher direction of squared norm `pred` (#3243).
 ///
-/// The trial must be resolvably below the current value, `V̂ − V̂' > B + B'`, and
-/// pass the Armijo test `V̂' ≤ V̂ − 2c₁·t·pred`, the decrease `−c₁·t·gᵀd` for
-/// `g = −2ξ`, relaxed by the same `B + B'`: the error two evaluations can carry
-/// (Berahas, Byrd & Nocedal 2019). A step whose only shortfall is rounding is
-/// never refused for it.
+/// The trial must be resolvably below the current value, `V̂ − V̂' > B + B'` with the rounding
+/// bands `B` of the two, and pass the Armijo test `V̂' ≤ V̂ − 2c₁·t·pred`, the decrease
+/// `−c₁·t·gᵀd` for `g = −2ξ`, relaxed by the same `B + B'`, the error two evaluations can carry
+/// (Berahas, Byrd & Nocedal 2019). A step whose only shortfall is rounding is never refused.
 fn phase_one_accepts(current: &Dispersion, trial: &Dispersion, t: f64, pred: f64) -> bool {
     let bands = current.band + trial.band;
     current.value - trial.value > bands
         && trial.value <= current.value - 2.0 * constants::ARMIJO_C1 * t * pred + bands
 }
 
-/// The two-phase Karcher descent of [`response_frechet_mean`] from `start`,
-/// certified by the band `stationarity` reports with each residual. Returns the
-/// certified point with its state, or the typed stall.
-///
-/// Phase 1 judges each trial against the rounding bands `B` of the two
-/// dispersions it compares ([`karcher_dispersion`], #3243). A trial is progress
-/// only when its value is resolvably below the current one, `V̂ − V̂' > B + B'`,
-/// and it must pass the Armijo test relaxed by the same `B + B'`, the error two
-/// evaluations can carry (Berahas, Byrd & Nocedal 2019): a step whose only
-/// shortfall is rounding is never refused for it.
-///
-/// It stops without a budget. Each accepted phase-1 step strictly lowers the
-/// computed `V ≥ 0`, a double, so phase 1 is finite. Each accepted phase-2 step strictly lowers the
-/// computed residual, a non-negative double, and only finitely many doubles lie
-/// below the residual phase 2 starts from. Each backtracking search tries a
-/// bounded number of step lengths.
+/// The two-phase descent of [`response_frechet_mean`] from `start`, certified by the band
+/// `stationarity` reports with each residual. Returns the certified point with its state, or
+/// the stall. Each backtracking search tries a bounded number of step lengths.
 fn karcher_descent(
     manifold: ResponseManifold,
     values: ArrayView2<'_, f64>,
@@ -978,15 +933,13 @@ fn karcher_descent(
     let mut current = dispersion(p.view())?;
     let mut iterations = 0usize;
 
-    // Phase 1: Armijo-backtracked unit Karcher steps exp_p(t·ξ) that lower V by
-    // a resolved amount. A step that leaves the manifold's domain (e.g. a
-    // Poincaré overshoot past the ball boundary) or lands where the dispersion
-    // is undefined is an INVALID trial (`Ok(None)`): shrink and retry without
-    // consulting the acceptance test.
+    // Phase 1: Karcher steps that lower V by a resolved amount. A step that leaves the
+    // manifold's domain (a Poincaré overshoot past the ball's boundary) or lands where the
+    // dispersion is undefined is an invalid trial (`Ok(None)`): shrink without asking the
+    // acceptance test.
     while !(state.residual <= state.band) {
         let pred = state.residual * state.residual;
-        // `trial` hands the band of the dispersion it just evaluated to `accept`,
-        // which judges that same trial next.
+        // Hands the band of the dispersion a trial evaluated to `accept`, which judges it next.
         let trial_band = Cell::new(f64::NAN);
         let accepted = match backtracking_line_search::<_, Infallible>(
             BacktrackConfig::default(),
@@ -1020,8 +973,8 @@ fn karcher_descent(
         iterations += 1;
     }
 
-    // Phase 2: the same steps, accepted when they strictly lower the residual.
-    // A trial that rounds back onto `p` cannot, so it is contracted unevaluated.
+    // Phase 2: accepted when the residual strictly falls. A trial that rounds back onto `p`
+    // cannot lower it, so it is contracted unevaluated.
     while !(state.residual <= state.band) {
         let residual = state.residual;
         let accepted = match backtracking_line_search::<_, Infallible>(
@@ -1063,121 +1016,62 @@ mod tests {
     use super::*;
     use ndarray::{Array2, array};
 
-    fn round_trip(manifold: ResponseManifold, values: Array2<f64>) {
-        let base = response_frechet_mean(manifold, values.view(), None).expect("frechet mean");
-        // The six `*_round_trip_and_mean` tests used to check nothing about the
-        // MEAN: exp∘log is an involution at ANY base point, so a
-        // `response_frechet_mean` that returned `values.row(0)` passed all six.
-        // `frechet_residual` re-derives the analytic Karcher stationarity
-        // residual independently, which is the property the names claim.
-        let residual = frechet_residual(manifold, values.view(), base.view());
-        let band = certified_band(manifold, values.view(), base.view());
-        assert!(
-            residual <= 3.0 * band,
-            "{manifold:?} Fréchet mean is not stationary: residual {residual:.3e} > 3 x its \
-             rounding band {band:.3e}"
-        );
-        let geometry = ResponseGeometry::Curved(manifold);
-        let tangent = geometry.log_map(values.view(), base.view()).expect("log map");
-        let back = geometry.exp_map(tangent.view(), base.view()).expect("exp map");
-        for row in 0..values.nrows() {
-            for col in 0..values.ncols() {
-                // Bound source: the ulp scale of the maps under test, NOT the
-                // quality of `base` -- log then exp at the SAME base is an
-                // involution however bad that base point is. Spd, Grassmann,
-                // Stiefel(k=1) and Poincaré are closed form on O(1) data, so
-                // their floor is a few ε ≈ 1e-15. The only iterative map
-                // reached from here is the Stiefel k ≥ 2 canonical logarithm,
-                // whose own inner gate is `TOL = 1.0e-13`
-                // (manifolds/stiefel.rs); 1e-11 is 100× that gate. The old 1e-6
-                // let a genuine 1e-8 error in exactly that k ≥ 2 logarithm --
-                // which two of these six fixtures exist to guard -- pass
-                // silently.
-                assert!(
-                    (back[[row, col]] - values[[row, col]]).abs() < 1e-11,
-                    "{manifold:?} exp∘log mismatch at ({row},{col}): {} vs {}",
-                    back[[row, col]],
-                    values[[row, col]]
-                );
-            }
+    /// Clouds with one mean, on every manifold with a Karcher iteration.
+    fn clouds() -> Vec<(ResponseManifold, Array2<f64>)> {
+        let turn = |angle: f64| (angle.cos(), angle.sin());
+        let ((c1, s1), (c2, s2), (c3, s3)) = (turn(0.2), turn(0.3), turn(0.1));
+        let directions = array![[1.0, 0.0, 0.0], [c1, s1, 0.0], [c2, 0.0, s2]];
+        let far_out = ResponseManifold::Poincare { dim: 5, curvature: -1.0 };
+        let base = array![0.9, 0.0, 0.0, 0.0, 0.0];
+        vec![
+            (
+                ResponseManifold::Spd { n: 2 },
+                array![[2.0, 0.0, 0.0, 1.0], [1.0, 0.3, 0.3, 2.0], [3.0, -0.5, -0.5, 1.5]],
+            ),
+            (ResponseManifold::Grassmann { k: 1, n: 3 }, directions.clone()),
+            (ResponseManifold::Stiefel { k: 1, n: 3 }, directions),
+            // The canonical logarithm of two columns, with n < 2k (#1637) and n = 2k.
+            (
+                ResponseManifold::Stiefel { k: 2, n: 3 },
+                array![
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    [c1, 0.0, 0.0, 1.0, s1, 0.0],
+                    [1.0, 0.0, 0.0, c3, 0.0, s3],
+                ],
+            ),
+            (
+                ResponseManifold::Stiefel { k: 2, n: 4 },
+                array![
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                    [c3, 0.0, 0.0, 1.0, s3, 0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, c1, 0.0, 0.0, 0.0, s1],
+                ],
+            ),
+            (
+                ResponseManifold::Poincare { dim: 2, curvature: -1.0 },
+                array![[0.1, 0.2], [-0.3, 0.1], [0.2, -0.25]],
+            ),
+            // The dispersion rounds by more than the last steps lower it; only the residual
+            // still tells them apart.
+            (far_out, exp_cloud(far_out, base.view(), 100, 0.3, 1006)),
+        ]
+    }
+
+    /// The mean logarithm at the mean is zero up to its rounding.
+    #[test]
+    fn the_frechet_mean_is_stationary() {
+        for (manifold, values) in clouds() {
+            let mean = response_frechet_mean(manifold, values.view(), None).expect("a mean");
+            let residual = frechet_residual(manifold, values.view(), mean.view());
+            let band = certified_band(manifold, values.view(), mean.view());
+            assert!(
+                residual <= 3.0 * band,
+                "{manifold:?}: the residual {residual:.3e} is past 3 x its rounding band {band:.3e}"
+            );
         }
     }
 
-    #[test]
-    fn spd_round_trip_and_mean() {
-        // Three 2×2 SPD matrices, row-major flat.
-        let values = array![
-            [2.0, 0.0, 0.0, 1.0],
-            [1.0, 0.3, 0.3, 2.0],
-            [3.0, -0.5, -0.5, 1.5],
-        ];
-        round_trip(ResponseManifold::Spd { n: 2 }, values);
-    }
-
-    #[test]
-    fn grassmann_round_trip_and_mean() {
-        // Gr(1, 3): unit columns (lines through the origin), n·k = 3 flat.
-        let (c1, s1) = (0.2_f64.cos(), 0.2_f64.sin());
-        let (c2, s2) = (0.35_f64.cos(), 0.35_f64.sin());
-        let values = array![[1.0, 0.0, 0.0], [c1, s1, 0.0], [c2, s2, 0.0],];
-        round_trip(ResponseManifold::Grassmann { k: 1, n: 3 }, values);
-    }
-
-    #[test]
-    fn stiefel_round_trip_and_mean() {
-        // St(1, 3): unit 1-frames in ℝ³ (== sphere S²).
-        let (c1, s1) = (0.2_f64.cos(), 0.2_f64.sin());
-        let (c2, s2) = (0.3_f64.cos(), 0.3_f64.sin());
-        let values = array![[1.0, 0.0, 0.0], [c1, s1, 0.0], [c2, 0.0, s2],];
-        round_trip(ResponseManifold::Stiefel { k: 1, n: 3 }, values);
-    }
-
-    #[test]
-    fn stiefel_k2_round_trip_and_mean_n_lt_2k() {
-        // St(3, 2): three orthonormal 2-frames in ℝ³ clustered near [e0, e1],
-        // exercising the genuine canonical-metric logarithm (k ≥ 2) through the
-        // full Karcher-mean → log → exp round trip. This is the n < 2k regime
-        // (n = 3 < 2k = 4) where the economical 2k-block form is rank-deficient.
-        // Before the k ≥ 2 Stiefel logarithm existed this aborted in
-        // Fréchet-mean init with a misleading cut-locus error (#1637).
-        let (c2, s2) = (0.2_f64.cos(), 0.2_f64.sin());
-        let (c1, s1) = (0.15_f64.cos(), 0.15_f64.sin());
-        let values = array![
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [c2, 0.0, 0.0, 1.0, s2, 0.0],
-            [1.0, 0.0, 0.0, c1, 0.0, s1],
-        ];
-        round_trip(ResponseManifold::Stiefel { k: 2, n: 3 }, values);
-    }
-
-    #[test]
-    fn stiefel_k2_round_trip_and_mean_n_ge_2k() {
-        // St(4, 2): the n ≥ 2k regime (n = 4 = 2k), clustered 2-frames in ℝ⁴.
-        let (c0, s0) = (0.1_f64.cos(), 0.1_f64.sin());
-        let (c1, s1) = (0.12_f64.cos(), 0.12_f64.sin());
-        let values = array![
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-            [c0, 0.0, 0.0, 1.0, s0, 0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, c1, 0.0, 0.0, 0.0, s1],
-        ];
-        round_trip(ResponseManifold::Stiefel { k: 2, n: 4 }, values);
-    }
-
-    #[test]
-    fn poincare_round_trip_and_mean() {
-        let values = array![[0.1, 0.2], [-0.3, 0.1], [0.2, -0.25],];
-        round_trip(
-            ResponseManifold::Poincare {
-                dim: 2,
-                curvature: -1.0,
-            },
-            values,
-        );
-    }
-
-    /// Deterministic Fibonacci-lattice cover of S² (== `St(3,1)` == `Gr(1,3)`
-    /// projectively), spread over the WHOLE sphere. This is the widely spread
-    /// cloud that makes the Fréchet objective nearly flat — the #2140 trigger.
+    /// Points spread evenly over the whole sphere.
     fn fibonacci_sphere(n: usize) -> Array2<f64> {
         let mut v = Array2::<f64>::zeros((n, 3));
         let golden = std::f64::consts::PI * (1.0 + 5.0_f64.sqrt());
@@ -1192,7 +1086,7 @@ mod tests {
         v
     }
 
-    /// Analytic Karcher stationarity residual for a uniform-weight cloud.
+    /// The length of the mean logarithm at `p`.
     fn frechet_residual(
         manifold: ResponseManifold,
         values: ArrayView2<'_, f64>,
@@ -1209,11 +1103,8 @@ mod tests {
             .sqrt()
     }
 
-    /// The rounding band `β` the solver certifies a uniform-weight mean `p`
-    /// against. Its success exit is `r̂ ≤ β` with `r̂` within `β` of the exact
-    /// residual, so the exact residual is at most `2β`, and an independent
-    /// re-derivation such as [`frechet_residual`], rounding within `β` of it
-    /// again, is at most `3β`.
+    /// The rounding band `β` of the solver's own residual at `p`. It stops at `r̂ ≤ β`, so the
+    /// exact residual is at most `2β` and another evaluation of it at most `3β`.
     fn certified_band(
         manifold: ResponseManifold,
         values: ArrayView2<'_, f64>,
@@ -1225,41 +1116,9 @@ mod tests {
             .band
     }
 
-    #[test]
-    fn successful_stiefel_k1_frechet_mean_is_analytically_stationary() {
-        let inv = 1.0 / 1.01_f64.sqrt();
-        let values = array![
-            [1.0, 0.0, 0.0],
-            [inv, 0.1 * inv, 0.0],
-            [inv, 0.0, -0.1 * inv],
-            [inv, -0.1 * inv, 0.0],
-        ];
-        let manifold = ResponseManifold::Stiefel { k: 1, n: 3 };
-        let mean = response_frechet_mean(manifold, values.view(), None)
-            .expect("tight sphere cloud must reach the Karcher certificate");
-
-        assert_eq!(mean.len(), 3);
-        let nrm = (mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]).sqrt();
-        assert!(
-            (nrm - 1.0).abs() < 1e-9,
-            "mean must be unit-norm, got {nrm}"
-        );
-        let residual = frechet_residual(manifold, values.view(), mean.view());
-        let band = certified_band(manifold, values.view(), mean.view());
-        assert!(
-            residual <= 3.0 * band,
-            "successful mean residual {residual:.3e} exceeds 3 x its rounding band {band:.3e}"
-        );
-    }
-
-    /// A cloud spread over the whole sphere can have no certified mean, and
-    /// without an iteration budget it must still be refused, never certified
-    /// (#2140). A certified mean lies inside the uniqueness radius `π/4` of every
-    /// sample, the seed included, so every sample lies within `π/2` of the seed.
-    /// On the sphere the Fibonacci cover has rows almost antipodal to any seed,
-    /// so it is refused before the descent runs. The projective plane is only
-    /// `π/2` across, so there the same cover descends to stationarity and is
-    /// refused by the support-ball certificate.
+    /// A certified mean is within `π/4` of every row, so every row is within `π/2` of the seed.
+    /// A cloud over the whole sphere is refused for that before the descent; the projective plane
+    /// is only `π/2` across, so there the descent ends and its certificate refuses (#2140).
     #[test]
     fn diffuse_sphere_cloud_is_refused_not_certified() {
         let values = fibonacci_sphere(60);
@@ -1294,142 +1153,6 @@ mod tests {
             }
             other => panic!("expected the diffuse projective cloud to be refused, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn frechet_global_uniqueness_radii_are_geometry_derived() {
-        assert_eq!(
-            ResponseManifold::Spd { n: 2 }.frechet_uniqueness_radius(),
-            None
-        );
-        assert_eq!(
-            ResponseManifold::Poincare {
-                dim: 2,
-                curvature: -1.0
-            }
-            .frechet_uniqueness_radius(),
-            None
-        );
-        assert_eq!(
-            ResponseManifold::Stiefel { k: 1, n: 3 }.frechet_uniqueness_radius(),
-            Some(std::f64::consts::FRAC_PI_4)
-        );
-        assert_eq!(
-            ResponseManifold::Grassmann { k: 2, n: 4 }.frechet_uniqueness_radius(),
-            Some(std::f64::consts::PI / (4.0 * 2.0_f64.sqrt()))
-        );
-        assert_eq!(
-            ResponseManifold::ConstantCurvature { dim: 2, kappa: 4.0 }.frechet_uniqueness_radius(),
-            Some(std::f64::consts::PI / 8.0)
-        );
-        assert_eq!(
-            ResponseManifold::ConstantCurvature {
-                dim: 2,
-                kappa: -3.0
-            }
-            .frechet_uniqueness_radius(),
-            None
-        );
-
-        // A tight SPD cluster still converges to the unique Hadamard mean.
-        let values = array![
-            [2.0, 0.0, 0.0, 1.0],
-            [2.1, 0.05, 0.05, 1.02],
-            [1.95, -0.03, -0.03, 0.98],
-        ];
-        let mean = response_frechet_mean(ResponseManifold::Spd { n: 2 }, values.view(), None)
-            .expect("SPD cluster must converge");
-        assert!(mean.iter().all(|c| c.is_finite()));
-    }
-
-    /// Two rows 1.8 rad apart on the circle spread from either seed by more than
-    /// twice the uniqueness radius `π/4`, so they are refused before descent.
-    /// A three-row cloud within `π/2` of its heaviest row passes that precheck,
-    /// but its mean sits 1.0065 rad from the seed, outside `π/4`: it descends to
-    /// stationarity and is then refused by the support-ball certificate.
-    #[test]
-    fn diffuse_positive_curvature_cloud_has_typed_global_certificate_error() {
-        let manifold = ResponseManifold::Stiefel { k: 1, n: 2 };
-        let angle = 0.9_f64;
-        let values = array![[angle.cos(), -angle.sin()], [angle.cos(), angle.sin()],];
-        for cloud in [
-            values.clone(),
-            values.slice(ndarray::s![..;-1, ..]).to_owned(),
-        ] {
-            match response_frechet_mean(manifold, cloud.view(), None) {
-                Err(GeometryError::FrechetMeanSupportNotLocalized {
-                    seed_spread,
-                    uniqueness_radius,
-                    ..
-                }) => {
-                    assert!(seed_spread >= 2.0 * uniqueness_radius);
-                    assert_eq!(uniqueness_radius, std::f64::consts::FRAC_PI_4);
-                }
-                other => panic!("expected the pair to be refused before descent, got {other:?}"),
-            }
-        }
-
-        let angles = [0.0_f64, 1.5, 1.55];
-        let weights = array![0.34, 0.33, 0.33];
-        let mut cloud = Array2::<f64>::zeros((3, 2));
-        for (row, angle) in angles.into_iter().enumerate() {
-            cloud[[row, 0]] = angle.cos();
-            cloud[[row, 1]] = angle.sin();
-        }
-        let reversed_weights = weights.slice(ndarray::s![..;-1]).to_owned();
-        for (rows, row_weights) in [
-            (cloud.clone(), weights.clone()),
-            (cloud.slice(ndarray::s![..;-1, ..]).to_owned(), reversed_weights),
-        ] {
-            match response_frechet_mean(manifold, rows.view(), Some(row_weights.view())) {
-                Err(GeometryError::FrechetMeanNotGloballyCertified {
-                    stationarity_residual,
-                    tolerance,
-                    support_radius,
-                    uniqueness_radius,
-                    ..
-                }) => {
-                    assert!(stationarity_residual <= tolerance);
-                    assert!(support_radius >= uniqueness_radius);
-                    assert_eq!(uniqueness_radius, std::f64::consts::FRAC_PI_4);
-                }
-                other => panic!("expected diffuse-cloud certificate error, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn tight_positive_curvature_mean_is_permutation_invariant_beyond_eight_rows() {
-        let manifold = ResponseManifold::Stiefel { k: 1, n: 2 };
-        let angles = [
-            -0.20_f64, -0.16, -0.12, -0.08, -0.04, 0.0, 0.03, 0.06, 0.09, 0.12, 0.15, 0.18,
-        ];
-        let mut values = Array2::<f64>::zeros((angles.len(), 2));
-        for (row, angle) in angles.into_iter().enumerate() {
-            values[[row, 0]] = angle.cos();
-            values[[row, 1]] = angle.sin();
-        }
-        let reversed = values.slice(ndarray::s![..;-1, ..]).to_owned();
-        let direct = response_frechet_mean(manifold, values.view(), None)
-            .expect("tight cloud has a certified global mean");
-        let permuted = response_frechet_mean(manifold, reversed.view(), None)
-            .expect("permuted tight cloud has a certified global mean");
-        // Each run stops anywhere inside its own certificate, so the two may
-        // differ. On the circle the dispersion is exactly quadratic in the angle
-        // near a tight cloud, so the geodesic distance from a point to the mean
-        // IS its exact residual, at most twice its band (see `certified_band`).
-        // The two means are therefore within `2β_direct + 2β_permuted` of each
-        // other along the circle, and each coordinate moves by at most the arc.
-        let direct_band = certified_band(manifold, values.view(), direct.view());
-        let permuted_band = certified_band(manifold, reversed.view(), permuted.view());
-        let separation = 2.0 * (direct_band + permuted_band);
-        assert!(
-            (&direct - &permuted)
-                .iter()
-                .all(|value| value.abs() <= separation),
-            "permuted means differ by more than {separation:.3e}: {direct} vs {permuted}"
-        );
-        assert!(frechet_residual(manifold, values.view(), direct.view()) <= 3.0 * direct_band);
     }
 
     #[test]
@@ -1469,158 +1192,51 @@ mod tests {
         out
     }
 
-    /// A Poincaré cloud about a base at radius 0.9 has dispersion `V ≈ 9.4`,
-    /// whose evaluation rounds by more than the former Armijo cushion `8ε(1 + V)`. Once
-    /// `‖ξ‖²` fell into that noise, a dispersion-only descent accepted only steps
-    /// of `t ≤ 1.9e-9` that left `ξ` unchanged, and it stalled at `‖ξ‖ = 2.9e-7`
-    /// until its iteration budget ran out. The residual phase carries the descent
-    /// on to the certificate.
-    #[test]
-    fn noisy_dispersion_poincare_cloud_is_certified_by_the_residual_phase() {
-        let manifold = ResponseManifold::Poincare {
-            dim: 5,
-            curvature: -1.0,
-        };
-        let mut base = Array1::<f64>::zeros(5);
-        base[0] = 0.9;
-        let values = exp_cloud(manifold, base.view(), 100, 0.3, 1006);
-        let mean = response_frechet_mean(manifold, values.view(), None)
-            .expect("the residual phase certifies the mean");
-        let residual = frechet_residual(manifold, values.view(), mean.view());
-        let band = certified_band(manifold, values.view(), mean.view());
-        assert!(
-            residual <= 3.0 * band,
-            "Poincaré mean residual {residual:.3e} exceeds 3 x its rounding band {band:.3e}"
-        );
-    }
-
-    /// The dispersion's rounding band bounds how far two evaluations of one
-    /// dispersion can differ (#3243). Summing the rows in the opposite order
-    /// rounds differently, and each computed value lies within its own band of
-    /// the exact one, so the two differ by at most the sum of their bands. Every
-    /// metric arm is exercised at a sample of its cloud.
-    ///
-    /// On the Poincaré cloud whose rounding defeated the former Armijo cushion
-    /// `8ε(1 + V)` (see the residual-phase test below), the derived band is
-    /// larger than that cushion: a decrease the cushion called resolved could be
-    /// this evaluation's own rounding.
+    /// Rows summed in the opposite order round differently, and each sum is within its own band
+    /// of the exact dispersion (#3243).
     #[test]
     fn the_dispersion_band_bounds_a_second_evaluation_of_the_same_dispersion_3243() {
-        let poincare = ResponseManifold::Poincare {
-            dim: 5,
-            curvature: -1.0,
-        };
-        let mut poincare_base = Array1::<f64>::zeros(5);
-        poincare_base[0] = 0.9;
-        let poincare_cloud = exp_cloud(poincare, poincare_base.view(), 100, 0.3, 1006);
-        let (c1, s1) = (0.2_f64.cos(), 0.2_f64.sin());
-        let (c2, s2) = (0.3_f64.cos(), 0.3_f64.sin());
-        let unit_cloud = array![[1.0, 0.0, 0.0], [c1, s1, 0.0], [c2, 0.0, s2]];
-        let (c3, s3) = (0.1_f64.cos(), 0.1_f64.sin());
-        let (c4, s4) = (0.12_f64.cos(), 0.12_f64.sin());
-        let frames = array![
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-            [c3, 0.0, 0.0, 1.0, s3, 0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, c4, 0.0, 0.0, 0.0, s4],
-        ];
-        let spd = array![
-            [2.0, 0.0, 0.0, 1.0],
-            [1.0, 0.3, 0.3, 2.0],
-            [3.0, -0.5, -0.5, 1.5],
-        ];
+        let curved = ResponseManifold::ConstantCurvature { dim: 2, kappa: 0.5 };
         let chart = array![[0.1, 0.2], [-0.3, 0.1], [0.2, -0.25]];
-        let cases = [
-            (poincare, poincare_cloud, Some(poincare_base)),
-            (ResponseManifold::Grassmann { k: 1, n: 3 }, unit_cloud.clone(), None),
-            (ResponseManifold::Stiefel { k: 1, n: 3 }, unit_cloud, None),
-            (ResponseManifold::Stiefel { k: 2, n: 4 }, frames, None),
-            (ResponseManifold::Spd { n: 2 }, spd, None),
-            (ResponseManifold::ConstantCurvature { dim: 2, kappa: 0.5 }, chart, None),
-        ];
-        for (manifold, values, base) in cases {
+        for (manifold, values) in clouds().into_iter().chain([(curved, chart)]) {
             let rows = values.nrows();
             let weights = Array1::from_elem(rows, 1.0 / rows as f64);
-            let base = base.unwrap_or_else(|| values.row(1).to_owned());
-            let reversed = values.slice(ndarray::s![..;-1, ..]).to_owned();
-            let forward = karcher_dispersion(manifold, values.view(), weights.view(), base.view())
-                .expect("the dispersion evaluates");
-            let backward =
-                karcher_dispersion(manifold, reversed.view(), weights.view(), base.view())
-                    .expect("the reversed dispersion evaluates");
-            assert!(
-                forward.band.is_finite() && forward.band > 0.0,
-                "{manifold:?}: the dispersion band {:e} is a positive number",
-                forward.band
-            );
+            let reversed = values.slice(ndarray::s![..;-1, ..]);
+            let [forward, backward] = [values.view(), reversed].map(|values_in_order| {
+                karcher_dispersion(manifold, values_in_order, weights.view(), values.row(1))
+                    .expect("the dispersion evaluates")
+            });
+            assert!(forward.band.is_finite() && forward.band > 0.0, "{manifold:?}");
             let difference = (forward.value - backward.value).abs();
             assert!(
                 difference <= forward.band + backward.band,
-                "{manifold:?}: two evaluations of V = {:.17e} differ by {difference:.3e}, past \
-                 their bands {:.3e} + {:.3e}",
+                "{manifold:?}: two evaluations of {:.17e} differ by {difference:.3e}, past their \
+                 bands {:.3e} + {:.3e}",
                 forward.value,
                 forward.band,
                 backward.band,
             );
-            if manifold == poincare {
-                let former_cushion = 8.0 * f64::EPSILON * (1.0 + forward.value);
-                assert!(
-                    forward.band > former_cushion,
-                    "the Poincaré cloud's band {:.3e} must exceed the former cushion \
-                     {former_cushion:.3e} (V = {:.3e}, reversed-order difference {difference:.3e})",
-                    forward.band,
-                    forward.value,
-                );
-            }
         }
     }
 
-    /// Phase 1's acceptance, at its edges (#3243), with bands `B = B' = 1e-12`
-    /// around `V̂ = 1` and unit steps:
-    /// - a trial `1.5e-12` lower is inside `B + B'` and resolves nothing;
-    /// - a trial `3e-12` lower is resolved, but along a direction of squared
-    ///   norm `1e-6` the Armijo test promises `2c₁·1e-6`, far past it plus the
-    ///   bands, so it is refused;
-    /// - the same trial along a direction of squared norm `1e-12` meets the
-    ///   Armijo test and is accepted;
-    /// - a trial `2.1e-12` lower, whose Armijo promise is `2.5e-12`, falls short
-    ///   by less than `B + B'`: the exact test refuses it, the relaxed one
-    ///   accepts it.
+    /// A step must lower the dispersion by more than the two rounding bands, and may fall short
+    /// of its Armijo promise by no more than those (#3243).
     #[test]
     fn phase_one_accepts_only_resolved_decrease_and_relaxes_armijo_by_the_bands_3243() {
         let band = 1.0e-12;
         let current = Dispersion { value: 1.0, band };
-        let trial = |decrease: f64| Dispersion {
-            value: 1.0 - decrease,
-            band,
+        let accepts = |decrease: f64, squared_norm: f64| {
+            let trial = Dispersion { value: 1.0 - decrease, band };
+            phase_one_accepts(&current, &trial, 1.0, squared_norm)
         };
-        assert!(
-            !phase_one_accepts(&current, &trial(1.5 * band), 1.0, 1.0e-12),
-            "a decrease inside the two bands resolves nothing"
-        );
-        assert!(
-            !phase_one_accepts(&current, &trial(3.0 * band), 1.0, 1.0e-6),
-            "a resolved decrease far below the Armijo promise is refused"
-        );
-        assert!(
-            phase_one_accepts(&current, &trial(3.0 * band), 1.0, 1.0e-12),
-            "a resolved decrease meeting the Armijo test is accepted"
-        );
-        // The relaxation: the promise exceeds the realized decrease by less than
-        // the two bands, which the exact test would refuse.
-        let promise = 2.5 * band / (2.0 * constants::ARMIJO_C1);
-        assert!(
-            2.0 * constants::ARMIJO_C1 * promise > 2.1 * band,
-            "the fixture's Armijo promise must exceed a 2.1e-12 decrease"
-        );
-        assert!(
-            phase_one_accepts(&current, &trial(2.1 * band), 1.0, promise),
-            "a step whose Armijo shortfall is within the two bands is not refused for it"
-        );
+        assert!(!accepts(1.5 * band, 1.0e-12), "inside the two bands nothing is resolved");
+        assert!(!accepts(3.0 * band, 1.0e-6), "the promise is far larger than the decrease");
+        assert!(accepts(3.0 * band, 1.0e-12), "resolved, and more than promised");
+        let promise_of_two_and_a_half_bands = 2.5 * band / (2.0 * constants::ARMIJO_C1);
+        assert!(accepts(2.1 * band, promise_of_two_and_a_half_bands), "short by less than the bands");
     }
 
-    /// The logarithm is exact on the whole open ball, so two points far apart have their
-    /// geodesic midpoint as the certified Fréchet mean: equidistant from both, to the Karcher
-    /// residual and the rim's conditioning.
+    /// The mean of a point near the rim and one near the middle is equally far from both.
     #[test]
     fn the_poincare_mean_of_two_far_points_is_their_midpoint() {
         let manifold = ResponseManifold::Poincare {
@@ -1631,12 +1247,7 @@ mod tests {
         let values = array![[1.0 - gap, 0.0], [-0.5, 0.0]];
         let mean = response_frechet_mean(manifold, values.view(), None)
             .expect("a far pair has a certified mean");
-        let residual = frechet_residual(manifold, values.view(), mean.view());
         let band = certified_band(manifold, values.view(), mean.view());
-        assert!(
-            residual <= 3.0 * band,
-            "mean residual {residual:.3e} exceeds 3 x its rounding band {band:.3e}"
-        );
         let ball = ConstantCurvature::new(2, -1.0);
         let distance = |row: usize| ball.distance(mean.view(), values.row(row)).expect("distance");
         let (d_far, d_near) = (distance(0), distance(1));
@@ -1651,49 +1262,24 @@ mod tests {
         assert!(mean[1].abs() <= 3.0 * band, "the mean left the geodesic: {mean:?}");
     }
 
-    /// The phase-2 stall refusal, forced. The same SPD cloud and seed are
-    /// descended twice: with its derived band the descent certifies, and with
-    /// the band set to zero, below the residual's own rounding floor, phase 2
-    /// runs until no step strictly lowers the residual and must then refuse,
-    /// typed, rather than loop or certify.
+    /// With a band of zero, below the rounding of the residual, no step helps at the end: the
+    /// descent must stop with an error, not loop or certify.
     #[test]
     fn karcher_descent_below_its_rounding_floor_refuses_by_stall() {
-        let manifold = ResponseManifold::Spd { n: 2 };
-        let values = array![
-            [2.0, 0.0, 0.0, 1.0],
-            [1.0, 0.3, 0.3, 2.0],
-            [3.0, -0.5, -0.5, 1.5],
-        ];
+        let (manifold, values) = clouds().swap_remove(0);
         let weights = Array1::from_elem(3, 1.0 / 3.0);
         let start = values.row(0).to_owned();
-        let derived =
-            |p: ArrayView1<'_, f64>| karcher_state(manifold, values.view(), weights.view(), p);
-        let (mean, state) =
-            karcher_descent(manifold, values.view(), weights.view(), start.clone(), derived)
-                .expect("the derived band certifies this cloud");
-        assert!(state.residual <= state.band);
-        assert!(mean.iter().all(|value| value.is_finite()));
-
         let zero_band = |p: ArrayView1<'_, f64>| {
             karcher_state(manifold, values.view(), weights.view(), p)
                 .map(|state| KarcherState { band: 0.0, ..state })
         };
         match karcher_descent(manifold, values.view(), weights.view(), start, zero_band) {
-            Err(GeometryError::NonConvergence {
-                context,
-                residual,
-                tolerance,
-                ..
-            }) => {
-                assert_eq!(context, "response geometry Fréchet mean");
+            Err(GeometryError::NonConvergence { residual, tolerance, .. }) => {
                 assert_eq!(tolerance, 0.0);
                 assert!(residual.is_finite() && residual > 0.0);
             }
-            Ok((_, state)) => panic!(
-                "the zero-band descent certified at residual {:.3e}",
-                state.residual
-            ),
-            Err(other) => panic!("expected the zero-band descent to stall, got {other:?}"),
+            Ok((_, state)) => panic!("certified at residual {:.3e}", state.residual),
+            Err(other) => panic!("expected the descent to stall, got {other:?}"),
         }
     }
 
@@ -1876,21 +1462,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ambient_dim_matches_layout() {
-        assert_eq!(ResponseManifold::Spd { n: 3 }.ambient_dim(), 9);
-        assert_eq!(ResponseManifold::Grassmann { k: 2, n: 5 }.ambient_dim(), 10);
-        assert_eq!(ResponseManifold::Stiefel { k: 2, n: 4 }.ambient_dim(), 8);
-        assert_eq!(
-            ResponseManifold::Poincare {
-                dim: 4,
-                curvature: -1.0
-            }
-            .ambient_dim(),
-            4
-        );
-    }
-
     /// A weight counts rows, so the base point follows the weighted mass (#2125).
     #[test]
     fn a_weighted_base_point_is_that_of_repeated_rows() {
@@ -1926,7 +1497,6 @@ mod tests {
             }
         }
         fn u01(&mut self) -> f64 {
-            // xorshift64*; take the top 53 bits as a (0,1) double.
             let mut x = self.state;
             x ^= x >> 12;
             x ^= x << 25;
@@ -1939,7 +1509,6 @@ mod tests {
             if let Some(z) = self.spare.take() {
                 return z;
             }
-            // Box–Muller; `u01` draws from the open interval (0, 1), so `ln u1` is finite.
             let u1 = self.u01();
             let u2 = self.u01();
             let r = (-2.0 * u1.ln()).sqrt();

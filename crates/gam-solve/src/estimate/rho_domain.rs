@@ -29,6 +29,7 @@ use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x_with_parallelism, pool_parallelism};
 use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
+use gam_linalg::utils::{frobenius_norm, inf_norm};
 use gam_terms::basis::coupled_coefficients;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView1, Axis, s};
@@ -38,7 +39,8 @@ use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 /// `S = U D Uᵀ` and `A = UᵀGU` partitioned into null (`0`) and range (`r`)
 /// parts, the eigenvalues of `D_r^{-1/2} (A_rr − A_r0 A_00⁺ A_0r) D_r^{-1/2}`.
 /// The Schur complement matters whenever `G` couples the penalized range to
-/// the null space. Returns `None` when the pair carries no usable geometry
+/// the null space. A direction that no row sees has `γ = 0` exactly, as has one
+/// whose data the null space takes up whole. Returns `None` when the pair carries no usable geometry
 /// (no positive penalty eigenvalue, or shapes that do not agree).
 pub fn penalty_range_gammas_from_gram(gram: &Array2<f64>, s_dense: &Array2<f64>) -> Option<Vec<f64>> {
     penalty_range_gammas_with_shared_nullspace(gram, s_dense, s_dense)
@@ -108,6 +110,32 @@ fn split_blocks(blocks: &[Array2<f64>]) -> Option<Vec<SplitBlock>> {
     Some(spectra.into_iter().map(split).collect())
 }
 
+/// `‖M‖_F`, for entries whose squares may overflow.
+fn size(matrix: &Array2<f64>) -> f64 {
+    let largest = inf_norm(matrix.iter().copied());
+    if largest > 0.0 { largest * frobenius_norm(&(matrix / largest)) } else { 0.0 }
+}
+
+/// `NᵀMN` for orthonormal `directions` `N`, and exactly zero where `M` doesn't act on them. The
+/// rounding left there would pass for curvature, with nothing larger beside it.
+fn on_directions(matrix: &Array2<f64>, directions: &Array2<f64>) -> Array2<f64> {
+    let on = directions.t().dot(matrix).dot(directions);
+    let rounding = (matrix.nrows() * directions.ncols()) as f64 * f64::EPSILON * size(matrix);
+    if size(&on) > rounding { on } else { Array2::zeros(on.dim()) }
+}
+
+/// The largest `γ` that rounding can make of a direction the rows don't see. The data on the
+/// penalty's range are sums of `p` products and at most `‖G‖·Σ1/d_j` in all. What the free directions
+/// take up of them goes through an inverse as badly conditioned as the data are on those directions.
+fn largest_unseen_gamma(gram: &Array2<f64>, penalty: &SplitBlock, free: &SplitBlock) -> f64 {
+    let condition = match (free.eigenvalues.first(), free.eigenvalues.last()) {
+        (Some(least), Some(largest)) => largest / least,
+        _ => 1.0,
+    };
+    let inverse_penalties: f64 = penalty.eigenvalues.iter().map(|value| value.recip()).sum();
+    gram.nrows() as f64 * f64::EPSILON * condition * size(gram) * inverse_penalties
+}
+
 /// The spectrum of [`penalty_range_gammas_with_shared_nullspace`], ascending, for matrices that are
 /// block-diagonal on the same sets of columns.
 fn range_gammas(
@@ -120,7 +148,7 @@ fn range_gammas(
         directions / &eigenvalues.mapv(f64::sqrt)
     };
     let (penalty, all) = (split_blocks(penalty)?, split_blocks(all)?);
-    let free = gram.iter().zip(&all).map(|(gram, all)| all.null.t().dot(gram).dot(&all.null));
+    let free = gram.iter().zip(&all).map(|(gram, all)| on_directions(gram, &all.null));
     let free = split_blocks(&free.map(symmetric).collect::<Vec<_>>())?;
     let mut gammas = Vec::new();
     for (((gram, penalty), all), free) in gram.iter().zip(&penalty).zip(&all).zip(&free) {
@@ -130,7 +158,8 @@ fn range_gammas(
         let taken = over_root(&through.dot(&all.null).dot(&free.range), &free.eigenvalues);
         let left = symmetric(through.dot(&scaled) - taken.dot(&taken.t()));
         let (values, _) = left.eigh(Side::Lower).ok()?;
-        gammas.extend(values.iter().map(|&gamma| if gamma > 0.0 { gamma } else { 0.0 }));
+        let unseen = largest_unseen_gamma(gram, penalty, free);
+        gammas.extend(values.iter().map(|&gamma| if gamma > unseen { gamma } else { 0.0 }));
     }
     gammas.sort_by(f64::total_cmp);
     (!gammas.is_empty()).then_some(gammas)
@@ -157,30 +186,14 @@ pub fn resolvability_interval(gammas: &[f64]) -> Option<(f64, f64)> {
     (lower < upper).then_some((lower, upper))
 }
 
-/// Whether a term's unpenalized fit is identified by its own data (#2954): every
-/// generalized eigenvalue `γ_j` of its `p`-column Gram against its penalty, on
-/// the penalty's range, clears the band `p·ε·‖B‖_F` those eigenvalues carry.
-/// `B = D_r^(−1/2)·(A_rr − A_r0·A_00⁺·A_0r)·D_r^(−1/2)` is formed from `p`-term inner
-/// products, so its entries hold `p·ε·‖B‖` of rounding, and a symmetric
-/// eigensolver's backward error is of the same order; `‖B‖_F = √(Σγ_j²)` bounds
-/// both. Then `H_β` restricted to the term stays nonsingular as its `λ → 0`, and
-/// the lower resolvability edge is the unpenalized fit's limit model. Otherwise
+/// Whether a term's unpenalized fit is identified by its own data (#2954): the rows see every
+/// direction of the penalty's range, beside what its null space explains
+/// ([`penalty_range_gammas_from_gram`]). Then `H_β` restricted to the term stays nonsingular as its
+/// `λ → 0`, and the lower resolvability edge is the unpenalized fit's limit model. Otherwise
 /// the penalty is what makes `H_β` positive definite there (a basis wider than
 /// the data support), and that edge is a representability face.
-pub fn unpenalized_fit_is_identified(gammas: &[f64], columns: usize) -> bool {
-    // Scaled by the largest `γ_j`, so `Σγ_j²` cannot overflow where every `γ_j`
-    // is finite.
-    let scale = gammas
-        .iter()
-        .fold(0.0_f64, |scale, gamma| scale.max(gamma.abs()));
-    let frobenius = scale
-        * gammas
-            .iter()
-            .map(|gamma| (gamma / scale).powi(2))
-            .sum::<f64>()
-            .sqrt();
-    let band = columns as f64 * f64::EPSILON * frobenius;
-    frobenius.is_finite() && frobenius > 0.0 && gammas.iter().all(|&gamma| gamma > band)
+pub fn unpenalized_fit_is_identified(gammas: &[f64]) -> bool {
+    gammas.iter().all(|&gamma| gamma > 0.0)
 }
 
 /// One coordinate's domain from its resolvability interval: intersected with
@@ -234,13 +247,6 @@ enum RangeGram {
 }
 
 impl RangeGram {
-    fn dim(&self) -> usize {
-        match self {
-            Self::Dense(gram) => gram.nrows(),
-            Self::Diagonal(diagonal) => diagonal.len(),
-        }
-    }
-
     fn to_dense(&self) -> Array2<f64> {
         match self {
             Self::Dense(gram) => gram.clone(),
@@ -396,7 +402,7 @@ fn shared_columns_resolvability<S: ndarray::Data<Elem = f64>>(
         let companions_off = split_blocks(&companions).and_then(|companions| {
             let free = |matrix: &[Array2<f64>]| -> Vec<Array2<f64>> {
                 let blocks = matrix.iter().zip(&companions);
-                blocks.map(|(block, others)| others.null.t().dot(block).dot(&others.null)).collect()
+                blocks.map(|(block, others)| on_directions(block, &others.null)).collect()
             };
             let penalty = free(&penalty);
             range_gammas(&free(&gram), &penalty, &penalty)
@@ -418,9 +424,7 @@ pub fn term_resolvability(
     companions: Option<&Array2<f64>>,
 ) -> Option<((f64, f64), bool)> {
     let read = shared_columns_resolvability(&RangeGram::Dense(gram.clone()), penalty, companions);
-    let identified = read
-        .own_gammas
-        .is_some_and(|gammas| unpenalized_fit_is_identified(&gammas, gram.nrows()));
+    let identified = read.own_gammas.is_some_and(|gammas| unpenalized_fit_is_identified(&gammas));
     read.interval.map(|interval| (interval, identified))
 }
 
@@ -724,11 +728,10 @@ pub(crate) fn resolvability_domain_and_limit_faces(
             // λ → ∞ is the null-space fit whatever the data. λ → 0 is a limit
             // only where the unpenalized fit exists: the term's own data must
             // identify its penalized range.
-            let columns = gram.dim();
             let identified = resolvability
                 .own_gammas
                 .as_deref()
-                .is_some_and(|gammas| unpenalized_fit_is_identified(gammas, columns));
+                .is_some_and(unpenalized_fit_is_identified);
             lower_is_limit[k] = lo == interval.0 && identified;
             upper_is_limit[k] = hi == interval.1;
         }
@@ -987,13 +990,64 @@ mod tests {
         let deficient = array![[2.0, 0.3, 0.0], [0.3, 1.5, 0.0], [0.0, 0.0, 0.0]];
         let identified = penalty_range_gammas_from_gram(&full, &penalty).expect("spectrum");
         assert!(
-            unpenalized_fit_is_identified(&identified, 3),
+            unpenalized_fit_is_identified(&identified),
             "full rank: {identified:?}"
         );
         let unidentified = penalty_range_gammas_from_gram(&deficient, &penalty).expect("spectrum");
         assert!(
-            !unpenalized_fit_is_identified(&unidentified, 3),
+            !unpenalized_fit_is_identified(&unidentified),
             "rank deficient: {unidentified:?}"
         );
+    }
+
+    /// Rows at two values of `x` give a curve nothing but its straight line, so its bending has no
+    /// data left. Rounding left about 1e-17 of it, in every direction. That passed for an identified
+    /// fit, and its smallest value put the lower edge at a strength of 1e-50, where the penalized
+    /// Hessian is singular.
+    #[test]
+    fn what_rounding_leaves_of_an_unseen_bend_is_no_curvature() {
+        let columns = 6;
+        let bend = Array2::from_shape_fn((columns - 2, columns), |(row, column)| {
+            [1.0, -2.0, 1.0].get(column.wrapping_sub(row)).copied().unwrap_or(0.0)
+        });
+        let bending = bend.t().dot(&bend);
+        let slope = Array1::from_shape_fn(columns, |j| j as f64 - 2.5);
+        let slope = Array2::from_shape_fn((columns, columns), |(i, j)| slope[i] * slope[j]);
+        for table in 0..20 {
+            let rows = Array2::from_shape_fn((8, columns), |(row, column)| {
+                0.5 + 0.4 * ((1 + table + 3 * column + 7 * (row % 2) * (column + 1)) as f64).sin()
+            });
+            let gram = rows.t().dot(&rows);
+            let own = penalty_range_gammas_from_gram(&gram, &bending).expect("a range");
+            assert_eq!(own, vec![0.0; columns - 2], "table {table}");
+            let (interval, identified) =
+                term_resolvability(&gram, &bending, Some(&slope)).expect("the rows see the columns");
+            assert!(!identified, "table {table}");
+            let width = interval.1 - interval.0 + 2.0 * log_gradient_resolution();
+            assert!(width < 20.0, "table {table}: {interval:?}");
+        }
+    }
+
+    /// A second penalty on directions the first one holds already, beside a direction that neither
+    /// acts on. Where the first is strong, nothing is left for the second to act on: the domain is
+    /// the one of its own range.
+    #[test]
+    fn a_penalty_inside_its_companions_range_has_no_edge_from_rounding() {
+        let turn = Array1::from_shape_fn(5, |i| 1.0 + 0.3 * i as f64);
+        let square = turn.dot(&turn);
+        let mirror = Array2::from_shape_fn((5, 5), |(i, j)| {
+            f64::from(u8::from(i == j)) - 2.0 * turn[i] * turn[j] / square
+        });
+        let turned = |diagonal: [f64; 5]| {
+            mirror.dot(&Array2::from_diag(&Array1::from(diagonal.to_vec()))).dot(&mirror)
+        };
+        let gram = turned([3.0, 2.0, 1.0, 1.0, 4.0]);
+        let (inner, outer) = (turned([1.0, 1.0, 0.0, 0.0, 0.0]), turned([1.0, 2.0, 3.0, 4.0, 0.0]));
+        let ((lower, upper), identified) =
+            term_resolvability(&gram, &inner, Some(&outer)).expect("a domain");
+        assert!(identified);
+        let resolution = log_gradient_resolution();
+        assert!((lower - 2.0_f64.ln() - resolution).abs() < 1e-9, "lower edge {lower}");
+        assert!((upper - 3.0_f64.ln() + resolution).abs() < 1e-9, "upper edge {upper}");
     }
 }

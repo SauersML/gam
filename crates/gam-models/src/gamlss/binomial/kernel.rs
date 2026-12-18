@@ -309,9 +309,8 @@ row_atom! {
 }
 
 /// One row of the binomial location-scale expected information: the map point
-/// `q0 = −η_t/σ` and the information stack `(f, f′, f″, f‴)` there. Each method
-/// returns the row coefficients `[tt, tl, ll]` over the predictors
-/// `(η_t, η_ls)`, the last three along predictor directions `[d_η_t, d_η_ls]`.
+/// `q0 = −η_t/σ` and the information stack `(f, f′, f″, f‴)` there. The
+/// information takes the place of the Hessian, and there is no score to it.
 #[derive(Clone, Copy)]
 pub(crate) struct BinomialLsInformationRow {
     pub(crate) q0: f64,
@@ -325,69 +324,47 @@ impl BinomialLsInformationRow {
         [self.inv_sigma * d_eta_t, d_eta_ls]
     }
 
+    /// The information in the predictors from the one in local coordinates.
     #[inline(always)]
-    fn coefficients(&self, tt: f64, tl: f64, ll: f64) -> [f64; 3] {
-        [
-            self.inv_sigma * (self.inv_sigma * tt),
-            self.inv_sigma * tl,
-            ll,
-        ]
+    fn in_predictors(&self, [[tt, tl], [_, ll]]: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+        let cross = self.inv_sigma * tl;
+        [[self.inv_sigma * (self.inv_sigma * tt), cross], [cross, ll]]
     }
+}
 
+impl channel_rows::ChannelRow<2> for BinomialLsInformationRow {
     #[inline(always)]
-    pub(crate) fn information(&self) -> [f64; 3] {
+    fn gradient_hessian(&self) -> ([f64; 2], [[f64; 2]; 2]) {
         let [f, f1, f2, f3] = self.stack;
         let row = binomial_ls_information_row_order2_at_zero(self.q0, f, f1, f2, f3);
-        self.coefficients(
-            row.hessian_at(0, 0),
-            row.hessian_at(0, 1),
-            row.hessian_at(1, 1),
-        )
+        let local = std::array::from_fn(|c| std::array::from_fn(|d| row.hessian_at(c, d)));
+        ([0.0; 2], self.in_predictors(local))
     }
 
     #[inline(always)]
-    pub(crate) fn first_directional(&self, u: [f64; 2]) -> [f64; 3] {
+    fn third(&self, u: &[f64; 2]) -> [[f64; 2]; 2] {
         let [f, f1, f2, f3] = self.stack;
-        let [[tt, tl], [_, ll]] = binomial_ls_information_row_third_contracted_at_zero(
-            self.q0,
-            f,
-            f1,
-            f2,
-            f3,
-            &self.direction(u),
-        );
-        self.coefficients(tt, tl, ll)
+        let u = self.direction(*u);
+        self.in_predictors(binomial_ls_information_row_third_contracted_at_zero(
+            self.q0, f, f1, f2, f3, &u,
+        ))
     }
 
     #[inline(always)]
-    pub(crate) fn second_directional(&self, u: [f64; 2], v: [f64; 2]) -> [f64; 3] {
+    fn fourth(&self, u: &[f64; 2], v: &[f64; 2]) -> [[f64; 2]; 2] {
         let [f, f1, f2, f3] = self.stack;
-        let [[tt, tl], [_, ll]] = binomial_ls_information_row_fourth_contracted_at_zero(
-            self.q0,
-            f,
-            f1,
-            f2,
-            f3,
-            &self.direction(u),
-            &self.direction(v),
-        );
-        self.coefficients(tt, tl, ll)
+        let (u, v) = (self.direction(*u), self.direction(*v));
+        self.in_predictors(binomial_ls_information_row_fourth_contracted_at_zero(
+            self.q0, f, f1, f2, f3, &u, &v,
+        ))
     }
 
-    #[inline(always)]
-    pub(crate) fn third_directional(&self, u: [f64; 2], v: [f64; 2], w: [f64; 2]) -> [f64; 3] {
+    fn fifth(&self, along: [&[f64; 2]; 3]) -> Result<[[f64; 2]; 2], String> {
         let [f, f1, f2, f3] = self.stack;
-        let [[tt, tl], [_, ll]] = binomial_ls_information_row_fifth_contracted_at_zero(
-            self.q0,
-            f,
-            f1,
-            f2,
-            f3,
-            &self.direction(u),
-            &self.direction(v),
-            &self.direction(w),
-        );
-        self.coefficients(tt, tl, ll)
+        let [u, v, w] = along.map(|direction| self.direction(*direction));
+        Ok(self.in_predictors(binomial_ls_information_row_fifth_contracted_at_zero(
+            self.q0, f, f1, f2, f3, &u, &v, &w,
+        )))
     }
 }
 
@@ -742,514 +719,6 @@ impl channel_rows::ChannelRow<2> for BinomialLsRow {
     fn fourth(&self, z: &[f64; 2], w: &[f64; 2]) -> [[f64; 2]; 2] {
         let [m1, m2, m3, m4] = self.loss;
         binomial_ls_row_fourth_contracted(self.q0, self.inv_sigma, m1, m2, m3, m4, z, w)
-    }
-}
-
-/// Score `∂(−ℓ)/∂(η_t, η_ls)` of one row: the gradient channel of the
-/// `binomial_ls_row` order-2 surface at the row's expansion point.
-#[inline]
-pub(crate) fn binomial_location_scale_row_score(
-    y: f64,
-    weight: f64,
-    q0: f64,
-    inv_sigma: f64,
-    mu: f64,
-    dmu_dq: f64,
-    d2mu_dq2: f64,
-    d3mu_dq3: f64,
-    link_kind: &InverseLink,
-) -> [f64; 2] {
-    let (m1, _, _) = binomial_neglog_q_derivatives_dispatch(
-        y, weight, q0, mu, dmu_dq, d2mu_dq2, d3mu_dq3, link_kind,
-    );
-    let (_, score, _, []) =
-        binomial_ls_row_order2(q0, inv_sigma, 0.0, m1, 0.0);
-    score
-}
-
-/// Joint Hessian `∂²(−ℓ)/∂(η_t, η_ls)²` of one row: the Hessian channel of the
-/// `binomial_ls_row` order-2 surface at the row's expansion point.
-#[inline]
-pub(crate) fn binomial_location_scale_row_hessian(
-    y: f64,
-    weight: f64,
-    q0: f64,
-    inv_sigma: f64,
-    mu: f64,
-    dmu_dq: f64,
-    d2mu_dq2: f64,
-    d3mu_dq3: f64,
-    link_kind: &InverseLink,
-) -> [[f64; 2]; 2] {
-    let (m1, m2, _) = binomial_neglog_q_derivatives_dispatch(
-        y, weight, q0, mu, dmu_dq, d2mu_dq2, d3mu_dq3, link_kind,
-    );
-    let (_, _, hessian, []) =
-        binomial_ls_row_order2(q0, inv_sigma, 0.0, m1, m2);
-    hessian
-}
-
-/// Row coefficients of the joint directional derivative `D_β H_L[u]`: the
-/// `binomial_ls_row` third surface contracted along the predictor
-/// perturbation `(d_eta_t, d_eta_ls) = (X_t·u_t, X_ls·u_ls)`. Returns
-/// `(c_tt, c_tl, c_ll)` such that the resulting matrix is
-///
-///   X_t^T diag(c_tt) X_t + X_t^T diag(c_tl) X_ls (+ symmetric)
-///   + X_ls^T diag(c_ll) X_ls.
-pub(crate) fn binomial_location_scale_first_directional_coefficients(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    core: &BinomialLocationScaleCore,
-    d_eta_t: &Array1<f64>,
-    d_eta_ls: &Array1<f64>,
-    link_kind: &InverseLink,
-) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-    let n = y.len();
-    let mut coeff_tt = vec![0.0_f64; n];
-    let mut coeff_tl = vec![0.0_f64; n];
-    let mut coeff_ll = vec![0.0_f64; n];
-    coeff_tt
-        .par_iter_mut()
-        .zip(coeff_tl.par_iter_mut())
-        .zip(coeff_ll.par_iter_mut())
-        .enumerate()
-        .for_each(|(i, ((c_tt, c_tl), c_ll))| {
-            let (m1, m2, m3) = binomial_neglog_q_derivatives_dispatch(
-                y[i],
-                weights[i],
-                core.q0[i],
-                core.mu[i],
-                core.dmu_dq[i],
-                core.d2mu_dq2[i],
-                core.d3mu_dq3[i],
-                link_kind,
-            );
-            let third = binomial_ls_row_third_contracted(
-                core.q0[i],
-                core.sigma[i].recip(),
-                m1,
-                m2,
-                m3,
-                &[d_eta_t[i], d_eta_ls[i]],
-            );
-            *c_tt = third[0][0];
-            *c_tl = third[0][1];
-            *c_ll = third[1][1];
-        });
-    Ok((
-        Array1::from_vec(coeff_tt),
-        Array1::from_vec(coeff_tl),
-        Array1::from_vec(coeff_ll),
-    ))
-}
-
-/// Row coefficients of the joint second directional derivative
-/// `D²_β H_L[u, v]`: the `binomial_ls_row` fourth surface contracted
-/// along the predictor perturbations `(d_eta_t_u, d_eta_ls_u)` and
-/// `(d_eta_t_v, d_eta_ls_v)`. Returns `(c_tt, c_tl, c_ll)` analogous to the
-/// first-order builder.
-pub(crate) fn binomial_location_scalesecond_directional_coefficients(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    core: &BinomialLocationScaleCore,
-    d_eta_t_u: &Array1<f64>,
-    d_eta_ls_u: &Array1<f64>,
-    d_eta_t_v: &Array1<f64>,
-    d_eta_ls_v: &Array1<f64>,
-    link_kind: &InverseLink,
-) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-    let n = y.len();
-    let mut coeff_tt = vec![0.0_f64; n];
-    let mut coeff_tl = vec![0.0_f64; n];
-    let mut coeff_ll = vec![0.0_f64; n];
-    coeff_tt
-        .par_iter_mut()
-        .zip(coeff_tl.par_iter_mut())
-        .zip(coeff_ll.par_iter_mut())
-        .enumerate()
-        .try_for_each(|(i, ((c_tt, c_tl), c_ll))| -> Result<(), String> {
-            let [m1, m2, m3, m4] =
-                core.loss_derivatives(i, y[i], weights[i], core.q0[i], link_kind, true)?;
-            let fourth = binomial_ls_row_fourth_contracted(
-                core.q0[i],
-                core.sigma[i].recip(),
-                m1,
-                m2,
-                m3,
-                m4,
-                &[d_eta_t_u[i], d_eta_ls_u[i]],
-                &[d_eta_t_v[i], d_eta_ls_v[i]],
-            );
-            *c_tt = fourth[0][0];
-            *c_tl = fourth[0][1];
-            *c_ll = fourth[1][1];
-            Ok(())
-        })?;
-    Ok((
-        Array1::from_vec(coeff_tt),
-        Array1::from_vec(coeff_tl),
-        Array1::from_vec(coeff_ll),
-    ))
-}
-
-#[cfg(test)]
-mod packed_scalar_oracle_tests {
-    //! #932 oracle and speed gate for the score lowering of
-    //! `binomial_ls_row`: the emitted order-2 surface's gradient against
-    //! the dense `Tower4<2>` builder ([`binomial_location_scale_nll_tower`]),
-    //! which spells the row NLL separately in predictor coordinates.
-    use super::*;
-    use crate::gamlss::test_support::binomial_location_scale_nll_tower;
-    use gam_problem::{InverseLink, StandardLink};
-
-    /// The emitted score must agree with the `Tower4` gradient (every build) and
-    /// be faster than it (release profile, where the codegen layout is the
-    /// shipped one -- `SpeedGate::open` documents why). The two spell `1/σ` as
-    /// `1/e^{η_ls}` and `e^{−η_ls}`, so they agree within a few units in the last
-    /// place of each factor rather than to the bit.
-    #[test]
-    fn measure_row_score_vs_tower4_932() {
-        use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
-
-        let links = [
-            InverseLink::Standard(StandardLink::Logit),
-            InverseLink::Standard(StandardLink::Probit),
-            InverseLink::Standard(StandardLink::CLogLog),
-        ];
-        let y = 1.0;
-        let weight = 1.3;
-        let eta_t = -0.7;
-        let eta_ls = 0.5;
-        let SigmaJet1 { sigma, .. } = exp_sigma_jet1_scalar(eta_ls);
-        let inv_sigma = sigma.recip();
-        let q = binomial_location_scale_q0(eta_t, sigma);
-        let mut gate = (!cfg!(debug_assertions)).then(|| SpeedGate::open("BINOMIAL-LS-GRAD-932"));
-        for link in &links {
-            let jet = inverse_link_jet_for_inverse_link(link, q).expect("inverse-link jet");
-            let score = binomial_location_scale_row_score(
-                y, weight, q, inv_sigma, jet.mu, jet.d1, jet.d2, jet.d3, link,
-            );
-            let tower = binomial_location_scale_nll_tower(
-                y, weight, eta_t, eta_ls, q, jet.mu, jet.d1, jet.d2, jet.d3, link,
-            )
-            .expect("tower gradient baseline");
-            for axis in 0..2 {
-                let bound = 8.0 * f64::EPSILON * (score[axis].abs() + tower.g[axis].abs());
-                assert!(
-                    score[axis].is_finite() && (score[axis] - tower.g[axis]).abs() <= bound,
-                    "{link:?}: emitted score[{axis}] {:+.17e} != tower {:+.17e} (bound {bound:.3e})",
-                    score[axis],
-                    tower.g[axis]
-                );
-            }
-            let Some(gate) = gate.as_mut() else {
-                continue;
-            };
-            // The nudge perturbs the threshold predictor, so consecutive
-            // iterations cannot be folded; both arms score the same nudged row,
-            // with the loss stack evaluated at the nudged `q` in both, and fold
-            // the threshold channel back into the harness checksum.
-            let timing = paired_interleaved(
-                15,
-                5_000,
-                0x9320_B1A5,
-                batched(64, |nudge| {
-                    let nudged_q = -(eta_t + nudge) * inv_sigma;
-                    binomial_location_scale_row_score(
-                        y, weight, nudged_q, inv_sigma, jet.mu, jet.d1, jet.d2, jet.d3, link,
-                    )[0]
-                }),
-                batched(64, |nudge| {
-                    let nudged_q = -(eta_t + nudge) * inv_sigma;
-                    binomial_location_scale_nll_tower(
-                        y,
-                        weight,
-                        eta_t + nudge,
-                        eta_ls,
-                        nudged_q,
-                        jet.mu,
-                        jet.d1,
-                        jet.d2,
-                        jet.d3,
-                        link,
-                    )
-                    .expect("tower timing")
-                    .g[0]
-                }),
-            );
-            gate.faster(&format!("link={link:?}"), &timing, "row_program", "tower4");
-        }
-        if let Some(gate) = gate {
-            gate.finish();
-        }
-    }
-}
-#[cfg(test)]
-mod row_program_oracle_tests {
-    //! #932: every surface of `binomial_ls_row` production reads — the
-    //! row score and Hessian and the first and second directional Hessian
-    //! coefficients — against the dense `Tower4<2>` builder
-    //! ([`binomial_location_scale_nll_tower`]), which spells the row NLL
-    //! separately in predictor coordinates, on every channel of ordinary and
-    //! far-tail rows, both outcomes, and the three closed-form links.
-    use super::*;
-    use crate::gamlss::test_support::binomial_location_scale_nll_tower;
-    use gam_problem::{InverseLink, StandardLink};
-
-    /// Tiny deterministic LCG (no external rng dep in the test).
-    struct Lcg(u64);
-    impl Lcg {
-        fn step(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            self.0
-        }
-        /// Finite value in roughly `[-1.5, 1.5]`, occasionally exact `0.0`.
-        fn val(&mut self) -> f64 {
-            let u = self.step();
-            if u & 0x1F == 0 {
-                return 0.0;
-            }
-            ((u >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 3.0
-        }
-    }
-
-    /// Magnitude bound for the products one channel sums. Every channel is a
-    /// sum, over the partitions of at most four derivative slots, of one loss
-    /// derivative `m_k` times at most four q-map factors (each at most
-    /// `1/σ + |q0|` in magnitude) times at most one component of each
-    /// contraction direction; this majorises every such product.
-    fn product_majorant(
-        stack: [f64; 4],
-        q0: f64,
-        inv_sigma: f64,
-        u: [f64; 2],
-        v: [f64; 2],
-    ) -> f64 {
-        let loss = 1.0 + stack.iter().map(|m| m.abs()).sum::<f64>();
-        let map = 1.0 + inv_sigma + q0.abs();
-        let direction = |d: [f64; 2]| 1.0 + d[0].abs() + d[1].abs();
-        loss * map.powi(4) * direction(u) * direction(v)
-    }
-
-    /// An emitted channel agrees with the tower channel when both are finite and
-    /// their difference is inside the rounding of their two spellings: at most
-    /// fifteen partition terms of at most four factors each, a few units of
-    /// relative rounding per operation, and the `1/σ`-versus-`e^{−η_ls}` spelling
-    /// of each map factor, all against the product majorant. A non-finite value
-    /// on either side is a disagreement, never an agreement.
-    fn channel_agrees(emitted: f64, oracle: f64, majorant: f64) -> bool {
-        emitted.is_finite()
-            && oracle.is_finite()
-            && (emitted - oracle).abs() <= 256.0 * f64::EPSILON * majorant
-    }
-
-    #[test]
-    fn emitted_surfaces_match_independent_tower_on_every_channel_932() {
-        let links = [
-            InverseLink::Standard(StandardLink::Logit),
-            InverseLink::Standard(StandardLink::Probit),
-            InverseLink::Standard(StandardLink::CLogLog),
-        ];
-        let mut rng = Lcg(0xD1B54A32D192ED03);
-        let mut compared = 0usize;
-        let mut expected = 0usize;
-        let mut largest = 0.0_f64;
-        for link in &links {
-            let mut y = Vec::new();
-            let mut weights = Vec::new();
-            let mut eta_t = Vec::new();
-            let mut eta_ls = Vec::new();
-            for _ in 0..48 {
-                y.push((rng.step() & 1) as f64);
-                weights.push(rng.val().abs() + 0.3);
-                eta_t.push(rng.val());
-                eta_ls.push(rng.val() * 0.5);
-            }
-            // Far-tail rows: |q0| near 20 and near 7 against both outcomes, and a
-            // large log-scale that shrinks the map.
-            for (t, ls) in [(6.0, -1.2), (-6.0, -1.2), (9.0, 0.3), (-0.4, 2.5)] {
-                for outcome in [0.0, 1.0] {
-                    y.push(outcome);
-                    weights.push(1.1);
-                    eta_t.push(t);
-                    eta_ls.push(ls);
-                }
-            }
-            let n = y.len();
-            let y = Array1::from_vec(y);
-            let weights = Array1::from_vec(weights);
-            let eta_t = Array1::from_vec(eta_t);
-            let eta_ls = Array1::from_vec(eta_ls);
-            let core = binomial_location_scale_core(&y, &weights, &eta_t, &eta_ls, None, link)
-                .expect("core");
-            let d_eta_t_u = Array1::from_iter((0..n).map(|_| rng.val()));
-            let d_eta_ls_u = Array1::from_iter((0..n).map(|_| rng.val()));
-            let d_eta_t_v = Array1::from_iter((0..n).map(|_| rng.val()));
-            let d_eta_ls_v = Array1::from_iter((0..n).map(|_| rng.val()));
-            let (first_tt, first_tl, first_ll) =
-                binomial_location_scale_first_directional_coefficients(
-                    &y, &weights, &core, &d_eta_t_u, &d_eta_ls_u, link,
-                )
-                .expect("first directional");
-            let (second_tt, second_tl, second_ll) =
-                binomial_location_scalesecond_directional_coefficients(
-                    &y,
-                    &weights,
-                    &core,
-                    &d_eta_t_u,
-                    &d_eta_ls_u,
-                    &d_eta_t_v,
-                    &d_eta_ls_v,
-                    link,
-                )
-                .expect("second directional");
-            expected += 14 * n;
-            for i in 0..n {
-                let inv_sigma = core.sigma[i].recip();
-                let score = binomial_location_scale_row_score(
-                    y[i],
-                    weights[i],
-                    core.q0[i],
-                    inv_sigma,
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                    link,
-                );
-                let hessian = binomial_location_scale_row_hessian(
-                    y[i],
-                    weights[i],
-                    core.q0[i],
-                    inv_sigma,
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                    link,
-                );
-                let tower = binomial_location_scale_nll_tower(
-                    y[i],
-                    weights[i],
-                    eta_t[i],
-                    eta_ls[i],
-                    core.q0[i],
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                    link,
-                )
-                .expect("row tower");
-                let stack = core
-                    .loss_derivatives(i, y[i], weights[i], core.q0[i], link, true)
-                    .expect("loss derivatives");
-                let u = [d_eta_t_u[i], d_eta_ls_u[i]];
-                let v = [d_eta_t_v[i], d_eta_ls_v[i]];
-                let mut tower_first = [[0.0_f64; 2]; 2];
-                let mut tower_second = [[0.0_f64; 2]; 2];
-                for a in 0..2 {
-                    for b in 0..2 {
-                        for c in 0..2 {
-                            tower_first[a][b] += tower.t3[a][b][c] * u[c];
-                            for d in 0..2 {
-                                tower_second[a][b] += tower.t4[a][b][c][d] * u[c] * v[d];
-                            }
-                        }
-                    }
-                }
-                let emitted_first = [[first_tt[i], first_tl[i]], [first_tl[i], first_ll[i]]];
-                let emitted_second = [
-                    [second_tt[i], second_tl[i]],
-                    [second_tl[i], second_ll[i]],
-                ];
-                let order2_majorant =
-                    product_majorant(stack, core.q0[i], inv_sigma, [0.0; 2], [0.0; 2]);
-                let first_majorant = product_majorant(stack, core.q0[i], inv_sigma, u, [0.0; 2]);
-                let second_majorant = product_majorant(stack, core.q0[i], inv_sigma, u, v);
-                let mut check = |label: &str, emitted: f64, oracle: f64, majorant: f64| {
-                    assert!(
-                        channel_agrees(emitted, oracle, majorant),
-                        "{link:?} row {i} ({label}): emitted {emitted:+.17e} vs tower \
-                         {oracle:+.17e}, majorant {majorant:.3e}"
-                    );
-                    compared += 1;
-                    largest = largest.max(oracle.abs());
-                };
-                for a in 0..2 {
-                    check("score", score[a], tower.g[a], order2_majorant);
-                    for b in 0..2 {
-                        check("hessian", hessian[a][b], tower.h[a][b], order2_majorant);
-                        check(
-                            "first directional",
-                            emitted_first[a][b],
-                            tower_first[a][b],
-                            first_majorant,
-                        );
-                        check(
-                            "second directional",
-                            emitted_second[a][b],
-                            tower_second[a][b],
-                            second_majorant,
-                        );
-                    }
-                }
-            }
-        }
-        assert_eq!(
-            expected,
-            links.len() * 56 * 14,
-            "the fixture must hold 56 rows per link"
-        );
-        assert_eq!(compared, expected, "every channel of every row must be compared");
-        assert!(
-            largest >= 1.0,
-            "no channel of magnitude one was reached (largest {largest:e})"
-        );
-    }
-
-    /// The comparator the pin rests on refuses what it exists to catch: a
-    /// one-part-in-a-million change of a real channel, a sign flip, and
-    /// non-finite values on either side.
-    #[test]
-    fn channel_comparator_rejects_wrong_and_nonfinite_channels_932() {
-        let link = InverseLink::Standard(StandardLink::Probit);
-        let y = Array1::from_vec(vec![1.0]);
-        let weights = Array1::from_vec(vec![1.3]);
-        let eta_t = Array1::from_vec(vec![-0.7]);
-        let eta_ls = Array1::from_vec(vec![0.5]);
-        let core = binomial_location_scale_core(&y, &weights, &eta_t, &eta_ls, None, &link)
-            .expect("core");
-        let inv_sigma = core.sigma[0].recip();
-        let stack = core
-            .loss_derivatives(0, y[0], weights[0], core.q0[0], &link, true)
-            .expect("loss derivatives");
-        let hessian = binomial_location_scale_row_hessian(
-            y[0],
-            weights[0],
-            core.q0[0],
-            inv_sigma,
-            core.mu[0],
-            core.dmu_dq[0],
-            core.d2mu_dq2[0],
-            core.d3mu_dq3[0],
-            &link,
-        );
-        let majorant = product_majorant(stack, core.q0[0], inv_sigma, [0.0; 2], [0.0; 2]);
-        let channel = hessian[0][0];
-        assert!(
-            channel.abs() > 1.0e6 * 256.0 * f64::EPSILON * majorant,
-            "control channel {channel:e} is too close to its rounding bound to control anything"
-        );
-        assert!(channel_agrees(channel, channel, majorant));
-        assert!(!channel_agrees(channel * (1.0 + 1.0e-6), channel, majorant));
-        assert!(!channel_agrees(-channel, channel, majorant));
-        assert!(!channel_agrees(f64::NAN, f64::NAN, majorant));
-        assert!(!channel_agrees(f64::INFINITY, f64::INFINITY, majorant));
-        assert!(!channel_agrees(f64::NEG_INFINITY, channel, majorant));
     }
 }
 

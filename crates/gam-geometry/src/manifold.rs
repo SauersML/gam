@@ -15,26 +15,21 @@ pub enum GeometryError {
     },
     InvalidPoint(&'static str),
     Singular(&'static str),
-    /// A manifold primitive has no implementation for this manifold and must
-    /// not silently fall back to a wrong default (e.g. a curved-manifold VJP
-    /// for which no closed form is wired up yet).
+    /// The manifold has no implementation of this primitive and says so, instead of falling back
+    /// to a default that is wrong for it.
     Unsupported(&'static str),
-    /// An iterative geometry primitive exhausted or stalled without satisfying
-    /// its analytic first-order certificate. The evidence is carried in the
-    /// error so callers can distinguish non-convergence from invalid geometry
-    /// and inspect the achieved residual rather than receiving a partial point.
+    /// An iterative primitive stalled before it met its first-order certificate. It carries the
+    /// residual it reached, not a partial point.
     NonConvergence {
         context: &'static str,
         iterations: usize,
         residual: f64,
         tolerance: f64,
     },
-    /// A Karcher solve reached first-order stationarity on a positively curved
-    /// manifold, but the weighted support does not fit inside the analytic
-    /// strongly-convex ball that certifies this stationary point as the unique
-    /// global Fréchet mean. Returning the local basin would make the chart
-    /// origin depend on initialization; callers must instead provide an
-    /// explicit base point or better-localized data.
+    /// A Karcher solve is stationary on a positively curved manifold, but the weighted support
+    /// does not fit inside the strongly convex ball that makes the point the unique global Fréchet
+    /// mean. A local one would make the chart's origin depend on the start, so the caller must
+    /// give an explicit base point or better-localized data.
     FrechetMeanNotGloballyCertified {
         context: &'static str,
         stationarity_residual: f64,
@@ -42,25 +37,21 @@ pub enum GeometryError {
         support_radius: f64,
         uniqueness_radius: f64,
     },
-    /// The weighted support of a Fréchet mean on a positively curved manifold
-    /// spreads from its seed, a positive-mass sample, by at least twice the
-    /// global-uniqueness radius. A mean certified by that radius would lie
-    /// within it of every positive-mass sample, the seed included, so by the
-    /// triangle inequality no stationary point can be certified and the Karcher
-    /// descent is not run. Callers must provide an explicit base point or
-    /// better-localized data.
+    /// The weighted support spreads from the seed of the Fréchet mean, a positive-mass sample, by
+    /// at least twice the uniqueness radius. A certified mean lies within that radius of every
+    /// positive-mass sample, so by the triangle inequality there is none, and the descent is not
+    /// run. The remedies are those of [`Self::FrechetMeanNotGloballyCertified`].
     FrechetMeanSupportNotLocalized {
         context: &'static str,
         seed_spread: f64,
         uniqueness_radius: f64,
     },
-    /// A point that must lie on the unit sphere is off it by more than an f64
-    /// normalization can leave it: `squared_norm_defect = |‖p‖² − 1|` exceeds
-    /// [`unit_normalization_band`](gam_math::roundoff::unit_normalization_band).
-    /// Iterates stay inside that band by construction (the sphere exponential
-    /// normalizes its output), so this names an input that was never normalized
-    /// in f64, or not normalized at all. It is refused rather than normalized
-    /// silently, so a wrong vector passed as a point is caught where it enters.
+    /// A point is off the unit sphere by more than an f64 normalization leaves it:
+    /// `squared_norm_defect = |‖p‖² − 1|` exceeds
+    /// [`unit_normalization_band`](gam_math::roundoff::unit_normalization_band). The sphere
+    /// exponential normalizes its output, so iterates stay inside the band and this names an input
+    /// that was never normalized in f64. It is refused, not normalized silently, so that a wrong
+    /// vector passed as a point is caught where it enters.
     PointOffUnitSphere {
         context: &'static str,
         squared_norm_defect: f64,
@@ -159,22 +150,15 @@ pub trait RiemannianManifold: Send + Sync {
 
     /// The metric's Gram matrix `G(x)` in flattened ambient coordinates.
     ///
-    /// It holds `ambient_dim()²` doubles, so it is for callers that want the
-    /// tensor itself: small manifolds, the Python `metric_tensor`, and the tests
-    /// that check [`Self::metric_product`] against it. No solver in this crate
-    /// forms it.
+    /// It holds `ambient_dim()²` doubles, so it is for small manifolds, the Python `metric_tensor`,
+    /// and tests of [`Self::metric_product`]. No solver in this crate forms it.
     fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>>;
 
-    /// The metric product `G(x)·v` for an ambient vector `v` at `point`: the
-    /// linear map [`Self::metric_tensor`] materializes, applied without forming
-    /// it.
+    /// The metric product `G(x)·v` for an ambient vector `v` at `point`, without forming `G`.
     ///
-    /// Every metric inner product a solver takes goes through here, and each
-    /// manifold applies its own structure: the embedded identity, the canonical
-    /// Stiefel `Δ − ½Y(YᵀΔ)`, the affine-invariant SPD congruence `P⁻¹UP⁻¹`.
-    /// There is no default through the dense tensor: for a Grassmann frame
-    /// `Gr(16, 2560)` stored as a `40960`-vector that tensor is `40960²` doubles,
-    /// 13.4 GB per product (#2946).
+    /// Every inner product a solver takes goes through here. There is no default through
+    /// [`Self::metric_tensor`]: for a frame of `Gr(16, 2560)`, a `40960`-vector, that tensor is
+    /// `40960²` doubles, 13.4 GB per product (#2946).
     fn metric_product(
         &self,
         point: ArrayView1<'_, f64>,
@@ -186,12 +170,8 @@ pub trait RiemannianManifold: Send + Sync {
         point: ArrayView1<'_, f64>,
         vec: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        // Default projection is the identity (Euclidean-flat tangent space).
-        // Validate that BOTH the base point and the tangent vector live in the
-        // ambient space so a caller passing a wrong-length vector fails fast
-        // here rather than producing a silently mis-shaped tangent vector. The
-        // tangent of `T_pM` is represented in the same ambient coordinates as
-        // the point, so its length must equal `ambient_dim()` too.
+        // The default is the identity, for flat manifolds. Both lengths are checked, so a vector
+        // of the wrong shape fails here.
         let expected = self.ambient_dim();
         if point.len() != expected {
             return Err(GeometryError::DimensionMismatch {
@@ -212,20 +192,14 @@ pub trait RiemannianManifold: Send + Sync {
 
     /// Vector–Jacobian product of the ambient map `exp_p(v)`.
     ///
-    /// Given a cotangent `grad_output` w.r.t. the ambient output of
-    /// [`exp_map`](Self::exp_map), return `(grad_point, grad_tangent)`, the
-    /// pullbacks w.r.t. the base point `p` and the (raw, unprojected) tangent
-    /// input `v`. This is the analytic backward used by reverse-mode autodiff
-    /// wrappers (e.g. the Python `torch.autograd.Function` around
-    /// `manifold_exp_map`); it must never be the silent straight-through
-    /// identity for a curved manifold.
+    /// For a cotangent `grad_output` on the output of [`exp_map`](Self::exp_map), returns
+    /// `(grad_point, grad_tangent)`, its pullbacks to the base point `p` and to the raw,
+    /// unprojected `v`. Reverse-mode wrappers (the Python `torch.autograd.Function` around
+    /// `manifold_exp_map`) use it.
     ///
-    /// The default is the exact VJP for *flat* manifolds, where
-    /// `exp_p(v) = p + v` in ambient coordinates and so both Jacobians are the
-    /// identity (Euclidean, Circle, Torus, and products thereof). Curved
-    /// manifolds **must** override this with their analytic Jacobi-field VJP;
-    /// a manifold without a closed form must override it to return an error
-    /// rather than inherit the wrong identity default.
+    /// The default is exact for *flat* manifolds, where `exp_p(v) = p + v` and both Jacobians are
+    /// the identity (Euclidean, Circle, Torus). A curved manifold **must** override it, with an
+    /// error if it has no closed form.
     fn exp_map_vjp(
         &self,
         point: ArrayView1<'_, f64>,
@@ -302,7 +276,7 @@ fn negative<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
 
 impl ManifoldSpec {
     /// The manifold itself. `Gr(k, n)` and `St(n, k)` exist only for `1 ≤ k ≤ n`; any other pair
-    /// is refused here, before a computation can run on a manifold that does not exist.
+    /// is refused here.
     pub fn build(&self) -> GeometryResult<Box<dyn RiemannianManifold>> {
         Ok(match self {
             Self::Euclidean { dim } => Box::new(crate::EuclideanManifold::new(*dim)),
@@ -436,29 +410,14 @@ pub(crate) fn flatten(a: &Array2<f64>) -> Array1<f64> {
     out
 }
 
-/// Build a **Euclidean-orthonormal** basis of the tangent space at `point` by
-/// modified Gram–Schmidt over the projected ambient standard basis.
+/// Basis of the tangent space at `point`, orthonormal under the *ambient Euclidean* inner
+/// product: `QᵀQ = I`.
 ///
-/// The returned columns satisfy `Qᵀ Q = I` under the *ambient Euclidean* inner
-/// product (the plain `dot`). This is the correct, intended basis for a
-/// manifold whose Riemannian metric *is* the embedded Euclidean metric on its
-/// horizontal tangent space — notably the **Grassmann** manifold, where the
-/// tangent inner product is `tr(Δ₁ᵀΔ₂)`.
+/// This is right where the Riemannian metric is the embedded one, as on the Grassmannian, whose
+/// tangent inner product is `tr(Δ₁ᵀΔ₂)`. For the canonical metric of the Stiefel manifold and the
+/// affine-invariant one of SPD matrices use [`tangent_basis_metric_orthonormal`].
 ///
-/// It is **not** metric-orthonormal for a manifold with a non-Euclidean metric
-/// (Stiefel's canonical metric `⟨Δ₁,Δ₂⟩ = tr(Δ₁ᵀ(I−½YYᵀ)Δ₂)`, or SPD's
-/// affine-invariant metric): for those, use
-/// [`tangent_basis_metric_orthonormal`], which Gram–Schmidts under the
-/// manifold's own metric.
-///
-/// This is the shared engine behind [`tangent_basis`](RiemannianManifold::tangent_basis)
-/// for the matrix manifolds whose tangent space has no closed-form basis. It
-/// projects every `e_{row,col}` of the `n × k` standard basis onto the tangent
-/// space via `m.project_tangent`, then runs Gram–Schmidt with column pivoting
-/// (see [`pivoted_projected_standard_basis`]) for exactly `m.dim()` steps.
-/// Each caller keeps its own input validation and then delegates here, so the
-/// numerically delicate orthogonalization order and selection logic live in
-/// exactly one place.
+/// The caller checks the length of `point`.
 pub(crate) fn projected_standard_basis_tangent<M: RiemannianManifold + ?Sized>(
     m: &M,
     point: ArrayView1<'_, f64>,
@@ -468,25 +427,22 @@ pub(crate) fn projected_standard_basis_tangent<M: RiemannianManifold + ?Sized>(
     pivoted_projected_standard_basis(m, point, n, k, false)
 }
 
-/// Gram–Schmidt with column pivoting over the projected standard basis.
+/// Gram–Schmidt with column pivoting over the `n × k` standard basis projected on the tangent
+/// space.
 ///
-/// Every step takes the candidate with the largest residual norm, normalizes
-/// it, and orthogonalizes all remaining candidates against it, for exactly
-/// `m.dim()` steps. No drop tolerance decides what counts as a direction. The
-/// candidates span the tangent space, so while fewer than `m.dim()` columns
-/// are chosen some residual is nonzero. Under the ambient inner product, with
-/// `project_tangent` the orthogonal projector `P`, the residuals after `j`
-/// steps are `R_j e_i` for the projector `R_j` onto the unchosen
-/// `(dim − j)`-dimensional part of the tangent space. So `Σ_i ‖R_j e_i‖² =
-/// tr R_j = dim − j`, and the chosen residual is at least `(n·k)^{-1/2}`: a
-/// genuine direction, never rounding. A largest residual that is not positive
-/// means the projection spans fewer than `m.dim()` directions, which is refused.
+/// Every one of the `m.dim()` steps takes the candidate with the largest residual norm,
+/// normalizes it, and orthogonalizes the others against it. No drop tolerance decides what counts
+/// as a direction. Under the ambient inner product, with `project_tangent` the orthogonal
+/// projector `P`, the residuals after `j` steps are `R_j e_i` for the projector `R_j` onto the
+/// unchosen `(dim − j)`-dimensional part of the tangent space. So
+/// `Σ_i ‖R_j e_i‖² = tr R_j = dim − j`, and the chosen residual is at least `(n·k)^{-1/2}`: a
+/// genuine direction, never rounding. A largest residual that is not positive means that the
+/// projection spans fewer than `m.dim()` directions, which is refused.
 ///
-/// Under the manifold metric (`metric`), every candidate carries its image
-/// `G·c` beside it. Gram–Schmidt updates are linear, so the image of
-/// `c − ⟨q,c⟩_G q` is `G c − ⟨q,c⟩_G G q`, and every inner product
-/// `⟨a,c⟩_G = aᵀ(G c)` is a dot against a carried image: one metric product per
-/// candidate in total, and the `m × m` metric is never formed.
+/// Under the manifold metric (`metric`), every candidate `c` carries its image `G·c`.
+/// Gram–Schmidt is linear, so the image of `c − ⟨q,c⟩_G q` is `G c − ⟨q,c⟩_G G q`, and every inner
+/// product `⟨a,c⟩_G = aᵀ(G c)` is a dot against an image: one metric product per candidate in all,
+/// and `G` is never formed.
 fn pivoted_projected_standard_basis<M: RiemannianManifold + ?Sized>(
     m: &M,
     point: ArrayView1<'_, f64>,
@@ -502,8 +458,7 @@ fn pivoted_projected_standard_basis<M: RiemannianManifold + ?Sized>(
             candidates.push(m.project_tangent(point, flatten(&e).view())?);
         }
     }
-    // `images[i] = G·candidates[i]` under the metric; empty under the ambient
-    // inner product, where each candidate is its own image.
+    // `images[i] = G·candidates[i]`; empty without a metric, where a candidate is its own image.
     let mut images: Vec<Array1<f64>> = Vec::with_capacity(if metric { candidates.len() } else { 0 });
     if metric {
         for candidate in &candidates {
@@ -553,27 +508,11 @@ fn pivoted_projected_standard_basis<M: RiemannianManifold + ?Sized>(
     Ok(out)
 }
 
-/// Build a **metric-orthonormal** basis of the tangent space at `point`, i.e. a
-/// set of columns `Q` satisfying `Qᵀ W Q = I` where `W` is the manifold's
-/// Riemannian metric in flattened ambient coordinates.
+/// Basis of the tangent space at `point`, orthonormal in the manifold's **metric**: `QᵀWQ = I`
+/// for the metric `W` in flattened ambient coordinates.
 ///
-/// This is the correct tangent basis for a manifold whose metric is **not** the
-/// embedded Euclidean inner product — Stiefel's canonical metric
-/// `⟨Δ₁,Δ₂⟩ = tr(Δ₁ᵀ(I−½YYᵀ)Δ₂)` and SPD's affine-invariant metric. (For a
-/// Euclidean-metric manifold like Grassmann, `W = I` and this coincides with
-/// [`projected_standard_basis_tangent`].)
-///
-/// Same pivoted projected-standard-basis walk as the Euclidean routine, but
-/// every inner product is the metric inner product `⟨u,v⟩_W = uᵀ W v`, taken
-/// against images carried from [`RiemannianManifold::metric_product`]: pivots
-/// are chosen by `‖v‖_W = sqrt(⟨v,v⟩_W)`, Gram–Schmidt projections subtract
-/// `⟨q,v⟩_W · q`, and the chosen columns are normalized by `‖v‖_W`, so the
-/// resulting `Q` is orthonormal *in the manifold's metric*.
-///
-/// Concretely on `St(3, 2)` at `Y = [e₁, e₂]`, the vertical tangent
-/// `Δ = Y·[[0,−1],[1,0]]` has Euclidean norm² 2 but canonical-metric norm² 1, so
-/// a metric-orthonormal basis must reflect that — the Euclidean routine would
-/// mis-scale it.
+/// The Euclidean routine would mis-scale it: on `St(3, 2)` at `Y = [e₁, e₂]` the vertical tangent
+/// `Δ = Y·[[0,−1],[1,0]]` has squared norm 2 in the ambient space and 1 in the canonical metric.
 pub(crate) fn tangent_basis_metric_orthonormal<M: RiemannianManifold + ?Sized>(
     m: &M,
     point: ArrayView1<'_, f64>,
@@ -642,13 +581,7 @@ pub(crate) fn inverse(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     Ok(out)
 }
 
-/// Symmetric eigendecomposition of the symmetrized input through the workspace's
-/// one self-adjoint eigensolver (`gam_linalg::faer_ndarray::FaerEigh`); the
-/// eigenvectors are the columns of the returned matrix.
-///
-/// This replaced a private classical Jacobi sweep that stopped once the largest
-/// off-diagonal fell below `1e-13·‖A‖_F` within a `64·n²` rotation budget: one
-/// owner, and a backward-stable decomposition instead of a chosen stopping rule.
+/// Eigenvalues and eigenvectors (columns) of the symmetrized input.
 pub(crate) fn symmetric_eigen(a: &Array2<f64>) -> GeometryResult<(Array1<f64>, Array2<f64>)> {
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
@@ -710,17 +643,12 @@ pub(crate) fn spectral_map_symmetric(
     Ok(spectral_reconstruct(&evecs, &mapped))
 }
 
-/// Dense matrix exponential `exp(A)` via scaling-and-squaring with a truncated
-/// Taylor series. The Frobenius norm of `A` is driven below 1/4 by repeated
-/// halving (`A → A / 2^s`), where Taylor converges rapidly and stably; the
-/// result is then squared `s` times. With the scaled norm `θ < 1/4`, the
-/// degree-12 Taylor tail is bounded by `θ^{13} / 13! · 1/(1 - θ)`; since `13! ≈
-/// 6.23e9`, this is below `4·0.25^{13}/6.23e9 ≈ 3.8e-18`, i.e. under one f64 ulp,
-/// so the fixed degree truly reaches full f64 precision (the `< 1/2` threshold
-/// previously used left a ~2e-14 tail, two orders above an ulp). This is the
-/// standard, exact algorithm; no eigendecomposition is assumed (the inputs here
-/// are the non-normal canonical-metric block matrices on Stiefel, which are
-/// skew-like but not symmetric, so `spectral_map_*` does not apply).
+/// `exp(A)` by scaling and squaring with a truncated Taylor series.
+///
+/// Halving brings the Frobenius norm `θ` of `A/2^s` to at most 1/4. There the tail after degree 12
+/// is below `θ^{13}/13! · 1/(1 − θ) ≈ 3.2e-18`, less than one ulp, and the result is squared `s`
+/// times. No eigendecomposition is assumed: the inputs are skew and block-triangular matrices, for
+/// which `spectral_map_*` does not apply.
 pub fn matrix_exp(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     let n = a.nrows();
     if n != a.ncols() {
@@ -733,8 +661,6 @@ pub fn matrix_exp(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
             "matrix exponential requires finite entries",
         ));
     }
-    // Frobenius norm; choose the squaring count so the scaled matrix has norm
-    // below 1/4, which keeps the degree-12 Taylor truncation under one f64 ulp.
     let mut frob = 0.0;
     for v in a.iter() {
         frob += v * v;
@@ -748,10 +674,7 @@ pub fn matrix_exp(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     let scale = 2.0_f64.powi(squarings);
     let a_scaled = a / scale;
 
-    // exp(A_scaled) = sum_{k>=0} A_scaled^k / k! by term recurrence:
-    //   term_k = term_{k-1} · A_scaled / k.
-    // Both the Taylor term recurrence and the scaling-and-squaring use dense
-    // n×n products; GPU-dispatch them via fast_ab for large blocks.
+    // term_k = term_{k−1} · A_scaled / k.
     use gam_linalg::faer_ndarray::fast_ab;
     let mut result = identity(n);
     let mut term = identity(n);
@@ -766,42 +689,34 @@ pub fn matrix_exp(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     Ok(result)
 }
 
-/// Principal real logarithm of a real **orthogonal** matrix `V`, returned as
-/// the skew-symmetric `S` with `exp(S) = V`.
+/// Principal real logarithm of a real **orthogonal** matrix `V`: the skew-symmetric `S` with
+/// `exp(S) = V`.
 ///
-/// Rather than reach for a general (Schur-based) matrix logarithm — which the
-/// linear-algebra backend does not expose — this exploits the structure of an
-/// orthogonal matrix. Split `V = M + K` into its symmetric and skew parts
+/// It uses the structure of `V` instead of a general, Schur-based logarithm, which the
+/// linear-algebra backend does not have. Split `V = M + K`:
 ///
 /// ```text
 ///   M = ½(V + Vᵀ)   (symmetric, eigenvalues cos θⱼ ∈ [−1, 1])
 ///   K = ½(V − Vᵀ)   (skew)
 /// ```
 ///
-/// For an orthogonal (hence normal) `V`, `M` and `K` are both polynomials in
-/// `V`, so they **commute** and are simultaneously block-diagonalizable. In an
-/// eigenbasis `Q` of the symmetric `M` (which the self-adjoint eigensolver
-/// returns), `K̃ = QᵀKQ` is block-diagonal across distinct eigenvalues of `M`.
-/// On each 2-D rotation plane `M` has the degenerate eigenvalue `cos θ` and `K`
-/// acts as a skew `[[0,−sin θ],[sin θ,0]]`, whose principal logarithm is the
-/// same skew matrix scaled by `θ / sin θ`. Because `cos θ ↦ θ = arccos(cos θ)`
-/// is single-valued on `(0, π)`, the scale `c(λ) = arccos(λ)/√(1−λ²)` is a
-/// well-defined function of the eigenvalue `λ` of `M`, independent of the
-/// arbitrary in-plane basis the eigensolver picks. The whole logarithm is then
+/// `V` is normal, so `M` and `K` commute, and in an eigenbasis `Q` of `M` the matrix `K̃ = QᵀKQ` is
+/// block-diagonal across distinct eigenvalues. On each rotation plane `M` has the double eigenvalue
+/// `cos θ` and `K` acts as `[[0,−sin θ],[sin θ,0]]`, whose principal logarithm is the same matrix
+/// times `θ / sin θ`. That factor depends on the eigenvalue alone, `c(λ) = arccos(λ)/√(1−λ²)`,
+/// whatever basis of the plane the eigensolver picks. So
 ///
 /// ```text
 ///   S = Q · (c(λ̄ᵢⱼ) ⊙ K̃) · Qᵀ ,    λ̄ᵢⱼ = ½(λᵢ + λⱼ),
 /// ```
 ///
-/// the element-wise scaling being exact on-block (where `λᵢ = λⱼ`) and
-/// multiplying a numerically-zero entry off-block (where `K̃ᵢⱼ ≈ 0` because the
-/// blocks are decoupled). The scaling is symmetric in `(i, j)`, so `S` stays
-/// skew.
+/// exact within a block, where `λᵢ = λⱼ`, while between blocks `K̃ᵢⱼ ≈ 0`. The scaling is symmetric
+/// in `(i, j)`, so `S` stays skew.
 ///
-/// An eigenvalue `λ → −1` is a rotation by `π`: the geodesic to that point is
-/// not unique (it is the cut locus / beyond the injectivity radius), so the
-/// principal logarithm does not exist. We refuse rather than return a value
-/// that silently picks one of the two equal-length geodesics.
+/// # Errors
+///
+/// At an eigenvalue `λ → −1`, a rotation by `π`: that is the cut locus, two geodesics have equal
+/// length, and there is no principal logarithm.
 pub fn skew_log_orthogonal(v: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     use faer::Side;
     use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_abt, fast_atb};
@@ -828,14 +743,11 @@ pub fn skew_log_orthogonal(v: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     let (evals, q) = m.eigh(Side::Lower).map_err(|_| {
         GeometryError::Singular("matrix logarithm: symmetric eigendecomposition failed")
     })?;
-    // A rotation by π (eigenvalue −1 of V) is the cut locus: the logarithm is
-    // not single-valued there. Detect it from M's spectrum directly — on such a
-    // plane sin θ = 0 so K carries no signal and an element-wise scaling would
-    // silently drop the π rotation. V is orthogonal only to the defect
-    // `‖VᵀV − I‖_F` it arrives with, which bounds how far M's spectrum sits from
-    // that of the nearest orthogonal matrix, so an eigenvalue within that defect,
-    // the `n·γ_n` rounding of measuring it and the eigensolver band `n·ε` of −1 is
-    // a rotation by π (or a reflection) to working precision.
+    // A rotation by π is read off M's spectrum: on its plane sin θ = 0, so K carries no signal
+    // and the scaling would silently drop it. V is orthogonal only to the defect `‖VᵀV − I‖_F` it
+    // arrives with, which bounds how far M's spectrum sits from that of the nearest orthogonal
+    // matrix. An eigenvalue within that defect, the `n·γ_n` rounding of measuring it and the
+    // eigensolver band `n·ε` of −1 is a rotation by π (or a reflection) to working precision.
     let vtv = fast_atb(v, v);
     let mut defect_sq = 0.0;
     for i in 0..n {
@@ -858,9 +770,8 @@ pub fn skew_log_orthogonal(v: &Array2<f64>) -> GeometryResult<Array2<f64>> {
         for j in 0..n {
             let lam = (0.5 * (evals[i] + evals[j])).clamp(-1.0, 1.0);
             let sin_theta = (1.0 - lam * lam).max(0.0).sqrt();
-            // c(λ) = θ / sin θ, with the removable singularity at θ = 0
-            // (λ = 1) taken in the limit c → 1. The float just below 1 already
-            // gives sin θ ≈ 1.5e-8, so the limit is needed exactly at sin θ = 0.
+            // c(λ) = θ / sin θ, with the limit 1 at θ = 0. The float just below 1 already gives
+            // sin θ ≈ 1.5e-8, so the limit is needed at sin θ = 0 only.
             let scale = if sin_theta == 0.0 {
                 1.0
             } else {
@@ -870,8 +781,7 @@ pub fn skew_log_orthogonal(v: &Array2<f64>) -> GeometryResult<Array2<f64>> {
         }
     }
     let s = fast_abt(&fast_ab(&q, &st), &q); // Q S̃ Qᵀ
-    // Project out the rounding-level symmetric part so the result is exactly
-    // skew, as the logarithm of an orthogonal matrix must be.
+    // Project out the rounding-level symmetric part: the logarithm is exactly skew.
     let mut out = Array2::<f64>::zeros((n, n));
     for i in 0..n {
         for j in 0..n {
@@ -881,19 +791,13 @@ pub fn skew_log_orthogonal(v: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     Ok(out)
 }
 
-/// Complete the `m × p` matrix `cols` (assumed to have orthonormal columns) to
-/// a full `m × m` orthogonal matrix `[cols | C]`, returning the completion in
-/// place: the first `p` columns are `cols`, the remaining `m − p` are an
-/// orthonormal basis of the orthogonal complement of `cols`'s column space.
+/// Complete the `m × p` matrix `cols` with orthonormal columns to an `m × m` orthogonal matrix
+/// `[cols | C]`.
 ///
-/// The complement is built by Gram–Schmidt-ing the standard axes `e₀ … e_{m−1}`
-/// (in order) against the accumulated columns, with one reorthogonalization
-/// pass for numerical safety. Taking the axes in order means that when `cols`
-/// is `[Iₚ; 0]` the completion is exactly `[0; I_{m−p}]`, so the assembled
-/// matrix is the identity — the property the Stiefel logarithm relies on to
-/// start its iteration near `I₂ₚ` for nearby frames. The result is forced into
-/// `SO(m)` (determinant `+1`) by flipping the sign of the last completion
-/// column when needed, so its principal logarithm is skew-symmetric.
+/// `C` comes from the standard axes in order, orthogonalized against the columns so far. For
+/// `cols = [Iₚ; 0]` it is therefore `[0; I_{m−p}]` and the whole matrix the identity, so that the
+/// Stiefel logarithm starts near the identity for nearby frames. The last column of `C` is flipped
+/// if needed to bring the matrix into `SO(m)`, where its principal logarithm is skew-symmetric.
 pub(crate) fn orthonormal_completion(cols: &Array2<f64>) -> Array2<f64> {
     let m = cols.nrows();
     let p = cols.ncols();
@@ -908,7 +812,7 @@ pub(crate) fn orthonormal_completion(cols: &Array2<f64>) -> Array2<f64> {
     while filled < m && axis < m {
         let mut f = Array1::<f64>::zeros(m);
         f[axis] = 1.0;
-        // Two Gram–Schmidt passes against the columns accepted so far.
+        // Two passes, for orthogonality to rounding.
         for _ in 0..2 {
             for c in 0..filled {
                 let col = basis.column(c);
@@ -930,11 +834,8 @@ pub(crate) fn orthonormal_completion(cols: &Array2<f64>) -> Array2<f64> {
         }
         axis += 1;
     }
-    // Force det = +1 so the completion lies in SO(m) and its principal log is
-    // skew. det of an orthogonal matrix is ±1; flip the last *appended* column
-    // if −1. When nothing was appended (`p == m`, e.g. a square input) the
-    // input columns are returned untouched — flipping one would corrupt the
-    // caller's frame, and a square input's orientation is the caller's to own.
+    // Flip the last *appended* column for det = +1. A square input is returned as it is: its
+    // orientation is the caller's.
     if filled == m && m > p && matrix_det(&basis) < 0.0 {
         for i in 0..m {
             basis[[i, m - 1]] = -basis[[i, m - 1]];
@@ -943,9 +844,8 @@ pub(crate) fn orthonormal_completion(cols: &Array2<f64>) -> Array2<f64> {
     basis
 }
 
-/// Determinant via Gaussian elimination with partial pivoting. Used only for
-/// small orientation checks (e.g. forcing a completion into `SO(n)`); not a
-/// hot path.
+/// Determinant by Gaussian elimination with partial pivoting, for orientation checks of small
+/// matrices.
 pub(crate) fn matrix_det(a: &Array2<f64>) -> f64 {
     let n = a.nrows();
     if n == 0 || a.ncols() != n {
@@ -954,7 +854,6 @@ pub(crate) fn matrix_det(a: &Array2<f64>) -> f64 {
     let mut lu = a.clone();
     let mut det = 1.0_f64;
     for col in 0..n {
-        // Partial pivot.
         let mut pivot = col;
         let mut best = lu[[col, col]].abs();
         for r in (col + 1)..n {
@@ -985,224 +884,78 @@ pub(crate) fn matrix_det(a: &Array2<f64>) -> f64 {
 }
 
 #[cfg(test)]
-mod matrix_log_tests {
-    use super::{matrix_exp, orthonormal_completion, skew_log_orthogonal};
-    use ndarray::Array2;
+mod matrix_tests {
+    use super::{
+        GeometryError, matrix_exp, orthonormal_completion, skew_log_orthogonal, symmetric_eigen,
+    };
+    use ndarray::{Array2, arr1, array, s};
 
-    /// `exp(skew_log_orthogonal(V)) = V` for a block-diagonal rotation built
-    /// from two planes — including one with angle θ > π/2, which an
-    /// `arcsin`-only scheme (no `cos θ` disambiguation) would get wrong.
+    /// One plane turns by more than `π/2`, where the sine alone gives another angle.
     #[test]
     fn log_then_exp_recovers_rotation() {
-        // 5×5 orthogonal: rotation by 2.3 rad in (0,1), by 0.4 rad in (2,3),
-        // identity on axis 4.
-        let mut v = Array2::<f64>::zeros((5, 5));
-        let (c0, s0) = (2.3_f64.cos(), 2.3_f64.sin());
-        let (c1, s1) = (0.4_f64.cos(), 0.4_f64.sin());
-        v[[0, 0]] = c0;
-        v[[0, 1]] = -s0;
-        v[[1, 0]] = s0;
-        v[[1, 1]] = c0;
-        v[[2, 2]] = c1;
-        v[[2, 3]] = -s1;
-        v[[3, 2]] = s1;
-        v[[3, 3]] = c1;
-        v[[4, 4]] = 1.0;
-        let s = skew_log_orthogonal(&v).expect("log of rotation");
-        // S must be skew.
-        for i in 0..5 {
-            for j in 0..5 {
-                assert!(
-                    (s[[i, j]] + s[[j, i]]).abs() < 1e-12,
-                    "log not skew at ({i},{j})"
-                );
-            }
+        let mut v = Array2::<f64>::eye(5);
+        for (at, angle) in [(0, 2.3_f64), (2, 0.4)] {
+            v[[at, at]] = angle.cos();
+            v[[at, at + 1]] = -angle.sin();
+            v[[at + 1, at]] = angle.sin();
+            v[[at + 1, at + 1]] = angle.cos();
         }
-        let back = matrix_exp(&s).expect("exp of skew");
-        let mut worst = 0.0_f64;
-        for i in 0..5 {
-            for j in 0..5 {
-                worst = worst.max((back[[i, j]] - v[[i, j]]).abs());
-            }
-        }
-        assert!(worst < 1e-10, "exp∘log != id for rotation: {worst:.3e}");
+        let log = skew_log_orthogonal(&v).expect("log of rotation");
+        assert!((&log + &log.t()).iter().all(|gap| gap.abs() < 1e-12), "not skew: {log}");
+        let back = matrix_exp(&log).expect("exp of skew");
+        assert!((&back - &v).iter().all(|gap| gap.abs() < 1e-10), "{back} is not {v}");
     }
 
-    /// A rotation by exactly π (eigenvalue −1) is the cut locus: the logarithm
-    /// is not single-valued and must be refused, not silently dropped.
+    /// Half a turn is the cut locus: it has two logarithms.
     #[test]
     fn log_refuses_pi_rotation() {
-        // Rotation by π in the (0,1) plane: diag block [[-1,0],[0,-1]].
-        let mut v = Array2::<f64>::zeros((3, 3));
-        v[[0, 0]] = -1.0;
-        v[[1, 1]] = -1.0;
-        v[[2, 2]] = 1.0;
-        assert!(
-            skew_log_orthogonal(&v).is_err(),
-            "π rotation must be refused as the cut locus"
-        );
+        let half_turn = Array2::from_diag(&array![-1.0_f64, -1.0, 1.0]);
+        assert!(skew_log_orthogonal(&half_turn).is_err());
     }
 
-    /// Completing an `m×p` orthonormal block must yield an `SO(m)` matrix whose
-    /// first `p` columns are the input, and a square (`p==m`) input must be
-    /// returned untouched (never sign-flipped).
+    /// The given columns stay as they are, in a square block with determinant −1 too.
     #[test]
     fn completion_is_orthogonal_and_preserves_input() {
-        // 4×2 orthonormal block.
-        let mut cols = Array2::<f64>::zeros((4, 2));
-        cols[[0, 0]] = 1.0;
-        cols[[1, 1]] = 1.0;
-        let full = orthonormal_completion(&cols);
+        let columns = array![[1.0_f64, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]];
+        let full = orthonormal_completion(&columns);
         let gram = full.t().dot(&full);
-        for i in 0..4 {
-            for j in 0..4 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!((gram[[i, j]] - want).abs() < 1e-12, "not orthogonal");
-            }
-        }
-        for j in 0..2 {
-            for i in 0..4 {
-                assert!(
-                    (full[[i, j]] - cols[[i, j]]).abs() < 1e-14,
-                    "input column changed"
-                );
-            }
-        }
-        // Square input with det −1 must be returned verbatim (no flip).
-        let mut sq = Array2::<f64>::zeros((2, 2));
-        sq[[0, 0]] = 1.0;
-        sq[[1, 1]] = -1.0; // det = −1
-        let out = orthonormal_completion(&sq);
-        assert!(
-            (out[[1, 1]] + 1.0).abs() < 1e-14,
-            "square input was modified"
-        );
+        assert!((&gram - &Array2::<f64>::eye(4)).iter().all(|gap| gap.abs() < 1e-12));
+        assert!((&full.slice(s![.., ..2]) - &columns).iter().all(|gap| gap.abs() < 1e-14));
+        let mirror = array![[1.0_f64, 0.0], [0.0, -1.0]];
+        assert!((&orthonormal_completion(&mirror) - &mirror).iter().all(|gap| gap.abs() < 1e-14));
     }
-}
 
-#[cfg(test)]
-mod jacobi_tests {
-    use super::{GeometryError, symmetric_eigen};
-    use ndarray::Array2;
-
-    /// A large-norm SPD matrix has off-diagonal residuals after
-    /// diagonalization that scale with `||A||_F`, so they sit far above the
-    /// old *absolute* `1e-13` cutoff even when the decomposition is, in fact,
-    /// fully converged. The relative threshold (`1e-13 * ||A||_F`) recognizes
-    /// convergence here and returns the correct spectrum instead of grinding
-    /// through `max_iter` sweeps and silently returning a partial diagonal.
+    /// Convergence is judged against the size of the matrix, and equal eigenvalues still have
+    /// orthonormal vectors.
     #[test]
-    fn symmetric_eigen_converges_on_large_norm_spd() {
-        // Q diag(1e8, 2e8, 3e8) Qᵀ for an orthogonal Q built from a planar
-        // rotation in the (0,1) plane; eigenvalues are huge so the matrix
-        // norm is ~1e8 and any absolute 1e-13 off-diagonal test is hopeless.
-        let theta = 0.7_f64;
-        let (c, s) = (theta.cos(), theta.sin());
-        let mut q = Array2::<f64>::eye(3);
-        q[[0, 0]] = c;
-        q[[0, 1]] = -s;
-        q[[1, 0]] = s;
-        q[[1, 1]] = c;
-        let lambda = [1.0e8_f64, 2.0e8, 3.0e8];
-        let mut diag = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            diag[[i, i]] = lambda[i];
-        }
-        let a = q.dot(&diag).dot(&q.t());
-
-        let (evals, evecs) = symmetric_eigen(&a).expect("large-norm SPD must converge");
-        let mut sorted: Vec<f64> = evals.to_vec();
-        sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        // Bound source: `JACOBI_REL_TOL = 1.0e-13`, the solver's OWN convergence
-        // gate (largest off-diagonal ≤ 1e-13·‖A‖_F), relaxed 10× to 1e-12
-        // relative for the eigenvalue roundoff floor ε·‖A‖ ≈ 8e-8 absolute here
-        // (≈ 8e-16 relative). The old `1.0e-6 * want` was ±100..±300 ABSOLUTE,
-        // six orders above the gate, so it could not make the distinction this
-        // test's doc comment claims to make: real convergence versus grinding
-        // through `max_iter` and silently returning a partial diagonal.
-        for (got, want) in sorted.iter().zip(lambda.iter()) {
-            assert!(
-                (got - want).abs() <= 1.0e-12 * want,
-                "eigenvalue mismatch: got {got}, want {want}"
-            );
-        }
-        // V diag(evals) Vᵀ must reconstruct A (relative to its scale).
-        let mut diag_e = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            diag_e[[i, i]] = evals[i];
-        }
-        let recon = evecs.dot(&diag_e).dot(&evecs.t());
-        // Bound source: as above -- 10× the solver's own
-        // `JACOBI_REL_TOL = 1.0e-13`, times the matrix scale 3.0e8. The realized
-        // reconstruction error is the orthogonal-similarity roundoff
-        // ε·‖A‖ ≈ 1e-7 absolute, so 1e-12·3e8 = 3e-4 keeps ~3 orders of
-        // headroom. The old `1.0e-6 * 3.0e8` was ±300 ABSOLUTE on entries of
-        // size ~2e8: a 1.5e-6 relative check dressed up as a precision test.
-        for i in 0..3 {
-            for j in 0..3 {
-                assert!(
-                    (recon[[i, j]] - a[[i, j]]).abs() <= 1.0e-12 * 3.0e8,
-                    "reconstruction mismatch at ({i},{j})"
-                );
+    fn symmetric_eigen_recovers_large_and_repeated_eigenvalues() {
+        for (spectrum, other, angle) in [([1.0e8, 2.0e8, 3.0e8], 1, 0.7_f64), ([0.2, 1.0, 1.0], 2, 0.4)] {
+            let mut q = Array2::<f64>::eye(3);
+            q[[0, 0]] = angle.cos();
+            q[[0, other]] = -angle.sin();
+            q[[other, 0]] = angle.sin();
+            q[[other, other]] = angle.cos();
+            let a = (&q * &arr1(&spectrum)).dot(&q.t());
+            let (values, vectors) = symmetric_eigen(&a).expect("eigenvalues");
+            let mut sorted = values.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            for (got, want) in sorted.iter().zip(&spectrum) {
+                assert!((got - want).abs() <= 1.0e-12 * want, "{got} is not {want}");
             }
+            let back = (&vectors * &values).dot(&vectors.t());
+            let bound = 1.0e-12 * spectrum[2];
+            assert!((&back - &a).iter().all(|gap| gap.abs() <= bound), "{back} is not {a}");
+            let gram = vectors.t().dot(&vectors);
+            assert!((&gram - &Array2::<f64>::eye(3)).iter().all(|gap| gap.abs() <= 1.0e-12));
         }
     }
 
-    /// A clustered/degenerate spectrum (two coincident eigenvalues) must still
-    /// converge and reproduce the multiplicity. This guards against the
-    /// relative threshold being so tight that ordinary near-degenerate SPD
-    /// inputs trip the new non-convergence error.
-    #[test]
-    fn symmetric_eigen_handles_clustered_spectrum() {
-        // diag(5, 5, 1) rotated in the (0,2) plane; the degenerate pair stays
-        // degenerate under rotation.
-        let theta = 0.4_f64;
-        let (c, s) = (theta.cos(), theta.sin());
-        let mut q = Array2::<f64>::eye(3);
-        q[[0, 0]] = c;
-        q[[0, 2]] = -s;
-        q[[2, 0]] = s;
-        q[[2, 2]] = c;
-        let lambda = [5.0_f64, 5.0, 1.0];
-        let mut diag = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            diag[[i, i]] = lambda[i];
-        }
-        let a = q.dot(&diag).dot(&q.t());
-
-        let (evals, evecs) = symmetric_eigen(&a).expect("clustered SPD must converge");
-        let mut sorted: Vec<f64> = evals.to_vec();
-        sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        assert!((sorted[0] - 1.0).abs() <= 1.0e-12);
-        assert!((sorted[1] - 5.0).abs() <= 1.0e-12);
-        assert!((sorted[2] - 5.0).abs() <= 1.0e-12);
-        // Eigenvectors must remain orthonormal even across the degenerate pair.
-        let gram = evecs.t().dot(&evecs);
-        for i in 0..3 {
-            for j in 0..3 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-12,
-                    "eigenvectors not orthonormal at ({i},{j})"
-                );
-            }
-        }
-    }
-
-    /// Non-convergence must now surface as `GeometryError::Singular` instead
-    /// of a silently-returned partial diagonal. A symmetric input carrying a
-    /// non-finite off-diagonal can never drive the largest off-diagonal
-    /// magnitude below `1e-13 * ||A||_F` (the norm itself is non-finite), so
-    /// the sweep exhausts `max_iter` and the solver must error rather than
-    /// hand back the un-diagonalized matrix's diagonal.
+    /// A matrix that cannot be diagonalized is an error, not the diagonal it stopped at.
     #[test]
     fn jacobi_errors_on_non_convergence() {
         let mut a = Array2::<f64>::eye(3);
         a[[0, 1]] = f64::NAN;
         a[[1, 0]] = f64::NAN;
-        match symmetric_eigen(&a) {
-            Err(GeometryError::Singular(_)) => {}
-            other => panic!("expected Singular non-convergence error, got {other:?}"),
-        }
+        assert!(matches!(symmetric_eigen(&a), Err(GeometryError::Singular(_))));
     }
 }

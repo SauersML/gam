@@ -6,8 +6,7 @@
 //! `crate::solver::rho_optimizer` (#1135).
 //!
 //! What lives here is exactly the **family ↔ solver contract**: the [`OuterEval`]
-//! result they return, the [`EfsEval`] step bundle, and the capability enum
-//! [`Derivative`].
+//! result they return and the capability enum [`Derivative`].
 //!
 //! What does *not* live here is the solver's *use* of the contract — the outer
 //! runner, ARC/trust-region planning, seeding, caching, barrier configuration,
@@ -77,20 +76,6 @@ impl OuterEval {
             inner_beta_hint,
         }
     }
-}
-
-/// One evaluation of the per-atom fixed point: the criterion and each strength's
-/// own additive step in log λ.
-#[derive(Clone, Debug)]
-pub struct EfsEval {
-    /// REML/LAML cost at the current rho (for convergence monitoring and
-    /// comparing candidates).
-    pub cost: f64,
-    /// Additive steps, one for each strength.
-    pub steps: Vec<f64>,
-    /// Current coefficient vector β̂ from the inner P-IRLS solve.
-    /// The next evaluation at this coordinate starts from it.
-    pub beta: Option<Array1<f64>>,
 }
 
 #[cfg(test)]

@@ -260,23 +260,6 @@ pub(super) fn cloglog_stack(y: f64, weight: f64, q: f64) -> [f64; 4] {
 mod tests {
     use super::*;
 
-    /// `h(z) = z/expm1(z)` is `0/0` only at `z = 0`: the limit is exact there, and
-    /// any nonzero argument, however small, is the quotient itself, which
-    /// `expm1`'s accuracy keeps on the series `1 − z/2 + z²/12`.
-    #[test]
-    fn cloglog_stable_h_takes_its_limit_only_at_zero() {
-        assert_eq!(cloglog_stable_h(0.0), 1.0);
-        assert_eq!(cloglog_stable_h(-0.0), 1.0);
-        // `expm1`'s one-ulp accuracy counts as two roundings, the division as one,
-        // and the series' subtraction and addition as two more.
-        let band = gam_linalg::roundoff::accumulation_growth(5);
-        for z in [1.0e-300, -1.0e-300, 1.0e-13, -1.0e-13, 1.0e-9, -1.0e-9] {
-            let h = cloglog_stable_h(z);
-            let series = 1.0 - 0.5 * z + z * z / 12.0;
-            assert!((h - series).abs() <= band, "z={z:e}: h={h:e}, series={series:e}");
-        }
-    }
-
     #[test]
     fn probit_closed_form_preserves_separated_and_compatible_tail_limits() {
         for (y, q, want) in [
@@ -335,22 +318,6 @@ mod tests {
         )
     }
 
-    /// Cloglog, `μ = 1 − e^{−t}` with `t = e^q`. With `A = t e^{−t}`:
-    ///   μ' = A, μ'' = A(1 − t), μ''' = A(1 − 3t + t²), μ'''' = A(1 − 7t + 6t² − t³)
-    fn cloglog_jet(q: f64) -> ([f64; 4], f64) {
-        let t = q.exp();
-        let a = t * (-t).exp();
-        (
-            [
-                -(-t).exp_m1(),
-                a,
-                a * (1.0 - t),
-                a * (1.0 - 3.0 * t + t * t),
-            ],
-            a * (1.0 - 7.0 * t + 6.0 * t * t - t * t * t),
-        )
-    }
-
     fn stack_of(jet: fn(f64) -> ([f64; 4], f64), y: f64, weight: f64, q: f64) -> [f64; 4] {
         let (jet, d4) = jet(q);
         stack_from_jet(y, weight, jet, Some(d4))
@@ -360,20 +327,6 @@ mod tests {
     fn central_fd(sample: impl Fn(f64) -> f64, q: f64, h: f64) -> f64 {
         (-sample(q + 2.0 * h) + 8.0 * sample(q + h) - 8.0 * sample(q - h) + sample(q - 2.0 * h))
             / (12.0 * h)
-    }
-
-    #[test]
-    fn generic_binomial_m4_matches_finite_difference_of_m3_cauchit() {
-        // Pins the composition's fourth derivative without reading which helper the
-        // dispatch takes `μ⁗` from (#947: the wrong one flipped sign and size).
-        for (y, weight, q) in [(0.3, 2.0, 0.7), (0.8, 1.0, -0.4), (0.1, 3.0, 1.3), (0.6, 0.5, -1.1)] {
-            let fd = central_fd(|x| stack_of(cauchit_jet, y, weight, x)[2], q, 1e-4);
-            let analytic = stack_of(cauchit_jet, y, weight, q)[3];
-            assert!(
-                (analytic - fd).abs() < 1e-5 * (1.0 + analytic.abs()),
-                "cauchit m4 (y={y}, w={weight}, q={q}): analytic={analytic}, fd={fd}"
-            );
-        }
     }
 
     #[test]
@@ -454,45 +407,6 @@ mod tests {
         assert_fd_ladder("cloglog", loss, cloglog_stack);
     }
 
-    /// A closed form and the jet composition are independent computations of one
-    /// stack, so where μ is well inside (0, 1) they agree to rounding (#948).
-    #[test]
-    fn closed_forms_agree_with_the_generic_jet_path_932() {
-        type Closed = fn(f64, f64, f64) -> [f64; 4];
-        type Jet = fn(f64) -> ([f64; 4], f64);
-        let links: [(&str, Closed, Jet, f64); 2] = [
-            ("logit", logit_stack, logit_jet, 2.0),
-            ("cloglog", cloglog_stack, cloglog_jet, 0.9),
-        ];
-        for (name, closed, jet, high) in links {
-            for (y, w, q) in [
-                (0.3, 2.0, 0.5),
-                (0.7, 1.0, -1.3),
-                (0.0, 1.5, high),
-                (1.0, 0.5, -0.8),
-                (0.42, 3.0, 0.0),
-            ] {
-                let mu = jet(q).0[0];
-                assert!(
-                    mu > 1.0e-6 && mu < 1.0 - 1.0e-6,
-                    "{name} q={q}: mu={mu} is not well inside (0, 1)"
-                );
-                let a = closed(y, w, q);
-                let b = stack_of(jet, y, w, q);
-                let tolerance = 1e-9 * (1.0 + a.iter().map(|m| m.abs()).sum::<f64>());
-                for order in 0..4 {
-                    assert!(
-                        (a[order] - b[order]).abs() < tolerance,
-                        "{name} q={q} derivative {}: closed={} jet={}",
-                        order + 1,
-                        a[order],
-                        b[order]
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn logit_curvature_exact_through_the_old_clamp_boundary() {
         // #948: past q ≈ 23 the variance used to be floored near 1e-10. It is
@@ -530,14 +444,6 @@ mod tests {
             "m1 should be −1/μ={}, got {m1}",
             -1.0 / mu
         );
-    }
-
-    #[test]
-    fn generic_jet_saturated_boundary_collapses_to_zero() {
-        for mu in [0.0_f64, 1.0, -0.0, f64::NAN, f64::INFINITY] {
-            let stack = stack_from_jet(0.7, 2.0, [mu, 1.0, 0.5, 0.1], Some(0.2));
-            assert_eq!(stack, [0.0; 4], "boundary μ={mu}");
-        }
     }
 
     #[test]

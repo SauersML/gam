@@ -1,5 +1,4 @@
-use gam::solver::estimate::EstimationError;
-use gam::solver::rho_optimizer::{Derivative, EfsEval, OuterEval, OuterProblem};
+use gam::solver::rho_optimizer::{Derivative, OuterEval, OuterProblem};
 use ndarray::{Array1, array};
 
 /// The gradient asks for a step, and every step leads to an infinite value. The search may
@@ -24,7 +23,6 @@ fn a_search_does_not_leave_the_only_finite_point() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     if let Ok(found) = problem.run(&mut objective, "finite at the start only") {
         assert!(found.rho.iter().all(|rho| rho.abs() <= 1e-6), "it returned {}", found.rho);

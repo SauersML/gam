@@ -338,9 +338,6 @@ pub(crate) struct OuterConfig {
 /// - The ARC bridge and the host BFGS stuck-stall escapes license another filled
 ///   cost-stall window only after resolved descent or a smaller incumbent
 ///   residual (`opt::StallMonitor::license_continuation`).
-/// - The per-atom walk carries `FixedPointProgress`, which stops at an
-///   evaluation that buys neither a resolved improvement nor a contraction of its
-///   step (#3176).
 /// - The device BFGS walk carries opt's native cost stall.
 ///
 /// A stationary point stops on the certificate's own rungs. The 200-iteration
@@ -381,7 +378,7 @@ impl Default for OuterConfig {
 //
 // Declarative builder for outer optimization problems.  Derives
 // OuterCapability flags from high-level inputs (gradient/hessian
-// availability, psi dimension, EFS eligibility) so call sites never
+// availability, psi dimension) so call sites never
 // hand-copy capability flags.
 
 /// Declarative outer-problem builder.  Produces both the
@@ -394,7 +391,6 @@ pub struct OuterProblem {
     gradient: Derivative,
     hessian: Derivative,
     prefer_gradient_only: bool,
-    disable_fixed_point: bool,
     psi_dim: usize,
     tolerance: f64,
     require_measured_psd: bool,
@@ -437,7 +433,6 @@ impl OuterProblem {
             // optimize-3/certify-4 protocol with
             // `with_prefer_gradient_only(true)`.
             prefer_gradient_only: false,
-            disable_fixed_point: false,
             psi_dim: 0,
             tolerance: 1e-5,
             require_measured_psd: false,
@@ -482,15 +477,6 @@ impl OuterProblem {
     /// also be consumed by the search (`false`, for closed-form objectives).
     pub fn with_prefer_gradient_only(mut self, prefer_gradient_only: bool) -> Self {
         self.prefer_gradient_only = prefer_gradient_only;
-        self
-    }
-    /// Keep the per-atom fixed point away from this criterion even at a size where
-    /// it would take over.
-    ///
-    /// Callers use this where the Wood–Fasiolo property is known not to hold, for
-    /// instance under a joint Hessian that moves with β (GAMLSS/location-scale).
-    pub fn with_disable_fixed_point(mut self, disable: bool) -> Self {
-        self.disable_fixed_point = disable;
         self
     }
     pub fn with_psi_dim(mut self, dim: usize) -> Self {
@@ -645,17 +631,13 @@ impl OuterProblem {
     }
 
     /// Derive the capability flags from the builder state.
-    /// `fixed_point_available` is set to `false` here; `build_objective`
-    /// overrides it based on whether an EFS closure is actually provided.
     fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: self.gradient,
             hessian: self.hessian,
             prefer_gradient_only: self.prefer_gradient_only,
-            disable_fixed_point: self.disable_fixed_point,
             n_params: self.n_params,
             psi_dim: self.psi_dim,
-            fixed_point_available: false,
         }
     }
 
@@ -691,39 +673,27 @@ impl OuterProblem {
         }
     }
 
-    /// Construct a [`ClosureObjective`] with capability flags derived from the
-    /// builder state **and** the closures actually provided.
-    ///
-    /// `fixed_point_available` is set to `true` when `efs_fn` is `Some`,
-    /// regardless of whether `.with_efs()` was called.  This is the canonical
-    /// way to create production objectives — it eliminates the drift risk of
-    /// manually entering capability flags.
-    pub fn build_objective<S, Fc, Fe, Fr, Fefs>(
+    /// Construct a [`ClosureObjective`] whose capability is the one this builder
+    /// declares, so no call site hand-copies its flags.
+    pub fn build_objective<S, Fc, Fe, Fr>(
         &self,
         state: S,
         cost_fn: Fc,
         eval_fn: Fe,
         reset_fn: Option<Fr>,
-        efs_fn: Option<Fefs>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Fefs>
+    ) -> ClosureObjective<S, Fc, Fe, Fr>
     where
         Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
         Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
         Fr: FnMut(&mut S),
-        Fefs: FnMut(&mut S, &Array1<f64>) -> Result<EfsEval, EstimationError>,
     {
-        let mut cap = self.capability();
-        // Derive fixed_point_available from whether the caller actually
-        // provided an EFS hook, rather than relying on manual flags.
-        cap.fixed_point_available = efs_fn.is_some();
         ClosureObjective {
             state,
-            cap,
+            cap: self.capability(),
             cost_fn,
             eval_fn,
             eval_order_fn: None,
             reset_fn,
-            efs_fn,
             rail_face_limit_fn: None,
             zero_smoothing_face_fn: None,
             criterion_invariance_fn: None,
@@ -738,32 +708,27 @@ impl OuterProblem {
     ///
     /// This lets the runner request first-order vs second-order work based on
     /// the active outer plan while preserving the legacy eager `eval_fn`.
-    pub fn build_objective_with_eval_order<S, Fc, Fe, Feo, Fr, Fefs>(
+    pub fn build_objective_with_eval_order<S, Fc, Fe, Feo, Fr>(
         &self,
         state: S,
         cost_fn: Fc,
         eval_fn: Fe,
         eval_order_fn: Feo,
         reset_fn: Option<Fr>,
-        efs_fn: Option<Fefs>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo>
+    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo>
     where
         Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
         Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
         Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
         Fr: FnMut(&mut S),
-        Fefs: FnMut(&mut S, &Array1<f64>) -> Result<EfsEval, EstimationError>,
     {
-        let mut cap = self.capability();
-        cap.fixed_point_available = efs_fn.is_some();
         ClosureObjective {
             state,
-            cap,
+            cap: self.capability(),
             cost_fn,
             eval_fn,
             eval_order_fn: Some(eval_order_fn),
             reset_fn,
-            efs_fn,
             rail_face_limit_fn: None,
             zero_smoothing_face_fn: None,
             criterion_invariance_fn: None,
@@ -1079,9 +1044,9 @@ impl OuterTermination {
 /// Which lane actually produced an [`OuterResult`].
 ///
 /// `OuterResult::solver_termination` is `None` whenever no `opt` solver
-/// produced the result, and its own doc names three ways that happens — a
-/// cache short-circuit, a synthesized checkpoint, the per-atom Fellner–Schall
-/// lane — without recording WHICH. A refusal then reads
+/// produced the result, and its own doc names two ways that happens — a
+/// cache short-circuit, a synthesized checkpoint — without recording WHICH.
+/// A refusal then reads
 /// `termination=<no opt solver produced this result>` and the reader is left to
 /// infer the lane from iteration counts, which is the #2465 shape: the decision
 /// is made, and the basis for it is dropped by the emitter that holds it. On
@@ -1118,8 +1083,6 @@ pub enum OuterResultOrigin {
     /// The BFGS cost-stall guard halted the search and published its best
     /// iterate, which was rebuilt into this result.
     BfgsCostStallExit,
-    /// The per-atom Fellner–Schall frontier lane.
-    PerAtomFellnerSchall,
     /// The parameter space is empty; there was nothing to optimize.
     EmptyParameterSpace,
     /// A caller-supplied point audited without running any optimizer.
@@ -1150,12 +1113,6 @@ pub struct OuterResult {
     termination: OuterTermination,
     /// Which plan was actually used (may differ from initial if fallback fired).
     pub plan_used: OuterPlan,
-    /// Why the internal operator trust-region solver stopped.
-    ///
-    /// Derived from `Self::termination` in
-    /// `bridges::solution_into_outer_result`; do not set it independently
-    /// or the two can disagree.
-    pub operator_stop_reason: Option<OperatorTrustRegionStopReason>,
     /// Which test the underlying `opt` solver stopped on, and the
     /// quantity it was decided against.
     ///
@@ -1169,13 +1126,13 @@ pub struct OuterResult {
     /// Carried from the solver rather than reconstructed here (#2547).
     ///
     /// `None` here means no `opt` solver produced this result at all (a
-    /// cache short-circuit, a synthesized checkpoint, the per-atom
-    /// Fellner–Schall lane) — an honest absence, not a dropped verdict.
+    /// cache short-circuit, a synthesized checkpoint) — an honest absence, not
+    /// a dropped verdict.
     pub solver_termination: Option<TerminationReason>,
     /// First-order optimality self-audit at the returned point (#934).
     ///
     /// `None` when no analytic gradient was measured at termination
-    /// (gradient-free solvers, cache-hit short-circuits, per-atom EFS) or
+    /// (gradient-free solvers, cache-hit short-circuits) or
     /// when an audit probe failed to evaluate. Populated once by
     /// `run_outer` after the solver ladder returns, outside all hot loops.
     pub criterion_certificate: Option<OuterCriterionCertificate>,
@@ -1319,7 +1276,6 @@ impl OuterResult {
             final_parts: Vec::new(),
             termination: OuterTermination::from_solver_claim(solver_claimed_convergence),
             plan_used,
-            operator_stop_reason: None,
             solver_termination: None,
             criterion_certificate: None,
             line_search_failure: None,
@@ -2350,24 +2306,22 @@ pub(super) fn outer_nonconvergence_error(
     // iteration(s)" — and the 7 is the whole mystery. `converged` distinguishes
     // a solver that CLAIMED convergence (a tolerance desync, and the only case
     // the #2273/#2374 resume will retry) from one that ran out of budget;
-    // `operator_stop_reason` separates a trust-region reject floor from a
-    // flat-valley cost stall from an iteration budget. All three are already on
-    // the result and cost nothing to print.
+    // `solver_termination` separates a trust-region reject floor from a
+    // flat-valley cost stall from an iteration budget.
     let reason = format!(
-        "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}{}",
+        "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}",
         // #2465 at a fifth site. `termination=<no opt solver produced this
         // result>` says an `opt` solver did not decide this, and stops there;
         // `origin` says WHICH lane did. Both are already on the result.
         result.origin,
         result.plan_used,
         result.solver_claimed_convergence(),
-        // #2547: `stop_reason` is the coarse projection. `termination` is
-        // the test the solver actually applied plus the quantity it was
-        // judged against, so a reader gets "the L-infinity window fired at
-        // a threshold of 8.9e-1" rather than "it stopped". A stop that
-        // made no stationarity claim at all (an iteration budget, a
-        // collapsed trust region) says so, instead of leaving that to be
-        // inferred from a bare gradient norm nothing compared it to.
+        // #2547: `termination` is the test the solver actually applied plus the
+        // quantity it was judged against, so a reader gets "the L-infinity window
+        // fired at a threshold of 8.9e-1" rather than "it stopped". A stop that
+        // made no stationarity claim at all (an iteration budget, a collapsed
+        // trust region) says so, instead of leaving that to be inferred from a
+        // bare gradient norm nothing compared it to.
         result
             .solver_termination
             .map(|t| {
@@ -2381,10 +2335,6 @@ pub(super) fn outer_nonconvergence_error(
                 format!(", termination={t}{evidence}")
             })
             .unwrap_or_else(|| ", termination=<no opt solver produced this result>".to_string()),
-        result
-            .operator_stop_reason
-            .map(|stop| format!(", stop_reason={stop:?}"))
-            .unwrap_or_default(),
         result
             .converged_via()
             .map(|via| format!(", converged_via={via:?}"))
@@ -3014,34 +2964,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     let band_at_point = outer_certificate_band_at(config, &projected_gradient, &terminal_evidence);
     let solver_bound = band_at_point.bound;
     let mut bound_source = band_at_point.source;
-    // #2458: this used to open with a rung gated on
-    // `operator_stop_reason == CostStallFlatValley` that installed the guard's
-    // score-relative term — `1e-3·(1 + |score|)` capped at `1.0`, deleted with the
-    // guard's own copy by #2817. Two things were wrong with it, and they compound.
-    //
-    // First, the gate is an EXIT REASON and the bound is a pure function of the
-    // criterion value. The same point, with the same criterion, the same
-    // gradient and the same curvature, was judged against two different
-    // standards depending on which stop reason the operator happened to record.
-    // That is this issue's thesis in its purest form: a predicate answering
-    // "how did the loop stop?" consumed where a property of the objective is
-    // needed.
-    //
-    // Second, and worse, the constant overruled the measurement taken in the same
-    // regime exactly where that measurement had declined: the certificate
-    // substituted a number that was never measured.
-    //
-    // #2817 then deleted the measurement's own rung. A cost-stall exit used to
-    // carry the guard's `σ̂/Δ` here as a widening (#2241), but that ratio bounds
-    // the gradient only along the directions the window's steps spanned, and
-    // the directional version needs a Hessian no route publishing a guard claim
-    // holds. Census on #2817 and #2241: every fit the rung certified certifies
-    // through curvature resolvability instead.
-    //
-    // What remains in the ladder below is, in every rung: the configured band,
-    // a measurement (gradient reproducibility), or a derivation
-    // (`|Pg|·√(τ/Δpred)`). No rung is a magic relative constant, and none is
-    // selected by how the search exited.
+    // Every rung of the ladder below is the configured band, a measurement
+    // (gradient reproducibility) or a derivation (`|Pg|·√(τ/Δpred)`). How the
+    // search stopped selects none of them: the bound is a property of the
+    // criterion at this point, and the same point must meet the same standard
+    // whichever way it was reached (#2458). A stalled window's `σ̂/Δ` is no rung
+    // either: it bounds the gradient only along the directions the window's steps
+    // spanned (#2817).
     let mut stationarity_bound = solver_bound;
     audit_outer_value_agreement(
         context,
@@ -5182,46 +5111,6 @@ fn build_and_assess_rail_coordinate(
     )))
 }
 
-/// Why the operator trust-region outer loop stopped.
-///
-/// The inhabitants of this enum are exactly the image of
-/// `bridges::stop_reason_from`, which is its ONE producer: a value only ever
-/// reaches a `RhoOptimizerResult` by mapping an `opt::TerminationReason`.
-/// Adding a variant that map cannot emit adds a label, not a state — that is
-/// how `RoutingMismatch` ("family returned a non-operator Hessian mid-flight")
-/// came to sit here unreachable, and it was deleted for it (#2670).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OperatorTrustRegionStopReason {
-    Converged,
-    RejectFloor,
-    IterationBudget,
-    /// The objective stopped changing on a criterion-flat surface. The
-    /// in-loop guard may already have certified the score-relative residual or
-    /// may have returned a non-stationary floor; either way the final analytic
-    /// certificate needs this provenance to reproduce the guard's derived
-    /// stationarity band exactly.
-    CostStallFlatValley,
-    /// The solver stopped because something failed, not because a test it
-    /// stands behind was satisfied: the line search gave up, an objective
-    /// evaluation failed, or the arithmetic went non-finite.
-    ///
-    /// These used to map to [`Self::Converged`], on the stated premise that
-    /// they are "a hard failure the caller sees through the `Err` arm". That
-    /// premise is false for the line-search case on the path it actually
-    /// takes: `run_plan` turns a `BfgsError::LineSearchFailed` whose last
-    /// iterate is finite into `Ok(non-converged)`, because that iterate is a
-    /// usable checkpoint. The caller therefore sees no `Err`, and the coarse
-    /// reason it does see said `Converged` — which is how a binomial/logit
-    /// REML fit that never accepted a single step came to report
-    /// `stop_reason=Converged after 1 outer iteration(s)` (#2614).
-    ///
-    /// Reporting-only today: no consumer branches on `Converged`, so this
-    /// splits a label without moving a decision. Kept separate from
-    /// [`Self::IterationBudget`] because "ran out of budget" and "could not
-    /// take a step" call for different repairs.
-    SolverFailure,
-}
-
 /// Roundoff-relative scale below which a drop in the certified objective between
 /// two refusals of the certify-last reseed loop is numerical noise rather than
 /// exploited descent (#2374, #2817). Both values are the certificate's own
@@ -5777,8 +5666,7 @@ pub(crate) fn run_outer_uncertified(
     let cap = primary_capability_for_config(obj.capability(), config, context);
     cap.validate_layout(context)?;
     // #2370: reject a degenerate / inverted ρ-box up front, as a typed error.
-    // Every downstream stage — the per-atom EFS path below and
-    // `run_outer_with_plan` — projects seeds against these bounds with
+    // `run_outer_with_plan` projects seeds against these bounds with
     // `f64::clamp`, whose `min > max` (or NaN) precondition panics *inside the
     // Rust boundary* and surfaces as an opaque `GamfitError: ... panicked` across
     // the FFI, violating the fail-loudly contract. The configured box can invert
@@ -5868,23 +5756,6 @@ pub(crate) fn run_outer_uncertified(
     if config.resume_value.is_some() {
         return resume_prior_certificate(obj, config, &cap, context);
     }
-    // Frontier ρ-scaling auto-switch (#986): at per-atom-EFS-eligible frontier
-    // rho dimension the decoupled per-atom fixed point is the primary outer
-    // iteration; everything else falls through to the dense / standard path
-    // below. Routed here so every entry point inherits it (magic by default).
-    if let Some(result) = run_per_atom_efs_if_frontier(obj, config, context)? {
-        if result.solver_claimed_convergence() {
-            return Ok(result);
-        }
-        return Err(outer_nonconvergence_error(
-            context,
-            "per-atom EFS exhausted its iteration budget before the fixed-point step converged",
-            &result,
-            None,
-            StationarityStandard::NoComparison,
-        ));
-    }
-
     if cap.n_params == 0 {
         let cost = obj.eval_cost(&Array1::zeros(0))?;
         let the_plan = plan(&cap);
@@ -6113,85 +5984,6 @@ pub(crate) fn run_outer_uncertified(
     }))
 }
 
-// ─── Frontier ρ-scaling auto-switch (issue #986) ─────────────────────────
-//
-// ARD-per-atom assigns one smoothing coordinate per dictionary atom, so the
-// ρ-vector reaches 10^4–10^5 coordinates. A dense outer quasi-Newton over that
-// materializes an O(K²) Hessian and is impossible at scale. When the ρ-dimension
-// is frontier-scale AND every coordinate is penalty-like with a working
-// fixed-point hook, route the PRIMARY outer iteration to the per-atom decoupled
-// EFS path (`crate::estimate::reml::per_atom_efs`) instead of the dense
-// ARC/BFGS lane. The decision is auto-derived from the coordinate count alone —
-// there is no flag — and it is additive: the dense path is unchanged for small K
-// and for any objective that is not per-atom-EFS-eligible.
-
-/// Whether this capability is in the frontier ρ-scaling regime where the
-/// per-atom decoupled EFS primary should take over from the dense outer.
-///
-/// Delegates the eligibility decision to
-/// `crate::estimate::reml::per_atom_efs::per_atom_efs_eligible`, which
-/// requires all-penalty-like coordinates, a working `eval_efs` hook,
-/// fixed-point not disabled, and a frontier-scale ρ-dimension. This is the
-/// single auto-switch predicate; `plan` keeps selecting the
-/// dense solver for everything below the frontier threshold.
-pub(crate) fn is_per_atom_efs_frontier(cap: &OuterCapability) -> bool {
-    crate::estimate::reml::per_atom_efs::per_atom_efs_eligible(cap)
-}
-
-/// Auto-switch entry point: when `cap` is frontier-scale per-atom-EFS-eligible,
-/// run the per-atom decoupled EFS primary and return its [`OuterResult`];
-/// otherwise return `Ok(None)` so the caller falls through to the dense
-/// path via [`OuterProblem::run`] / [`run_outer`].
-///
-/// Builds the same bounded seed and tolerance/budget the standard plan path
-/// uses, takes the same single derived start (initial-ρ if supplied, else the
-/// commensurate-curvature start — the per-atom fixed point is a contraction
-/// near the optimum), then drives the per-atom EFS loop.
-///
-/// Additive: this function neither mutates nor bypasses the dense path; it is
-/// the pre-dispatch shortcut [`run_outer`] calls before the dense ladder.
-pub(crate) fn run_per_atom_efs_if_frontier(
-    obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    context: &str,
-) -> Result<Option<OuterResult>, EstimationError> {
-    let cap = primary_capability_for_config(obj.capability(), config, context);
-    cap.validate_layout(context)?;
-    if !is_per_atom_efs_frontier(&cap) {
-        return Ok(None);
-    }
-
-    let the_plan = plan(&cap);
-    let rho_dim = cap.theta_layout().rho_dim();
-
-    let model_domain_bounds = outer_model_domain_bounds_template(config, cap.n_params);
-    let (lower, upper) = outer_search_bounds_template(config, cap.n_params);
-
-    // The per-atom multiplicative fixed point is locally contractive, so it
-    // enters from the same single derived start as every other plan.
-    let seed = crate::rho_optimizer::run_plan::outer_start_point(
-        config,
-        cap.n_params,
-        &model_domain_bounds,
-    )?;
-
-    log::debug!(
-        "[OUTER] {context}: frontier ρ-scaling (rho_dim={rho_dim}) → per-atom decoupled EFS primary"
-    );
-
-    let pa_cfg = crate::estimate::reml::per_atom_efs::PerAtomEfsConfig::new(
-        config.tolerance,
-        config.max_iter,
-        lower,
-        upper,
-    );
-
-    obj.reset();
-    install_matching_initial_inner_seed(obj, config, &seed, context)?;
-    let result = crate::estimate::reml::per_atom_efs::run_per_atom_efs(obj, &seed, &pa_cfg)?;
-    Ok(Some(result.into_outer_result(the_plan)))
-}
-
 #[cfg(test)]
 #[path = "inverted_rho_box_tests.rs"]
 mod inverted_rho_box_tests;
@@ -6247,8 +6039,7 @@ pub(crate) fn outer_search_bounds_template(
 /// falsifiable range. One
 /// step's decrease is not the decrease left: the cost-stall guard's
 /// resolved-descent test charges each value its resolution
-/// ([`sample_resolution`](super::bridges::sample_resolution)), and the per-atom
-/// walk each value its own rounding (#3176). A decrease below
+/// ([`sample_resolution`](super::bridges::sample_resolution)). A decrease below
 /// `τ_stat` moves no reported quantity by more than the `n^{-1/2}` sampling
 /// error the inference built on the optimum already carries; it does not move
 /// with the units of `y` or with an additive constant in `V`, which the

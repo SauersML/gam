@@ -212,21 +212,23 @@ impl FixedBasis {
                 Ok(std::sync::Arc::unwrap_or_clone(design).insert_axis(Axis(2)))
             }
             Self::ClosedBSpline {
-                domain,
+                domain: (start, end),
                 functions,
                 degree,
                 ..
             } => {
-                if order == 0 {
-                    let design = periodic_bspline_basis_dense_via_spec(
-                        points.column(0),
-                        *domain,
-                        *degree,
-                        *functions,
-                    )?;
-                    return Ok(design.insert_axis(Axis(2)));
+                if order > *degree {
+                    crate::bail_invalid_basis!(
+                        "a closed spline of degree {degree} has no derivative of order {order}"
+                    );
                 }
-                periodic_bspline_derivative_nd(points, *domain, *degree, *functions, order)
+                let points = points.column(0);
+                if points.iter().any(|x| !x.is_finite()) {
+                    crate::bail_invalid_basis!("the points of a closed spline must be finite");
+                }
+                let rows =
+                    PeriodicBsplineRows::new(*start, end - start, *degree, *functions, order)?;
+                Ok(rows.dense(points).insert_axis(Axis(2)))
             }
             Self::CubicRegression(basis) => {
                 Ok(basis.partials(points.column(0), order)?.insert_axis(Axis(2)))
@@ -280,6 +282,7 @@ fn matern_partials(
     order: usize,
 ) -> Result<Array3<f64>, BasisError> {
     let dim = centers.ncols();
+    let unit_metric = vec![1.0; dim];
     let mut out = Array3::zeros((points.nrows(), centers.nrows(), dim.pow(order as u32)));
     out.axis_iter_mut(Axis(0))
         .into_par_iter()
@@ -293,26 +296,19 @@ fn matern_partials(
                     partials[0] = matern_kernel_from_distance(r, length_scale, nu)?;
                     continue;
                 }
-                let at_center = r <= 0.0;
-                if order == 1 && at_center {
-                    // The top of a peak.
-                    continue;
-                }
-                let (_, slope, bend, ratio) =
-                    matern_kernel_radial_tripletwith_safe_ratio(r, length_scale, nu)?;
-                let ratio = if at_center { ratio } else { slope / r };
+                let ladder = MaternLadder::new(r, length_scale, nu, 0.0)?;
+                let away = away.to_vec();
+                let pair = KernelPair::new(&ladder, order, r, &away, &unit_metric);
                 for (index, partial) in partials.iter_mut().enumerate() {
-                    if order == 1 {
-                        *partial = ratio * away[index];
-                        continue;
-                    }
-                    let (a, b) = (away[index / dim], away[index % dim]);
-                    if !at_center {
-                        *partial = bend * (a / r) * (b / r) - ratio * a * b * (1.0 / r2);
-                    }
-                    if index / dim == index % dim {
-                        *partial += ratio;
-                    }
+                    let axes: SmallVec<[usize; 3]> =
+                        (0..order).rev().map(|place| index / dim.pow(place as u32) % dim).collect();
+                    *partial = pair.entry(&axes, KernelMove::Stay);
+                }
+                if partials.iter().any(|partial| !partial.is_finite()) {
+                    crate::bail_invalid_basis!(
+                        "a Matérn kernel with nu={nu:?} has no derivative of order {order} at a \
+                         distance of {r} from its center"
+                    );
                 }
             }
             Ok(())

@@ -834,8 +834,8 @@ impl<'a> RemlState<'a> {
             );
         }
         Ok(super::assembly::InnerAssembly {
-            // Both are the dense builder's to set: only a Firth fit prices its
-            // log-determinant on another curvature than its inner solve's.
+            // The dense builder sets it for a Firth fit and for one with a learned link, which
+            // price their log-determinant on another curvature than their inner solve's.
             mode_response_op: None,
             log_likelihood: ctx.log_likelihood,
             penalty_quadratic: pirls_result.stable_penalty_term,
@@ -860,15 +860,11 @@ impl<'a> RemlState<'a> {
             penalty_logdet,
             dispersion: ctx.dispersion,
             rho_curvature_scale: 1.0,
-            // EFS must see the prior the deterministic criterion actually
-            // evaluates. In particular, an unset `Flat` coordinate stays flat;
-            // the proper PC prior derived for posterior sampling must never
-            // leak into a fitting update.
-            rho_prior: self.rho_prior.clone(),
             // `log|H|₊`, its traces and the `H⁺` solves are projections of the one
             // operator above, exact on H's identified subspace (#901, #2901 V22).
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
+            free_curvature: None,
             deriv_provider: Some(ctx.deriv_provider),
             firth: None,
             nullspace_dim: Some(nullspace_dim),
@@ -1163,6 +1159,9 @@ impl<'a> RemlState<'a> {
             assembly.mode_response_op = Some(Arc::new(inner_curvature));
             assembly.firth = Some(super::reml_outer_engine::ExactJeffreysTerm::new(laplace));
         }
+        if let Some(expected) = &bundle.expected_curvature {
+            self.price_expected_curvature(rho, bundle, expected, penalty_rank, &mut assembly)?;
+        }
         Ok(assembly)
     }
 
@@ -1176,8 +1175,6 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
         penalty_rank: usize,
     ) -> Result<Arc<super::CriterionRankDecision>, EstimationError> {
-        use super::reml_outer_engine::{DenseSpectralOperator, HessianFactorization as _};
-
         if let Some(decision) = bundle.criterion_rank_decision.get() {
             return Ok(Arc::clone(decision));
         }
@@ -1196,15 +1193,54 @@ impl<'a> RemlState<'a> {
         }
 
         // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
-        // subtracts the Jeffreys part from it (`super::firth_laplace`).
-        let firth_free = match bundle.firth_dense_operator {
-            Some(_) => Some(self.effectivehessian(pirls_result)?),
-            None => None,
+        // subtracts the Jeffreys part from it (`super::firth_laplace`), and a learned link has the
+        // expected weight in the place of `W` (`super::expected_curvature`).
+        let (hessian, weights) = match &bundle.expected_curvature {
+            Some(expected) => {
+                let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
+                let penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
+                (
+                    self.expected_hessian(expected, penalties.as_slice(), &lambdas)?,
+                    expected.weight.view(),
+                )
+            }
+            None => {
+                let firth_free = match bundle.firth_dense_operator {
+                    Some(_) => Some(self.effectivehessian(pirls_result)?),
+                    None => None,
+                };
+                let transformed = firth_free.as_ref().unwrap_or(bundle.h_total.as_ref());
+                (
+                    self.bundle_matrix_in_original_basis(pirls_result, transformed),
+                    pirls_result.finalweights.view(),
+                )
+            }
         };
-        let h_original = self.bundle_matrix_in_original_basis(
-            pirls_result,
-            firth_free.as_ref().unwrap_or(bundle.h_total.as_ref()),
-        );
+        let (operator, predicate) =
+            self.identified_operator(rho, bundle, &hessian, weights, penalty_rank)?;
+        let decision = Arc::new(super::CriterionRankDecision {
+            predicate,
+            penalty_rank,
+            hessian: Arc::new(hessian),
+            operator: Arc::new(operator),
+        });
+        Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)))
+    }
+
+    /// `hessian`, which is `Xᵀdiag(weights)X + S_λ` in the original basis, on its identified
+    /// subspace, and how its rank was decided.
+    pub(crate) fn identified_operator(
+        &self,
+        rho: &Array1<f64>,
+        bundle: &EvalShared,
+        hessian: &Array2<f64>,
+        weights: ArrayView1<'_, f64>,
+        penalty_rank: usize,
+    ) -> Result<
+        (super::reml_outer_engine::DenseSpectralOperator, super::CriterionRankPredicate),
+        EstimationError,
+    > {
+        use super::reml_outer_engine::{DenseSpectralOperator, HessianFactorization as _};
 
         // Every evaluation order prices this one spectral operator. A value-only
         // Cholesky would resolve the smallest modes of an ill-conditioned H
@@ -1223,13 +1259,13 @@ impl<'a> RemlState<'a> {
         let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
         let root_inputs = super::laml_logdet::HessianRootInputs {
             design: self.x(),
-            weights: pirls_result.finalweights.view(),
+            weights,
             penalties: root_penalties.as_slice(),
             lambdas: &root_lambdas,
             data_root: Some(&self.data_root_cache),
         };
         let assembled = DenseSpectralOperator::from_symmetric_on_identified_subspace(
-            &h_original,
+            hessian,
             penalty_rank,
         );
         // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
@@ -1245,7 +1281,7 @@ impl<'a> RemlState<'a> {
             super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
         });
         let root = (!resolved)
-            .then(|| super::laml_logdet::root_scale_hessian_operator(&root_inputs, &h_original, whole))
+            .then(|| super::laml_logdet::root_scale_hessian_operator(&root_inputs, hessian, whole))
             .flatten();
         let predicate = if root.is_some() {
             super::CriterionRankPredicate::RootScale
@@ -1260,13 +1296,7 @@ impl<'a> RemlState<'a> {
                 ))
             })?,
         };
-        let decision = Arc::new(super::CriterionRankDecision {
-            predicate,
-            penalty_rank,
-            hessian: Arc::new(h_original),
-            operator: Arc::new(operator),
-        });
-        Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)))
+        Ok((operator, predicate))
     }
 
     /// The rank the criterion's `½log|H|₊` charges at `bundle`'s point (#2959 D1).
@@ -1371,8 +1401,7 @@ impl<'a> RemlState<'a> {
     /// Evaluate `assembly` with the ρ-prior and the adaptive block-local
     /// quadrature of issue #784, which replaces the Laplace summary in the
     /// curvature directions it does not fit. Every evaluation passes through
-    /// here, so the gradient search, Newton and the EFS fixed point optimize one
-    /// criterion.
+    /// here, so every search optimizes one criterion.
     fn evaluate_corrected(
         &self,
         rho: &Array1<f64>,
@@ -1483,50 +1512,6 @@ impl<'a> RemlState<'a> {
         Ok(result)
     }
 
-    pub(crate) fn assemble_and_evaluate_efs(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-        assembly: super::assembly::InnerAssembly<'static>,
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        // Always evaluate cost + gradient: the EFS update uses the
-        // universal-form `Δρ = log(1 − 2·g_full / q_eff)` for ρ and τ
-        // coordinates, which folds both Laplace refinements, smoothing-
-        // parameter priors and Firth bias-reduction into the multiplicative
-        // target through their gradient channel. Without the gradient
-        // the EFS step targets the wrong stationarity equation whenever
-        // any of those terms are active.
-        let (inner_solution, cost_result) = self.evaluate_corrected(
-            rho,
-            bundle,
-            super::reml_outer_engine::EvalMode::ValueAndGradient,
-            assembly,
-        )?;
-        let gradient =
-            cost_result
-                .gradient
-                .as_ref()
-                .ok_or(EstimationError::GradientUnavailable {
-                    context: "EFS needs a gradient; switch to BFGS",
-                    mode: "ValueAndGradient",
-                })?;
-
-        let steps = super::reml_outer_engine::compute_efs_update(
-            &inner_solution,
-            rho.as_slice()
-                .expect("rho is an owned standard-layout 1-D array"),
-            gradient
-                .as_slice()
-                .expect("the outer gradient is an owned standard-layout 1-D array"),
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        Ok(gam_problem::EfsEval {
-            cost: cost_result.cost,
-            steps,
-            beta: Some(inner_solution.beta),
-        })
-    }
-
     /// Evaluate the REML/LAML objective (and optionally gradient) through the
     /// unified evaluator, using a pre-obtained eval bundle.
     ///
@@ -1561,7 +1546,6 @@ impl<'a> RemlState<'a> {
                 drift: super::reml_outer_engine::HyperCoordDrift::none(),
                 ld_s: 0.0,
                 b_depends_on_beta: false,
-                is_penalty_like: false,
             })
             .collect();
         self.assemble_and_evaluate(rho, bundle, mode, assembly)
@@ -1631,25 +1615,6 @@ impl<'a> RemlState<'a> {
             t0.elapsed().as_secs_f64() * 1000.0,
         );
         Ok(result)
-    }
-
-    /// One inner solve at `p` and the per-atom fixed point's step from it
-    /// (`compute_efs_update`), for `OuterObjective::eval_efs`.
-    pub(crate) fn compute_efs_steps(
-        &self,
-        p: &Array1<f64>,
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let bundle = self
-            .obtain_eval_bundle(p)
-            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
-
-        let assembly = self.build_auto_assembly(
-            p,
-            &bundle,
-            super::reml_outer_engine::EvalMode::ValueOnly,
-            true,
-        )?;
-        self.assemble_and_evaluate_efs(p, &bundle, assembly)
     }
 
     pub(crate) fn compute_gradient(&self, p: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
@@ -1891,11 +1856,10 @@ impl<'a> RemlState<'a> {
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
         self.reject_firth_link_ext()?;
         let bundle = self.obtain_eval_bundle(rho)?;
-        let ext_coords = self.build_link_ext_coords(&bundle)?;
-
-        if ext_coords.is_empty() {
+        let Some(columns) = self.likelihood_parameter_columns(&bundle)? else {
             return self.evaluate_unified(rho, &bundle, mode);
-        }
+        };
+        let ext_coords = self.build_link_ext_coords(&columns)?;
 
         // #1876: the SAS/mixture flexible-link inner β̂ is certified at a finite
         // KKT tolerance; the link-parameter gradient is hypersensitive to the
@@ -1909,9 +1873,12 @@ impl<'a> RemlState<'a> {
         // correction vanishes as `r → 0`, so a converged inner solve is
         // unchanged.
         let mut assembly = self.build_auto_assembly(rho, &bundle, mode, true)?;
-        let ext_dim = ext_coords.len();
         let p_dim = ext_coords.first().map(|coord| coord.g.len()).unwrap_or(0);
         assembly.ext_coords = ext_coords;
+        if let Some(expected) = &bundle.expected_curvature {
+            let motion = super::expected_curvature::BendMotion::Shape(columns.bend.clone());
+            assembly.deriv_provider = Some(Box::new(expected.derivatives(self.x(), motion)));
+        }
         if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
             // ── rho–link block ──
             //
@@ -1938,50 +1905,12 @@ impl<'a> RemlState<'a> {
 
             // ── link–link block ──
             //
-            // #2665: this install used to carry the same zeros as the rho–link
-            // one above, under the same comment. That asserted
-            // `−∂²ℓ/∂θ_i∂θ_j = 0`, i.e. that the log-likelihood has no second
-            // derivative in the link-shape parameters — not a penalty statement
-            // at all, and false. The analytic link–link Hessian block then
-            // reduced to first-order drifts plus the IFT correction, which on
-            // the SAS fixtures reads as a sign flip (`λ_min = −1721.5` where the
-            // true directional curvature is `+121.6`) and refuses otherwise
-            // sound fits on `hessian_psd=NO`.
-            //
-            // `build_link_ext_pair_callback` computes the genuine block. The
-            // callback must be REPLACED, never dropped: `ext_coord_pair_fn`
-            // being `Some` is what makes the unified builder evaluate the
-            // profiled cross terms at all.
-            let ext_pair_fn: Box<
-                dyn Fn(usize, usize) -> super::reml_outer_engine::HyperCoordPairResult
-                    + Send
-                    + Sync,
-            > = match self.build_link_ext_pair_objects(&bundle)? {
-                Some(objects) => {
-                    // `D_β B_i[·]`, the cross term between explicit link-parameter
-                    // movement and β̂ movement in the second Hessian drift. Left at
-                    // `None` it is silently dropped from every rho-link and
-                    // link-link entry, which is the same class of omission as the
-                    // zero pair above.
-                    assembly.fixed_drift_deriv = Some(objects.drift_fn);
-                    objects.pair_fn
-                }
-                // No flexible-link family is active, so there is no link–link
-                // likelihood curvature to install. Unreachable while
-                // `ext_coords` is non-empty (the same runtime link state builds
-                // both), and a structural zero rather than an assumed one.
-                None => Box::new(move |_, _| {
-                    Ok(super::reml_outer_engine::HyperCoordPair {
-                        a: 0.0,
-                        g: Array1::zeros(p_dim),
-                        b_mat: Array2::zeros((p_dim, p_dim)),
-                        b_operator: None,
-                        ld_s: 0.0,
-                    })
-                }),
-            };
-            assembly.ext_coord_pair_fn = Some(ext_pair_fn);
-            assert!(ext_dim > 0);
+            // Its second partials are those of the likelihood, so they are not zero (#2665). The
+            // drift is the cross term between the explicit movement of a parameter and that of the
+            // mode, and the Hessian needs both.
+            let objects = self.build_link_ext_pair_objects(columns)?;
+            assembly.fixed_drift_deriv = Some(objects.drift_fn);
+            assembly.ext_coord_pair_fn = Some(objects.pair_fn);
         }
         self.assemble_and_evaluate(rho, &bundle, mode, assembly)
     }

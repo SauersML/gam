@@ -38,7 +38,6 @@
 //!   helpers and the tangent-projected evaluation path.
 //! - `objective`: the single LAML/REML objective `reml_laml_evaluate`.
 //! - `outer_derivatives`: the outer Hessian and its KKT-residual addend.
-//! - `efs`: the Extended Fellner–Schall update of the strengths.
 //! - `corrected_covariance`: the smooth spectral-regularization helpers
 //!   (`spectral_regularize`, `spectral_epsilon`).
 //! - `dense_spectral`: the dense spectral [`DenseSpectralOperator`] backend.
@@ -64,7 +63,7 @@
 //! summing the diagonal of `H⁻¹ M` is cheap, or when a backend has a
 //! structure-aware exact path (e.g. the Takahashi-selected inverse for sparse
 //! Cholesky), that path is taken: every concrete `HessianFactorization` impl
-//! overrides `trace_hinv_operator` and the cross-trace family natively.
+//! overrides `trace_hinv_operator` and the logdet cross traces natively.
 //!
 //! The operator-trace defaults of [`HessianFactorization`] densify the drift.
 //! Every backend that holds a factor overrides them with an exact projected
@@ -129,8 +128,8 @@ pub use pseudo_logdet::positive_eigenvalue_threshold;
 mod corrected_covariance;
 mod dense_spectral;
 mod derivative_providers;
-mod efs;
 mod error;
+mod free_curvature;
 #[path = "reml_outer_engine/hessian_operator_trait.rs"]
 mod hessian_factorization;
 mod hyper_operator;
@@ -152,8 +151,8 @@ mod sparse_cholesky_backends;
 pub(crate) use corrected_covariance::*;
 pub use dense_spectral::*;
 pub use derivative_providers::*;
-pub use efs::*;
 pub use error::*;
+pub use free_curvature::*;
 pub use hessian_factorization::*;
 pub use hyper_operator::*;
 pub use inner_solution::*;

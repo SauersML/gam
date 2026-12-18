@@ -101,11 +101,8 @@ pub(crate) struct SparsePenalizedSystemStats {
 }
 
 impl SparsePenalizedSystemStats {
-    pub(crate) fn new(
-        x: &SparseDesignMatrix,
-        s_lambda: &Array2<f64>,
-    ) -> Result<Self, EstimationError> {
-        let xtwx = x.gram_symbolic().map_err(EstimationError::InvalidInput)?;
+    pub(crate) fn new(x: &SparseDesignMatrix, s_lambda: &Array2<f64>) -> Self {
+        let xtwx = x.gram_symbolic();
         let p = x.ncols();
         let (mut nnz_s_lambda, mut nnz_h) = (0, 0);
         for (col, penalty) in s_lambda.rows().into_iter().enumerate() {
@@ -118,12 +115,12 @@ impl SparsePenalizedSystemStats {
                 }
             }
         }
-        Ok(Self {
+        Self {
             nnz_xtwx: xtwx.row_idx().len(),
             nnz_s_lambda,
             nnz_h,
             density: nnz_h as f64 / (p * (p + 1) / 2).max(1) as f64,
-        })
+        }
     }
 }
 

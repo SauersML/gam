@@ -2184,9 +2184,8 @@ impl FittedModel {
             });
         }
         let beta = block.beta.to_vec();
-        // A Gaussian location-scale fit penalized its wiggle on the knots of the standardized
-        // response, not on these; who rebuilds its penalties checks them there.
-        if centred && let Some(metadata) = payload.linkwiggle_penalty_metadata.as_ref() {
+        if let Some(metadata) = payload.linkwiggle_penalty_metadata.as_ref() {
+            // Only a standard fit carries this metadata.
             let canonical = CentredWarp::new(&Array1::from_vec(knots.clone()), degree)
                 .and_then(|warp| {
                     warp.penalties(&metadata.derivative_orders, metadata.double_penalty)

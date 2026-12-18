@@ -326,7 +326,8 @@ impl<'a> RemlState<'a> {
     ///
     /// For a non-canonical link this is the observed information, residual terms included. The
     /// outer gradient and Hessian differentiate that surface, so Fisher weights here would price
-    /// a PQL surrogate instead of the Laplace approximation.
+    /// a PQL surrogate instead of the Laplace approximation. The criterion of a link with a shape
+    /// prices the expected weight ([`super::expected_curvature`]).
     pub(crate) fn hessian_surface_arrays(
         &self,
         pirls_result: &PirlsResult,
@@ -1081,7 +1082,7 @@ impl<'a> RemlState<'a> {
     }
 
     /// The bundle at `rho` with fitted observation rows, for consumers that
-    /// read them (post-fit inference, ext-coordinate builders, EFS).
+    /// read them (post-fit inference, ext-coordinate builders).
     pub(crate) fn obtain_eval_bundle(
         &self,
         rho: &Array1<f64>,
@@ -1131,7 +1132,7 @@ impl<'a> RemlState<'a> {
     ) -> Result<Array2<f64>, EstimationError> {
         let bundle = self.obtain_outer_eval_bundle(rho)?;
         if let Some(sparse) = bundle.sparse_exact.as_ref() {
-            let h = gam_linalg::sparse_exact::assemble_sparse_factor_h_dense(&sparse.factor)?;
+            let h = sparse.factor.assemble_dense();
             if h.nrows() != self.p || h.ncols() != self.p {
                 crate::bail_invalid_estim!(
                     "sparse exact objective inner Hessian shape {}x{} != {}x{}",
@@ -1163,9 +1164,6 @@ impl<'a> RemlState<'a> {
     /// Firth objective's, so `inner_kkt_residual_original_basis` declines there (gam#1821), as it
     /// does at a constrained mode.
     ///
-    /// The answer is needed before any inner solve, because a criterion with the term is not an EFS
-    /// fixed point. It agrees with the answer per evaluation: a declared constraint set always goes
-    /// to the dense backend.
     pub(crate) fn fit_prices_constrained_laplace(&self) -> bool {
         let declares_rows = self
             .linear_constraints
@@ -1979,6 +1977,12 @@ impl<'a> RemlState<'a> {
             };
         }
 
+        // A Firth fit prices the Jeffreys-completed observed curvature.
+        let expected_curvature = match &firth_dense_operator {
+            Some(_) => None,
+            None => self.expected_curvature_at_mode(pirls_result.as_ref())?,
+        };
+
         Ok(EvalShared {
             key,
             pirls_result,
@@ -1987,6 +1991,7 @@ impl<'a> RemlState<'a> {
             h_total: Arc::new(h_total),
             sparse_exact: None,
             firth_dense_operator,
+            expected_curvature,
             penalty_pseudologdet: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
@@ -2084,8 +2089,7 @@ impl<'a> RemlState<'a> {
             geometry: decision,
             h_total: Arc::new(Array2::zeros((0, 0))),
             sparse_exact: Some(Arc::new({
-                let logdet_h =
-                    gam_linalg::sparse_exact::logdet_from_factor(&sparse_system.factor)?;
+                let logdet_h = sparse_system.factor.logdet();
                 let factor = Arc::new(sparse_system.factor);
                 // Takahashi selected inverse on the filled pattern of the factor
                 // already computed for log|H| (#3634): H^{-1} entries there make
@@ -2105,6 +2109,8 @@ impl<'a> RemlState<'a> {
                 }
             })),
             firth_dense_operator,
+            // A link with a shape takes the dense builder.
+            expected_curvature: None,
             penalty_pseudologdet: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             // Seeded, not left empty: this bundle's sparse system and its
@@ -2611,8 +2617,7 @@ mod stateless_pirls_tests {
         /// removed: no PIRLS-cache lookup or insert, no warm-start I/O, no
         /// adaptive LM-lambda hint, no outer-cap reads and no feedback writes.
         /// The KKT certificate is still enforced on the converged mode. The
-        /// math is bit-identical to the non-EFS branch of
-        /// `execute_pirls_if_needed`.
+        /// math is that of `execute_pirls_if_needed`.
         pub(crate) fn execute_pirls_stateless_for_test(
             &self,
             rho: &Array1<f64>,

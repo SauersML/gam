@@ -126,6 +126,18 @@ fn fit_term_collection_on_realized_design(
         .compose_offset(offset, "term-collection fit")
         .map_err(EstimationError::BasisError)?;
     let offset = effective_offset.view();
+    let carried_start = options
+        .start_log_strengths
+        .as_ref()
+        .filter(|start| start.len() == design.penaltyinfo.len())
+        .map(|start| {
+            start
+                .iter()
+                .zip(&design.penaltyinfo)
+                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
+                .collect::<Vec<_>>()
+        });
+    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     if spec.has_bounded_linear_terms() {
         return fit_bounded_term_collection_with_design(
             y,
@@ -139,18 +151,6 @@ fn fit_term_collection_on_realized_design(
         );
     }
     let base_fit_opts = adaptive_fit_options_base(options, design);
-    let carried_start = options
-        .start_log_strengths
-        .as_ref()
-        .filter(|start| start.len() == design.penaltyinfo.len())
-        .map(|start| {
-            start
-                .iter()
-                .zip(&design.penaltyinfo)
-                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
-                .collect::<Vec<_>>()
-        });
-    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
             design.design.clone(),
@@ -281,8 +281,7 @@ impl BlockEffectiveJacobian for BoundedEffectiveJacobian {
             } else {
                 state.beta[term.col_idx]
             };
-            let (_, _, db_dtheta, _, _, _, _) =
-                bounded_latent_derivatives(term.logit(theta), term.min, term.max);
+            let [_, db_dtheta, ..] = bounded_map(term.logit(theta), term.min, term.max);
             if !(db_dtheta.is_finite() && db_dtheta > 0.0) {
                 return Err(format!(
                     "BoundedEffectiveJacobian::effective_jacobian_at: bounded column {} has unrepresentable derivative {db_dtheta} at theta={theta}",
@@ -298,9 +297,6 @@ impl BlockEffectiveJacobian for BoundedEffectiveJacobian {
 #[derive(Clone)]
 struct BoundedLinearFamily {
     likelihood: gam_problem::GlmLikelihoodSpec,
-    latent_cloglog_state: Option<LatentCLogLogState>,
-    mixture_link_state: Option<MixtureLinkState>,
-    sas_link_state: Option<SasLinkState>,
     y: Array1<f64>,
     weights: Array1<f64>,
     design: Array2<f64>,
@@ -315,31 +311,18 @@ struct BoundedLinearFamily {
     log_dispersion: Option<gam_problem::custom_family::OuterParameterDomain>,
 }
 
-#[derive(Clone, Debug)]
-struct StandardFamilyObservationState {
-    eta: Array1<f64>,
-    score: Array1<f64>,
-    fisherweight: Array1<f64>,
-    neghessian_eta: Array1<f64>,
-    neghessian_eta_derivative: Array1<f64>,
-    neghessian_eta_second_derivative: Array1<f64>,
-    /// `W'''` on every row (#2903).
-    neghessian_eta_third_derivative: Array1<f64>,
-    log_likelihood: f64,
-}
-
-fn bounded_latent_to_user(theta: f64, min: f64, max: f64) -> (f64, f64, f64) {
+/// `[b, b′, …, b⁽⁵⁾]` at `theta` of the interval map `b = min + (max − min)·σ`.
+fn bounded_map(theta: f64, min: f64, max: f64) -> [f64; 6] {
     let jet = logit_inverse_link_jet5(theta);
-    let z = jet.mu;
     let width = max - min;
-    let beta = min + width * z;
-    let db_dtheta = width * jet.d1;
-    (beta, z, db_dtheta)
+    let [mean, slopes @ ..] = [jet.mu, jet.d1, jet.d2, jet.d3, jet.d4, jet.d5].map(|d| width * d);
+    let [d1, d2, d3, d4, d5] = slopes;
+    [min + mean, d1, d2, d3, d4, d5]
 }
 
 /// Invert the bounded interval transform: given a user-scale coefficient
 /// `beta` in the open interval `(min, max)`, return the latent coordinate
-/// `theta` with `bounded_latent_to_user(theta, min, max).0 == beta`.
+/// `theta` with `bounded_map(theta, min, max)[0] == beta`.
 ///
 /// This is the exact inverse of the logistic interval map used by the bounded
 /// custom family.  The log-gap identity avoids first forming a normalized
@@ -452,7 +435,7 @@ pub fn sample_bounded_latent_posterior_internal(
             );
         }
         let theta_i = bounded_user_to_latent(beta_user[bc.col_idx], bc.min, bc.max);
-        let (_, _, db_dtheta) = bounded_latent_to_user(theta_i, bc.min, bc.max);
+        let [_, db_dtheta, ..] = bounded_map(theta_i, bc.min, bc.max);
         if !(theta_i.is_finite() && db_dtheta.is_finite() && db_dtheta > 0.0) {
             crate::bail_invalid_estim!(
                 "bounded posterior sampling column {} has unrepresentable latent geometry: theta={theta_i}, d_beta/d_theta={db_dtheta}",
@@ -504,8 +487,7 @@ pub fn sample_bounded_latent_posterior_internal(
         // representable image can equal an endpoint even though the latent
         // coordinate and its derivative remain finite.
         for bc in bounded_columns {
-            let (beta_draw, _, _) = bounded_latent_to_user(draws[(k, bc.col_idx)], bc.min, bc.max);
-            draws[(k, bc.col_idx)] = beta_draw;
+            draws[(k, bc.col_idx)] = bounded_map(draws[(k, bc.col_idx)], bc.min, bc.max)[0];
         }
     }
 
@@ -596,31 +578,6 @@ fn bounded_latent_representative(logit: f64) -> f64 {
     logit.clamp(-domain, domain)
 }
 
-fn bounded_latent_derivatives(
-    theta: f64,
-    min: f64,
-    max: f64,
-) -> (f64, f64, f64, f64, f64, f64, f64) {
-    let jet = logit_inverse_link_jet5(theta);
-    let z = jet.mu;
-    let width = max - min;
-    let beta = min + width * z;
-    let db_dtheta = width * jet.d1;
-    let d2b_dtheta2 = width * jet.d2;
-    let d3b_dtheta3 = width * jet.d3;
-    let d4b_dtheta4 = width * jet.d4;
-    let d5b_dtheta5 = width * jet.d5;
-    (
-        beta,
-        z,
-        db_dtheta,
-        d2b_dtheta2,
-        d3b_dtheta3,
-        d4b_dtheta4,
-        d5b_dtheta5,
-    )
-}
-
 /// The Beta shapes `(a, b)` of a bounded coefficient's prior on the normalized
 /// user-scale coefficient, or `None` when the coefficient carries no prior term.
 fn bounded_prior_shapes(prior: &BoundedCoefficientPriorSpec) -> Result<Option<(f64, f64)>, String> {
@@ -638,58 +595,18 @@ fn bounded_prior_shapes(prior: &BoundedCoefficientPriorSpec) -> Result<Option<(f
     Ok(Some((a, b)))
 }
 
-/// Third latent derivative of the prior's negative Hessian `(a+b)·σ'(θ)`, the
-/// prior's fifth derivative that the third information derivative reads (#2903).
-fn bounded_prior_neghess_third_derivative(
-    theta: f64,
-    prior: &BoundedCoefficientPriorSpec,
-) -> Result<f64, String> {
+/// `[log p, …, (log p)⁽⁵⁾]` at the logit coordinate `theta` of a bounded coefficient's prior.
+fn bounded_log_prior(theta: f64, prior: &BoundedCoefficientPriorSpec) -> Result<[f64; 6], String> {
     let Some((a, b)) = bounded_prior_shapes(prior)? else {
-        return Ok(0.0);
-    };
-    let value = (a + b) * logit_inverse_link_jet5(theta).d4;
-    if !value.is_finite() {
-        return Err(format!(
-            "bounded coefficient prior fifth derivative is not representable at theta={theta}: {value}"
-        ));
-    }
-    Ok(value)
-}
-
-fn bounded_prior_terms(
-    theta: f64,
-    prior: &BoundedCoefficientPriorSpec,
-) -> Result<(f64, f64, f64, f64, f64), String> {
-    if !theta.is_finite() {
-        return Err(format!(
-            "bounded coefficient prior requires a finite latent coordinate, got {theta}"
-        ));
-    }
-    let Some((a, b)) = bounded_prior_shapes(prior)? else {
-        return Ok((0.0, 0.0, 0.0, 0.0, 0.0));
+        return Ok([0.0; 6]);
     };
     let jet = logit_inverse_link_jet5(theta);
-    let z = jet.mu;
-    // log(sigmoid(theta)) = -softplus(-theta) and
-    // log(1-sigmoid(theta)) = -softplus(theta).  Evaluating the prior on
-    // these natural-coordinate tails keeps its value and derivative tower on
-    // one surface even after `z` itself rounds to an endpoint.
-    let logp = -a * gam_math::special::softplus(-theta) - b * gam_math::special::softplus(theta);
-    let grad = a - (a + b) * z;
-    let neghess = (a + b) * jet.d1;
-    let neghess_derivative = (a + b) * jet.d2;
-    let neghess_second_derivative = (a + b) * jet.d3;
-    let terms = (
-        logp,
-        grad,
-        neghess,
-        neghess_derivative,
-        neghess_second_derivative,
-    );
-    if [terms.0, terms.1, terms.2, terms.3, terms.4]
-        .iter()
-        .any(|value| !value.is_finite())
-    {
+    // log σ(θ) = −softplus(−θ) and log(1 − σ(θ)) = −softplus(θ) keep the value and its
+    // derivatives on one surface after `σ` itself rounds to an endpoint.
+    let value = -a * gam_math::special::softplus(-theta) - b * gam_math::special::softplus(theta);
+    let [d1, d2, d3, d4] = [jet.d1, jet.d2, jet.d3, jet.d4].map(|slope| -(a + b) * slope);
+    let terms = [value, a - (a + b) * jet.mu, d1, d2, d3, d4];
+    if terms.iter().any(|term| !term.is_finite()) {
         return Err(format!(
             "bounded coefficient prior geometry is not representable at theta={theta}: {terms:?}"
         ));
@@ -697,924 +614,136 @@ fn bounded_prior_terms(
     Ok(terms)
 }
 
-#[derive(Clone, Copy)]
-struct ExactStandardObservationRow {
-    mu: f64,
-    score: f64,
-    fisherweight: f64,
-    neghessian_eta: f64,
-    neghessian_eta_derivative: f64,
-    neghessian_eta_second_derivative: f64,
-    /// `W'''`, the third η-derivative of the observed negative Hessian (#2903).
-    neghessian_eta_third_derivative: f64,
-    log_likelihood: f64,
+/// The sets of directions inside `set`. A set is a bit mask.
+fn subsets(set: usize) -> impl Iterator<Item = usize> {
+    (0..=set).filter(move |part| part & !set == 0)
 }
 
-impl ExactStandardObservationRow {
-    #[inline]
-    fn zero_weight(mu: f64) -> Self {
-        Self {
-            mu,
-            score: 0.0,
-            fisherweight: 0.0,
-            neghessian_eta: 0.0,
-            neghessian_eta_derivative: 0.0,
-            neghessian_eta_second_derivative: 0.0,
-            neghessian_eta_third_derivative: 0.0,
-            log_likelihood: 0.0,
-        }
-    }
-}
-
-#[inline]
-fn certify_bounded_row(
-    row: usize,
-    eta: f64,
-    state: ExactStandardObservationRow,
-) -> Result<ExactStandardObservationRow, EstimationError> {
-    for (quantity, value) in [
-        ("bounded-family mean", state.mu),
-        ("bounded-family score", state.score),
-        ("bounded-family Fisher weight", state.fisherweight),
-        ("bounded-family observed Hessian", state.neghessian_eta),
-        (
-            "bounded-family observed Hessian derivative",
-            state.neghessian_eta_derivative,
-        ),
-        (
-            "bounded-family observed Hessian second derivative",
-            state.neghessian_eta_second_derivative,
-        ),
-        ("bounded-family log likelihood", state.log_likelihood),
-    ] {
-        if !value.is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                row, quantity, eta, value,
-            ));
-        }
-    }
-    if !state.neghessian_eta_third_derivative.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "bounded-family observed Hessian third derivative",
-            eta,
-            state.neghessian_eta_third_derivative,
-        ));
-    }
-    if state.fisherweight < 0.0 {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "bounded-family Fisher weight",
-            eta,
-            state.fisherweight,
-        ));
-    }
-    Ok(state)
-}
-
-#[inline]
-fn weighted_positive_from_log(weight: f64, log_value: f64) -> f64 {
-    if weight == 0.0 {
-        return 0.0;
-    }
-    (weight.ln() + log_value).exp()
-}
-
-#[inline]
-fn weighted_product3(a: f64, b: f64, c: f64) -> f64 {
-    crate::gamlss::scaled_signed_product3(a, b, c)
-}
-
-fn resolved_bounded_binomial_link(
-    family: &LikelihoodSpec,
-    latent_cloglog_state: Option<&LatentCLogLogState>,
-    mixture_link_state: Option<&MixtureLinkState>,
-    sas_link_state: Option<&SasLinkState>,
-) -> InverseLink {
-    match &family.link {
-        InverseLink::LatentCLogLog(_) => latent_cloglog_state
-            .copied()
-            .map(InverseLink::LatentCLogLog)
-            .unwrap_or_else(|| family.link.clone()),
-        InverseLink::Mixture(_) => mixture_link_state
-            .cloned()
-            .map(InverseLink::Mixture)
-            .unwrap_or_else(|| family.link.clone()),
-        InverseLink::Sas(_) => sas_link_state
-            .copied()
-            .map(InverseLink::Sas)
-            .unwrap_or_else(|| family.link.clone()),
-        InverseLink::BetaLogistic(_) => sas_link_state
-            .copied()
-            .map(InverseLink::BetaLogistic)
-            .unwrap_or_else(|| family.link.clone()),
-        InverseLink::Standard(_) => family.link.clone(),
-    }
-}
-
-fn exact_logit_observation_row(
-    row: usize,
-    y: f64,
-    weight: f64,
-    eta: f64,
-) -> Result<ExactStandardObservationRow, EstimationError> {
-    let tail = (-eta.abs()).exp();
-    let (mu, one_minus_mu) = if eta >= 0.0 {
-        let q = tail / (1.0 + tail);
-        (1.0 - q, q)
-    } else {
-        let p = tail / (1.0 + tail);
-        (p, 1.0 - p)
-    };
-    if weight == 0.0 {
-        return Ok(ExactStandardObservationRow::zero_weight(mu));
-    }
-    let log_fisher = -gam_math::special::softplus(eta) - gam_math::special::softplus(-eta);
-    let fisherweight = weighted_positive_from_log(weight, log_fisher);
-    if !(fisherweight.is_finite() && fisherweight > 0.0) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "bounded logit Fisher weight",
-            eta,
-            fisherweight,
-        ));
-    }
-    let residual = if eta >= 0.0 {
-        if y == 1.0 {
-            one_minus_mu
-        } else {
-            (y - 1.0) + one_minus_mu
-        }
-    } else {
-        y - mu
-    };
-    let log_likelihood_unit = if eta >= 0.0 {
-        -(1.0 - y) * eta - gam_math::special::softplus(-eta)
-    } else {
-        y * eta - gam_math::special::softplus(eta)
-    };
-    certify_bounded_row(
-        row,
-        eta,
-        ExactStandardObservationRow {
-            mu,
-            score: weight * residual,
-            fisherweight,
-            neghessian_eta: fisherweight,
-            neghessian_eta_derivative: fisherweight * (one_minus_mu - mu),
-            neghessian_eta_second_derivative: fisherweight * (1.0 - 6.0 * mu * one_minus_mu),
-            // d/dη of W·(1 − 6μ(1−μ)), with dμ(1−μ)/dη = μ(1−μ)(1−2μ).
-            neghessian_eta_third_derivative: fisherweight
-                * (one_minus_mu - mu)
-                * (1.0 - 12.0 * mu * one_minus_mu),
-            log_likelihood: weight * log_likelihood_unit,
-        },
-    )
-}
-
-fn exact_noncanonical_binomial_observation_row(
-    row: usize,
-    y: f64,
-    weight: f64,
-    eta: f64,
-    link: &InverseLink,
-) -> Result<ExactStandardObservationRow, EstimationError> {
-    let observation = bernoulli_natural_observation(row, y, eta, link)?;
-    if weight == 0.0 {
-        return Ok(ExactStandardObservationRow::zero_weight(observation.mu));
-    }
-    let third_derivative = bernoulli_natural_negative_hessian_third_derivative(row, y, eta, link)?;
-    let fisherweight = weighted_positive_from_log(weight, observation.log_fisher);
-    if !(fisherweight.is_finite() && fisherweight > 0.0) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "bounded binomial Fisher weight",
-            eta,
-            fisherweight,
-        ));
-    }
-    certify_bounded_row(
-        row,
-        eta,
-        ExactStandardObservationRow {
-            mu: observation.mu,
-            score: weight * observation.score,
-            fisherweight,
-            neghessian_eta: weight * observation.negative_hessian,
-            neghessian_eta_derivative: weight * observation.negative_hessian_derivative,
-            neghessian_eta_second_derivative: weight
-                * observation.negative_hessian_second_derivative,
-            neghessian_eta_third_derivative: weight * third_derivative,
-            log_likelihood: weight * observation.log_likelihood,
-        },
-    )
-}
-
-#[inline]
-fn eta_exprel(rate: f64, eta: f64) -> f64 {
-    (rate * eta).exp_m1() / rate
-}
-
-fn validate_bounded_observation_inputs(
-    likelihood: &gam_problem::GlmLikelihoodSpec,
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    eta: &Array1<f64>,
-) -> Result<gam_problem::ResolvedLikelihoodScale, EstimationError> {
-    let family = &likelihood.spec;
-    if weights.len() != y.len() || eta.len() != y.len() {
-        crate::bail_invalid_estim!(
-            "bounded family observation size mismatch: y={}, weights={}, eta={}",
-            y.len(),
-            weights.len(),
-            eta.len()
-        );
-    }
-    if !LikelihoodSpec::is_legal_cell(&family.response, &family.link) {
-        crate::bail_invalid_estim!(
-            "bounded family received illegal likelihood cell response={} link={}",
-            family.response.name(),
-            family.link.link_function().name()
-        );
-    }
-    let resolved_scale = likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if let ResponseFamily::Tweedie { p } = &family.response
-        && !(p.is_finite() && *p > 1.0 && *p < 2.0)
-    {
-        crate::bail_invalid_estim!(
-            "bounded Tweedie power must be finite and strictly inside (1, 2), got {p}"
-        );
-    }
-    if let ResponseFamily::NegativeBinomial { theta, .. } = &family.response
-        && !(theta.is_finite() && *theta > 0.0)
-    {
-        crate::bail_invalid_estim!(
-            "bounded negative-binomial theta must be finite and positive, got {theta}"
-        );
-    }
-    // Atomic whole-vector preflight: an invalid later weight wins before any
-    // response or predictor row is inspected.
-    // The row index is 0-based, matching the row-geometry refusals below — which
-    // reports the same rows of the same vectors through the typed
-    // `PirlsRowGeometryUnrepresentable { row }` field a caller can use to index
-    // straight back into `y`/`weights`/`eta`. This message used to emit `i + 1`,
-    // so one function refused two kinds of bad row under two different index
-    // bases and a reader could not tell which one a given "row N" meant.
-    for (i, &wi) in weights.iter().enumerate() {
-        if !(wi.is_finite() && wi >= 0.0) {
-            return Err(EstimationError::InvalidInput(format!(
-                "bounded-family row {i} has invalid prior weight {wi:?}; expected finite weight >= 0"
-            )));
-        }
-    }
-    for i in 0..y.len() {
-        let wi = weights[i];
-        if wi == 0.0 {
-            continue;
-        }
-        if !eta[i].is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "linear predictor",
-                eta[i],
-                eta[i],
-            ));
-        }
-        if !y[i].is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "bounded-family response",
-                eta[i],
-                y[i],
-            ));
-        }
-        let yi = y[i];
-        let valid = match &family.response {
-            ResponseFamily::Gaussian => yi.is_finite(),
-            ResponseFamily::Binomial => yi.is_finite() && (0.0..=1.0).contains(&yi),
-            // A count is an exact non-negative integer: a value near one is not a
-            // count, and the likelihood would read the value it carries.
-            ResponseFamily::Poisson | ResponseFamily::NegativeBinomial { .. } => {
-                yi.is_finite() && yi >= 0.0 && yi == yi.round()
-            }
-            ResponseFamily::Tweedie { .. } => yi.is_finite() && yi >= 0.0,
-            ResponseFamily::Gamma | ResponseFamily::InverseGaussian => yi.is_finite() && yi > 0.0,
-            ResponseFamily::Beta { .. }
-            | ResponseFamily::StudentT { .. }
-            | ResponseFamily::RoystonParmar => false,
-        };
-        if !valid {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "bounded-family response",
-                eta[i],
-                yi,
-            ));
-        }
-    }
-    Ok(resolved_scale)
-}
-
-/// The dispersion `φ` of a power-variance family (`V = μ^p`: Gaussian `p = 0`,
-/// Gamma `p = 2`, inverse Gaussian `p = 3`) under a non-identity link, with the
-/// variance power.
-fn power_variance_dispersion(
-    response: &ResponseFamily,
-    resolved_scale: gam_problem::ResolvedLikelihoodScale,
-) -> Result<(f64, f64), EstimationError> {
-    let to_estimation = |error: gam_problem::InvalidLikelihoodScale| {
-        EstimationError::InvalidInput(error.reason().to_string())
-    };
-    let (power, phi) = match response {
-        ResponseFamily::Gaussian => (0.0, resolved_scale.gaussian_phi().map_err(to_estimation)?),
-        ResponseFamily::Gamma => (2.0, resolved_scale.gamma_phi().map_err(to_estimation)?),
-        ResponseFamily::InverseGaussian => {
-            (3.0, resolved_scale.dispersion_phi().map_err(to_estimation)?)
-        }
-        other => crate::bail_invalid_estim!(
-            "family {} has no power-variance row under a reciprocal link",
-            other.name()
-        ),
-    };
-    if !(phi.is_finite() && phi > 0.0) {
-        crate::bail_invalid_estim!(
-            "bounded-family dispersion phi must be finite and > 0; got {phi}"
-        );
-    }
-    Ok((power, phi))
-}
-
-/// Exact observed row of a power-variance family (`V = μ^p`) under the
-/// reciprocal-power link `μ = η^(−a)` (inverse `a = 1`, inverse-squared
-/// `a = ½`).
+/// A bounded fit at one point `θ` of its latent coefficients.
 ///
-/// With `α = a(p − 1) − 1` and `β = a(p − 2) − 1` every quantity is a sum of two
-/// powers of `η`, so each `η`-derivative follows from the power rule:
-///
-/// ```text
-/// ℓ  = (w/φ)[y η^(α+1)/(1 − p) − η^(β+1)/(2 − p)]   (p ≠ 2)
-/// ℓ  = (w/φ)[−y η^a + a ln η]                          (p = 2)
-/// s  = (w a/φ)[−y η^α + η^β]
-/// H  = (w a/φ)[y α η^(α−1) − β η^(β−1)]
-/// W  = E[H] = (w a²/φ) η^(β−1)
-/// ```
-///
-/// `η ≤ 0` leaves the link's domain and reports the retriable
-/// `InverseLinkDomainViolation`, so the bounded Newton step halves back to
-/// feasibility exactly as the unconstrained PIRLS does.
-fn exact_reciprocal_power_observation_row(
-    response: &ResponseFamily,
-    resolved_scale: gam_problem::ResolvedLikelihoodScale,
-    (reciprocal, a): (StandardLink, f64),
-    row: usize,
-    y: f64,
-    weight: f64,
-    eta: f64,
-) -> Result<ExactStandardObservationRow, EstimationError> {
-    gam_solve::pirls::require_reciprocal_link_domain(reciprocal, eta)?;
-    let (p, phi) = power_variance_dispersion(response, resolved_scale)?;
-    let alpha = a * (p - 1.0) - 1.0;
-    let beta = a * (p - 2.0) - 1.0;
-    let c = weight * a / phi;
-    // Falling-factorial power-rule term `k (k−1)…(k−n+1) η^(k−n)` scaled by `c`.
-    let falling = |k: f64, n: i32| -> f64 {
-        let mut coefficient = 1.0;
-        for j in 0..n {
-            coefficient *= k - f64::from(j);
-        }
-        coefficient * eta.powf(k - f64::from(n))
-    };
-    // H^(n) = −s^(n+1) with s = c[−y η^α + η^β].
-    let neghessian = |n: i32| c * (y * falling(alpha, n + 1) - falling(beta, n + 1));
-    let log_likelihood = if p == 2.0 {
-        (weight / phi) * (-y * eta.powf(a) + a * eta.ln())
-    } else {
-        (weight / phi) * (y * eta.powf(alpha + 1.0) / (1.0 - p) - eta.powf(beta + 1.0) / (2.0 - p))
-    };
-    let fisherweight = c * a * eta.powf(beta - 1.0);
-    if !(fisherweight.is_finite() && fisherweight > 0.0) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "bounded reciprocal-link Fisher weight",
-            eta,
-            fisherweight,
-        ));
-    }
-    certify_bounded_row(
-        row,
-        eta,
-        ExactStandardObservationRow {
-            mu: eta.powf(-a),
-            score: c * (-y * eta.powf(alpha) + eta.powf(beta)),
-            fisherweight,
-            neghessian_eta: neghessian(0),
-            neghessian_eta_derivative: neghessian(1),
-            neghessian_eta_second_derivative: neghessian(2),
-            neghessian_eta_third_derivative: neghessian(3),
-            log_likelihood,
-        },
-    )
+/// Its log-likelihood and prior are `Σ_i ℓ_i(η_i) + Σ_j log p_j(θ_j)` with
+/// `η = offset + Σ_j x_j b_j(θ_j)`: `b_j` is the interval map of a bounded coefficient and the
+/// identity of a free one.
+struct BoundedPoint<'a> {
+    design: &'a Array2<f64>,
+    eta: Array1<f64>,
+    rows: gam_solve::pirls::LikelihoodRows,
+    /// `[b_j, …, b_j⁽⁵⁾]` of every coefficient.
+    maps: Vec<[f64; 6]>,
+    /// `[log p_j, …, (log p_j)⁽⁵⁾]` of every coefficient.
+    priors: Vec<[f64; 6]>,
 }
 
-/// Exact observed row of the inverse Gaussian under the log link `μ = e^η`:
-///
-/// ```text
-/// ℓ = (w/φ)(−y e^(−2η)/2 + e^(−η)),   s = (w/φ)(y e^(−2η) − e^(−η)),
-/// H^(n) = (w/φ)((−1)^n 2^(n+1) y e^(−2η) − (−1)^n e^(−η)),   W = (w/φ) e^(−η).
-/// ```
-fn exact_inverse_gaussian_log_observation_row(
-    resolved_scale: gam_problem::ResolvedLikelihoodScale,
-    row: usize,
-    y: f64,
-    weight: f64,
-    eta: f64,
-) -> Result<ExactStandardObservationRow, EstimationError> {
-    let (_, phi) = power_variance_dispersion(&ResponseFamily::InverseGaussian, resolved_scale)?;
-    let c = weight / phi;
-    let quadratic = (-2.0 * eta).exp();
-    let linear = (-eta).exp();
-    let neghessian = |n: i32| {
-        let sign = if n % 2 == 0 { 1.0 } else { -1.0 };
-        c * sign * (2.0_f64.powi(n + 1) * y * quadratic - linear)
-    };
-    let fisherweight = c * linear;
-    if !(fisherweight.is_finite() && fisherweight > 0.0) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "bounded inverse-Gaussian Fisher weight",
-            eta,
-            fisherweight,
-        ));
+impl BoundedPoint<'_> {
+    fn log_prior(&self) -> f64 {
+        self.priors.iter().map(|prior| prior[0]).sum()
     }
-    certify_bounded_row(
-        row,
-        eta,
-        ExactStandardObservationRow {
-            mu: eta.exp(),
-            score: c * (y * quadratic - linear),
-            fisherweight,
-            neghessian_eta: neghessian(0),
-            neghessian_eta_derivative: neghessian(1),
-            neghessian_eta_second_derivative: neghessian(2),
-            neghessian_eta_third_derivative: neghessian(3),
-            log_likelihood: c * (linear - 0.5 * y * quadratic),
-        },
-    )
-}
 
-fn exact_standard_observation_row(
-    likelihood: &gam_problem::GlmLikelihoodSpec,
-    resolved_scale: gam_problem::ResolvedLikelihoodScale,
-    binomial_link: &InverseLink,
-    row: usize,
-    y: f64,
-    weight: f64,
-    eta: f64,
-) -> Result<ExactStandardObservationRow, EstimationError> {
-    if weight == 0.0 {
-        return Ok(ExactStandardObservationRow::zero_weight(0.0));
-    }
-    let family = &likelihood.spec;
-    if let Some(reciprocal) = gam_solve::pirls::reciprocal_power_link(&family.link) {
-        return exact_reciprocal_power_observation_row(
-            &family.response,
-            resolved_scale,
-            reciprocal,
-            row,
-            y,
-            weight,
-            eta,
-        );
-    }
-    match &family.response {
-        ResponseFamily::Gaussian
-            if !matches!(family.link, InverseLink::Standard(StandardLink::Identity)) =>
-        {
-            crate::bail_invalid_estim!(
-                "bounded Gaussian rows are defined for the identity and inverse links, got {}",
-                family.link.link_function().name()
-            );
+    fn gradient(&self) -> Array1<f64> {
+        let mut gradient = fast_atv(self.design, &self.rows.score);
+        for ((slope, map), prior) in gradient.iter_mut().zip(&self.maps).zip(&self.priors) {
+            *slope = *slope * map[1] + prior[1];
         }
-        ResponseFamily::Gamma
-            if !matches!(family.link, InverseLink::Standard(StandardLink::Log)) =>
-        {
-            crate::bail_invalid_estim!(
-                "bounded Gamma rows are defined for the log and inverse links, got {}",
-                family.link.link_function().name()
-            );
+        gradient
+    }
+
+    /// The rows' score, differentiated `order` times in `η` and then along the directions of `set`:
+    /// the chain rule, summed over the partitions of the set. `eta` holds the derivative of `η`
+    /// along every set.
+    fn score_along(&self, eta: &[Array1<f64>], order: usize, set: usize) -> Array1<f64> {
+        if set == 0 {
+            return match order {
+                0 => self.rows.score.clone(),
+                _ => -&self.rows.observed[order - 1],
+            };
         }
-        ResponseFamily::Gaussian => {
-            let (scaled_weight, log_dispersion) = match resolved_scale {
-                gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => (weight, 0.0),
-                gam_problem::ResolvedLikelihoodScale::FixedGaussian { phi } => (
-                    gam_math::special::scaled_positive_product_quotient(
-                        weight,
-                        1.0,
-                        1.0,
-                        phi.value(),
-                    ),
-                    phi.value().ln(),
-                ),
-                _ => {
-                    crate::bail_invalid_estim!(
-                        "bounded Gaussian received a non-Gaussian resolved scale"
-                    );
+        let first = set & set.wrapping_neg();
+        let rest = set ^ first;
+        let mut sum = Array1::zeros(self.eta.len());
+        for part in subsets(rest) {
+            sum += &(&eta[first | part] * &self.score_along(eta, order + 1, rest ^ part));
+        }
+        sum
+    }
+
+    /// The derivative of the negative Hessian `H` along up to three directions `d_t` at once
+    /// (#2903), and `H` itself without any.
+    ///
+    /// It is the coefficient of `ε_1 ε_2 ⋯` in `H(θ + Σ_t ε_t d_t)` when every `ε_t² = 0`. With
+    /// `B = diag(b′)`, the score `s` and its curvature `W`,
+    ///
+    /// ```text
+    /// H = B Xᵀdiag(W)X B − diag(Xᵀs · b″) − diag((log p)″).
+    /// ```
+    ///
+    /// Each factor has one coefficient for every set of directions, and a product of factors sums
+    /// over the ways to share a set out among them. So only `Xᵀdiag(W_S)X` for every set `S` goes
+    /// over the rows. `products` keeps them: those without the last direction come first, and a
+    /// caller that changes only this one computes them once.
+    fn hessian_along(
+        &self,
+        directions: &[&Array1<f64>],
+        products: &mut Vec<Array2<f64>>,
+    ) -> Array2<f64> {
+        let sets = 1_usize << directions.len();
+        let all = sets - 1;
+        // A function of the own coefficient of every column, differentiated `order` times and then
+        // along the directions of `set`.
+        let along = |derivatives: &[[f64; 6]], order: usize, set: usize| {
+            let order = order + set.count_ones() as usize;
+            let mut values: Array1<f64> = derivatives.iter().map(|column| column[order]).collect();
+            for (t, direction) in directions.iter().enumerate() {
+                if set >> t & 1 == 1 {
+                    values *= *direction;
                 }
-            };
-            if !(scaled_weight.is_finite() && scaled_weight > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "bounded Gaussian dispersion-scaled weight",
-                    eta,
-                    scaled_weight,
-                ));
             }
-            let residual = y - eta;
-            let loss = if residual == 0.0 {
-                0.0
-            } else {
-                gam_math::special::scaled_positive_product_quotient(
-                    scaled_weight,
-                    residual.abs(),
-                    residual.abs(),
-                    2.0,
-                )
-            };
-            certify_bounded_row(
-                row,
-                eta,
-                ExactStandardObservationRow {
-                    mu: eta,
-                    score: scaled_weight * residual,
-                    fisherweight: scaled_weight,
-                    neghessian_eta: scaled_weight,
-                    neghessian_eta_derivative: 0.0,
-                    neghessian_eta_second_derivative: 0.0,
-                    neghessian_eta_third_derivative: 0.0,
-                    log_likelihood: -loss - 0.5 * log_dispersion,
-                },
-            )
+            values
+        };
+        let eta: Vec<Array1<f64>> =
+            (0..sets).map(|set| self.design.dot(&along(&self.maps, 0, set))).collect();
+        for set in products.len()..sets {
+            let curvature = -self.score_along(&eta, 1, set);
+            products.push(gam_linalg::faer_ndarray::fast_xt_diag_x(self.design, &curvature));
         }
-        ResponseFamily::Binomial
-            if matches!(binomial_link, InverseLink::Standard(StandardLink::Logit)) =>
-        {
-            exact_logit_observation_row(row, y, weight, eta)
-        }
-        ResponseFamily::Binomial => {
-            exact_noncanonical_binomial_observation_row(row, y, weight, eta, binomial_link)
-        }
-        ResponseFamily::Poisson => {
-            let mu = inverse_link_jet_for_inverse_link(&family.link, eta)?.mu;
-            let fisherweight = weight * mu;
-            let score = weight * (y - mu);
-            let raw_log_likelihood = y.mul_add(eta, -mu);
-            let log_likelihood = if raw_log_likelihood.is_finite() {
-                weight * raw_log_likelihood
-            } else {
-                weighted_product3(weight, y, eta) - weight * mu
-            };
-            if !(fisherweight.is_finite() && fisherweight > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "bounded Poisson Fisher weight",
-                    eta,
-                    fisherweight,
-                ));
-            }
-            certify_bounded_row(
-                row,
-                eta,
-                ExactStandardObservationRow {
-                    mu,
-                    score,
-                    fisherweight,
-                    neghessian_eta: fisherweight,
-                    neghessian_eta_derivative: fisherweight,
-                    neghessian_eta_second_derivative: fisherweight,
-                    neghessian_eta_third_derivative: fisherweight,
-                    log_likelihood,
-                },
-            )
-        }
-        ResponseFamily::Gamma => {
-            let mu = inverse_link_jet_for_inverse_link(&family.link, eta)?.mu;
-            let shape = resolved_scale
-                .gamma_shape()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let weighted_shape = weight * shape;
-            if !(weighted_shape.is_finite() && weighted_shape > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "bounded Gamma shape-scaled weight",
-                    eta,
-                    weighted_shape,
-                ));
-            }
-            let weighted_ratio =
-                gam_math::special::scaled_positive_product_quotient(weight, y, shape, mu);
-            if !(weighted_ratio.is_finite() && weighted_ratio > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "bounded Gamma observed Hessian",
-                    eta,
-                    weighted_ratio,
-                ));
-            }
-            certify_bounded_row(
-                row,
-                eta,
-                ExactStandardObservationRow {
-                    mu,
-                    score: weighted_ratio - weighted_shape,
-                    fisherweight: weighted_shape,
-                    neghessian_eta: weighted_ratio,
-                    neghessian_eta_derivative: -weighted_ratio,
-                    neghessian_eta_second_derivative: weighted_ratio,
-                    neghessian_eta_third_derivative: -weighted_ratio,
-                    log_likelihood: -weighted_ratio - weighted_shape * eta,
-                },
-            )
-        }
-        ResponseFamily::InverseGaussian => {
-            if !matches!(family.link, InverseLink::Standard(StandardLink::Log)) {
-                crate::bail_invalid_estim!(
-                    "bounded inverse-Gaussian rows are defined for the inverse-squared and log links, got {}",
-                    family.link.link_function().name()
-                );
-            }
-            exact_inverse_gaussian_log_observation_row(resolved_scale, row, y, weight, eta)
-        }
-        ResponseFamily::Tweedie { p } => {
-            let p = *p;
-            let mu = inverse_link_jet_for_inverse_link(&family.link, eta)?.mu;
-            let phi = resolved_scale
-                .tweedie_phi()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let weight = gam_math::special::scaled_positive_product_quotient(weight, 1.0, 1.0, phi);
-            if !(weight.is_finite() && weight > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "bounded Tweedie dispersion-scaled weight",
-                    eta,
-                    weight,
-                ));
-            }
-            let a = ((1.0 - p) * eta).exp();
-            let b = ((2.0 - p) * eta).exp();
-            let score_unit = y.mul_add(a, -b);
-            let score = if score_unit.is_finite() {
-                weight * score_unit
-            } else {
-                weighted_product3(weight, y, a) - weight * b
-            };
-            let fisherweight = weight * b;
-            let observed_unit = (p - 1.0) * y * a + (2.0 - p) * b;
-            let neghessian_eta = if observed_unit.is_finite() {
-                weight * observed_unit
-            } else {
-                weighted_product3(weight * (p - 1.0), y, a) + weight * (2.0 - p) * b
-            };
-            let observed_derivative_unit = -(p - 1.0).powi(2) * y * a + (2.0 - p).powi(2) * b;
-            let neghessian_eta_derivative = if observed_derivative_unit.is_finite() {
-                weight * observed_derivative_unit
-            } else {
-                -weighted_product3(weight * (p - 1.0).powi(2), y, a)
-                    + weight * (2.0 - p).powi(2) * b
-            };
-            let observed_second_derivative_unit = (p - 1.0).powi(3) * y * a + (2.0 - p).powi(3) * b;
-            let neghessian_eta_second_derivative = if observed_second_derivative_unit.is_finite() {
-                weight * observed_second_derivative_unit
-            } else {
-                weighted_product3(weight * (p - 1.0).powi(3), y, a) + weight * (2.0 - p).powi(3) * b
-            };
-            let observed_third_derivative_unit = -(p - 1.0).powi(4) * y * a + (2.0 - p).powi(4) * b;
-            let neghessian_eta_third_derivative = if observed_third_derivative_unit.is_finite() {
-                weight * observed_third_derivative_unit
-            } else {
-                -weighted_product3(weight * (p - 1.0).powi(4), y, a)
-                    + weight * (2.0 - p).powi(4) * b
-            };
-            // Centering Q at eta=0 removes response-only poles as p approaches
-            // 1 or 2 without changing any eta derivative.
-            let q_left = eta_exprel(1.0 - p, eta);
-            let q_right = eta_exprel(2.0 - p, eta);
-            let q = y.mul_add(q_left, -q_right);
-            let log_likelihood = if q.is_finite() {
-                weight * q
-            } else {
-                weighted_product3(weight, y, q_left) - weight * q_right
-            };
-            if !(fisherweight.is_finite() && fisherweight > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "bounded Tweedie Fisher weight",
-                    eta,
-                    fisherweight,
-                ));
-            }
-            certify_bounded_row(
-                row,
-                eta,
-                ExactStandardObservationRow {
-                    mu,
-                    score,
-                    fisherweight,
-                    neghessian_eta,
-                    neghessian_eta_derivative,
-                    neghessian_eta_second_derivative,
-                    neghessian_eta_third_derivative,
-                    log_likelihood,
-                },
-            )
-        }
-        ResponseFamily::NegativeBinomial { .. } => {
-            let theta = resolved_scale
-                .negative_binomial_theta()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let mu = inverse_link_jet_for_inverse_link(&family.link, eta)?.mu;
-            let log_theta = theta.ln();
-            let delta = eta - log_theta;
-            let log_q = -gam_math::special::softplus(-delta);
-            let log_r = -gam_math::special::softplus(delta);
-            let q = log_q.exp();
-            let r = log_r.exp();
-            let y_r = if y == 0.0 {
-                0.0
-            } else {
-                (y.ln() + log_r).exp()
-            };
-            let theta_q = (log_theta + log_q).exp();
-            let score = weight * (y_r - theta_q);
-            let fisherweight = weighted_positive_from_log(weight, log_theta + log_q);
-            let log_qr = log_q + log_r;
-            let observed_y = if y == 0.0 {
-                0.0
-            } else {
-                weighted_positive_from_log(weight, y.ln() + log_qr)
-            };
-            let observed_theta = weighted_positive_from_log(weight, log_theta + log_qr);
-            let neghessian_eta = observed_y + observed_theta;
-            let neghessian_eta_derivative = neghessian_eta * (r - q);
-            // d(qr)/dδ = qr(r - q) and d(r - q)/dδ = -2qr.
-            let neghessian_eta_second_derivative =
-                neghessian_eta * ((r - q) * (r - q) - 2.0 * q * r);
-            // d/dδ of W·((r − q)² − 2qr) = W(r − q)((r − q)² − 2qr) − 6W·qr(r − q).
-            let neghessian_eta_third_derivative =
-                neghessian_eta * (r - q) * ((r - q) * (r - q) - 8.0 * q * r);
-            let softplus_tail = if delta >= 0.0 {
-                gam_math::special::softplus(-delta)
-            } else {
-                gam_math::special::softplus(delta)
-            };
-            let log_likelihood = if delta >= 0.0 {
-                -weighted_product3(weight, theta, delta)
-                    - weighted_product3(weight, y, softplus_tail)
-                    - weighted_product3(weight, theta, softplus_tail)
-            } else {
-                weighted_product3(weight, y, delta)
-                    - weighted_product3(weight, y, softplus_tail)
-                    - weighted_product3(weight, theta, softplus_tail)
-            };
-            if !(fisherweight.is_finite() && fisherweight > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "bounded negative-binomial Fisher weight",
-                    eta,
-                    fisherweight,
-                ));
-            }
-            certify_bounded_row(
-                row,
-                eta,
-                ExactStandardObservationRow {
-                    mu,
-                    score,
-                    fisherweight,
-                    neghessian_eta,
-                    neghessian_eta_derivative,
-                    neghessian_eta_second_derivative,
-                    neghessian_eta_third_derivative,
-                    log_likelihood,
-                },
-            )
-        }
-        ResponseFamily::Beta { .. } => {
-            crate::bail_invalid_estim!("bounded linear terms are not supported for BetaLogit fits");
-        }
-        ResponseFamily::StudentT { .. } => {
-            crate::bail_invalid_estim!("bounded linear terms are not supported for Student-t fits");
-        }
-        ResponseFamily::RoystonParmar => {
-            crate::bail_invalid_estim!(
-                "bounded linear terms are not supported for survival model fits"
-            );
-        }
-    }
-}
 
-fn evaluate_resolved_standard_family_observations(
-    likelihood: &gam_problem::GlmLikelihoodSpec,
-    latent_cloglog_state: Option<&LatentCLogLogState>,
-    mixture_link_state: Option<&MixtureLinkState>,
-    sas_link_state: Option<&SasLinkState>,
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    eta: &Array1<f64>,
-) -> Result<StandardFamilyObservationState, EstimationError> {
-    let n = y.len();
-    let resolved_scale = validate_bounded_observation_inputs(likelihood, y, weights, eta)?;
-    let family = &likelihood.spec;
-    let binomial_link = resolved_bounded_binomial_link(
-        &family,
-        latent_cloglog_state,
-        mixture_link_state,
-        sas_link_state,
-    );
-
-    let mut score = Array1::<f64>::zeros(n);
-    let mut fisherweight = Array1::<f64>::zeros(n);
-    let mut neghessian_eta = Array1::<f64>::zeros(n);
-    let mut neghessian_eta_derivative = Array1::<f64>::zeros(n);
-    let mut neghessian_eta_second_derivative = Array1::<f64>::zeros(n);
-    let mut neghessian_eta_third_derivative = Array1::<f64>::zeros(n);
-    let mut log_likelihood = 0.0;
-    let mut log_likelihood_compensation = 0.0;
-
-    for i in 0..n {
-        let row = exact_standard_observation_row(
-            likelihood,
-            resolved_scale,
-            &binomial_link,
-            i,
-            y[i],
-            weights[i],
-            eta[i],
-        )?;
-        score[i] = row.score;
-        fisherweight[i] = row.fisherweight;
-        neghessian_eta[i] = row.neghessian_eta;
-        neghessian_eta_derivative[i] = row.neghessian_eta_derivative;
-        neghessian_eta_second_derivative[i] = row.neghessian_eta_second_derivative;
-        neghessian_eta_third_derivative[i] = row.neghessian_eta_third_derivative;
-        let adjusted = row.log_likelihood - log_likelihood_compensation;
-        let updated = log_likelihood + adjusted;
-        log_likelihood_compensation = (updated - log_likelihood) - adjusted;
-        log_likelihood = updated;
-        if !log_likelihood.is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "bounded-family cumulative log likelihood",
-                eta[i],
-                log_likelihood,
-            ));
+        let slopes: Vec<Array1<f64>> = (0..sets).map(|set| along(&self.maps, 1, set)).collect();
+        let mut hessian = Array2::<f64>::zeros(products[0].raw_dim());
+        for left in 0..sets {
+            for right in subsets(all ^ left) {
+                let product = &products[all ^ left ^ right];
+                for (a, slope) in slopes[left].iter().enumerate().filter(|(_, slope)| **slope != 0.0) {
+                    for b in 0..=a {
+                        hessian[[a, b]] += slope * slopes[right][b] * product[[a, b]];
+                    }
+                }
+            }
         }
+        let mut diagonal = -along(&self.priors, 2, all);
+        for set in 0..sets {
+            let score = fast_atv(self.design, &self.score_along(&eta, 0, set));
+            diagonal -= &(score * along(&self.maps, 2, all ^ set));
+        }
+        for a in 0..diagonal.len() {
+            hessian[[a, a]] += diagonal[a];
+            for b in 0..a {
+                hessian[[b, a]] = hessian[[a, b]];
+            }
+        }
+        hessian
     }
 
-    Ok(StandardFamilyObservationState {
-        eta: eta.clone(),
-        score,
-        fisherweight,
-        neghessian_eta,
-        neghessian_eta_derivative,
-        neghessian_eta_second_derivative,
-        neghessian_eta_third_derivative,
-        log_likelihood,
-    })
-}
-
-fn exact_standard_working_response(
-    state: &StandardFamilyObservationState,
-) -> Result<Array1<f64>, EstimationError> {
-    let mut out = state.eta.clone();
-    for i in 0..out.len() {
-        let weight = state.fisherweight[i];
-        let score = state.score[i];
-        if weight == 0.0 {
-            if score != 0.0 {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    i,
-                    "zero-Fisher row with nonzero score",
-                    state.eta[i],
-                    score,
-                ));
-            }
-            continue;
-        }
-        let increment = score / weight;
-        let value = out[i] + increment;
-        if !increment.is_finite() || !value.is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "bounded-family working response",
-                state.eta[i],
-                value,
-            ));
-        }
-        out[i] = value;
+    /// The derivative of the negative Hessian along `u`, `v` and every coefficient axis.
+    fn hessian_along_axes(&self, u: &Array1<f64>, v: &Array1<f64>) -> Vec<Array2<f64>> {
+        let mut products = Vec::new();
+        let axes = (0..u.len()).map(|axis| {
+            let mut direction = Array1::<f64>::zeros(u.len());
+            direction[axis] = 1.0;
+            // The first four products are those of `u` and `v` alone.
+            products.truncate(4);
+            self.hessian_along(&[u, v, &direction], &mut products)
+        });
+        axes.collect()
     }
-    Ok(out)
 }
 
 fn expect_single_block_state<'a>(
@@ -1640,360 +769,63 @@ fn expect_block_idx_zero(block_idx: usize, family_name: &str, context: &str) -> 
 }
 
 impl BoundedLinearFamily {
-    fn bounded_term_derivative_data(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<
-        (
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-        ),
-        String,
-    > {
-        let p = latent_beta.len();
-        if p != self.design.ncols() || latent_beta.iter().any(|value| !value.is_finite()) {
+    /// `[b_j, …, b_j⁽⁵⁾]` of every coefficient at the latent coefficients.
+    fn maps(&self, latent: &Array1<f64>) -> Result<Vec<[f64; 6]>, String> {
+        let p = self.design.ncols();
+        if latent.len() != p || latent.iter().any(|value| !value.is_finite()) {
             return Err(format!(
-                "bounded coefficient geometry requires {} finite latent coefficients, got {}",
-                self.design.ncols(),
-                p
+                "bounded coefficient geometry requires {p} finite latent coefficients, got {}",
+                latent.len()
             ));
         }
-        let mut beta_user = latent_beta.clone();
-        let mut jac_diag = Array1::<f64>::ones(p);
-        let mut second_diag = Array1::<f64>::zeros(p);
-        let mut third_diag = Array1::<f64>::zeros(p);
-        let mut priorthird = Array1::<f64>::zeros(p);
+        let mut maps: Vec<_> = latent.iter().map(|&free| [free, 1.0, 0.0, 0.0, 0.0, 0.0]).collect();
         for term in &self.bounded_terms {
-            let width = term.max - term.min;
-            if term.col_idx >= p
-                || !term.min.is_finite()
-                || !term.max.is_finite()
-                || !(width.is_finite() && width > 0.0)
-            {
+            let (column, min, max) = (term.col_idx, term.min, term.max);
+            if column >= p || !(min.is_finite() && max.is_finite() && min < max) {
                 return Err(format!(
-                    "bounded coefficient geometry has invalid column/bounds: col={}, p={p}, bounds=({}, {})",
-                    term.col_idx, term.min, term.max
+                    "bounded coefficient geometry has invalid column/bounds: col={column}, p={p}, bounds=({min}, {max})"
                 ));
             }
-            let (beta, _, db_dtheta, d2b_dtheta2, d3b_dtheta3, _, _) = bounded_latent_derivatives(
-                term.logit(latent_beta[term.col_idx]),
-                term.min,
-                term.max,
-            );
-            if [beta, db_dtheta, d2b_dtheta2, d3b_dtheta3]
-                .iter()
-                .any(|value| !value.is_finite())
-            {
+            maps[column] = bounded_map(term.logit(latent[column]), min, max);
+            if maps[column].iter().any(|value| !value.is_finite()) {
                 return Err(format!(
-                    "bounded coefficient transform is not representable at column {} and theta={}",
-                    term.col_idx, latent_beta[term.col_idx]
+                    "bounded coefficient transform is not representable at column {column} and theta={}",
+                    latent[column]
                 ));
             }
-            beta_user[term.col_idx] = beta;
-            jac_diag[term.col_idx] = db_dtheta;
-            second_diag[term.col_idx] = d2b_dtheta2;
-            third_diag[term.col_idx] = d3b_dtheta3;
-            let (_, _, _, prior_neghess_derivative, _) =
-                bounded_prior_terms(term.logit(latent_beta[term.col_idx]), &term.prior)?;
-            priorthird[term.col_idx] = prior_neghess_derivative;
         }
-        Ok((beta_user, jac_diag, second_diag, third_diag, priorthird))
+        Ok(maps)
     }
 
-    fn user_beta_and_jacobian(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let (beta_user, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        Ok((beta_user, jac_diag))
-    }
-
-    fn nonlinear_offset_from_latent(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        self.bounded_term_derivative_data(latent_beta)?;
-        let mut offset = self.offset.clone();
+    fn point(&self, latent: &Array1<f64>) -> Result<BoundedPoint<'_>, String> {
+        let maps = self.maps(latent)?;
+        let mut priors = vec![[0.0; 6]; maps.len()];
         for term in &self.bounded_terms {
-            let (beta, _, _) =
-                bounded_latent_to_user(term.logit(latent_beta[term.col_idx]), term.min, term.max);
-            offset.scaled_add(beta, &self.design.column(term.col_idx));
+            priors[term.col_idx] = bounded_log_prior(term.logit(latent[term.col_idx]), &term.prior)?;
         }
-        if offset.iter().any(|value| !value.is_finite()) {
-            return Err("bounded nonlinear offset is not representable".to_string());
-        }
-        Ok(offset)
+        let beta: Array1<f64> = maps.iter().map(|map| map[0]).collect();
+        let eta = self.design.dot(&beta) + &self.offset;
+        let (y, weights) = (self.y.view(), self.weights.view());
+        let rows = gam_solve::pirls::likelihood_rows(y, &eta, weights, &self.likelihood)
+            .map_err(|error| error.to_string())?;
+        Ok(BoundedPoint { design: &self.design, eta, rows, maps, priors })
     }
 
-    fn effective_design_for_latent(&self, jac_diag: &Array1<f64>) -> Array2<f64> {
-        let mut x_eff = self.design.clone();
-        for term in &self.bounded_terms {
-            x_eff
-                .column_mut(term.col_idx)
-                .mapv_inplace(|v| v * jac_diag[term.col_idx]);
-        }
-        x_eff
-    }
-
-    fn exacthessian_andgradient(
+    fn joint_hessian_along(
         &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<
-        (
-            StandardFamilyObservationState,
-            Array2<f64>,
-            Array1<f64>,
-            f64,
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-        ),
-        String,
-    > {
-        let (_, jac_diag, second_diag, third_diag, priorthird) =
-            self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let eta =
-            self.designzeroed.dot(latent_beta) + self.nonlinear_offset_from_latent(latent_beta)?;
-        let obs = evaluate_resolved_standard_family_observations(
-            &self.likelihood,
-            self.latent_cloglog_state.as_ref(),
-            self.mixture_link_state.as_ref(),
-            self.sas_link_state.as_ref(),
-            &self.y,
-            &self.weights,
-            &eta,
-        )
-        .map_err(|e| e.to_string())?;
-
-        let mut priorgrad = Array1::<f64>::zeros(latent_beta.len());
-        let mut prior_neghess = Array2::<f64>::zeros((latent_beta.len(), latent_beta.len()));
-        let mut prior_loglik = 0.0;
-        for term in &self.bounded_terms {
-            let (logp, grad, neghess, _, _) =
-                bounded_prior_terms(term.logit(latent_beta[term.col_idx]), &term.prior)?;
-            prior_loglik += logp;
-            priorgrad[term.col_idx] += grad;
-            prior_neghess[[term.col_idx, term.col_idx]] += neghess;
-        }
-
-        let mut hessian = xt_diag_x_dense(x_eff.view(), obs.neghessian_eta.view())?;
-        let mut gradient = fast_atv(&x_eff, &obs.score);
-        for term in &self.bounded_terms {
-            let score_beta = self.design.column(term.col_idx).dot(&obs.score);
-            hessian[[term.col_idx, term.col_idx]] -= score_beta * second_diag[term.col_idx];
-        }
-        hessian += &prior_neghess;
-        gradient += &priorgrad;
-
-        Ok((
-            obs,
-            hessian,
-            gradient,
-            prior_loglik,
-            second_diag,
-            third_diag,
-            priorthird,
-        ))
-    }
-
-    fn evaluation_from_latent(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<
-        (
-            StandardFamilyObservationState,
-            Array2<f64>,
-            Array1<f64>,
-            f64,
-        ),
-        String,
-    > {
-        let (obs, hessian, gradient, prior_loglik, _, _, _) =
-            self.exacthessian_andgradient(latent_beta)?;
-        Ok((obs, hessian, gradient, prior_loglik))
-    }
-
-    /// Exact `{D³H[u, v, e_a]}` over every coefficient axis of the latent joint
-    /// Hessian `H = Eᵀ·diag(W)·E − diag_b(x_bᵀ·score·b'') + diag_b(P'')` (#2903).
-    /// It is the Leibniz expansion of `Eᵀ·diag(W)·E` through the moving bounded
-    /// columns of `E` and the likelihood curvature `W(η)` up to `W'''`, plus the
-    /// bounded diagonal through `b⁽⁵⁾` and the prior's fifth derivative.
-    fn joint_hessian_third_directional_all_axes(
-        &self,
-        latent_beta: &Array1<f64>,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let p = latent_beta.len();
-        if d_beta_u_flat.len() != p || d_beta_v_flat.len() != p {
+        block_states: &[ParameterBlockState],
+        directions: &[&Array1<f64>],
+    ) -> Result<Array2<f64>, String> {
+        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
+        if let Some(direction) = directions.iter().find(|along| along.len() != latent.len()) {
             return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family third directional derivative length mismatch: got {} and {}, expected {p}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len()
+                "a direction of {} entries does not fit the {} coefficients of the bounded linear family",
+                direction.len(),
+                latent.len()
             ))
             .into());
         }
-        let (obs, _, _, _, second_diag, third_diag, _) =
-            self.exacthessian_andgradient(latent_beta)?;
-        let w3 = &obs.neghessian_eta_third_derivative;
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let mut fourth_diag = Array1::<f64>::zeros(p);
-        let mut fifth_diag = Array1::<f64>::zeros(p);
-        let mut prior_fifth = Array1::<f64>::zeros(p);
-        for term in &self.bounded_terms {
-            let col = term.col_idx;
-            let (_, _, _, _, _, d4b_dtheta4, d5b_dtheta5) =
-                bounded_latent_derivatives(term.logit(latent_beta[col]), term.min, term.max);
-            fourth_diag[col] = d4b_dtheta4;
-            fifth_diag[col] = d5b_dtheta5;
-            prior_fifth[col] =
-                bounded_prior_neghess_third_derivative(term.logit(latent_beta[col]), &term.prior)?;
-        }
-        let scaled_bounded_columns = |scale: &dyn Fn(usize) -> f64| {
-            let mut out = Array2::<f64>::zeros(x_eff.raw_dim());
-            for term in &self.bounded_terms {
-                let factor = scale(term.col_idx);
-                if factor != 0.0 {
-                    let mut col = out.column_mut(term.col_idx);
-                    col.assign(&self.design.column(term.col_idx));
-                    col.mapv_inplace(|value| value * factor);
-                }
-            }
-            out
-        };
-
-        let u = d_beta_u_flat;
-        let v = d_beta_v_flat;
-        let w = &obs.neghessian_eta;
-        let w1 = &obs.neghessian_eta_derivative;
-        let w2 = &obs.neghessian_eta_second_derivative;
-        let deta_u = x_eff.dot(u);
-        let deta_v = x_eff.dot(v);
-        let deta_uv = &deta_u * &deta_v;
-        // The moving effective design: dE[s] scales bounded columns by b''·s,
-        // d²E[s, t] by b'''·s·t and d³E[u, v, t] by b''''·u·v·t.
-        let dx_u = scaled_bounded_columns(&|col| second_diag[col] * u[col]);
-        let dx_v = scaled_bounded_columns(&|col| second_diag[col] * v[col]);
-        let ddx_uv = scaled_bounded_columns(&|col| third_diag[col] * u[col] * v[col]);
-        let ddeta_uv = dx_v.dot(u);
-        let dw_u = w1 * &deta_u;
-        let dw_v = w1 * &deta_v;
-        let d2w_uv = &(w2 * &deta_uv) + &(w1 * &ddeta_uv);
-        let d_score_u = -(w * &deta_u);
-        let d_score_v = -(w * &deta_v);
-        let dd_score_uv = -(w1 * &deta_uv) - &(w * &ddeta_uv);
-
-        let mut axes = Vec::with_capacity(p);
-        for axis in 0..p {
-            let axis_bounded = self.bounded_terms.iter().any(|term| term.col_idx == axis);
-            let deta_w = x_eff.column(axis).to_owned();
-            let dx_w =
-                scaled_bounded_columns(&|col| if col == axis { second_diag[col] } else { 0.0 });
-            let ddx_uw = scaled_bounded_columns(&|col| {
-                if col == axis {
-                    third_diag[col] * u[col]
-                } else {
-                    0.0
-                }
-            });
-            let ddx_vw = scaled_bounded_columns(&|col| {
-                if col == axis {
-                    third_diag[col] * v[col]
-                } else {
-                    0.0
-                }
-            });
-            let dddx_uvw = scaled_bounded_columns(&|col| {
-                if col == axis {
-                    fourth_diag[col] * u[col] * v[col]
-                } else {
-                    0.0
-                }
-            });
-            let ddeta_uw = dx_w.dot(u);
-            let ddeta_vw = dx_w.dot(v);
-            let dddeta_uvw = ddx_vw.dot(u);
-            let second_first_sum =
-                &(&(&ddeta_uv * &deta_w) + &(&ddeta_uw * &deta_v)) + &(&ddeta_vw * &deta_u);
-            let d3w =
-                &(&(w3 * &(&deta_uv * &deta_w)) + &(w2 * &second_first_sum)) + &(w1 * &dddeta_uvw);
-            let d2w_vw = &(w2 * &(&deta_v * &deta_w)) + &(w1 * &ddeta_vw);
-            let d2w_uw = &(w2 * &(&deta_u * &deta_w)) + &(w1 * &ddeta_uw);
-            let dw_w = w1 * &deta_w;
-
-            let mut d3h = xt_diag_x_dense(x_eff.view(), d3w.view())?;
-            add_symmetric_weighted_cross(&mut d3h, &dx_u, &d2w_vw, &x_eff);
-            add_symmetric_weighted_cross(&mut d3h, &dx_v, &d2w_uw, &x_eff);
-            add_symmetric_weighted_cross(&mut d3h, &ddx_uv, &dw_w, &x_eff);
-            add_symmetric_weighted_cross(&mut d3h, &dx_u, &dw_w, &dx_v);
-            if axis_bounded {
-                add_symmetric_weighted_cross(&mut d3h, &dx_w, &d2w_uv, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_uw, &dw_v, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_vw, &dw_u, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &dx_u, &dw_v, &dx_w);
-                add_symmetric_weighted_cross(&mut d3h, &dx_v, &dw_u, &dx_w);
-                add_symmetric_weighted_cross(&mut d3h, &dddx_uvw, w, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_uv, w, &dx_w);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_uw, w, &dx_v);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_vw, w, &dx_u);
-            }
-
-            // Bounded diagonal: the third derivative of −(x_bᵀ·score)·b'' plus the
-            // prior's fifth derivative, with D score[s] = −W·dη[s].
-            let d_score_w = -(w * &deta_w);
-            let dd_score_uw = -(w1 * &(&deta_u * &deta_w)) - &(w * &ddeta_uw);
-            let dd_score_vw = -(w1 * &(&deta_v * &deta_w)) - &(w * &ddeta_vw);
-            let ddd_score =
-                -(w2 * &(&deta_uv * &deta_w)) - &(w1 * &second_first_sum) - &(w * &dddeta_uvw);
-            for term in &self.bounded_terms {
-                let col = term.col_idx;
-                let x_b = self.design.column(col);
-                let u_b = u[col];
-                let v_b = v[col];
-                let w_b = if col == axis { 1.0 } else { 0.0 };
-                d3h[[col, col]] -= x_b.dot(&ddd_score) * second_diag[col]
-                    + (x_b.dot(&dd_score_uv) * w_b
-                        + x_b.dot(&dd_score_uw) * v_b
-                        + x_b.dot(&dd_score_vw) * u_b)
-                        * third_diag[col]
-                    + (x_b.dot(&d_score_u) * v_b * w_b
-                        + x_b.dot(&d_score_v) * u_b * w_b
-                        + x_b.dot(&d_score_w) * u_b * v_b)
-                        * fourth_diag[col]
-                    + x_b.dot(&obs.score) * fifth_diag[col] * u_b * v_b * w_b;
-                d3h[[col, col]] += prior_fifth[col] * u_b * v_b * w_b;
-            }
-            axes.push(d3h);
-        }
-        Ok(axes)
-    }
-}
-
-/// `Aᵀ·diag(c)·B + Bᵀ·diag(c)·A` over the rows of two same-shape designs.
-fn add_symmetric_weighted_cross(
-    target: &mut Array2<f64>,
-    a: &Array2<f64>,
-    c: &Array1<f64>,
-    b: &Array2<f64>,
-) {
-    let cols = a.ncols();
-    for i in 0..a.nrows() {
-        let ci = c[i];
-        if ci == 0.0 {
-            continue;
-        }
-        for r in 0..cols {
-            let ar = a[[i, r]];
-            let br = b[[i, r]];
-            for s in 0..cols {
-                target[[r, s]] += ci * (ar * b[[i, s]] + br * a[[i, s]]);
-            }
-        }
+        Ok(self.point(latent)?.hessian_along(directions, &mut Vec::new()))
     }
 }
 
@@ -2006,7 +838,11 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BoundedLinearF
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        if specs.len() != 1 || specs[0].design.ncols() != latent_beta.len() {
+        if specs.len() != 1
+            || [specs[0].design.ncols(), d_beta_u_flat.len(), d_beta_v_flat.len()]
+                .iter()
+                .any(|&width| width != latent_beta.len())
+        {
             return Err(SmoothError::dimension_mismatch(format!(
                 "bounded linear family third information derivative expects one block spec of width {}, got {} spec(s)",
                 latent_beta.len(),
@@ -2014,8 +850,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BoundedLinearF
             ))
             .into());
         }
-        self.joint_hessian_third_directional_all_axes(latent_beta, d_beta_u_flat, d_beta_v_flat)
-            .map(Some)
+        Ok(Some(self.point(latent_beta)?.hessian_along_axes(d_beta_u_flat, d_beta_v_flat)))
     }
 }
 
@@ -2088,11 +923,10 @@ impl BoundedLinearFamily {
     }
 
     /// The rows' misfit `RSS/2φ`, and how many rows carry weight.
-    fn gaussian_misfit(observed: &StandardFamilyObservationState) -> (f64, f64) {
-        observed
-            .score
+    fn gaussian_misfit(rows: &gam_solve::pirls::LikelihoodRows) -> (f64, f64) {
+        rows.score
             .iter()
-            .zip(&observed.fisherweight)
+            .zip(&rows.expected)
             .filter(|(_, weight)| **weight > 0.0)
             .fold((0.0, 0.0), |(misfit, rows), (score, weight)| {
                 (misfit + 0.5 * score * score / weight, rows + 1.0)
@@ -2127,12 +961,12 @@ impl CustomFamily for BoundedLinearFamily {
             return Ok(None);
         };
         let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
-        let (misfit, rows) = Self::gaussian_misfit(&observed);
+        let point = rows.point(latent)?;
+        let (misfit, rows) = Self::gaussian_misfit(&point.rows);
         Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
             objective_psi: 0.5 * rows - misfit,
-            score_psi: gradient,
-            hessian_psi: -hessian,
+            score_psi: point.gradient(),
+            hessian_psi: -point.hessian_along(&[], &mut Vec::new()),
             hessian_psi_operator: None,
         }))
     }
@@ -2151,11 +985,11 @@ impl CustomFamily for BoundedLinearFamily {
             return Ok(None);
         };
         let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
+        let point = rows.point(latent)?;
         Ok(Some(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi: Self::gaussian_misfit(&observed).0,
-            score_psi_psi: -gradient,
-            hessian_psi_psi: hessian,
+            objective_psi_psi: Self::gaussian_misfit(&point.rows).0,
+            score_psi_psi: -point.gradient(),
+            hessian_psi_psi: point.hessian_along(&[], &mut Vec::new()),
             hessian_psi_psi_operator: None,
         }))
     }
@@ -2226,12 +1060,21 @@ impl CustomFamily for BoundedLinearFamily {
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (obs, hessian, gradient, prior_loglik) = self.evaluation_from_latent(latent_beta)?;
+        let point = self.point(latent_beta)?;
+        // The rows leave out what the coefficients do not enter. The search over `φ` needs its
+        // part of the density.
+        let log_phi_part = match self.likelihood.resolved_scale().map_err(|e| e.to_string())? {
+            gam_problem::ResolvedLikelihoodScale::FixedGaussian { phi } => {
+                let rows = self.weights.iter().filter(|weight| **weight > 0.0).count();
+                -0.5 * rows as f64 * phi.value().ln()
+            }
+            _ => 0.0,
+        };
         Ok(FamilyEvaluation {
-            log_likelihood: obs.log_likelihood + prior_loglik,
+            log_likelihood: point.rows.log_likelihood + log_phi_part + point.log_prior(),
             blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient,
-                hessian: SymmetricMatrix::Dense(hessian),
+                gradient: point.gradient(),
+                hessian: SymmetricMatrix::Dense(point.hessian_along(&[], &mut Vec::new())),
             }],
         })
     }
@@ -2240,9 +1083,7 @@ impl CustomFamily for BoundedLinearFamily {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<Array2<f64>>, String> {
-        let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (_, hessian, _, _) = self.evaluation_from_latent(latent_beta)?;
-        Ok(Some(hessian))
+        self.joint_hessian_along(block_states, &[]).map(Some)
     }
 
     fn exact_newton_hessian_directional_derivative(
@@ -2260,165 +1101,26 @@ impl CustomFamily for BoundedLinearFamily {
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        if d_beta_flat.len() != latent_beta.len() {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family directional derivative length mismatch: got {}, expected {}",
-                d_beta_flat.len(),
-                latent_beta.len()
-            ))
-            .into());
-        }
-
-        let (obs, _, _, _, second_diag, third_diag, priorthird) =
-            self.exacthessian_andgradient(latent_beta)?;
-
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let deta = x_eff.dot(d_beta_flat);
-        let d_neghess_eta = &obs.neghessian_eta_derivative * &deta;
-
-        let mut dx_eff = Array2::<f64>::zeros(x_eff.raw_dim());
-        for term in &self.bounded_terms {
-            let scale = second_diag[term.col_idx] * d_beta_flat[term.col_idx];
-            if scale != 0.0 {
-                let mut col = dx_eff.column_mut(term.col_idx);
-                col.assign(&self.design.column(term.col_idx));
-                col.mapv_inplace(|v| v * scale);
-            }
-        }
-
-        let mut dhessian = xt_diag_x_dense(x_eff.view(), d_neghess_eta.view())?;
-        let mut wxdx = Array2::<f64>::zeros((x_eff.ncols(), x_eff.ncols()));
-        for i in 0..x_eff.nrows() {
-            let wi = obs.neghessian_eta[i];
-            if wi == 0.0 {
-                continue;
-            }
-            for a in 0..x_eff.ncols() {
-                let xa = x_eff[[i, a]];
-                for b in 0..x_eff.ncols() {
-                    wxdx[[a, b]] += wi * (dx_eff[[i, a]] * x_eff[[i, b]] + xa * dx_eff[[i, b]]);
-                }
-            }
-        }
-        dhessian += &wxdx;
-
-        let d_score = -&obs.neghessian_eta * &deta;
-        for term in &self.bounded_terms {
-            let score_beta = self.design.column(term.col_idx).dot(&obs.score);
-            let d_score_beta = self.design.column(term.col_idx).dot(&d_score);
-            dhessian[[term.col_idx, term.col_idx]] -= d_score_beta * second_diag[term.col_idx]
-                + score_beta * third_diag[term.col_idx] * d_beta_flat[term.col_idx];
-            dhessian[[term.col_idx, term.col_idx]] +=
-                priorthird[term.col_idx] * d_beta_flat[term.col_idx];
-        }
-
-        Ok(Some(dhessian))
+        self.joint_hessian_along(block_states, &[d_beta_flat]).map(Some)
     }
 
-    /// Exact `D²H[u, v]` of the latent joint Hessian
-    /// `H = Eᵀ·diag(W)·E − diag_b(x_bᵀ·score·b'') + diag_b(P'')`, where `E` scales
-    /// each bounded column by `b'` (#2903). The family keeps the β-independent
-    /// default objective, so the trait's block default would return zeros for a
-    /// Hessian that moves through both the bounded transform and the likelihood
-    /// curvature `W(η)`.
+    /// The family keeps the β-independent default objective, so the trait's block default would
+    /// return zeros for a Hessian that moves through both the bounded transform and the likelihood
+    /// curvature `W(η)` (#2903).
     fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_u_flat: &Array1<f64>,
         d_betav_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let p = latent_beta.len();
-        if d_beta_u_flat.len() != p || d_betav_flat.len() != p {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family second directional derivative length mismatch: got {} and {}, expected {p}",
-                d_beta_u_flat.len(),
-                d_betav_flat.len()
-            ))
-            .into());
-        }
-
-        let (obs, _, _, _, second_diag, third_diag, _) =
-            self.exacthessian_andgradient(latent_beta)?;
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let deta_u = x_eff.dot(d_beta_u_flat);
-        let deta_v = x_eff.dot(d_betav_flat);
-
-        // The moving effective design: dE[w] scales bounded columns by b''·w, and
-        // d²E[u, v] by b'''·u·v.
-        let scaled_bounded_columns = |scale: &dyn Fn(usize) -> f64| {
-            let mut out = Array2::<f64>::zeros(x_eff.raw_dim());
-            for term in &self.bounded_terms {
-                let factor = scale(term.col_idx);
-                if factor != 0.0 {
-                    let mut col = out.column_mut(term.col_idx);
-                    col.assign(&self.design.column(term.col_idx));
-                    col.mapv_inplace(|value| value * factor);
-                }
-            }
-            out
-        };
-        let dx_u = scaled_bounded_columns(&|col| second_diag[col] * d_beta_u_flat[col]);
-        let dx_v = scaled_bounded_columns(&|col| second_diag[col] * d_betav_flat[col]);
-        let ddx_uv =
-            scaled_bounded_columns(&|col| third_diag[col] * d_beta_u_flat[col] * d_betav_flat[col]);
-        // d²η[u, v] = Σ_b x_b·b''·u_b·v_b.
-        let ddeta_uv = dx_v.dot(d_beta_u_flat);
-
-        let w = &obs.neghessian_eta;
-        let w1 = &obs.neghessian_eta_derivative;
-        let w2 = &obs.neghessian_eta_second_derivative;
-        let diag_eta = w2 * &(&deta_u * &deta_v) + w1 * &ddeta_uv;
-        let mut d2h = xt_diag_x_dense(x_eff.view(), diag_eta.view())?;
-        add_symmetric_weighted_cross(&mut d2h, &dx_v, &(w1 * &deta_u), &x_eff);
-        add_symmetric_weighted_cross(&mut d2h, &dx_u, &(w1 * &deta_v), &x_eff);
-        add_symmetric_weighted_cross(&mut d2h, &ddx_uv, w, &x_eff);
-        add_symmetric_weighted_cross(&mut d2h, &dx_u, w, &dx_v);
-
-        // Bounded diagonal: the second derivative of −(x_bᵀ·score)·b'' plus the
-        // prior's fourth derivative, with D score[w] = −W·dη[w].
-        let dd_score_uv = -(w1 * &(&deta_u * &deta_v)) - &(w * &ddeta_uv);
-        let d_score_u = -(w * &deta_u);
-        let d_score_v = -(w * &deta_v);
-        for term in &self.bounded_terms {
-            let col = term.col_idx;
-            let x_b = self.design.column(col);
-            let (_, _, _, _, _, d4b_dtheta4, _) =
-                bounded_latent_derivatives(term.logit(latent_beta[col]), term.min, term.max);
-            let (_, _, _, _, prior_neghess_second_derivative) =
-                bounded_prior_terms(term.logit(latent_beta[col]), &term.prior)?;
-            let u_b = d_beta_u_flat[col];
-            let v_b = d_betav_flat[col];
-            d2h[[col, col]] -= x_b.dot(&dd_score_uv) * second_diag[col]
-                + x_b.dot(&d_score_u) * third_diag[col] * v_b
-                + x_b.dot(&d_score_v) * third_diag[col] * u_b
-                + x_b.dot(&obs.score) * d4b_dtheta4 * u_b * v_b;
-            d2h[[col, col]] += prior_neghess_second_derivative * u_b * v_b;
-        }
-
-        Ok(Some(d2h))
+        self.joint_hessian_along(block_states, &[d_beta_u_flat, d_betav_flat]).map(Some)
     }
 
-    /// Every observation branch the bounded family admits carries a closed-form
-    /// `W'''`: the standard GLM rows directly, and every binomial link through the
-    /// Bernoulli tail kernels or the inverse-link density's fourth derivative
-    /// (#2903).
+    /// Every likelihood's rows carry the third derivative of their curvature (#2903).
     fn jeffreys_third_information_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        if matches!(
-            self.likelihood.spec.response,
-            ResponseFamily::Beta { .. }
-                | ResponseFamily::StudentT { .. }
-                | ResponseFamily::RoystonParmar
-        ) {
-            None
-        } else {
-            Some(self)
-        }
+        Some(self)
     }
 
     fn block_geometry(
@@ -2434,9 +1136,11 @@ impl CustomFamily for BoundedLinearFamily {
                 self.offset.clone(),
             ));
         }
-        let offset = self.nonlinear_offset_from_latent(
-            &expect_single_block_state(block_states, "bounded linear family")?.beta,
-        )?;
+        let maps = self.maps(&expect_single_block_state(block_states, "bounded linear family")?.beta)?;
+        let mut offset = self.offset.clone();
+        for term in &self.bounded_terms {
+            offset.scaled_add(maps[term.col_idx][0], &self.design.column(term.col_idx));
+        }
         let x = if spec.design.ncols() == self.designzeroed.ncols() {
             self.designzeroed.clone()
         } else {
@@ -2578,43 +1282,17 @@ impl CustomFamily for BoundedLinearFamily {
             ))
             .into());
         }
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(&block_states[0].beta)?;
+        let maps = self.maps(&block_states[0].beta)?;
         let mut d_offset = Array1::<f64>::zeros(self.offset.len());
-        let has_drift = self
-            .bounded_terms
-            .iter()
-            .any(|term| jac_diag[term.col_idx] != 0.0 && d_beta[term.col_idx] != 0.0);
-        if !has_drift {
-            return Ok(Some(BlockGeometryDirectionalDerivative {
-                d_design: None,
-                d_offset,
-            }));
-        }
         for term in &self.bounded_terms {
-            let col = term.col_idx;
-            let drift = jac_diag[col] * d_beta[col];
-            if drift != 0.0 {
-                d_offset.scaled_add(drift, &self.design.column(col));
-            }
+            let column = term.col_idx;
+            d_offset.scaled_add(maps[column][1] * d_beta[column], &self.design.column(column));
         }
         Ok(Some(BlockGeometryDirectionalDerivative {
             d_design: None,
             d_offset,
         }))
     }
-}
-
-/// `Xᵀ·diag(w)·X` through the shared streamed symmetric kernel
-/// ([`gam_linalg::faer_ndarray::fast_xt_diag_x`]), which accumulates one
-/// triangle and mirrors it (on every backend), so every Hessian and jet built
-/// here is exactly symmetric and certifies as
-/// [`gam_linalg::roundoff::SymmetricAssembly::Mirrored`] (#4350). Signed `w`
-/// (observed information) is kept exactly: no square root is taken.
-fn xt_diag_x_dense(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-    if x.nrows() != w.len() {
-        return Err(SmoothError::dimension_mismatch("xt_diag_x_dense row mismatch").into());
-    }
-    Ok(gam_linalg::faer_ndarray::fast_xt_diag_x(&x, &w))
 }
 
 /// Where the `ln φ` of a bounded Gaussian fit is searched. `None` when the response is constant up
@@ -2643,7 +1321,7 @@ fn bounded_log_dispersion_domain(
             Some((a, b)) => (a / b).ln(),
             None => term.logit(0.0),
         };
-        let (beta, _, _) = bounded_latent_to_user(centre, term.min, term.max);
+        let [beta, ..] = bounded_map(centre, term.min, term.max);
         residual.scaled_add(-beta, &design.column(term.col_idx));
     }
     let rows = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
@@ -2741,7 +1419,7 @@ fn exact_bounded_edf(
         let solved = factor
             .solve(&Array1::from_vec(values.to_vec()))
             .map_err(|error| invalid(error.to_string()))?;
-        for (slot, value) in values.iter_mut().zip(solved.solution()) {
+        for (slot, value) in values.iter_mut().zip(&solved) {
             *slot = *value;
         }
         Ok(())
@@ -2770,7 +1448,7 @@ fn exact_bounded_edf(
             let mut rhs = Array2::<f64>::zeros((p, root.nrows()));
             rhs.slice_mut(ndarray::s![start..start + root.ncols(), ..])
                 .assign(&root.t());
-            let (solution, _) = factor
+            let solution = factor
                 .solve_matrix(&rhs)
                 .map_err(|error| invalid(error.to_string()))?;
             gam_linalg::roundoff::solved_penalty_trace(
@@ -2853,7 +1531,7 @@ fn certified_bounded_posterior_covariance(
     precision: &Array2<f64>,
     label: &'static str,
 ) -> Result<Array2<f64>, EstimationError> {
-    // Every bounded precision is `xt_diag_x_dense` (mirrored) plus diagonal
+    // Every bounded precision is `hessian_along` (mirrored) plus diagonal
     // prior and bounded-curvature terms, scaled by φ, plus declared penalties
     // (exact-symmetry contract), and pushed through diagonal Jacobian scalings
     // that divide row `i` and column `i` in the same step, so both triangles
@@ -2865,7 +1543,6 @@ fn certified_bounded_posterior_covariance(
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         label,
     )
-    .map(gam_linalg::utils::CertifiedSpdInverse::into_inverse)
     .map_err(|error| {
         EstimationError::InvalidInput(format!(
             "bounded posterior covariance requires an exact SPD precision: {error}"
@@ -2943,6 +1620,15 @@ fn fit_bounded_term_collection_with_design(
             "precision_hyperpriors is not supported with bounded() terms, whose fit does not read them"
         );
     }
+    if matches!(
+        family.response,
+        ResponseFamily::Beta { .. } | ResponseFamily::StudentT { .. } | ResponseFamily::RoystonParmar
+    ) {
+        crate::bail_invalid_estim!(
+            "bounded() terms are not supported for {} fits",
+            family.response.name()
+        );
+    }
     let is_bounded = |linear: &LinearTermSpec| {
         matches!(linear.coefficient_geometry, LinearCoefficientGeometry::Bounded { .. })
     };
@@ -3010,8 +1696,10 @@ fn fit_bounded_term_collection_with_design(
         initial_beta[term.col_idx] = 0.0;
     }
 
+    // A start that is not finite is not known, and the search places it as in a first fit.
+    let placed = |&start: &f64| if start.is_finite() { start } else { 0.0 };
     let initial_log_lambdas = heuristic_log_lambdas
-        .map(|vals| Array1::from_vec(vals.to_vec()))
+        .map(|starts| starts.iter().map(placed).collect())
         .unwrap_or_else(|| Array1::zeros(fit_penalties.len()));
     if initial_log_lambdas.len() != fit_penalties.len() {
         crate::bail_invalid_estim!(
@@ -3058,28 +1746,8 @@ fn fit_bounded_term_collection_with_design(
         Some(domain) => initial_log_lambdas - domain.start[0],
         None => initial_log_lambdas,
     };
-    let is_beta_logistic = glm_likelihood.spec.is_binomial_beta_logistic();
     let family_adapter = BoundedLinearFamily {
         likelihood: glm_likelihood.clone(),
-        latent_cloglog_state: options.latent_cloglog,
-        mixture_link_state: options
-            .mixture_link
-            .clone()
-            .as_ref()
-            .map(state_fromspec)
-            .transpose()
-            .map_err(EstimationError::InvalidInput)?,
-        sas_link_state: options
-            .sas_link
-            .map(|spec| {
-                if is_beta_logistic {
-                    state_from_beta_logisticspec(spec)
-                } else {
-                    state_from_sasspec(spec)
-                }
-            })
-            .transpose()
-            .map_err(EstimationError::InvalidInput)?,
         y: y.to_owned(),
         weights: weights.to_owned(),
         design: fit_design.clone(),
@@ -3132,7 +1800,10 @@ fn fit_bounded_term_collection_with_design(
         // conditional covariance: it is the `V_cond` through which
         // `fit_custom_family` mints the first-order smoothing correction from
         // the certified outer rho-Hessian, pushed to user scale below (#2903).
-        compute_covariance: options.compute_inference && !fit_penalties.is_empty(),
+        // Nobody reads it of a size that is only compared by its evidence.
+        compute_covariance: options.compute_inference
+            && !options.evidence_only
+            && !fit_penalties.is_empty(),
         ..BlockwiseFitOptions::default()
     };
     let fit = fit_custom_family_arming_on_evidence(
@@ -3174,21 +1845,18 @@ fn fit_bounded_term_collection_with_design(
     );
 
     let latent_beta = fit.block_states[0].beta.clone();
-    let (beta_user_internal, jac_diag) = family_adapter
-        .user_beta_and_jacobian(&latent_beta)
-        .map_err(EstimationError::InvalidInput)?;
-    let beta_user = conditioning.backtransform_beta(&beta_user_internal);
-
-    // `eta_state` is read at unit dispersion (working weights on the unscaled
+    // `point` is read at unit dispersion (working weights on the unscaled
     // contract); the precision is the fitted curvature lifted back
     // to unit dispersion, so a bounded prior's log-density keeps the weight the
     // fit gave it.
-    let (eta_state, _, _, _) = family_adapter
-        .evaluation_from_latent(&latent_beta)
-        .map_err(EstimationError::InvalidInput)?;
-    let (_, h_fit, _, _) = fit_adapter
-        .evaluation_from_latent(&latent_beta)
-        .map_err(EstimationError::InvalidInput)?;
+    let point = family_adapter.point(&latent_beta).map_err(EstimationError::InvalidInput)?;
+    let h_fit = fit_adapter
+        .point(&latent_beta)
+        .map_err(EstimationError::InvalidInput)?
+        .hessian_along(&[], &mut Vec::new());
+    let beta_user_internal: Array1<f64> = point.maps.iter().map(|map| map[0]).collect();
+    let jac_diag: Array1<f64> = point.maps.iter().map(|map| map[1]).collect();
+    let beta_user = conditioning.backtransform_beta(&beta_user_internal);
     let s_lambda_internal = bounded_penalty_sum(&fit_penalties, &lambdas, p_fit);
     let mut latent_precision = h_fit * fit_phi;
     latent_precision += &s_lambda_internal;
@@ -3254,7 +1922,7 @@ fn fit_bounded_term_collection_with_design(
     let penalty_term = latent_beta.dot(&s_lambda_internal.dot(&latent_beta));
     let deviance = gam_solve::pirls::calculate_deviance_from_eta(
         y,
-        &eta_state.eta,
+        &point.eta,
         &glm_likelihood,
         &glm_likelihood.spec.link,
         weights,
@@ -3292,9 +1960,9 @@ fn fit_bounded_term_collection_with_design(
         profiled_gaussian_standard_deviation,
     )?;
     let standard_deviation = dispersion.phi().sqrt();
-    let log_likelihood = gam_solve::pirls::fitted_log_likelihood(
+    let (log_likelihood, log_likelihood_normalization) = gam_solve::pirls::fitted_log_likelihood(
         y,
-        eta_state.eta.view(),
+        point.eta.view(),
         &glm_likelihood,
         standard_deviation,
         weights,
@@ -3369,21 +2037,17 @@ fn fit_bounded_term_collection_with_design(
                 "bounded corrected coefficient covariance cannot produce standard errors: {err}"
             ))
         })?;
-    let working_response = exact_standard_working_response(&eta_state)?;
 
     let geometry = Some(gam_solve::estimate::FitGeometry {
         coefficient_gauge: gam_problem::gauge::Gauge::identity(&[beta_user.len()]),
         penalized_hessian: penalized_hessian.clone().into(),
         constrained_posterior: None,
         working: Some(gam_solve::estimate::WorkingGeometry {
-            weights: eta_state.fisherweight.clone(),
-            response: working_response,
+            weights: point.rows.expected,
+            response: point.rows.response,
         }),
     });
-    let max_abs_eta = eta_state
-        .eta
-        .iter()
-        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_abs_eta = point.eta.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     Ok(FittedTermCollection {
         fit: {
             let inf = FitInference {
@@ -3426,7 +2090,7 @@ fn fit_bounded_term_collection_with_design(
                 lambdas,
                 likelihood_scale: glm_likelihood.scale,
                 likelihood_family: Some(glm_likelihood.spec),
-                log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
+                log_likelihood_normalization,
                 log_likelihood,
                 deviance,
                 reml_score: fit_objective,
@@ -4270,371 +2934,9 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
 }
 
 #[cfg(test)]
-mod glm_eta_observation_fd_tests {
-    //! #1615/#1616: the non-Gaussian GLM arms of
-    //! `evaluate_resolved_standard_family_observations`
-    //! (Poisson / Gamma / NegativeBinomial / Tweedie) must have a self-consistent
-    //! derivative tower: `score = ∂ℓ/∂η`, `neghessian_eta = −∂(score)/∂η`, and
-    //! `neghessian_eta_derivative = ∂(neghessian_eta)/∂η`. Pin each against central
-    //! finite differences of the assembled log-likelihood / score.
+mod bounded_covariance_tests {
     use super::*;
     use ndarray::array;
-
-    fn one_obs_weight(
-        spec: &LikelihoodSpec,
-        y: f64,
-        weight: f64,
-        eta: f64,
-    ) -> StandardFamilyObservationState {
-        let yv = Array1::from_vec(vec![y]);
-        let wv = Array1::from_vec(vec![weight]);
-        let ev = Array1::from_vec(vec![eta]);
-        evaluate_resolved_standard_family_observations(
-            &gam_problem::GlmLikelihoodSpec::canonical(spec.clone()),
-            None,
-            None,
-            None,
-            &yv,
-            &wv,
-            &ev,
-        )
-        .expect("standard family observation state assembles")
-    }
-
-    fn one_obs(spec: &LikelihoodSpec, y: f64, eta: f64) -> StandardFamilyObservationState {
-        one_obs_weight(spec, y, 1.0, eta)
-    }
-
-    #[test]
-    fn bounded_zero_rows_are_dormant_and_weight_preflight_is_atomic() {
-        let likelihood = gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::poisson_log());
-        let dormant = evaluate_resolved_standard_family_observations(
-            &likelihood,
-            None,
-            None,
-            None,
-            &array![f64::NAN, 2.0],
-            &array![0.0, 1.0],
-            &array![f64::NAN, 0.2],
-        )
-        .expect("zero-weight response and predictor are dormant");
-        assert_eq!(dormant.score[0], 0.0);
-        assert_eq!(dormant.fisherweight[0], 0.0);
-
-        let error = evaluate_resolved_standard_family_observations(
-            &likelihood,
-            None,
-            None,
-            None,
-            &array![f64::NAN, 2.0],
-            &array![1.0, f64::NAN],
-            &array![f64::NAN, 0.2],
-        )
-        .expect_err("later invalid weight must refuse before row evaluation");
-        // The offending weight is `weights[1]`, and row indices here are 0-based
-        // (same base as the typed `PirlsRowGeometryUnrepresentable { row }` this
-        // function's other refusal carries). This expectation read `row 2` while
-        // the preflight emitted `i + 1`; both have been put on the 0-based base.
-        assert!(
-            error.to_string().contains("row 1 has invalid prior weight"),
-            "unexpected atomic preflight error: {error}"
-        );
-    }
-
-    fn check_fd(label: &str, spec: &LikelihoodSpec, y: f64, eta: f64) {
-        let h = 1e-5;
-        let s0 = one_obs(spec, y, eta);
-        let sp = one_obs(spec, y, eta + h);
-        let sm = one_obs(spec, y, eta - h);
-
-        // score = d(log_likelihood)/d(eta)
-        let score_fd = (sp.log_likelihood - sm.log_likelihood) / (2.0 * h);
-        let score = s0.score[0];
-        assert!(
-            (score - score_fd).abs() <= 1e-4 * (1.0 + score.abs()),
-            "{label}: score {score} vs FD {score_fd}"
-        );
-
-        // neghessian_eta = -d(score)/d(eta)
-        let neghess_fd = -(sp.score[0] - sm.score[0]) / (2.0 * h);
-        let neghess = s0.neghessian_eta[0];
-        assert!(
-            (neghess - neghess_fd).abs() <= 1e-3 * (1.0 + neghess.abs()),
-            "{label}: neghessian_eta {neghess} vs FD {neghess_fd}"
-        );
-
-        // neghessian_eta_derivative = d(neghessian_eta)/d(eta)
-        let nhd_fd = (sp.neghessian_eta[0] - sm.neghessian_eta[0]) / (2.0 * h);
-        let nhd = s0.neghessian_eta_derivative[0];
-        assert!(
-            (nhd - nhd_fd).abs() <= 1e-2 * (1.0 + nhd.abs()),
-            "{label}: neghessian_eta_derivative {nhd} vs FD {nhd_fd}"
-        );
-    }
-
-    #[test]
-    fn poisson_gamma_nb_tweedie_arms_match_finite_differences_1615_1616() {
-        let log = InverseLink::Standard(StandardLink::Log);
-        let poisson = LikelihoodSpec {
-            response: ResponseFamily::Poisson,
-            link: log.clone(),
-        };
-        check_fd("poisson y=3", &poisson, 3.0, 0.4);
-        check_fd("poisson y=0", &poisson, 0.0, -0.2);
-
-        let gamma = LikelihoodSpec {
-            response: ResponseFamily::Gamma,
-            link: log.clone(),
-        };
-        check_fd("gamma y=2.5", &gamma, 2.5, 0.3);
-        check_fd("gamma y=0.7", &gamma, 0.7, -0.1);
-
-        let nb = LikelihoodSpec {
-            response: ResponseFamily::NegativeBinomial {
-                theta: 1.5,
-                theta_fixed: true,
-            },
-            link: log.clone(),
-        };
-        check_fd("negbin y=4", &nb, 4.0, 0.5);
-        check_fd("negbin y=0", &nb, 0.0, -0.3);
-
-        let tweedie = LikelihoodSpec {
-            response: ResponseFamily::Tweedie { p: 1.5 },
-            link: log.clone(),
-        };
-        check_fd("tweedie y=2", &tweedie, 2.0, 0.25);
-        check_fd("tweedie y=0.5", &tweedie, 0.5, -0.15);
-    }
-
-    #[test]
-    fn log_link_tails_balance_tiny_weights_before_certification() {
-        let poisson = one_obs_weight(&LikelihoodSpec::poisson_log(), 0.0, 1e-300, 700.0);
-        assert!(poisson.fisherweight[0].is_finite() && poisson.fisherweight[0] > 1.0);
-        assert!(poisson.score[0].is_finite());
-        assert!(poisson.log_likelihood.is_finite());
-
-        let gamma = one_obs_weight(&LikelihoodSpec::gamma_log(), 1.0, 1e-300, -700.0);
-        assert!(gamma.neghessian_eta[0].is_finite() && gamma.neghessian_eta[0] > 1.0);
-        assert!(gamma.score[0].is_finite());
-        assert!(gamma.log_likelihood.is_finite());
-    }
-
-    #[test]
-    fn invalid_weights_are_refused_in_row_order_and_zero_weight_rows_are_excluded() {
-        let family =
-            gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity());
-        let y = array![1.0, 2.0];
-        let eta = array![0.0, 0.0];
-        for weights in [array![-1.0, 1.0], array![f64::NAN, 1.0]] {
-            let err = evaluate_resolved_standard_family_observations(
-                &family,
-                None,
-                None,
-                None,
-                &y,
-                &weights,
-                &eta,
-            )
-            .expect_err("invalid prior weight must be refused");
-            assert!(err.to_string().contains("row 0"), "{err}");
-        }
-
-        // #2618: a non-finite response is refused exactly when the row carries
-        // likelihood mass. A prior weight of exactly zero is this project's
-        // "excluded row" convention — such a row must be equivalent to omitting
-        // it entirely (`gam_solve::gaussian_reml::effective_observation_count`
-        // states the convention; `validate_dispersion_family_data` exempts
-        // zero-weight rows from the response-support check and its refusal tells
-        // callers to "set the row's prior weight to 0 to exclude it"; the PIRLS
-        // family state substitutes `z = eta` instead of reading `y` there). This
-        // assertion used to demand the opposite of the dormant-row test above
-        // for the same call, which no implementation could satisfy.
-        let err = evaluate_resolved_standard_family_observations(
-            &family,
-            None,
-            None,
-            None,
-            &array![f64::NAN],
-            &array![1.0],
-            &array![0.0],
-        )
-        .expect_err("a non-finite response on a weight-bearing row must be refused");
-        assert!(err.to_string().contains("row 0"), "{err}");
-
-        let excluded = evaluate_resolved_standard_family_observations(
-            &family,
-            None,
-            None,
-            None,
-            &array![f64::NAN],
-            &array![0.0],
-            &array![0.0],
-        )
-        .expect("a zero-weight row is excluded, so its response is never inspected");
-        assert_eq!(excluded.score[0], 0.0);
-        assert_eq!(excluded.fisherweight[0], 0.0);
-        assert_eq!(excluded.neghessian_eta[0], 0.0);
-        assert_eq!(excluded.log_likelihood, 0.0);
-    }
-
-    fn resolved_row(
-        likelihood: &gam_problem::GlmLikelihoodSpec,
-        y: f64,
-        eta: f64,
-    ) -> Result<StandardFamilyObservationState, EstimationError> {
-        evaluate_resolved_standard_family_observations(
-            likelihood,
-            None,
-            None,
-            None,
-            &array![y],
-            &array![1.0],
-            &array![eta],
-        )
-    }
-
-    /// Log-density of one observation, written independently of the row code
-    /// from each family's textbook density at mean `μ` and dispersion `φ`.
-    fn log_density(response: &ResponseFamily, phi: f64, y: f64, mu: f64) -> f64 {
-        match response {
-            ResponseFamily::Gaussian => {
-                -0.5 * (2.0 * std::f64::consts::PI * phi).ln() - (y - mu).powi(2) / (2.0 * phi)
-            }
-            ResponseFamily::Gamma => {
-                let shape = 1.0 / phi;
-                shape * (shape * y / mu).ln() - shape * y / mu - y.ln() - libm::lgamma(shape)
-            }
-            ResponseFamily::InverseGaussian => {
-                -0.5 * (2.0 * std::f64::consts::PI * phi * y.powi(3)).ln()
-                    - (y - mu).powi(2) / (2.0 * phi * mu * mu * y)
-            }
-            other => panic!("no reference density for {}", other.name()),
-        }
-    }
-
-    /// Inverse Gaussian (inverse-squared and log links) and Gamma / Gaussian under
-    /// the inverse link: every row of the derivative tower the inner PIRLS and the
-    /// outer REML/LAML consume (`s`, `H`, `H′`, `H″`, `H‴`) is the exact
-    /// `η`-derivative of the one below it, the log-likelihood differs from the
-    /// textbook log-density only by a `η`-free constant carrying the dispersion,
-    /// and the Fisher weight is the expected observed curvature (`H` is affine in
-    /// `y`, so `E[H] = H` at `y = μ`).
-    #[test]
-    fn reciprocal_and_inverse_gaussian_rows_are_the_exact_derivative_tower() {
-        let cases = [
-            (
-                ResponseFamily::InverseGaussian,
-                StandardLink::InverseSquared,
-                0.7,
-                1.3,
-                0.45,
-            ),
-            (
-                ResponseFamily::InverseGaussian,
-                StandardLink::Log,
-                0.7,
-                1.3,
-                0.2,
-            ),
-            (ResponseFamily::Gamma, StandardLink::Inverse, 0.4, 2.1, 0.6),
-            (
-                ResponseFamily::Gaussian,
-                StandardLink::Inverse,
-                0.3,
-                1.7,
-                0.8,
-            ),
-        ];
-        let h = 1e-5;
-        for (response, link, phi, y, eta) in cases {
-            let label = format!("{} / {}", response.name(), link.name());
-            let scale = match response {
-                ResponseFamily::Gamma => {
-                    gam_problem::LikelihoodScaleMetadata::EstimatedGammaShape { shape: 1.0 / phi }
-                }
-                _ => gam_problem::LikelihoodScaleMetadata::EstimatedDispersion { phi },
-            };
-            let likelihood = gam_problem::GlmLikelihoodSpec {
-                spec: LikelihoodSpec::try_new(response.clone(), InverseLink::Standard(link))
-                    .expect("legal cell"),
-                scale,
-            };
-            let at = |e: f64| resolved_row(&likelihood, y, e).expect("row evaluates");
-            let mean = |e: f64| match link {
-                StandardLink::Log => e.exp(),
-                StandardLink::Inverse => 1.0 / e,
-                StandardLink::InverseSquared => e.powf(-0.5),
-                _ => unreachable!(),
-            };
-            let (s0, sp, sm) = (at(eta), at(eta + h), at(eta - h));
-            let fd = |plus: f64, minus: f64| (plus - minus) / (2.0 * h);
-            let close = |analytic: f64, numeric: f64, what: &str| {
-                assert!(
-                    (analytic - numeric).abs() <= 1e-6 * (1.0 + analytic.abs()),
-                    "{label}: {what} {analytic} vs FD {numeric}"
-                );
-            };
-            close(
-                s0.score[0],
-                fd(sp.log_likelihood, sm.log_likelihood),
-                "score",
-            );
-            close(s0.neghessian_eta[0], -fd(sp.score[0], sm.score[0]), "H");
-            close(
-                s0.neghessian_eta_derivative[0],
-                fd(sp.neghessian_eta[0], sm.neghessian_eta[0]),
-                "H'",
-            );
-            close(
-                s0.neghessian_eta_second_derivative[0],
-                fd(
-                    sp.neghessian_eta_derivative[0],
-                    sm.neghessian_eta_derivative[0],
-                ),
-                "H''",
-            );
-            close(
-                s0.neghessian_eta_third_derivative[0],
-                fd(
-                    sp.neghessian_eta_second_derivative[0],
-                    sm.neghessian_eta_second_derivative[0],
-                ),
-                "H'''",
-            );
-
-            let other = 1.6 * eta;
-            let kernel_gap = at(eta).log_likelihood - at(other).log_likelihood;
-            let density_gap = log_density(&response, phi, y, mean(eta))
-                - log_density(&response, phi, y, mean(other));
-            assert!(
-                (kernel_gap - density_gap).abs() <= 1e-12 * (1.0 + density_gap.abs()),
-                "{label}: log-likelihood gap {kernel_gap} vs density gap {density_gap}"
-            );
-
-            let at_mean = resolved_row(&likelihood, mean(eta), eta).expect("row evaluates");
-            assert!(
-                (at_mean.fisherweight[0] - at_mean.neghessian_eta[0]).abs()
-                    <= 1e-12 * at_mean.fisherweight[0],
-                "{label}: Fisher weight {} vs H at y = mu {}",
-                at_mean.fisherweight[0],
-                at_mean.neghessian_eta[0]
-            );
-
-            if link != StandardLink::Log {
-                for outside in [0.0, -0.3] {
-                    match resolved_row(&likelihood, y, outside) {
-                        Err(EstimationError::InverseLinkDomainViolation { link: name, .. }) => {
-                            assert_eq!(name, link.name(), "{label}")
-                        }
-                        other => {
-                            panic!("{label}: eta = {outside} must leave the domain, got {other:?}")
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn bounded_covariance_requires_a_certified_strict_spd_precision() {

@@ -1,4 +1,4 @@
-//! The workspace's one owner of compensated scalar summation.
+//! Compensated scalar summation.
 
 /// Kahan–Babuška (Neumaier) compensated sum.
 #[derive(Debug, Default, Clone, Copy)]
@@ -12,9 +12,9 @@ impl CompensatedSum {
         Self::default()
     }
 
-    /// Add `value` and move the exact rounding error of that addition into the correction. Unlike plain Kahan, the
-    /// error is taken from whichever operand is smaller in magnitude, so an addend larger than the running sum does not
-    /// lose the running sum's low-order bits.
+    /// Add `value` and move the rounding error of that addition into the correction. Unlike plain
+    /// Kahan, the error is taken from whichever operand is smaller in magnitude, so an addend
+    /// larger than the running sum does not lose the running sum's low-order bits.
     #[inline]
     pub fn add(&mut self, value: f64) {
         let combined = self.sum + value;
@@ -26,7 +26,7 @@ impl CompensatedSum {
         self.sum = combined;
     }
 
-    /// The compensated total: the running sum with its accumulated rounding error folded back in.
+    /// The running sum with its accumulated rounding error folded back in.
     #[inline]
     pub fn value(self) -> f64 {
         self.sum + self.correction

@@ -1,8 +1,7 @@
-//! Shared REML/LAML contract types.
+//! The contract types between the families, the terms and the solver: penalties, gauges,
+//! constraints, and the derivative terms from which the outer REML/LAML criterion is assembled.
 //!
-//! These are the family-facing interfaces for REML outer assembly. They live
-//! below `solver` so families can construct operator-backed derivative payloads
-//! without importing `solver::estimate::reml::reml_outer_engine`.
+//! They live below the solver, so a family can build what the solver reads without depending on it.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -47,8 +46,6 @@ pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod roundoff;
 pub mod saved_model;
-// JSON has no non-finite float: `serde_finite` refuses each one structurally,
-// naming its path (#2601).
 pub mod serde_finite;
 pub mod laplace_sampler_contract;
 pub mod row_reduction;
@@ -56,9 +53,6 @@ pub mod row_reduction;
 mod projected_factor_cache_tests;
 mod seeding;
 pub mod solver_contract;
-// Fixtures that build `ParameterBlockSpec`s live with the type they build, so
-// downstream crates' test builds reach them through a leaf dependency instead of
-// the model-layer `gam-test-support` crate.
 pub mod test_support;
 pub mod types;
 
@@ -178,26 +172,24 @@ pub use psi_terms::{
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     Derivative,
-    EfsEval,
     ObjectiveEvalError,
     OuterEval,
     OuterEvalOrder,
 };
 pub use types::*;
 
-/// Evaluation mode for the unified evaluator.
+/// What an evaluation of the outer criterion must return.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalMode {
-    /// Compute cost only (e.g., for line search).
+    /// The cost, e.g. for a line search.
     ValueOnly,
-    /// Compute cost and gradient (the common case).
+    /// The cost and its gradient.
     ValueAndGradient,
-    /// Compute cost, gradient, and outer Hessian.
+    /// The cost, its gradient and its Hessian.
     ValueGradientHessian,
 }
 
-/// Trait for operators that can compute a hyper-derivative matrix-vector product
-/// without necessarily materializing the full matrix.
+/// What [`HyperOperator::as_any`] answers for an operator that cannot be downcast.
 struct NonDowncastableHyperOperator;
 
 static NON_DOWNCASTABLE_HYPER_OPERATOR: NonDowncastableHyperOperator = NonDowncastableHyperOperator;
@@ -233,37 +225,37 @@ pub fn mul_mat_by_columns<O: HyperOperator + ?Sized>(
     out
 }
 
+/// A `p × p` matrix `B`, usually the derivative of a Hessian along an outer coordinate, given by
+/// its products, so that it need not be formed.
 pub trait HyperOperator: Send + Sync {
-    /// Operator dimension `p` such that `B · v` consumes a `p`-vector and
-    /// produces a `p`-vector.
+    /// `p`.
     fn dim(&self) -> usize;
 
-    /// Compute B · v (matrix-vector product). v and result are p-vectors.
+    /// `B · v`.
     fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64>;
 
-    /// Expose the concrete type for solver-local downcast helpers when the
-    /// implementor has a `'static` concrete type. Borrowing adapters may keep
-    /// the default, which simply cannot downcast.
+    /// The concrete type, for the solver's downcasts. An adapter that borrows keeps the default,
+    /// which downcasts to nothing.
     fn as_any(&self) -> &(dyn Any + 'static) {
         &NON_DOWNCASTABLE_HYPER_OPERATOR
     }
 
-    /// Compute B · v from a vector view.
+    /// `B · v` for a view.
     fn mul_vec_view(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
         self.mul_vec(&v.to_owned())
     }
 
-    /// Compute B · v into caller-owned storage.
+    /// `out = B · v`.
     fn mul_vec_into(&self, v: ArrayView1<'_, f64>, mut out: ArrayViewMut1<'_, f64>) {
         out.assign(&self.mul_vec_view(v));
     }
 
-    /// Compute B · F where F is (p × k).
+    /// `B · F`, with `F` of shape `p × k`.
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
         mul_mat_by_columns(self, factor)
     }
 
-    /// Compute `trace(F^T B F)` for a `(p x k)` factor matrix `F`.
+    /// `tr(Fᵀ B F)`, with `F` of shape `p × k`.
     fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
         let op_factor = self.mul_mat(factor);
         factor
@@ -278,21 +270,18 @@ pub trait HyperOperator: Send + Sync {
         factor: &Array2<f64>,
         factor_cache: &ProjectedFactorCache,
     ) -> f64 {
-        // The default implementation has no use for the caller-owned cache;
-        // verify the cache object carries a positive-size allocation before
-        // delegating to the exact path.
         assert!(std::mem::size_of_val(factor_cache) > 0);
         self.trace_projected_factor(factor)
     }
 
-    /// Compute the exact projected matrix `F^T B F`.
+    /// `Fᵀ B F`.
     fn projected_matrix(&self, factor: &Array2<f64>) -> Array2<f64> {
         let op_factor = self.mul_mat(factor);
         gam_linalg::faer_ndarray::fast_atb(factor, &op_factor)
     }
 
-    /// Compute the exact projected matrix `F^T B F`, reusing caller-owned
-    /// projection caches when the operator has a shared row/design factor.
+    /// `Fᵀ B F`. An operator with a shared row or design factor keeps its projection in
+    /// `factor_cache`.
     fn projected_matrix_cached(
         &self,
         factor: &Array2<f64>,
@@ -302,7 +291,7 @@ pub trait HyperOperator: Send + Sync {
         self.projected_matrix(factor)
     }
 
-    /// Fill columns `[start, start + out.ncols())` of `B` into `out`.
+    /// Columns `[start, start + out.ncols())` of `B`.
     fn mul_basis_columns_into(&self, start: usize, mut out: ArrayViewMut2<'_, f64>) {
         let cols = out.ncols();
         let dim = out.nrows();
@@ -316,7 +305,7 @@ pub trait HyperOperator: Send + Sync {
         }
     }
 
-    /// Accumulate `scale * B · v` into caller-owned storage.
+    /// `out += scale · B · v`.
     fn scaled_add_mul_vec(
         &self,
         v: ArrayView1<'_, f64>,
@@ -331,21 +320,21 @@ pub trait HyperOperator: Send + Sync {
         out.scaled_add(scale, &work);
     }
 
-    /// Compute v^T · B · u (bilinear form).
+    /// `uᵀ · B · v`.
     fn bilinear(&self, v: &Array1<f64>, u: &Array1<f64>) -> f64 {
         let mut bv = Array1::<f64>::zeros(v.len());
         self.mul_vec_into(v.view(), bv.view_mut());
         u.dot(&bv)
     }
 
-    /// Compute v^T · B · u without requiring owned vector inputs.
+    /// [`Self::bilinear`] for views.
     fn bilinear_view(&self, v: ArrayView1<'_, f64>, u: ArrayView1<'_, f64>) -> f64 {
         let mut bv = Array1::<f64>::zeros(v.len());
         self.mul_vec_into(v, bv.view_mut());
         u.dot(&bv)
     }
 
-    /// Full dense materialization.
+    /// `B` itself.
     fn to_dense(&self) -> Array2<f64> {
         let p = self.dim();
         let mut out = Array2::<f64>::zeros((p, p));
@@ -358,10 +347,11 @@ pub trait HyperOperator: Send + Sync {
         out
     }
 
-    /// Whether this operator uses implicit (non-materialized) storage.
+    /// Whether `B` is not stored as a matrix.
     fn is_implicit(&self) -> bool;
 
-    /// If this operator is block-local, returns the block range and local matrix.
+    /// The matrix `B` is on the coefficients `[start, end)` when it is zero elsewhere:
+    /// `(local, start, end)`.
     fn block_local_data(&self) -> Option<(&Array2<f64>, usize, usize)> {
         None
     }
@@ -395,10 +385,8 @@ impl ProjectedFactorKey {
         }
     }
 
-    /// Construct a synthetic, unique-by-`seed` key without going through
-    /// [`Self::from_factor_view`]. Used by cache tests that need to inject
-    /// fingerprints directly (and deterministically) rather than relying on
-    /// ndarray pointer aliasing, which the real constructor keys on.
+    /// A key that depends on `seed` alone, for cache tests; the real key also holds the factor's
+    /// address.
     pub fn synthetic(seed: u64) -> Self {
         Self {
             design_id: 1,
@@ -427,7 +415,8 @@ pub(crate) fn projected_factor_value_fingerprint(factor: ArrayView2<'_, f64>) ->
     (h1, h2)
 }
 
-/// Memoizer for projected factor products keyed on a `(design, factor)` fingerprint.
+/// Projected factor products, kept by `(design, factor)` up to a budget in bytes. The entry used
+/// longest ago goes first.
 pub struct ProjectedFactorCache {
     pub(crate) inner: Mutex<ProjectedFactorCacheInner>,
 }
@@ -481,11 +470,11 @@ impl ProjectedFactorCache {
 
     /// The product of `key`, computed if it is absent.
     ///
-    /// `compute` runs outside the lock, and no caller waits for another one's result. The
-    /// products run on the rayon pool, so while a producer waits for a piece of its product the
-    /// pool can hand it a task that asks for the same key, and that task would wait for the
-    /// producer suspended below it on its own stack. Callers that race compute the product twice
-    /// and share the first result; a parallel loop over one key forms it before it fans out.
+    /// `compute` runs outside the lock, and no caller waits for another one's result. A producer
+    /// that waits for a piece of its product on the rayon pool can be handed a task that asks for
+    /// the same key, and that task would wait for the producer suspended below it on its own stack.
+    /// Callers that race compute the product twice and share the first result, so a parallel loop
+    /// over one key should form it before it fans out.
     pub fn get_or_insert_with(
         &self,
         key: ProjectedFactorKey,
@@ -607,6 +596,7 @@ impl HyperOperator for DenseMatrixHyperOperator {
     }
 }
 
+/// The matrix that is `local` on the coefficients `[start, end)` of `total_dim` and zero elsewhere.
 #[derive(Clone)]
 pub struct BlockLocalDrift {
     pub local: Array2<f64>,
@@ -685,6 +675,7 @@ impl HyperOperator for BlockLocalDrift {
     }
 }
 
+/// The derivative of a Hessian along an outer coordinate: the sum of the parts that are present.
 #[derive(Clone)]
 pub struct HyperCoordDrift {
     pub dense: Option<Array2<f64>>,
@@ -787,6 +778,11 @@ impl HyperCoordDrift {
     }
 }
 
+/// The derivatives along one outer coordinate at fixed β: `a` of the penalized objective, `g` of
+/// its β-gradient, `drift` of its β-Hessian and `ld_s` of the penalty's log-determinant.
+///
+/// `b_depends_on_beta` says that the drift moves with β, so second-order terms need its derivative
+/// ([`FixedDriftDerivFn`]).
 #[derive(Clone)]
 pub struct HyperCoord {
     pub a: f64,
@@ -794,9 +790,9 @@ pub struct HyperCoord {
     pub drift: HyperCoordDrift,
     pub ld_s: f64,
     pub b_depends_on_beta: bool,
-    pub is_penalty_like: bool,
 }
 
+/// The second derivatives of the same quantities as in [`HyperCoord`], along two outer coordinates.
 #[derive(Clone)]
 pub struct HyperCoordPair {
     pub a: f64,
@@ -806,24 +802,15 @@ pub struct HyperCoordPair {
     pub ld_s: f64,
 }
 
-/// Fallible result of computing one second-order fixed-β coordinate pair.
-///
-/// Pair assembly may call an immutable family workspace whose shape and
-/// numerical validation are deliberately error-capable. Keeping that failure
-/// in the callback contract lets dense and operator Hessian consumers stop
-/// with the original evidence instead of converting it into a panic.
+/// A [`HyperCoordPair`], or why the family could not compute it.
 pub type HyperCoordPairResult = Result<HyperCoordPair, String>;
 
-/// Shared-ownership callback computing a second-order fixed-β
-/// [`HyperCoordPairResult`] for a coordinate pair `(i, j)`.
+/// Computes the [`HyperCoordPair`] of two outer coordinates `(i, j)`.
 ///
-/// `Arc` (not `Box`) so the same callback can be cloned into a derived
-/// `InnerSolution` — notably the tangent-projected solution built under active
-/// inequality constraints, which must carry the very same pair callbacks
-/// through to `ValueGradientHessian` outer-Hessian assembly. The pair objects
-/// are p-space; every consumer contracts them through the (possibly
-/// tangent-wrapped) Hessian operator, which applies the `ZᵀMZ` / `Z H_T⁻¹ Zᵀ`
-/// projection internally, so a clone-through is mathematically exact.
+/// It is an `Arc` so that the solution projected onto the tangent of active inequality constraints
+/// can carry the same callback. That is exact: the pair is in full coefficient space, and every
+/// consumer contracts it through the Hessian operator, which applies the projection `ZᵀMZ` /
+/// `Z H_T⁻¹ Zᵀ` itself.
 pub type HyperCoordPairFn = Arc<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>;
 
 #[derive(Clone)]
@@ -862,7 +849,7 @@ impl DriftDerivResult {
         }
     }
 
-    /// The drift applied to every column of `columns`.
+    /// `B · columns`.
     pub fn apply_to_columns(&self, columns: &Array2<f64>) -> Array2<f64> {
         match self {
             Self::Dense(matrix) => gam_linalg::faer_ndarray::fast_ab(matrix, columns),
@@ -874,13 +861,9 @@ impl DriftDerivResult {
 pub type FixedDriftDerivFn =
     Box<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
 
-/// Shared-ownership form of [`FixedDriftDerivFn`] used for `InnerSolution`
-/// storage, so the same `M_i[u] = D_β B_i[u]` callback can be cloned into a
-/// derived (tangent-projected) solution. Construction sites still hand back a
-/// `Box` ([`FixedDriftDerivFn`]); storage re-tags it via `Arc::from` (free).
-/// The drift `M` is a p-space matrix that every consumer contracts through the
-/// (tangent-wrapped) Hessian operator's `trace_logdet_*`, so the clone-through
-/// is exact under projection.
+/// The callback `M_i[u] = D_β B_i[u]` as an `InnerSolution` stores it. It is shared for the same
+/// reason as [`HyperCoordPairFn`], and as exact under projection. A builder hands over a
+/// [`FixedDriftDerivFn`]; `Arc::from` converts it.
 pub type SharedFixedDriftDerivFn =
     Arc<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
 

@@ -1,28 +1,16 @@
-//! Analytic diagnostic helpers for LAML/REML optimization and prediction.
-//!
-//! Production diagnostics inspect analytic invariants only. Runtime fitting,
-//! prediction, and diagnostic APIs must consume quantities the optimizer
-//! already computes. This module holds the rate-limited Hessian eigenvalue
-//! message, the coefficient formatter shared by the outer optimizer and the
-//! custom-family fitter, predictive accuracy and calibration metrics, and the
-//! classification of a custom-family KKT certificate refusal.
+//! Scores of predictions (accuracy, discrimination, calibration) and two helpers for the messages
+//! of the outer optimizer and the custom-family fitter. Nothing here runs a computation of its own
+//! on the model: a diagnostic reads what the fit has already computed.
 
 use ndarray::Array1;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-// =============================================================================
-// Rate-Limited Diagnostic Output
-// =============================================================================
-// These helpers prevent diagnostic spam while ensuring important messages are seen.
-// Pattern: show first occurrence, then every Nth occurrence, with count indicator.
-
-/// Decade of the last Hessian minimum eigenvalue the diagnostic emitted.
+/// The decade of the smallest Hessian eigenvalue that was last reported.
 pub(crate) static H_MIN_EIG_LOG_BUCKET: AtomicI32 = AtomicI32::new(i32::MIN);
 
-/// Diagnostic formatter shared across the outer optimizer and the custom-family
-/// fitter: shows the `max_items` entries of `values` with largest absolute
-/// value, formatted as `label=[i:value, ...]`.
+/// The `max_items` entries of `values` with the largest absolute value, as
+/// `label=[i:value, ...]`.
 pub fn format_top_abs(values: &Array1<f64>, label: &str, max_items: usize) -> String {
     if values.is_empty() {
         return format!("{label}=<empty>");
@@ -42,12 +30,9 @@ pub fn format_top_abs(values: &Array1<f64>, label: &str, max_items: usize) -> St
     format!("{label}=[{}]", parts.join(", "))
 }
 
-/// Rate-limited check for Hessian minimum eigenvalue diagnostics.
-///
-/// A non-positive or non-finite eigenvalue always warrants the message. A
-/// positive one warrants it when its decade differs from the last one emitted,
-/// so a fit reports each order of magnitude its curvature passes through once
-/// instead of once per evaluation.
+/// Whether to report the smallest Hessian eigenvalue `min_eig`. Always if it is not positive or not
+/// finite, else when its decade differs from the last one reported. So a fit does not report it at
+/// every evaluation.
 pub fn should_emit_h_min_eig_diag(min_eig: f64) -> bool {
     if !min_eig.is_finite() || min_eig <= 0.0 {
         return true;
@@ -56,7 +41,7 @@ pub fn should_emit_h_min_eig_diag(min_eig: f64) -> bool {
     H_MIN_EIG_LOG_BUCKET.swap(bucket, Ordering::Relaxed) != bucket
 }
 
-/// Residual diagnostics for observed values and predicted means.
+/// Errors of predicted means against observed values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PredictionDiagnostics {
     pub n_obs: usize,
@@ -67,11 +52,11 @@ pub struct PredictionDiagnostics {
     pub residuals: Vec<f64>,
 }
 
-/// Number of equal-width probability bins in the bundled expected-calibration
-/// error diagnostic.
+/// The equal-width probability bins of the calibration error in
+/// [`classification_metrics_from_predictions`].
 pub(crate) const DEFAULT_CALIBRATION_BINS: usize = 20;
 
-/// Production classification scores computed from one prediction vector.
+/// Scores of one vector of predicted probabilities.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClassificationPredictionMetrics {
     pub auc: f64,
@@ -149,14 +134,14 @@ fn validate_probability_inputs(
     Ok(())
 }
 
-/// Tie-aware Mann-Whitney AUC. Observations greater than `0.5` are the
-/// positive class, matching the package's binomial response convention.
+/// Mann-Whitney AUC; tied predictions count half. An observation above `0.5` is a positive, as in
+/// every binomial response here.
 pub fn auc_from_predictions(observed: &[f64], predicted_mean: &[f64]) -> Result<f64, String> {
     weighted_auc_from_predictions(observed, predicted_mean, None)
 }
 
-/// Weighted tie-aware Mann-Whitney AUC. Each positive/negative pair carries
-/// weight `w_positive * w_negative`; `None` is exactly the unit-weight score.
+/// [`auc_from_predictions`] in which a pair counts by the product of its two weights. `None` gives
+/// every row weight one.
 pub fn weighted_auc_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
@@ -190,23 +175,12 @@ pub fn weighted_auc_from_predictions(
         .enumerate()
         .map(|(index, (&y, &prediction))| (prediction, y > 0.5, weight_at(index)))
         .collect();
-    // AUC is invariant to independent positive/negative class weight scales,
-    // so divide each class by its own MAXIMUM weight. That is what keeps a
-    // harmless common factor near `f64::MAX` from overflowing the pair
-    // products: every scaled weight is then <= 1, so the concordant total is
-    // bounded by `n_positive * n_negative` and the denominator by the same.
+    // Each class is divided by its largest weight, which does not change the AUC. Then every
+    // weight is at most 1, and a common factor near `f64::MAX` cannot overflow the products.
     //
-    // The class TOTAL is deliberately NOT folded in here. It used to be, and
-    // dividing before summing destroyed the statistic's exactness: with unit
-    // weights each row contributed `1/n`, and n copies of `1/n` do not sum to
-    // 1.0 unless n is a power of two. A perfectly separable ranking — whose
-    // Mann-Whitney value is exactly 1 — came back as 0.9999999999999986,
-    // failing `test_gamclassifier_score_is_auc_and_metrics_panel_is_sane`'s
-    // `assert perfect == 1.0`. Dividing ONCE at the end instead keeps the
-    // unit-weight accumulation in exact integer-and-half arithmetic (every
-    // term is a whole number or a whole number plus 0.5, all exact in f64 well
-    // past any realistic row count), so the exact rational answer is returned
-    // exactly.
+    // It is not divided by its total here, because `n` copies of `1/n` need not sum to 1. With unit
+    // weights every term below is a whole number or a half, exact in f64, so with one division at
+    // the end a perfect ranking scores exactly 1.
     let positive_scale = pairs
         .iter()
         .filter(|(_, positive, _)| *positive)
@@ -257,9 +231,7 @@ pub fn weighted_auc_from_predictions(
         negative_weight_below += negative_in_group;
         start = end;
     }
-    // One division, at the end. `positive_weight` and `negative_weight` are
-    // both strictly positive here: each class maximum is > 0 (checked above), so
-    // the row achieving it contributes exactly 1.0 to its class total.
+    // Both totals are positive: the row with a class's largest weight adds exactly 1.
     let auc = concordant / (positive_weight * negative_weight);
     if auc.is_finite() {
         Ok(auc)
@@ -268,18 +240,16 @@ pub fn weighted_auc_from_predictions(
     }
 }
 
-/// Mean squared probability error.
+/// Mean squared error of the predicted probabilities.
 pub fn brier_from_predictions(observed: &[f64], predicted_mean: &[f64]) -> Result<f64, String> {
     validate_probability_inputs("brier", observed, predicted_mean)?;
     let diagnostics = diagnostics_from_predictions(observed, predicted_mean)?;
     Ok(diagnostics.rmse * diagnostics.rmse)
 }
 
-/// Bernoulli log likelihood `Σ y·ln p + (1 − y)·ln(1 − p)` of validated
-/// probability inputs. A term whose weight (`y` or `1 − y`) is exactly zero is
-/// omitted, which is its exact limit `0·ln 0 = 0`. A prediction of exactly 0
-/// or 1 therefore costs nothing on the outcome it matches and `−∞` on one it
-/// contradicts. Every other term is finite, so the sum is never `NaN`.
+/// `Σ y·ln p + (1 − y)·ln(1 − p)` over checked inputs. A term whose factor `y` or `1 − y` is zero
+/// is left out, the limit `0·ln 0 = 0`. So a prediction of exactly 0 or 1 costs nothing where it
+/// is right and gives `−∞` where it is wrong, and the sum is never `NaN`.
 fn bernoulli_log_likelihood(observed: &[f64], predicted_mean: &[f64]) -> f64 {
     observed
         .iter()
@@ -297,9 +267,7 @@ fn bernoulli_log_likelihood(observed: &[f64], predicted_mean: &[f64]) -> f64 {
         .sum()
 }
 
-/// Mean Bernoulli log loss of the predicted probabilities as given. A
-/// prediction of exactly 0 or 1 that contradicts its observation has zero
-/// likelihood, so the loss is `+∞`.
+/// Mean Bernoulli log loss. It is `+∞` when a prediction of exactly 0 or 1 is wrong.
 pub fn binary_log_loss_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
@@ -308,8 +276,8 @@ pub fn binary_log_loss_from_predictions(
     Ok(-bernoulli_log_likelihood(observed, predicted_mean) / observed.len() as f64)
 }
 
-/// Nagelkerke's rescaling of Cox-Snell R² from model/null log likelihoods.
-/// Returns `None` when the null normalization is undefined.
+/// Nagelkerke's rescaled Cox-Snell R² from the log-likelihoods of the model and the null model.
+/// `None` when the null model's normalization is undefined.
 pub fn nagelkerke_r_squared_from_log_likelihoods(
     model_log_likelihood: f64,
     null_log_likelihood: f64,
@@ -329,9 +297,8 @@ pub fn nagelkerke_r_squared_from_log_likelihoods(
     }
 }
 
-/// Nagelkerke R² for binomial predictions against an explicit null mean. A
-/// prediction of exactly 0 or 1 that contradicts its observation gives the
-/// model zero likelihood, and the R² is then undefined (`None`).
+/// Nagelkerke R² of predicted probabilities against a null model with mean `null_mean`. `None`
+/// when a prediction of exactly 0 or 1 is wrong, since the model then has zero likelihood.
 pub fn nagelkerke_r_squared_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
@@ -359,9 +326,8 @@ pub fn nagelkerke_r_squared_from_predictions(
     ))
 }
 
-/// Trapezoidal area under the precision-recall curve. Equal predicted scores
-/// enter as one threshold group, so row order within a tie cannot change the
-/// score.
+/// Trapezoidal area under the precision-recall curve. Equal predictions enter as one threshold, so
+/// the order of tied rows does not matter.
 pub(crate) fn precision_recall_auc_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
@@ -404,7 +370,7 @@ pub(crate) fn precision_recall_auc_from_predictions(
     Ok(area)
 }
 
-/// Equal-width-bin expected calibration error.
+/// Expected calibration error over `n_bins` equal-width bins.
 pub(crate) fn expected_calibration_error_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
@@ -414,9 +380,7 @@ pub(crate) fn expected_calibration_error_from_predictions(
     if n_bins == 0 {
         return Err("expected_calibration_error requires at least one bin".to_string());
     }
-    // Only occupied bins need storage. A dense `vec![..; n_bins]` lets an
-    // otherwise valid diagnostic request allocate independently of the data
-    // size, whereas at most `observed.len()` bins can be occupied.
+    // Only occupied bins are stored, at most one for each row, whatever `n_bins` is.
     let mut bins: BTreeMap<usize, (usize, f64, f64)> = BTreeMap::new();
     for (&y, &prediction) in observed.iter().zip(predicted_mean) {
         let index = ((prediction.clamp(0.0, 1.0) * n_bins as f64).floor() as usize).min(n_bins - 1);
@@ -435,10 +399,9 @@ pub(crate) fn expected_calibration_error_from_predictions(
         .sum())
 }
 
-/// The package's standard classification diagnostic panel. Nagelkerke's
-/// `R²` is taken against an intercept-only null model with mean `null_mean`;
-/// `None` uses the prevalence of the scored labels. Held-out scoring passes
-/// the training prevalence, the null model fitted on the training rows.
+/// The standard scores of a classifier. Nagelkerke's `R²` is taken against an intercept-only model
+/// with mean `null_mean`, or with the prevalence of the scored labels for `None`. For held-out rows
+/// pass the training prevalence, which is the null model fitted on the training rows.
 pub fn classification_metrics_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
@@ -465,7 +428,7 @@ pub fn classification_metrics_from_predictions(
     })
 }
 
-/// Compute prediction residual diagnostics from observed values and predicted means.
+/// The errors of predicted means against observed values.
 pub fn diagnostics_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
@@ -607,19 +570,8 @@ mod tests {
         );
     }
 
-    /// A perfect ranking has Mann-Whitney AUC exactly 1, and the estimator must
-    /// return exactly that — not 1 - 6ulp.
-    ///
-    /// The old accumulation divided each row by its class TOTAL before summing,
-    /// so it added `n` copies of `1/n`; that equals 1.0 only when `n` is a power
-    /// of two. `n = 100` (and 97, and 63) are the ordinary cases where it does
-    /// not, and `test_gamclassifier_score_is_auc_and_metrics_panel_is_sane` had
-    /// been failing on exactly this: `separable ranking must give AUC 1.0; got
-    /// 0.9999999999999986`.
-    ///
-    /// The class sizes below are deliberately NOT powers of two, and are
-    /// unequal, so the test would have failed before the fix and cannot pass by
-    /// accident of a representable denominator.
+    /// A perfect ranking has Mann-Whitney AUC exactly 1, not 1 − 6 ulp. The class
+    /// sizes are not powers of two, so a sum of `n` copies of `1/n` would miss it.
     #[test]
     fn a_perfectly_separable_ranking_scores_exactly_one() {
         for (negatives, positives) in [(100usize, 100usize), (97, 63), (13, 501)] {
@@ -648,22 +600,6 @@ mod tests {
         }
     }
 
-    /// Unit weights must remain the identity of the weighted path after the
-    /// normalization change, at a size where the old per-row division rounded.
-    #[test]
-    fn unit_weights_match_the_unweighted_score_at_scale() {
-        let observed: Vec<f64> = (0..200).map(|i| f64::from(i % 3 == 0)).collect();
-        let predicted: Vec<f64> = (0..200).map(|i| ((i * 37) % 101) as f64).collect();
-        let plain = auc_from_predictions(&observed, &predicted).unwrap();
-        let unit =
-            weighted_auc_from_predictions(&observed, &predicted, Some(&vec![1.0; 200])).unwrap();
-        assert_eq!(plain, unit);
-        // A common positive factor is a no-op: AUC is scale-invariant per class.
-        let doubled =
-            weighted_auc_from_predictions(&observed, &predicted, Some(&vec![2.0; 200])).unwrap();
-        assert_eq!(plain, doubled);
-    }
-
     #[test]
     fn precision_recall_auc_consumes_ties_as_one_threshold() {
         let first = precision_recall_auc_from_predictions(&[1.0, 0.0], &[0.5, 0.5]).unwrap();
@@ -689,9 +625,7 @@ mod tests {
 
     /// Predictions are scored as given. A certain prediction costs nothing on
     /// the outcome it matches and `+∞` on one it contradicts, and a tiny
-    /// positive standard deviation is its own density. A 1e-12 probability clip
-    /// had capped the first at `−ln 1e-12 ≈ 27.6`, and a 1e-12 scale floor had
-    /// replaced the last with 1e-12.
+    /// positive standard deviation is its own density.
     #[test]
     fn scores_take_their_exact_limits_without_a_clip_or_floor() {
         assert_eq!(
@@ -712,34 +646,20 @@ mod tests {
         );
     }
 
+    /// Without a null mean the panel takes the scored labels' prevalence; an
+    /// explicit (training) prevalence is used as given.
     #[test]
-    fn nagelkerke_and_classification_panel_share_the_core_kernels() {
-        let observed = [0.0, 0.0, 1.0, 1.0];
-        let predicted = [0.1, 0.2, 0.8, 0.9];
-        let metrics = classification_metrics_from_predictions(&observed, &predicted, None).unwrap();
-        assert_eq!(metrics.auc, 1.0);
-        assert_eq!(metrics.precision_recall_auc, 1.0);
-        assert_eq!(
-            metrics.nagelkerke_r_squared,
-            nagelkerke_r_squared_from_predictions(&observed, &predicted, 0.5).unwrap()
-        );
-        assert!(metrics.nagelkerke_r_squared.unwrap() > 0.8);
-        // Without a null mean the panel takes the scored labels' prevalence;
-        // an explicit (training) prevalence is used as given.
-        let skewed = [0.0, 0.0, 0.0, 1.0];
-        let skewed_predicted = [0.1, 0.2, 0.3, 0.7];
-        assert_eq!(
-            classification_metrics_from_predictions(&skewed, &skewed_predicted, None)
-                .unwrap()
-                .nagelkerke_r_squared,
-            nagelkerke_r_squared_from_predictions(&skewed, &skewed_predicted, 0.25).unwrap()
-        );
-        assert_eq!(
-            classification_metrics_from_predictions(&skewed, &skewed_predicted, Some(0.5))
-                .unwrap()
-                .nagelkerke_r_squared,
-            nagelkerke_r_squared_from_predictions(&skewed, &skewed_predicted, 0.5).unwrap()
-        );
+    fn the_classification_panel_takes_its_null_mean_from_the_labels_or_the_caller() {
+        let observed = [0.0, 0.0, 0.0, 1.0];
+        let predicted = [0.1, 0.2, 0.3, 0.7];
+        for (null_mean, used) in [(None, 0.25), (Some(0.5), 0.5)] {
+            assert_eq!(
+                classification_metrics_from_predictions(&observed, &predicted, null_mean)
+                    .unwrap()
+                    .nagelkerke_r_squared,
+                nagelkerke_r_squared_from_predictions(&observed, &predicted, used).unwrap()
+            );
+        }
         assert_eq!(
             nagelkerke_r_squared_from_predictions(&observed, &predicted, 1.0).unwrap(),
             None

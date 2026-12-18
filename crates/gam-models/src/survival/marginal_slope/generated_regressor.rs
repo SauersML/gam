@@ -17,16 +17,16 @@
 //!
 //! [`LatentZConditionalCalibration::generated_regressor_correction`] owns every
 //! family-independent piece (`V₁`, `∂ζ/∂θ₁`, the congruence). What a family owes
-//! it is `d(score_β)/dζ_i`, and that is what this module supplies for the
-//! survival rigid kernel: [`rigid_row_primary_mixed_in_z`] gives the mixed
-//! derivative in PRIMARY coordinates, and the row composition of the production
-//! gradient scatters it into the β frame — so the sensitivity cannot drift from
-//! the score it is a derivative of.
+//! it is `d(score_β)/dζ_i`, and that is what this module supplies:
+//! [`rigid_row_primary_mixed_in_z`], or [`FlexRowInScores::own`] with a score warp or
+//! a link deviation, gives the mixed derivative in PRIMARY coordinates, and the row
+//! composition of the production gradient scatters it into the β frame — so the
+//! sensitivity cannot drift from the score it is a derivative of.
 //!
 //! On a law compressed from ζ itself the score moves with ζ_i a second time,
 //! through the nodes every row is anchored on (gam#2484):
-//! [`AnchoredStaticSlopeGeometry::row_primary_mixed_in_law`] is that channel per
-//! node, and the law's [`EmpiricalZGridBuild`] carries it back to the rows.
+//! [`AnchoredStaticSlopeGeometry::row_primary_mixed_in_law`], or
+//! [`FlexRowInScores::law_nodes`], is that channel per node, and the law's [`EmpiricalZGridBuild`] carries it back to the rows.
 
 use super::*;
 
@@ -44,31 +44,16 @@ impl SurvivalMarginalSlopeFamily {
     /// compressed from ζ, which `law_build` records, also each row's share of the
     /// score's error from the law's own sampling (gam#3452).
     ///
-    /// Rigid, scalar-score only. Both restrictions are refusals rather than
-    /// silent zeroes:
-    ///
-    /// * with a score-warp or link-deviation block active, `ζ_i` reaches the row
-    ///   likelihood a second time through the flex basis evaluated *at* `ζ_i`,
-    ///   so the mixed derivative is not the rigid one and a rigid `s` would
-    ///   understate the correction;
-    /// * with `K > 1` the row kernel sees only `z_sum = Σ_k z_k`, so a
-    ///   per-coordinate `∂/∂ζ_k` is not separable from the shared-slope
-    ///   summary — and a `K > 1` conditional calibration is already refused at
-    ///   persistence, for the same reason it cannot be replayed.
-    pub(crate) fn rigid_score_zeta_sensitivity(
+    /// Scalar-score only, as a refusal rather than a silent zero: with `K > 1` the row kernel
+    /// sees only `z_sum = Σ_k z_k`, so a per-coordinate `∂/∂ζ_k` is not separable from the
+    /// shared-slope summary — and a `K > 1` conditional calibration is already refused at
+    /// persistence, for the same reason it cannot be replayed.
+    pub(crate) fn score_zeta_sensitivity(
         &self,
         block_states: &[ParameterBlockState],
         p_beta: usize,
         law_build: Option<&EmpiricalZGridBuild>,
     ) -> Result<(Array2<f64>, Option<Array2<f64>>), String> {
-        if self.score_warp.is_some() || self.link_dev.is_some() {
-            return Err(
-                "survival marginal-slope generated-regressor sensitivity is rigid-only: a \
-                 score-warp / link-deviation block makes the row likelihood depend on the \
-                 latent score a second time, through a basis evaluated at that score"
-                    .to_string(),
-            );
-        }
         if self.score_dim() != 1 {
             return Err(format!(
                 "survival marginal-slope generated-regressor sensitivity is scalar-score only; \
@@ -80,7 +65,7 @@ impl SurvivalMarginalSlopeFamily {
         let law_build = match self.latent_law.as_ref() {
             None => None,
             Some(law) => {
-                match classify_empirical_generated_regressor_channel(&law.kind, law_build, false) {
+                match classify_empirical_generated_regressor_channel(&law.kind, law_build) {
                     EmpiricalGeneratedRegressorChannel::ClosedForm => None,
                     EmpiricalGeneratedRegressorChannel::Empirical(build) => Some(build),
                     EmpiricalGeneratedRegressorChannel::Unavailable {
@@ -112,18 +97,21 @@ impl SurvivalMarginalSlopeFamily {
                     // contributes nothing to the score's derivative either.
                     return Ok((row, sensitivity));
                 }
-                let inputs = rigid_row_inputs(self, block_states, row, CONTEXT)?;
-                let mixed = in_slope_frame!(self, P, Frame, {
-                    let primaries =
-                        rigid_row_kernel_primaries::<P, Frame>(self, block_states, row)?;
-                    rigid_row_primary_mixed_in_z::<P, Frame>(&primaries, &inputs)
-                        .map(|mixed| Array1::from_vec(mixed.to_vec()))
-                })?;
+                let zeta = composition.row(row, 1)?;
+                let mixed = if self.flex_active() {
+                    composition.flex_row_in_scores(row, &zeta)?.own()?
+                } else {
+                    let inputs = rigid_row_inputs(self, block_states, row, CONTEXT)?;
+                    in_slope_frame!(self, P, Frame, {
+                        let primaries =
+                            rigid_row_kernel_primaries::<P, Frame>(self, block_states, row)?;
+                        rigid_row_primary_mixed_in_z::<P, Frame>(&primaries, &inputs)
+                            .map(|mixed| Array1::from_vec(mixed.to_vec()))
+                    })?
+                };
                 // The likelihood gradient is minus the row score, so its derivative in ζ is minus
                 // the pullback of the mixed derivative.
-                composition
-                    .row(row, 1)?
-                    .subtract_score(&mixed, &mut sensitivity);
+                zeta.subtract_score(&mixed, &mut sensitivity);
                 Ok((row, sensitivity))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -153,12 +141,18 @@ impl SurvivalMarginalSlopeFamily {
             |range| -> Result<_, String> {
                 let mut sum = zero();
                 for row in range.filter(|&row| self.weights[row] > 0.0) {
+                    let zeta = composition.row(row, 1)?;
+                    if self.flex_active() {
+                        composition
+                            .flex_row_in_scores(row, &zeta)?
+                            .law_nodes(|k, mixed| zeta.subtract_score(mixed, &mut sum[k]))?;
+                        continue;
+                    }
                     let inputs = rigid_row_inputs(self, block_states, row, CONTEXT)?;
                     let primaries = rigid_row_kernel_primaries::<
                         STATIC_SLOPE_PRIMARIES,
                         AnchoredStaticSlopeGeometry,
                     >(self, block_states, row)?;
-                    let zeta = composition.row(row, 1)?;
                     let mixed =
                         AnchoredStaticSlopeGeometry::row_primary_mixed_in_law(&primaries, &inputs)?;
                     for (mixed, node) in mixed.iter().zip(&mut sum) {
@@ -211,7 +205,7 @@ pub(crate) fn apply_survival_generated_regressor_correction(
     }
     let p_beta = naive.nrows();
     let (sensitivity, law_influence) =
-        match family.rigid_score_zeta_sensitivity(&fit.block_states, p_beta, law_build) {
+        match family.score_zeta_sensitivity(&fit.block_states, p_beta, law_build) {
             Ok(channels) => channels,
             Err(reason) => {
                 // The correction is unavailable for this fit's shape. Withhold

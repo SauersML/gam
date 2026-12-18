@@ -1603,7 +1603,6 @@ fn refit_at(
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError>>,
     );
     let result = match problem.run(&mut objective, &context) {
         Ok(result) => result,

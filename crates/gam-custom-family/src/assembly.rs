@@ -1,4 +1,4 @@
-//! Inner-assembly construction, the unified joint cost/gradient/EFS
+//! Inner-assembly construction, the unified joint cost/gradient
 //! evaluators, the joint outer-evaluate entry points, and block-local penalty assembly, split out of
 //! `outer_objective.rs` by concern (#1145). Re-exported via `custom_family`.
 
@@ -19,7 +19,6 @@ fn inner_assembly<'dp>(
     rho_curvature_scale: f64,
     hessian_logdet_correction: f64,
     options: &BlockwiseFitOptions,
-    rho_prior: gam_problem::RhoPrior,
     deriv_provider: Box<dyn HessianDerivativeProvider + 'dp>,
     ext_bundle: Option<ExtCoordBundle>,
 ) -> Result<(gam_solve::estimate::reml::assembly::InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
@@ -75,9 +74,9 @@ fn inner_assembly<'dp>(
             include_logdet_s: true,
         },
         rho_curvature_scale,
-        rho_prior,
         hessian_logdet_correction,
         penalty_subspace_trace,
+        free_curvature: None,
         deriv_provider: Some(deriv_provider),
         firth: None,
         nullspace_dim: None,
@@ -223,7 +222,6 @@ pub(crate) fn joint_outer_evaluate(
     specs: &[ParameterBlockSpec],
     eval_mode: EvalMode,
     options: &BlockwiseFitOptions,
-    rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
     ext_bundle: Option<ExtCoordBundle>,
     jeffreys: Option<JeffreysCriterion>,
@@ -319,7 +317,6 @@ pub(crate) fn joint_outer_evaluate(
         scale,
         likelihood.hessian_logdet_correction,
         options,
-        rho_prior,
         provider,
         ext_bundle.map(|bundle| bundle.scaled(scale)),
     )?;
@@ -395,62 +392,6 @@ pub(crate) fn joint_outer_evaluate(
     })
 }
 
-/// The fixed-point step in the smoothing strengths of a criterion without a Jeffreys term.
-pub(crate) fn joint_outer_evaluate_efs(
-    inner: &BlockwiseInnerResult,
-    per_block: &[Array1<f64>],
-    beta_flat: &Array1<f64>,
-    likelihood: LikelihoodCurvature,
-    drifts: JointDerivProvider,
-    ranges: &[(usize, usize)],
-    options: &BlockwiseFitOptions,
-    rho_prior: gam_problem::RhoPrior,
-    pseudo_logdet_mode: PseudoLogdetMode,
-) -> Result<gam_problem::EfsEval, CustomFamilyError> {
-    let scale = likelihood.rho_curvature_scale;
-    let (penalty, precision) =
-        penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
-    let hessian_op = factor_penalized_curvature(precision.clone(), pseudo_logdet_mode)
-        .map_err(CustomFamilyError::trial_point)?;
-    let kernel = if criterion_is_projected(inner, pseudo_logdet_mode) {
-        projected_kernel(inner, &precision, &penalty, hessian_op.as_ref())?
-    } else {
-        None
-    };
-    let (assembly, coordinates) = inner_assembly(
-        inner,
-        per_block,
-        beta_flat,
-        ranges,
-        hessian_op,
-        kernel,
-        scale,
-        likelihood.hessian_logdet_correction,
-        options,
-        rho_prior,
-        Box::new(drifts),
-        None,
-    )?;
-    // The step `Δρ = log(1 − 2·g/q)` reads the complete gradient, so the terms outside the
-    // trace structure move it as well.
-    let mode = EvalMode::ValueAndGradient;
-    let solution = assembly
-        .build()
-        .map_err(|error| unified_evaluation_error(error, mode, "EFS assembly", |_| String::new()))?;
-    let result =
-        gam_solve::estimate::reml::assembly::evaluate_solution(&solution, &coordinates, mode, None)
-            .map_err(|error| unified_evaluation_error(error, mode, "EFS evaluation", |_| String::new()))?;
-    let gradient = result
-        .gradient
-        .ok_or_else(|| "EFS evaluation did not return the required gradient".to_string())?
-        .to_vec();
-    Ok(gam_problem::EfsEval {
-        cost: result.cost,
-        steps: compute_efs_update(&solution, &coordinates, &gradient)?,
-        beta: Some(solution.beta.clone()),
-    })
-}
-
 /// Orthonormal tangent `Z` of the inner mode's active constraint face (gam#2894), or `None`
 /// when no row is active. A fully pinned face keeps the full-space criterion: it has no
 /// tangent to integrate, and its mode response is zero.
@@ -477,69 +418,6 @@ pub(crate) fn free_directions(
             Some(Array2::zeros((active.a.ncols(), 0)))
         }
     })
-}
-
-pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    penalty_counts: &[usize],
-    rho: &Array1<f64>,
-    warm_start: Option<&ConstrainedWarmStart>,
-    rho_prior: gam_problem::RhoPrior,
-) -> Result<
-    (
-        gam_problem::EfsEval,
-        ConstrainedWarmStart,
-        bool,
-        BlockwiseInnerResult,
-    ),
-    CustomFamilyError,
-> {
-    let per_block = split_log_lambdas(rho, penalty_counts)?;
-    let inner = inner_blockwise_fit(family, specs, &per_block, options, warm_start)?;
-    if !inner.converged {
-        log::debug!(
-            "[OUTER] custom-family EFS inner solve did not converge after {} cycle(s); \
-             skipping EFS derivative assembly for theta_dim={}",
-            inner.cycles,
-            rho.len(),
-        );
-        let eval = gam_problem::EfsEval {
-            // An unconverged iterate is no Laplace mode and has no determinant. This finite value
-            // is for diagnosis only: the returned `false` makes the outer search reject it.
-            cost: checked_penalizedobjective(
-                inner.log_likelihood,
-                inner.penalty_value,
-                0.0,
-                "custom-family EFS non-converged inner solve",
-            )?,
-            steps: vec![0.0; rho.len()],
-            beta: None,
-        };
-        return Ok((eval, constrained_warm_start_from_inner(rho, &inner), false, inner));
-    }
-
-    refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
-    let ranges = block_param_ranges(specs);
-    let mode = ModeCurvature::at(family, &inner, specs, options)?;
-    mode.warm_up(EvalMode::ValueAndGradient)?;
-    let drifts = mode.drifts(family, specs);
-    let efs_eval = joint_outer_evaluate_efs(
-        &inner,
-        &per_block,
-        &mode.beta,
-        mode.likelihood,
-        drifts,
-        &ranges,
-        options,
-        rho_prior,
-        family.pseudo_logdet_mode(),
-    )?;
-
-    let warm = constrained_warm_start_from_inner(rho, &inner);
-
-    Ok((efs_eval, warm, inner.converged, inner))
 }
 
 // The outer derivatives over `θ = [ρ, ψ]`. The caller has put the design coordinates `ψ` into
@@ -604,27 +482,6 @@ pub(crate) fn assemble_block_local_s_psi_psi(
             part.map(|(part, k)| (k, part.clone().into())).into_iter().collect()
         };
     block_penalty_motion(parts, per_block_lambdas, p_block)
-}
-
-/// Refuse an EFS update at a mode whose family declares linear constraints (gam#2765).
-///
-/// The EFS fixed point models the penalty-trace structure of the criterion's gradient, not the
-/// constrained Laplace normalizer's share of it, so such a mode has no EFS update. The custom-family
-/// planner disables the fixed point for these families; this refusal keeps any other route from
-/// iterating a fixed point of a different criterion.
-pub(crate) fn refuse_efs_where_the_cone_normalizer_is_priced<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-) -> Result<(), CustomFamilyError> {
-    if collect_block_linear_constraints(family, states, specs)?.iter().any(Option::is_some) {
-        return Err(CustomFamilyError::UnsupportedConfiguration {
-            reason: "custom-family EFS cannot price the constrained Laplace normalizer (gam#2765); \
-                     a gradient-based outer solver prices it"
-                .to_string(),
-        });
-    }
-    Ok(())
 }
 
 /// A block that declares linear inequality rows: how many, and over which joint coefficients.

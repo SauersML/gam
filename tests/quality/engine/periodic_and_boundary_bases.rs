@@ -4,10 +4,9 @@ use gam::basis::BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
 use gam::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError, BasisMetadata,
-    BasisOptions, CenterStrategy, Dense, KnotSource, OneDimensionalBoundary,
-    PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d,
-    build_periodic_bspline_basis_1d, build_spherical_spline_basis, create_basis,
-    cyclic_bspline_derivative_penalty_matrix, periodic_bspline_derivative_nd,
+    BasisOptions, CenterStrategy, Dense, FixedBasis, KnotSource, OneDimensionalBoundary,
+    SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_spherical_spline_basis,
+    create_basis, cyclic_bspline_derivative_penalty_matrix,
 };
 use ndarray::{Array1, Array2, Axis, array};
 use std::f64::consts::TAU;
@@ -25,8 +24,9 @@ fn periodic(
     k: usize,
     range: (f64, f64),
 ) -> Result<Array2<f64>, BasisError> {
-    let spec = PeriodicBSplineBasisSpec::new(degree, k, range.1 - range.0, range.0, 2);
-    build_periodic_bspline_basis_1d(x.view(), &spec)
+    let basis = FixedBasis::closed_bspline(range, k, degree, 2)?;
+    let values = basis.partials(x.view().insert_axis(Axis(1)), 0)?;
+    Ok(values.index_axis_move(Axis(2), 0))
 }
 
 #[test]
@@ -34,10 +34,11 @@ fn periodic_basis_repeats_and_sums_to_one() {
     for period in [1e-3, 1.0, TAU, 365.0, 1e6] {
         for (degree, k) in [(2, 4), (3, 4), (3, 12), (3, 48), (4, 5)] {
             let what = format!("period {period}, degree {degree}, {k} functions");
+            let closed = FixedBasis::closed_bspline((0.0, period), k, degree, 2)
+                .expect("a closed spline");
             let slope = |x: &Array1<f64>| {
                 let x = x.view().insert_axis(Axis(1));
-                let slope = periodic_bspline_derivative_nd(x, (0.0, period), degree, k, 1)
-                    .expect("the derivative builds");
+                let slope = closed.partials(x, 1).expect("the derivative builds");
                 slope.index_axis(Axis(2), 0).mapv(|slope| slope * period)
             };
             let x = Array1::from_iter((0..60).map(|i| i as f64 / 60.0 * period));
@@ -62,7 +63,10 @@ fn periodic_basis_refuses_what_it_cannot_build() {
     let x = array![0.0, 1.0, 2.0];
     let range = (0.0, TAU);
     // A piecewise linear curve has no second derivative to penalise.
-    let error = periodic(&x, 1, 4, range).expect_err("degree 1").to_string();
+    let error = FixedBasis::closed_bspline(range, 4, 1, 2)
+        .and_then(|basis| basis.penalty())
+        .expect_err("degree 1")
+        .to_string();
     assert!(
         error.contains("degree") && error.contains("derivative order"),
         "{error}"

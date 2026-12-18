@@ -52,6 +52,7 @@ pub(crate) fn materialize_standard<'a>(
             .map(|resolutions| AdaptivePlan {
                 resolutions,
                 observations: observations.view(),
+                lengths: &config.start_lengths,
             }),
     )?;
 

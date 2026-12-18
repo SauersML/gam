@@ -1,18 +1,11 @@
-//! Saved model documents (#2966): one versioned JSON envelope for every model
-//! kind, written and read through the same Rust code by the CLI, pyffi and
-//! gamfit.
+//! Saved models (#2966): one versioned JSON envelope for every kind of model, written and read by
+//! this code for the command line and for Python.
 //!
-//! A document is `{"kind": ..., "version": ..., "model": ...}`, written as
-//! compact JSON with the kind and the version first. Each kind's owner names the
-//! kind and holds its version constant. Loading reads the document in one
-//! streaming pass: the kind and the version are checked as they are read, before
-//! the model, and the model is decoded straight from the bytes, never through an
-//! intermediate `serde_json::Value`. Any other kind or version is refused with a
-//! typed error; an older payload is never migrated. `saved_model_header` reads
-//! only the kind and the version and stops, so dispatching on the kind costs
-//! the header, not the model. JSON has no encoding for a non-finite float, so
-//! saving refuses one instead of writing `null`. With serde_json's exact float
-//! round trip, save → reload reproduces every f64 bit.
+//! A document is `{"kind": ..., "version": ..., "model": ...}` in compact JSON, kind and version
+//! first. The owner of a kind names it and holds its version. Loading is one streaming pass that
+//! checks both before it decodes the model, and any other kind or version is refused: an older
+//! model is never migrated. JSON cannot write a non-finite float, so saving refuses one and does
+//! not write `null`. All other floats come back bit for bit.
 
 use serde::Serialize;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
@@ -34,8 +27,7 @@ pub enum SavedModelError {
         /// The kind this reader reads.
         expected: &'static str,
     },
-    /// The document has another version, or none. No version is migrated: a
-    /// payload of another version lacks what this build needs to rebuild its
+    /// The document has another version, or none. It lacks what this build needs to rebuild the
     /// model, so the remedy is to refit.
     #[error(
         "the saved {kind} model {}; this build reads only version {expected}, so refit the model with this build",
@@ -61,9 +53,8 @@ pub enum SavedModelError {
         /// The owner's refusal.
         reason: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// Reading or writing the file failed. The operating system's error keeps
-    /// its kind, so a surface raises the class that kind names (a missing
-    /// directory is a `FileNotFoundError` in Python).
+    /// Reading or writing the file failed. The operating system's error keeps its kind, from
+    /// which Python picks its exception (`FileNotFoundError` for a missing directory).
     #[error("{path}: {source}")]
     Io {
         /// The file.
@@ -88,16 +79,11 @@ fn version_text(found: &Option<u64>) -> String {
 }
 
 impl SavedModelError {
-    /// Who has to act on this refusal: the one category every front end
-    /// classifies it by. A document this reader refuses (another kind or
-    /// version, a malformed body, a state its law cannot hold) is a payload
-    /// refusal, [`ErrorCategory::Data`](crate::ErrorCategory::Data),
-    /// remedied by refitting or re-saving the model (gam#3008). A file that
-    /// cannot be read or written is the caller's path, so it is
-    /// [`ErrorCategory::Formula`](crate::ErrorCategory::Formula), the
-    /// category the CLI gives every path it cannot read or write; Python raises
-    /// the `OSError` subclass its kind names instead. Exhaustive with no
-    /// wildcard arm.
+    /// Who has to act on this refusal. A document that this reader refuses is
+    /// [`ErrorCategory::Data`](crate::ErrorCategory::Data): refit or save the model again (#3008).
+    /// A file that cannot be read or written is the caller's path,
+    /// [`ErrorCategory::Formula`](crate::ErrorCategory::Formula), as for every path of the command
+    /// line; Python raises the `OSError` subclass of its kind instead.
     #[must_use]
     pub fn error_category(&self) -> crate::ErrorCategory {
         match self {
@@ -117,10 +103,10 @@ struct Envelope<'m, T> {
     model: &'m T,
 }
 
-/// Distinguishes the temporary files of saves within one process.
+/// Tells apart the temporary files of one process.
 static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
 
-/// The saved document of `model`, of `kind` at `version`, as compact JSON.
+/// The document of `model` as compact JSON. A non-finite float is an error.
 pub fn saved_model_text<T: Serialize>(
     kind: &'static str,
     version: u64,
@@ -150,8 +136,7 @@ pub fn read_saved_model_text<T: DeserializeOwned>(
     read_saved_model_bytes(text.as_bytes(), kind, version)
 }
 
-/// The model in a saved document of `kind` at `version`, decoded in one
-/// streaming pass over `bytes`.
+/// The model in a saved document of `kind` at `version`.
 pub fn read_saved_model_bytes<T: DeserializeOwned>(
     bytes: &[u8],
     kind: &'static str,
@@ -176,8 +161,7 @@ pub fn read_saved_model_bytes<T: DeserializeOwned>(
     }
 }
 
-/// The header of a saved document: the kind and the version it names, each
-/// `None` when the document does not name it.
+/// What a saved document says of itself. A field is `None` when the document does not name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedModelHeader {
     /// The kind of model the document holds.
@@ -186,10 +170,9 @@ pub struct SavedModelHeader {
     pub version: Option<u64>,
 }
 
-/// The header of a saved document. Reading stops once the kind and the
-/// version are both read, which in a document this module wrote is before
-/// the model; so the cost is the header's, not the model's. Bytes that are not
-/// a JSON object are `Malformed`.
+/// The header of a saved document. Reading stops once it has both fields, which in a document
+/// written here come before the model, so the model costs nothing. Bytes that are not a JSON
+/// object are `Malformed`.
 pub fn saved_model_header(bytes: &[u8]) -> Result<SavedModelHeader, SavedModelError> {
     let stopped = RefCell::new(None);
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
@@ -232,8 +215,8 @@ impl<'de> serde::Deserialize<'de> for DocumentKey {
     }
 }
 
-/// Decodes a whole document, checking the kind and the version as they are
-/// read. A typed refusal is recorded in `refusal` and aborts the parse.
+/// Decodes a whole document and checks kind and version as they are read. A refusal is kept with
+/// its type in `refusal` and ends the parse.
 struct DocumentSeed<'r, T> {
     kind: &'static str,
     version: u64,
@@ -292,9 +275,8 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for DocumentSeed<'_, T> {
                     version_read = true;
                 }
                 DocumentKey::Model => {
-                    // The model is decoded only once its kind and version are
-                    // known to be this reader's, so a model of another format
-                    // is refused by its header, never by a parse error inside it.
+                    // Not before the kind and version are known to be this reader's: a model of
+                    // another format is refused by its header, not by a parse error inside it.
                     if !kind_read {
                         return Err(self.refuse(SavedModelError::Kind {
                             found: None,
@@ -329,9 +311,8 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for DocumentSeed<'_, T> {
     }
 }
 
-/// Reads a document's kind and version. A document that names both before its
-/// end stops the parse there, by recording the header in `stopped` and
-/// returning an error; one that does not is read to its end.
+/// Reads the kind and version of a document. Once it has both, it puts them in `stopped` and
+/// returns an error, which ends the parse; without both it reads to the end.
 struct HeaderVisitor<'c> {
     stopped: &'c RefCell<Option<SavedModelHeader>>,
 }
@@ -366,9 +347,7 @@ impl<'de> Visitor<'de> for HeaderVisitor<'_> {
             }
             if header.kind.is_some() && header.version.is_some() {
                 *self.stopped.borrow_mut() = Some(header);
-                // Stop here: the rest of the document is the model, which the
-                // header does not need. `serde_json` would otherwise require
-                // the map to end.
+                // `serde_json` would otherwise require the map to end, and so read the model.
                 return Err(de::Error::custom("saved-model header read"));
             }
         }
@@ -376,14 +355,13 @@ impl<'de> Visitor<'de> for HeaderVisitor<'_> {
     }
 }
 
-/// Write a saved document durably and atomically. The bytes go to a sibling
-/// temporary file named for this save, whose data is synced before it is
-/// renamed over `path`. A failed write, sync or rename removes the temporary
-/// file, so `path` keeps its previous document. On Unix the directory is then
-/// synced, so a save that returns `Ok` survives a crash; a directory that
-/// cannot be synced fails the save, with the new document in place and its
-/// durability unknown. `std` has no directory handle to sync on Windows: there
-/// the rename is atomic and its durability is the filesystem's.
+/// Write a saved document so that a crash leaves either the old one or the new one.
+///
+/// The bytes go to a temporary file beside `path`, which is synced and then renamed over it. If
+/// that fails the temporary file is removed and `path` keeps its document. On Unix the directory
+/// is synced too, so a save that returns `Ok` survives a crash; if that sync fails, the save
+/// fails with the new document in place and its durability unknown. On Windows `std` cannot sync
+/// a directory, and the durability of the rename is the filesystem's.
 pub fn write_saved_model(path: &Path, bytes: &[u8]) -> Result<(), SavedModelError> {
     let io = |source: std::io::Error| SavedModelError::Io {
         path: path.display().to_string(),
@@ -412,7 +390,6 @@ pub fn write_saved_model(path: &Path, bytes: &[u8]) -> Result<(), SavedModelErro
             drop(std::fs::remove_file(&temporary));
             io(error)
         })?;
-    // `std` opens no directory handle off Unix; see above.
     #[cfg(unix)]
     sync_directory_of(path).map_err(|error| {
         io(std::io::Error::new(
@@ -425,8 +402,7 @@ pub fn write_saved_model(path: &Path, bytes: &[u8]) -> Result<(), SavedModelErro
     Ok(())
 }
 
-/// Sync the directory holding `path`, so the rename that put it there is
-/// durable.
+/// Sync the directory of `path`, which makes the rename durable.
 #[cfg(unix)]
 fn sync_directory_of(path: &Path) -> std::io::Result<()> {
     let directory = match path.parent() {
@@ -447,16 +423,6 @@ pub fn read_saved_model_file(path: &Path) -> Result<String, SavedModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A scratch file removed when dropped, so a failing assertion leaves
-    /// nothing behind.
-    struct Scratch(std::path::PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            drop(std::fs::remove_file(&self.0));
-        }
-    }
 
     fn bits(values: &[f64]) -> Vec<u64> {
         values.iter().map(|v| v.to_bits()).collect()
@@ -520,55 +486,13 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn documents_refuse_other_kinds_versions_and_non_finite_floats() {
-        let values = vec![0.1_f64, 2.5e300];
-        let text = saved_model_text("test", 3, &values).unwrap();
-        assert!(matches!(
-            read_saved_model_text::<Vec<f64>>(&text, "test", 4),
-            Err(SavedModelError::Version {
-                found: Some(3),
-                expected: 4,
-                ..
-            })
-        ));
-        assert!(text.starts_with("{\"kind\":\"test\",\"version\":3,"));
-        assert!(matches!(
-            read_saved_model_text::<Vec<f64>>(
-                &text.replace("\"kind\":\"test\"", "\"kind\":\"other\""),
-                "test",
-                3
-            ),
-            Err(SavedModelError::Kind { .. })
-        ));
-        assert!(matches!(
-            read_saved_model_text::<Vec<f64>>("{", "test", 3),
-            Err(SavedModelError::Malformed { .. })
-        ));
-        assert!(matches!(
-            saved_model_text("test", 3, &vec![f64::NAN]),
-            Err(SavedModelError::Inconsistent { .. })
-        ));
-        let scratch = Scratch(std::env::temp_dir().join(format!(
-            "gam-saved-model-{}-{}.json",
-            std::process::id(),
-            TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed)
-        )));
-        write_saved_model(&scratch.0, text.as_bytes()).unwrap();
-        assert_eq!(read_saved_model_file(&scratch.0).unwrap(), text);
-        std::fs::remove_file(&scratch.0).unwrap();
-        assert!(matches!(
-            read_saved_model_file(&scratch.0),
-            Err(SavedModelError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
-        ));
-    }
-
     /// Every refused document is a data refusal and an unreadable path is the
     /// caller's, whichever front end reports it.
     #[test]
     fn refusals_name_the_category_every_front_end_reports() {
         use crate::ErrorCategory;
         let text = saved_model_text("test", 3, &vec![0.5_f64]).unwrap();
+        assert!(text.starts_with("{\"kind\":\"test\",\"version\":3,"), "{text}");
         let refusals = [
             read_saved_model_text::<Vec<f64>>(&text, "other", 3).unwrap_err(),
             read_saved_model_text::<Vec<f64>>(&text, "test", 4).unwrap_err(),
@@ -576,7 +500,14 @@ mod tests {
             saved_model_text("test", 3, &vec![f64::NAN]).unwrap_err(),
         ];
         assert!(matches!(refusals[0], SavedModelError::Kind { .. }));
-        assert!(matches!(refusals[1], SavedModelError::Version { .. }));
+        assert!(matches!(
+            refusals[1],
+            SavedModelError::Version {
+                found: Some(3),
+                expected: 4,
+                ..
+            }
+        ));
         assert!(matches!(refusals[2], SavedModelError::Malformed { .. }));
         assert!(matches!(refusals[3], SavedModelError::Inconsistent { .. }));
         for refusal in &refusals {
@@ -584,7 +515,10 @@ mod tests {
         }
         let directory = ScratchDirectory::new();
         let missing = read_saved_model_file(&directory.0.join("missing.json")).unwrap_err();
-        assert!(matches!(missing, SavedModelError::Io { .. }), "{missing}");
+        assert!(matches!(
+            &missing,
+            SavedModelError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+        ));
         assert_eq!(missing.error_category(), ErrorCategory::Formula);
     }
 

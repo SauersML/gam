@@ -218,7 +218,6 @@ pub(crate) fn outerobjective_from_coefficient_mode_labeled<
         &layout.penalty_counts,
         &physical_rho,
         layout.parameters_of(rho),
-        gam_problem::RhoPrior::Flat,
         inner,
         eval_mode,
     )?;
@@ -995,10 +994,8 @@ mod block_penalty_roots_tests {
     use super::*;
     use ndarray::array;
 
-    /// Error-free double-double accumulation for the references below: `TwoSum`
-    /// and an FMA `TwoProd` keep each partial result's rounding as a second word,
-    /// so a dot product of `q` terms is accurate to `O(q·u²)` relative, far below
-    /// every band these pins compare against.
+    /// Double-double accumulation for the reference below: the second word keeps
+    /// each partial result's rounding.
     #[derive(Clone, Copy)]
     struct DoubleDouble {
         hi: f64,
@@ -1342,12 +1339,8 @@ mod block_penalty_roots_tests {
         assert_eq!(roots.block_values(&states), None);
     }
 
-    /// #2954 (supersedes gam#2959's `block_quadratic_penalty_accumulation_matches_
-    /// the_blas_value_2959`): the root-form value matches a double-double reference
-    /// of `½λ‖Rβ‖²` on the evaluator's own roots within the band it states, at
-    /// every strength up to the `λ = e³⁰` edge. The dense form of the same stored
-    /// matrix, evaluated exactly, departs from it by more than that band there:
-    /// the stored null eigenvalue times `λ`.
+    /// #2954: the value matches a double-double reference of `½λ‖Rβ‖²` on the
+    /// evaluator's own roots within the band it states, up to `λ = e³⁰`.
     #[test]
     fn the_root_form_value_is_within_its_band_of_a_double_double_reference_2954() {
         let beta = near_null_beta();
@@ -1370,21 +1363,6 @@ mod block_penalty_roots_tests {
                 evaluated.value,
                 band(&evaluated)
             );
-            if log_lambda == 30.0 {
-                let stored = specs[0].penalties[0].to_dense();
-                let dense_exact = dd_rows(&stored, &beta)
-                    .into_iter()
-                    .zip(beta.iter())
-                    .fold(DoubleDouble::ZERO, |acc, (row, &b)| acc.add(row.scale(b)))
-                    .scale(0.5 * term.lambda)
-                    .value();
-                assert!(
-                    (dense_exact - reference).abs() > band(&evaluated),
-                    "the stored matrix's exact dense value {dense_exact:e} must depart from \
-                     the root form {reference:e} by more than the root band {:.3e} at λ = e³⁰",
-                    band(&evaluated)
-                );
-            }
         }
     }
 

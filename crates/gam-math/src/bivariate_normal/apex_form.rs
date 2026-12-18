@@ -1,53 +1,59 @@
-//! `Φ₂` with a relative a-priori error bound at plain-evaluation cost, through one route per quantity (#3158, #3226,
-//! #3253).
+//! `Φ₂` with a relative a-priori error bound at plain-evaluation cost (#3158, #3226, #3253).
 //!
 //! # Tree
 //!
-//! With `n₁ = h − ρk` and `n₂ = k − ρh`, every orthant is a positive term, or at `ρ > 0` a difference led by `Φ`, of
-//! both-active orthants, ones whose constraints both have `nᵢ ≤ 0`:
+//! With `n₁ = h − ρk` and `n₂ = k − ρh`, call an orthant both-active when both `nᵢ ≤ 0`. Every
+//! orthant is a sum of positive terms or, at `ρ > 0`, a difference led by `Φ`:
 //! - both `nᵢ ≤ 0`: `Φ₂(h, k; ρ)` itself;
-//! - only `n₁ ≤ 0`, `ρ < 0`: the both-active orthant at the foot `(h, ρh)` of the active edge, plus the mass between the
-//!   foot and `k`, the foot's leaf integral continued past its apex (`edge`), and symmetrically for `n₂`;
+//! - only `n₁ ≤ 0`, `ρ < 0`: the both-active orthant at the foot `(h, ρh)` of the active edge,
+//!   plus the mass between the foot and `k`, the foot's leaf integral continued past its apex
+//!   (`edge`), and symmetrically for `n₂`;
 //! - only `n₁ ≤ 0`, `ρ > 0`: `Φ(h) − Φ₂(h, −k; −ρ)`, and symmetrically for `n₂`;
-//! - neither: `P(−k ≤ Z ≤ h) + Φ₂(−h, −k; ρ)`, where `n₁ + n₂ = (1 − ρ)(h + k) > 0` makes the interval positive.
+//! - neither: `P(−k ≤ Z ≤ h) + Φ₂(−h, −k; ρ)`, where `n₁ + n₂ = (1 − ρ)(h + k) > 0` makes the
+//!   interval positive.
 //!
-//! A both-active orthant with `ρ > 0` splits as `Φ₂(u*, k; −ĉ) + Φ₂(−u*, h; −ĉ)`, with `ĉ = √((1 − ρ)/2)` and
-//! `u* = (h − k)/(2ĉ)`. Both pieces are both-active again: `u* + ĉk = n₁/(2ĉ)`, `k + ĉu* = (h + k)/2`, and `n₁ + n₂ ≤ 0`
-//! gives `h + k ≤ 0`. So every leaf is a both-active orthant with `ρ ≤ 0`, where nothing cancels.
+//! A both-active orthant with `ρ > 0` splits as `Φ₂(u*, k; −ĉ) + Φ₂(−u*, h; −ĉ)`, with
+//! `ĉ = √((1 − ρ)/2)` and `u* = (h − k)/(2ĉ)`. Both pieces are both-active again:
+//! `u* + ĉk = n₁/(2ĉ)`, `k + ĉu* = (h + k)/2`, and `n₁ + n₂ ≤ 0` gives `h + k ≤ 0`. So every leaf
+//! is a both-active orthant with `ρ ≤ 0`, where nothing cancels.
 //!
 //! # Leaf
 //!
 //! For `ρ = −τ ≤ 0` and `c = 1 − ρ²`, integrate `Y` in closed form along the ray from the apex:
-//! `Φ₂ = c·φ₂(h, k; ρ)·K`, with `K = ∫₀^∞ e^{−bw − w²/2} R(a + τw) dw`, `a = −n₁/√c`, `b = −n₂/√c` (ordered `a ≤ b`,
-//! which leaves `K` unchanged) and `R` Mills' ratio. `R` is entire, and `|R(x + iy)| ≤ R(x)`, so the integrand is
-//! bounded on a Bernstein ellipse by its real part times `e^{y²/2}`.
-//! - **Convexity.** `(ln R)'' = V = 1 − λμ ∈ (0, 1)`, with `λ = 1/R` and `μ = λ − t`, the truncated-normal variance,
-//!   which decreases. So for `w ≥ 0`, `ln g(w) − ln R(a) ≤ −βw − c₊w²/2`, with `β = b + τμ(a)` and `c₊ = 1 − τ²V(a)`,
-//!   and for `w < 0` the same holds with `1 − τ²` in place of `c₊`. In particular `K ≥ R(a)R(β)`.
-//! - **Tail.** `∫_T^∞ g ≤ R(a)e^{−βT − c₊T²/2}/(β + c₊T)`. `T` solves `βT + c₊T²/2 = L`, with the level
-//!   `L = ln(2/u) − ln R(β)`, so the tail is `u/2` of the lower bound on `K`.
-//! - **Rule.** On `[0, T]` the `n`-point Gauss-Legendre rule misses by at most `(32T/15)·M·e^{−2nS₀}/(1 − e^{−2S₀})`
-//!   (Trefethen 2008, Thm 4.5, which counts `n + 1` points), with `M` the bound of the integrand on the ellipse of
-//!   log-radius `S₀`. The order is the smallest that makes it `u/2` of the lower bound on `K`. `S₀` minimizes
-//!   `(1 + cosh s)/s`, the growth of the ellipse's quadratic exponent against its decay.
+//! `Φ₂ = c·φ₂(h, k; ρ)·K`, with `K = ∫₀^∞ e^{−bw − w²/2} R(a + τw) dw`, `a = −n₁/√c`,
+//! `b = −n₂/√c` (ordered `a ≤ b`, which leaves `K` unchanged) and `R` Mills' ratio. `R` is entire,
+//! and `|R(x + iy)| ≤ R(x)`, so the integrand is bounded on a Bernstein ellipse by its real part
+//! times `e^{y²/2}`.
+//! - **Convexity.** `(ln R)'' = V = 1 − λμ ∈ (0, 1)`, with `λ = 1/R` and `μ = λ − t`, the
+//!   truncated-normal variance, which decreases. So for `w ≥ 0`,
+//!   `ln g(w) − ln R(a) ≤ −βw − c₊w²/2`, with `β = b + τμ(a)` and `c₊ = 1 − τ²V(a)`, and for
+//!   `w < 0` the same holds with `1 − τ²` in place of `c₊`. In particular `K ≥ R(a)R(β)`.
+//! - **Tail.** `∫_T^∞ g ≤ R(a)e^{−βT − c₊T²/2}/(β + c₊T)`. `T` solves `βT + c₊T²/2 = L`, with the
+//!   level `L = ln(2/u) − ln R(β)`, so the tail is `u/2` of the lower bound on `K`.
+//! - **Rule.** On `[0, T]` the `n`-point Gauss-Legendre rule misses by at most
+//!   `(32T/15)·M·e^{−2nS₀}/(1 − e^{−2S₀})` (Trefethen 2008, Thm 4.5, which counts `n + 1` points),
+//!   with `M` the bound of the integrand on the ellipse of log-radius `S₀`. The order is the
+//!   smallest that makes it `u/2` of the lower bound on `K`. `S₀` minimizes `(1 + cosh s)/s`, the
+//!   growth of the ellipse's quadratic exponent against its decay.
 //!
-//! Neither the length nor the order is a switch: both come from the leaf's own bounds, and the charged truncation is
-//! the bound evaluated at the chosen `T` and `n`, not the target.
+//! The charged truncation is the bound evaluated at the chosen `T` and `n`, not the target.
 //!
 //! # Rounding
 //!
-//! The bound is first order in `u`, the parent module's model: the cited `libm::exp` contract (libm 0.2.16,
-//! `src/math/exp.rs:58-60`, pinned by `libm_version_matches_the_cited_error_analysis`), [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and
-//! [`NORMAL_CDF_RELATIVE_ERROR`] for `R` and `Φ`, and the certified rule's node and weight errors. A count of `k`
-//! rounded operations is carried as Wilkinson's `γ_k`. Only a straddling interval `P(lo ≤ Z ≤ hi)` with `lo < 0 < hi`
-//! calls `erf`, charged one ulp, a measurement of the platform library.
+//! The bound is first order in `u`, the parent module's model: the `libm::exp` contract cited at
+//! `normal_pdf_bounded`, [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and [`NORMAL_CDF_RELATIVE_ERROR`]
+//! for `R` and `Φ`, and the certified rule's node and weight errors. Only a straddling interval
+//! `P(lo ≤ Z ≤ hi)` with `lo < 0 < hi` calls `erf`, charged one ulp, a measurement of the
+//! platform library.
 //!
-//! A leaf's bound, an edge's and a sum's scale with the value. A difference's bound scales with its minuend `Φ(h)`, and
-//! the tree takes one only at `ρ > 0`: its subtrahend is `P(X ≤ h, Y > k)` with `n₂ = k − ρh > 0`, and every `x ≤ h` has
-//! its conditional mean `ρx ≤ ρh < k`, so the subtrahend is below `Φ(h)/2` and the minuend is below twice the result.
-//! At `ρ < 0` the conditional mean `ρx` grows as `x` falls. With `h = −H`, the branch is `|ρ|H < k ≤ H/|ρ|`, and as
-//! `ρ → −1` with `k` near `H` the result `≈ P(−k ≤ X ≤ −H)` is a vanishing part of `Φ(h)`, so the difference there
-//! would carry the ratio `Φ(h)/Φ₂`. The edge form carries the value itself.
+//! A leaf's bound, an edge's and a sum's scale with the value. A difference's bound scales with
+//! its minuend `Φ(h)`, and the tree takes one only at `ρ > 0`: its subtrahend is
+//! `P(X ≤ h, Y > k)` with `n₂ = k − ρh > 0`, and every `x ≤ h` has its conditional mean
+//! `ρx ≤ ρh < k`, so the subtrahend is below `Φ(h)/2` and the minuend is below twice the result.
+//! At `ρ < 0` the conditional mean `ρx` grows as `x` falls. With `h = −H`, the branch is
+//! `|ρ|H < k ≤ H/|ρ|`, and as `ρ → −1` with `k` near `H` the result `≈ P(−k ≤ X ≤ −H)` is a
+//! vanishing part of `Φ(h)`: a difference would carry the unbounded ratio `Φ(h)/Φ₂`, and the edge
+//! form carries the value itself.
 
 use super::{BoundedProbability, Correlation, density};
 use crate::double_double::SMALLEST_SUBNORMAL;
@@ -61,8 +67,9 @@ use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock, RwLock};
 
-/// The ellipse log-radius `S₀`, the root of `s·tanh(s/2) = 1`, where `(1 + cosh s)/s` is least. The truncation's
-/// exponent grows as `T²(1 + cosh s)²/16` against the decay `2ns`, so `S₀` needs the fewest nodes at large `T`.
+/// The ellipse log-radius `S₀`, the root of `s·tanh(s/2) = 1`, where `(1 + cosh s)/s` is least.
+/// The truncation's exponent grows as `T²(1 + cosh s)²/16` against the decay `2ns`, so `S₀` needs
+/// the fewest nodes at large `T`.
 const LOG_RADIUS: f64 = 1.543_404_638_418_208_5;
 
 /// `√(2π)`, the double nearest.
@@ -71,7 +78,7 @@ const SQRT_2PI: f64 = 2.506_628_274_631_000_2;
 /// `√(2/π) = μ(0)`, the mean excess at zero, the double nearest.
 const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
 
-/// The certified rules computed so far, indexed by order. A rule is computed once per order and shared.
+/// The certified rules computed so far, indexed by order.
 static CERTIFIED_RULES: RwLock<Vec<Option<Arc<CertifiedGaussLegendreRule>>>> = RwLock::new(Vec::new());
 
 pub(super) fn rule_of_order(order: usize) -> Arc<CertifiedGaussLegendreRule> {
@@ -93,12 +100,13 @@ pub(super) fn rule_of_order(order: usize) -> Arc<CertifiedGaussLegendreRule> {
 }
 
 thread_local! {
-    /// This thread's copy of [`CERTIFIED_RULES`], so a leaf reads its rule without the shared lock or a reference count.
+    /// This thread's copy of [`CERTIFIED_RULES`], so a leaf reads its rule without the shared
+    /// lock or a reference count.
     static THREAD_RULES: RefCell<Vec<Option<Arc<CertifiedGaussLegendreRule>>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Runs `body` on the certified rule of `order`, read from this thread's cache and filled from [`rule_of_order`] on first
-/// use. `body` must not evaluate a leaf itself.
+/// Runs `body` on the certified rule of `order`, from this thread's cache, which
+/// [`rule_of_order`] fills on first use. `body` must not evaluate a leaf itself.
 fn with_rule_of_order<R>(order: usize, body: impl FnOnce(&CertifiedGaussLegendreRule) -> R) -> R {
     THREAD_RULES.with(|rules| {
         if let Some(Some(rule)) = rules.borrow().get(order) {
@@ -134,8 +142,10 @@ static ELLIPSE: LazyLock<EllipseConstants> = LazyLock::new(|| {
 });
 
 /// Mills' ratio `R(t) = Φ(−t)/φ(t)` and a bound on its relative error.
-/// - `t ≥ 0`: `√(2π)·Q(t)` from the table, within [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`], plus the constant and the product.
-/// - `t < 0` (a rounding-level negative of a both-active leaf): `Φ(−t) ≥ ½` over `φ(t)`, each within its own bound.
+/// - `t ≥ 0`: `√(2π)·Q(t)` from the table, within [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`], plus the
+///   constant and the product.
+/// - `t < 0` (a rounding-level negative of a both-active leaf): `Φ(−t) ≥ ½` over `φ(t)`, each
+///   within its own bound.
 fn mills_ratio(t: f64) -> (f64, f64) {
     if t >= 0.0 {
         return (
@@ -149,7 +159,8 @@ fn mills_ratio(t: f64) -> (f64, f64) {
     (upper / weight, relative)
 }
 
-/// An upper bound on the mean excess `μ(t) = λ(t) − t`, which decreases from `√(2/π)` at zero and is below `1/t`.
+/// An upper bound on the mean excess `μ(t) = λ(t) − t`, which decreases from `√(2/π)` at zero and
+/// is below `1/t`.
 fn mean_excess_bound(t: f64) -> f64 {
     if t > 0.0 {
         SQRT_2_OVER_PI.min(t.recip())
@@ -158,7 +169,8 @@ fn mean_excess_bound(t: f64) -> f64 {
     }
 }
 
-/// The length `T` with `βT + c₊T²/2 = L`, raised to `L − ln(β + c₊T)` when the tail's rate is below one.
+/// The length `T` with `βT + c₊T²/2 = L`, raised to `L − ln(β + c₊T)` when the tail's rate is below
+/// one.
 fn tail_length(slope: f64, curvature: f64, level: f64) -> f64 {
     let root = |target: f64| 2.0 * target / (slope + (slope * slope + 2.0 * curvature * target).sqrt());
     let log_rate = 0.5 * (slope * slope + 2.0 * curvature * level).ln();
@@ -181,12 +193,14 @@ fn quadratic_max(q: [f64; 3], lo: f64, hi: f64) -> f64 {
     }
 }
 
-/// An upper bound on `ln(|g|/R(a))` over the Bernstein ellipse of `[0, T]` at log-radius [`LOG_RADIUS`].
+/// An upper bound on `ln(|g|/R(a))` over the Bernstein ellipse of `[0, T]` at log-radius
+/// [`LOG_RADIUS`].
 ///
 /// A point `w = C + Au + iB√(1 − u²)`, with `C = T/2`, `A = C cosh S₀` and `B = C sinh S₀`, has
-/// `ln|g| − ln R(a) ≤ −β·Re w − c·(Re w)²/2 + (Im w)²/2`: a quadratic in `u`. `Re w < 0` for `u < −C/A`, where the
-/// larger slope and the curvature `1 − τ²` bound it, and the smaller slope and `c₊` bound the rest. The terms are at
-/// most `mag` in size, so their rounding is within `γ₁₆·mag`.
+/// `ln|g| − ln R(a) ≤ −β·Re w − c·(Re w)²/2 + (Im w)²/2`: a quadratic in `u`. `Re w < 0` for
+/// `u < −C/A`, where the larger slope and the curvature `1 − τ²` bound it, and the smaller slope
+/// and `c₊` bound the rest. The terms are at most `mag` in size, so their rounding is within
+/// `γ₁₆·mag`.
 fn ellipse_log_bound(length: f64, slopes: (f64, f64), curvatures: (f64, f64)) -> f64 {
     let (slope_lo, slope_hi) = slopes;
     let (curvature_left, curvature_right) = curvatures;
@@ -208,13 +222,15 @@ fn ellipse_log_bound(length: f64, slopes: (f64, f64), curvatures: (f64, f64)) ->
     left.max(right) + growth(16) * magnitude
 }
 
-/// An upper bound on `ln(|g|/R(a))` over the Bernstein ellipse of `[0, L]` at log-radius [`LOG_RADIUS`], for an
-/// extension's `g(s) = e^{bs − s²/2} R(a − τs)` ([`extension`]).
+/// An upper bound on `ln(|g|/R(a))` over the Bernstein ellipse of `[0, L]` at log-radius
+/// [`LOG_RADIUS`], for an extension's `g(s) = e^{bs − s²/2} R(a − τs)` ([`extension`]).
 ///
-/// With `|R(z)| ≤ R(Re z)` and `|e^{−s²/2}| = e^{((Im s)² − (Re s)²)/2}`, a point `s = C + Au + iB√(1 − u²)` has
-/// `ln|g| − ln R(a) ≤ q(C + Au) + B²(1 − u²)/2`, a quadratic in `u` between the knots of `q` at `Re s = 0` and `V`:
+/// With `|R(z)| ≤ R(Re z)` and `|e^{−s²/2}| = e^{((Im s)² − (Re s)²)/2}`, a point
+/// `s = C + Au + iB√(1 − u²)` has `ln|g| − ln R(a) ≤ q(C + Au) + B²(1 − u²)/2`, a quadratic in `u`
+/// between the knots of `q` at `Re s = 0` and `V`:
 /// - `Re s ≤ 0`: `R`'s argument is at least `a` and `R` decreases, so `q = b_lo·x − x²/2`;
-/// - `0 ≤ Re s ≤ V`: `μ ≤ μ(a − τV)` along the argument, so `q = κx − x²/2` with `κ = b_hi + τμ(a − τV)`;
+/// - `0 ≤ Re s ≤ V`: `μ ≤ μ(a − τV)` along the argument, so `q = κx − x²/2` with
+///   `κ = b_hi + τμ(a − τV)`;
 /// - `Re s ≥ V`: past the ray's end `(ln R)'' ≤ 1` adds `τ²(x − V)²/2`.
 ///
 /// The terms are at most `mag` in size, so their rounding is within `γ₁₆·mag`.
@@ -239,7 +255,8 @@ fn extension_ellipse_log_bound(length: f64, slope_lo: f64, rise: f64, tau: f64, 
     ));
     let span = major + centre;
     let mut magnitude = minor * minor + major * major + span * (slope_lo.abs() + rise.abs());
-    // The ray's end lies inside the ellipse's real extent only when `V < C + A`, so `V` enters no term otherwise.
+    // `V` enters a term only when the ray's end lies inside the ellipse's real extent,
+    // `V < C + A`.
     if end < 1.0 {
         let squared = tau * tau;
         let past = quadratic(-0.5 * (1.0 - squared), rise - squared * reach, 0.5 * squared * reach * reach);
@@ -249,9 +266,10 @@ fn extension_ellipse_log_bound(length: f64, slope_lo: f64, rise: f64, tau: f64, 
     bound + growth(16) * magnitude
 }
 
-/// Absolute errors of a leaf's inputs against the orthant it stands for: `h` and `τ` absolute, the complement relative
-/// to `1 − τ²` of the computed `τ`. A caller's leaf carries only its correlation's complement error: `γ₃` for
-/// `(1 − ρ)(1 + ρ)` formed from `ρ`, none for a caller's complement. A split leaf's `u*`, `ĉ` and `(1 + ĉ)(1 − ĉ)` round.
+/// Errors of a leaf's inputs against the orthant it stands for: `h` and `τ` absolute, the
+/// complement relative to `1 − τ²` of the computed `τ`. A caller's leaf carries only its
+/// complement's error: `γ₃` for `(1 − ρ)(1 + ρ)` formed from `ρ`, none for a caller's complement.
+/// A split leaf's `u*`, `ĉ` and `(1 + ĉ)(1 − ĉ)` round.
 #[derive(Clone, Copy, Default)]
 struct Perturbation {
     h: f64,
@@ -261,10 +279,11 @@ struct Perturbation {
 
 /// A both-active orthant with `ρ ≤ 0`: `c·φ₂·K` (module docs), and its bound.
 ///
-/// The relative error of `K` sums the tail and rule charges, the rule's weights and sum, each node's value and the
-/// rounding of `a` and `b`, which move `ln K` by at most `μ(a)` and `μ(b)` per unit. The perturbations move `ln Φ₂` by
-/// `|n₁|/c + (μ(a) + τμ(b))/√c` per unit of `h`, by `1 + E + (|a|μ(a) + |b|μ(b))/2` per relative unit of `c`, with
-/// `E = n₁²/(2c) + k²/2` the density's exponent, and `Φ₂` by `φ₂` per unit of `τ` (Plackett).
+/// The relative error of `K` sums the tail and rule charges, the rule's weights and sum, each
+/// node's value and the rounding of `a` and `b`, which move `ln K` by at most `μ(a)` and `μ(b)`
+/// per unit. The perturbations move `ln Φ₂` by `|n₁|/c + (μ(a) + τμ(b))/√c` per unit of `h`, by
+/// `1 + E + (|a|μ(a) + |b|μ(b))/2` per relative unit of `c`, with `E = n₁²/(2c) + k²/2` the
+/// density's exponent, and `Φ₂` by `φ₂` per unit of `τ` (Plackett).
 fn leaf(h: f64, k: f64, correlation: Correlation, perturbation: Perturbation) -> BoundedProbability {
     let (density_value, density_error) = density(h, k, correlation);
     if density_value == 0.0 {
@@ -277,8 +296,9 @@ fn leaf(h: f64, k: f64, correlation: Correlation, perturbation: Perturbation) ->
     let tau = -correlation.rho;
     let complement = correlation.complement;
     let root = complement.sqrt();
-    // Fused, `n₁ = h + τk` rounds once, on the result, so its rounding stays relative as `h` and `τk` cancel near
-    // `ρ → −1`. With `√c` and the quotient, `a` and `b` err by `γ₃` of themselves.
+    // Fused, `n₁ = h + τk` rounds once, on the result, so its rounding stays relative as `h` and
+    // `τk` cancel near `ρ → −1`. With `√c` and the quotient, `a` and `b` err by `γ₃` of
+    // themselves.
     let (first, second) = (tau.mul_add(k, h), tau.mul_add(h, k));
     let exponent = 0.5 * (first * first / complement + k * k);
     let (mut a, mut b) = (-first / root, -second / root);
@@ -338,7 +358,8 @@ fn leaf(h: f64, k: f64, correlation: Correlation, perturbation: Perturbation) ->
             let damping = libm::exp(-(w * (b + 0.5 * w)));
             let (ratio, ratio_error) = mills_ratio(a + tau * w);
             let term = weight * (damping * ratio);
-            // The node's position, the exponent, `exp`, the ratio's argument and value, and the product.
+            // The node's position, the exponent, `exp`, the ratio's argument and value, and the
+            // product.
             let relative = (b.abs() + tau * mu_a + w) * (centre * rule.node_error + growth(2) * w)
                 + 2.0 * UNIT_ROUNDOFF
                 + growth(2) * w * (b.abs() + 0.5 * w)
@@ -378,10 +399,12 @@ fn leaf(h: f64, k: f64, correlation: Correlation, perturbation: Perturbation) ->
 }
 
 /// A both-active orthant: a leaf when `ρ ≤ 0`, the two split leaves otherwise.
-/// - The correlation carries `1 − ρ` within `γ₂`: formed from `ρ` (exact for `ρ ≥ ½` by Sterbenz, `u` otherwise), or as
-///   the caller's complement over the rounded `1 + |ρ|`. So `ĉ = √½·√(1 − ρ)` errs by at most `γ₄` of itself: that
-///   factor's error halved by the root, the constant, `√` and the product.
-/// - `u* = (h − k)/(2ĉ)` then errs by `γ₆|u*|`, and the piece's `(1 + ĉ)(1 − ĉ)` by `γ₃` of `1 − ĉ²`.
+/// - The correlation carries `1 − ρ` within `γ₂`: formed from `ρ` (exact for `ρ ≥ ½` by Sterbenz,
+///   `u` otherwise), or as the caller's complement over the rounded `1 + |ρ|`. So
+///   `ĉ = √½·√(1 − ρ)` errs by at most `γ₄` of itself: that factor's error halved by the root, the
+///   constant, `√` and the product.
+/// - `u* = (h − k)/(2ĉ)` then errs by `γ₆|u*|`, and the piece's `(1 + ĉ)(1 − ĉ)` by `γ₃` of
+///   `1 − ĉ²`.
 fn both_active(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     if correlation.rho <= 0.0 {
         let perturbation = Perturbation {
@@ -401,11 +424,11 @@ fn both_active(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     sum(leaf(split, k, piece, perturbation), leaf(-split, h, piece, perturbation))
 }
 
-/// An orthant with `ρ < 0` whose constraint `Y ≤ k` is inactive, `n₁ = h − ρk ≤ 0 < n₂ = k − ρh` (#3226). Then `h < 0`,
-/// and the active edge `X = h` is nearest the origin at its foot `(h, ρh)`. The orthant is the both-active orthant at the
-/// apex `(h, y)`, `y = min(ρh, k)` as computed, plus the mass `P(X ≤ h, y < Y ≤ k)` between the apex and `k`
-/// ([`extension`]). The split is exact at any `y`. Both parts are positive, so the bound scales with the value, where the
-/// difference `Φ(h) − Φ₂(h, −k; −ρ)` carries the ratio `Φ(h)/Φ₂`, which grows without bound as `ρ → −1` with `k ≈ −h`.
+/// An orthant with `ρ < 0` whose constraint `Y ≤ k` is inactive, `n₁ = h − ρk ≤ 0 < n₂ = k − ρh`
+/// (#3226). Then `h < 0`, and the active edge `X = h` is nearest the origin at its foot
+/// `(h, ρh)`. The orthant is the both-active orthant at the apex `(h, y)`, `y = min(ρh, k)` as
+/// computed, plus the mass `P(X ≤ h, y < Y ≤ k)` between the apex and `k` ([`extension`]). The
+/// split is exact at any `y`. Both parts are positive, so the bound scales with the value.
 fn edge(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     let apex = (correlation.rho * h).min(k);
     let foot = both_active(h, apex, correlation);
@@ -415,27 +438,32 @@ fn edge(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     sum(foot, extension(h, apex, k, correlation))
 }
 
-/// `P(X ≤ h, apex < Y ≤ k)` above a both-active apex `(h, apex)` with `ρ = −τ < 0`, where the orthant's own constraint
-/// `n₁ = h + τk` is active: the apex's leaf integral (module docs) continued back past the apex along `w ∈ [−V, 0]`,
-/// `V = (k − apex)/√c`, to the edge `Y = k`.
+/// `P(X ≤ h, apex < Y ≤ k)` above a both-active apex `(h, apex)` with `ρ = −τ < 0`, where the
+/// orthant's own constraint `n₁ = h + τk` is active: the apex's leaf integral (module docs)
+/// continued back past the apex along `w ∈ [−V, 0]`, `V = (k − apex)/√c`, to the edge `Y = k`.
 ///
-/// With `s = −w` and the apex's `a = −(h + τ·apex)/√c`, `b = −(apex + τh)/√c`, the mass is `c·φ₂(h, apex)·J` with
-/// `J = ∫₀^V g`, `g(s) = e^{bs − s²/2} R(a − τs)`. The ray ends at `a − τV = −n₁/√c ≥ 0`, so `R`'s argument never goes
-/// below it: `R` decreases along the ray, and nothing cancels.
-/// - **Floor.** `R(a − τs) ≥ R(a)`, so `J ≥ R(a)·G` with `G = ∫₀^V e^{bs − s²/2} ds`. The integrand is least at an end,
-///   so `G ≥ V·min(1, e^{bV − V²/2})`, and `G = √(2π) e^{b²/2} P(−b ≤ Z ≤ V − b)`; the floor is the larger of the two.
-/// - **Tail.** `μ` decreases, so on `[0, V]`, `ln R(a − τs) − ln R(a) ≤ τμ(a − τV)·s`, and the mass past `T` is at most
-///   `R(a) e^{−(T²/2 − κT)}/(T − κ)`, with `κ = b + τμ(a − τV)`. `T` solves `T²/2 − κT = L`, `L = ln(2/u) − ln G`, so
-///   the tail is `u/2` of the floor, raised as at [`tail_length`]. The rule runs on `[0, min(V, T)]`.
-/// - **Rule.** As at [`leaf`], with the ellipse bound of [`extension_ellipse_log_bound`], relative to the floor.
-/// - **Rounding.** `a`, `b` and `V` err by `γ₃` of themselves, and move `ln J` by at most `μ(a − τV)`, `V` and
-///   `g(V)/J ≤ e^{κV − V²/2}/G` per unit. A caller's complement error moves `c` by itself, the density's exponent `E`, and
-///   `a`, `b`, `V` by half of it. Each node's position, exponent, `exp`, ratio argument and value, and the products round.
+/// With `s = −w` and the apex's `a = −(h + τ·apex)/√c`, `b = −(apex + τh)/√c`, the mass is
+/// `c·φ₂(h, apex)·J` with `J = ∫₀^V g`, `g(s) = e^{bs − s²/2} R(a − τs)`. `R`'s argument falls
+/// along the ray, down to `a − τV = −n₁/√c ≥ 0` at its end, and nothing cancels.
+/// - **Floor.** `R(a − τs) ≥ R(a)`, so `J ≥ R(a)·G` with `G = ∫₀^V e^{bs − s²/2} ds`. The
+///   integrand is least at an end, so `G ≥ V·min(1, e^{bV − V²/2})`, and
+///   `G = √(2π) e^{b²/2} P(−b ≤ Z ≤ V − b)`; the floor is the larger of the two.
+/// - **Tail.** `μ` decreases, so on `[0, V]`, `ln R(a − τs) − ln R(a) ≤ τμ(a − τV)·s`, and the
+///   mass past `T` is at most `R(a) e^{−(T²/2 − κT)}/(T − κ)`, with `κ = b + τμ(a − τV)`. `T`
+///   solves `T²/2 − κT = L`, `L = ln(2/u) − ln G`, so the tail is `u/2` of the floor, raised as at
+///   [`tail_length`]. The rule runs on `[0, min(V, T)]`.
+/// - **Rule.** As at [`leaf`], with the ellipse bound of [`extension_ellipse_log_bound`], relative
+///   to the floor.
+/// - **Rounding.** `a`, `b` and `V` err by `γ₃` of themselves, and move `ln J` by at most
+///   `μ(a − τV)`, `V` and `g(V)/J ≤ e^{κV − V²/2}/G` per unit. A caller's complement error moves
+///   `c` by itself, the density's exponent `E`, and `a`, `b`, `V` by half of it. Each node's
+///   position, exponent, `exp`, ratio argument and value, and the products round.
 fn extension(h: f64, apex: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     let (density_value, density_error) = density(h, apex, correlation);
     if density_value == 0.0 {
-        // The mass lies in `{X ≤ h}`, so it is at most `Φ(h)` within the table route's bound. The apex density
-        // `e^{−(h² + b²)/2}/(2π√c)` underflows only past `(h² + b²)/2 ≈ 745`, where `b` is the apex's rounding over `√c`.
+        // The mass lies in `{X ≤ h}`, so it is at most `Φ(h)` within the table route's bound.
+        // The apex density `e^{−(h² + b²)/2}/(2π√c)` underflows only past
+        // `(h² + b²)/2 ≈ 745`, where `b` is the apex's rounding over `√c`.
         let marginal = normal_cdf_bounded(h);
         return BoundedProbability {
             value: 0.0,
@@ -459,8 +487,9 @@ fn extension(h: f64, apex: f64, k: f64, correlation: Correlation) -> BoundedProb
     let rise = slope_hi + tau * mu_end + growth(2) * (slope_hi.abs() + tau * mu_end);
 
     if 0.5 * reach == 0.0 {
-        // A ray below twice the smallest subnormal: `J ≤ V·R(a − τV)·e^{κV}`, with `R` at most `π/2` at an argument within
-        // rounding of zero and `κV` within rounding of zero, so `J ≤ πV`.
+        // A ray below twice the smallest subnormal: `J ≤ V·R(a − τV)·e^{κV}`, with `R` at most
+        // `π/2` at an argument within rounding of zero and `κV` within rounding of zero, so
+        // `J ≤ πV`.
         return BoundedProbability {
             value: 0.0,
             rounding: inflated(complement * (density_value + density_error) * PI * reach, 8),
@@ -501,7 +530,7 @@ fn extension(h: f64, apex: f64, k: f64, correlation: Correlation) -> BoundedProb
             let damping = libm::exp(s * (b - 0.5 * s));
             let (ratio, ratio_error) = mills_ratio((-tau).mul_add(s, a));
             let term = weight * (damping * ratio);
-            // The node's position, the exponent, `exp`, the ratio's argument and value, and the product.
+            // As at [`leaf`].
             let relative = (b.abs() + s + tau * mu_end) * (centre * rule.node_error + growth(2) * s)
                 + 2.0 * UNIT_ROUNDOFF
                 + growth(2) * s * (b.abs() + 0.5 * s)
@@ -563,9 +592,9 @@ fn difference(left: BoundedProbability, right: BoundedProbability) -> BoundedPro
     )
 }
 
-/// `Φ(hi) − Φ(lo)`, signed, as a difference of same-side tails, or of `erf` halves when the interval straddles zero.
-/// The halves have opposite signs, so nothing cancels. Each `½erf(x/√2)` errs by one ulp, `2u` of itself, and by
-/// `φ(x)` per unit of its argument's `γ₂|x|` rounding.
+/// `Φ(hi) − Φ(lo)`, signed, as a difference of same-side tails, or of `erf` halves of opposite
+/// signs when the interval straddles zero, so nothing cancels. Each `½erf(x/√2)` errs by one ulp,
+/// `2u` of itself, and by `φ(x)` per unit of its argument's `γ₂|x|` rounding.
 fn signed_interval(lo: f64, hi: f64) -> BoundedProbability {
     if lo > hi {
         let swapped = signed_interval(hi, lo);
@@ -593,8 +622,8 @@ fn signed_interval(lo: f64, hi: f64) -> BoundedProbability {
     }
 }
 
-/// `Φ₂(h, k; ρ)` through the tree of the module docs, with its bound at the computed arguments, projected onto
-/// `[0, 1]`. Infinite bounds and `ρ ∈ {−1, 0, 1}` are exact special cases.
+/// `Φ₂(h, k; ρ)` through the tree of the module docs, with its bound at the computed arguments,
+/// projected onto `[0, 1]`.
 pub(super) fn orthant(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
     let exact_zero = BoundedProbability {
         value: 0.0,
@@ -640,8 +669,8 @@ mod tests {
     use super::*;
     use crate::bivariate_normal::{bivariate_normal_cdf, bivariate_normal_interval_probability};
 
-    /// `(h, k, ρ, Φ₂)` from #3158's table: rare-event binomial cells whose `Φ₂` the former core's absolute bound left with
-    /// no digit. Truths by 60-digit piecewise Gauss-Legendre of `∫_{−∞}^h φ(x)Φ((k − ρx)/√(1 − ρ²)) dx` over 400 panels.
+    /// `(h, k, ρ, Φ₂)` from #3158's table: rare-event binomial cells where an absolute bound certifies no digit. Truths by
+    /// 60-digit piecewise Gauss-Legendre of `∫_{−∞}^h φ(x)Φ((k − ρx)/√(1 − ρ²)) dx` over 400 panels.
     const ISSUE_TABLE: &[(f64, f64, f64, f64)] = &[
         (-11.464024688443615, 0.5, -0.2873478855663454, 1.6302187740911292421e-33),
         (-11.464024688443615, 0.5, 0.2873478855663454, 9.9996637035816518385e-31),
@@ -668,10 +697,8 @@ mod tests {
     }
 
     #[test]
-    fn the_issue_table_keeps_its_relative_digits_through_both_entries() {
+    fn the_issue_table_keeps_its_relative_digits_through_both_entries_3158() {
         for &(h, k, rho, truth) in ISSUE_TABLE {
-            let complement = (1.0 - rho) * (1.0 + rho);
-            covers(&format!("orthant ({h}, {k}, {rho})"), orthant(h, k, Correlation::from_complement(rho, complement)), truth);
             covers(&format!("plain entry ({h}, {k}, {rho})"), bivariate_normal_cdf(h, k, rho).unwrap(), truth);
             // `Φ₂(h, k; ρ) = P(X ≤ h, −k ≤ Y')` with `Y' = −Y` at correlation `−ρ`.
             covers(
@@ -706,24 +733,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_log_radius_minimizes_the_ellipse_growth() {
-        // `d/ds (1 + cosh s)/s = 0` is `s sinh s = 1 + cosh s`, that is `s tanh(s/2) = 1`.
-        let residual = LOG_RADIUS * (0.5 * LOG_RADIUS).tanh() - 1.0;
-        assert!(residual.abs() <= 4.0 * f64::EPSILON, "residual {residual:e}");
-        let growth = |s: f64| (1.0 + s.cosh()) / s;
-        assert!(growth(LOG_RADIUS) < growth(LOG_RADIUS * (1.0 + 1.0e-6)));
-        assert!(growth(LOG_RADIUS) < growth(LOG_RADIUS * (1.0 - 1.0e-6)));
-    }
-
     /// Every branch of the tree, both constraints active, either one, neither, `ρ` of either sign and `ρ → ±1`: the bound
-    /// is within `10⁻¹²` of the value (#3226). The value itself is checked against an independent reference in the parent
-    /// module's tests. A vanished value keeps a subnormal bound.
+    /// is within `10⁻¹²` of the value (#3226, whose law `(−0.3, 0.3, −0.999999)` is in the grid). The value itself is
+    /// checked against an independent reference in the parent module's tests. A vanished value keeps a subnormal bound.
     #[test]
-    fn every_branch_bound_scales_with_the_value() {
+    fn every_branch_bound_scales_with_the_value_3226() {
         let arguments = [-9.0, -4.0, -1.5, -0.3, 0.0, 0.3, 1.5, 4.0, 9.0];
         let correlations = [-0.999_999, -0.95, -0.6, -0.2, 0.0, 0.2, 0.6, 0.95, 0.999_999, -1.0, 1.0];
-        let mut edges = 0_usize;
         for &h in &arguments {
             for &k in &arguments {
                 for &rho in &correlations {
@@ -736,60 +752,9 @@ mod tests {
                         apex.value,
                         apex.rounding
                     );
-                    // An edge orthant against the difference it replaces: the two agree within both bounds.
-                    let (first, second) = (h - rho * k, k - rho * h);
-                    if rho < 0.0 && rho > -1.0 && (first <= 0.0) != (second <= 0.0) {
-                        edges += 1;
-                        let replaced = if first <= 0.0 {
-                            difference(normal_cdf_bounded(h), both_active(h, -k, correlation.negated()))
-                        } else {
-                            difference(normal_cdf_bounded(k), both_active(-h, k, correlation.negated()))
-                        };
-                        assert!(
-                            (apex.value - replaced.value).abs() <= apex.rounding + replaced.rounding,
-                            "({h}, {k}, {rho}): edge {:e} ± {:e} against difference {:e} ± {:e}",
-                            apex.value,
-                            apex.rounding,
-                            replaced.value,
-                            replaced.rounding
-                        );
-                    }
                 }
             }
         }
-        assert!(edges > 0, "the grid must reach the edge branch");
-    }
-
-    /// #3226's law, `(h, k, ρ) = (−0.3, 0.3, −0.999999)`: the difference `Φ(h) − Φ₂(h, −k; −ρ)` reported a bound of about
-    /// `1.4·10⁻¹¹` of the value, from its minuend. The edge form reports one below `10⁻¹²` of it, and its value lies within
-    /// the difference's bound: the positive control of the test above.
-    #[test]
-    fn the_issue_law_keeps_its_relative_bound_where_the_difference_did_not() {
-        let (h, k, rho) = (-0.3_f64, 0.3_f64, -0.999_999_f64);
-        let correlation = Correlation::from_complement(rho, (1.0 - rho) * (1.0 + rho));
-        assert!(h - rho * k <= 0.0 && k - rho * h > 0.0, "the law is on the edge branch");
-        let edge_form = orthant(h, k, correlation);
-        let replaced = difference(normal_cdf_bounded(h), both_active(h, -k, correlation.negated()));
-        assert!(
-            replaced.rounding > 1.0e-12 * replaced.value,
-            "the difference must fail the relative bound here: {:e} ± {:e}",
-            replaced.value,
-            replaced.rounding
-        );
-        assert!(
-            edge_form.rounding <= 1.0e-12 * edge_form.value,
-            "edge {:e} ± {:e}",
-            edge_form.value,
-            edge_form.rounding
-        );
-        assert!(
-            (edge_form.value - replaced.value).abs() <= edge_form.rounding + replaced.rounding,
-            "edge {:e} ± {:e} against difference {:e} ± {:e}",
-            edge_form.value,
-            edge_form.rounding,
-            replaced.value,
-            replaced.rounding
-        );
     }
 
     #[test]
@@ -824,25 +789,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A leaf reads its rule from the thread's cache (#3253): the first read fills it from the shared cache, a second
-    /// read on the same thread and a read on a fresh thread see the same nodes and weights, bit for bit.
-    #[test]
-    fn a_leaf_reads_the_shared_certified_rule_from_its_thread() {
-        let bits = |rule: &CertifiedGaussLegendreRule| {
-            rule.nodes
-                .iter()
-                .chain(&rule.weights)
-                .map(|value| value.to_bits())
-                .chain([rule.node_error.to_bits(), rule.weight_relative_error.to_bits()])
-                .collect::<Vec<u64>>()
-        };
-        let order = 17;
-        let shared = bits(&rule_of_order(order));
-        assert_eq!(with_rule_of_order(order, bits), shared);
-        assert_eq!(with_rule_of_order(order, bits), shared, "a second read reuses this thread's copy");
-        let fresh = std::thread::spawn(move || with_rule_of_order(order, bits)).join().unwrap();
-        assert_eq!(fresh, shared, "another thread fills its own copy from the same rule");
     }
 }

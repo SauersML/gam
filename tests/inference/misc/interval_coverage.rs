@@ -452,32 +452,6 @@ fn gamma_predictive_interval_covers_new_observation_at_nominal() {
     .assert_coverage();
 }
 
-#[test]
-fn beta_predictive_interval_covers_new_observation_at_nominal() {
-    Case {
-        family: "beta",
-        seed: 0x1891_BE_7A_C0DE,
-        center: -0.5..0.5,
-        inverse_link: logistic,
-        draw: |mu, rng| rng.beta(12.0 * mu, 12.0 * (1.0 - mu)),
-        ..POISSON
-    }
-    .assert_coverage();
-}
-
-#[test]
-fn tweedie_predictive_interval_covers_new_observation_at_nominal() {
-    Case {
-        family: "tweedie(p=1.5)",
-        seed: 0x1891_7E_ED1E_00,
-        center: 0.7..1.6,
-        amplitude: 0.35..0.7,
-        draw: |mu, rng| rng.tweedie(mu, 1.5, 0.6),
-        ..POISSON
-    }
-    .assert_coverage();
-}
-
 /// From level 0.8 up every set here is `{0, 1}`, which cannot miss. At these
 /// levels most are a single class, which can.
 #[test]

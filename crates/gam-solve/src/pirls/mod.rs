@@ -45,7 +45,7 @@ mod bernoulli_log_jet_3317_tests;
 #[cfg(test)]
 mod gaussian_row_log_free_tests;
 #[cfg(test)]
-mod negative_curvature_saddle_3318_tests;
+mod likelihood_rows_tests;
 #[cfg(test)]
 mod residuals_tests;
 #[cfg(test)]
@@ -62,15 +62,12 @@ mod tests;
 // named re-exports so their exact visibility — and crate-facing `pub` API — is
 // preserved; globbing them too would double-import every name listed there.
 pub(crate) use curvature::*;
-pub use curvature::row_likelihood_derivatives;
+pub use curvature::{LikelihoodRows, likelihood_rows};
 pub use deviance::*;
 pub(crate) use dispersion::*;
 pub(crate) use family_state::*;
-// Shared with `gam-inference`'s HMC entry points (count responses) and with the
-// bounded coefficient path in `gam-models` (reciprocal links).
-pub use family_state::{
-    certify_count_responses, reciprocal_power_link, require_reciprocal_link_domain,
-};
+// Shared with `gam-inference`'s HMC entry points.
+pub use family_state::certify_count_responses;
 pub(crate) use gam_working_model::*;
 pub(crate) use generic_edm::*;
 pub(crate) use log_link_working_state::LogLinkRule;

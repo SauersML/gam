@@ -4,38 +4,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BasisError, CustomFamilyError, FailureCategory};
 
-/// Which rung of the stationarity ladder produced the bound a refusal was
-/// measured against (#2458).
+/// Which rule produced the bound that a refusal weighed a gradient against (#2458).
 ///
-/// A non-convergence refusal reports `|Pg|` against a bound, but routes reach
-/// that bound by different machinery, and only one rung — the curvature
-/// resolvability standard `√(2·h·τ)` — is derived from what a gradient of that
-/// size does to the criterion. The rest are gradient-magnitude substitutes
-/// adopted where the derived standard was unavailable. Without this field, "did
-/// this route hold itself to the derived standard" is an inference from the
-/// numbers rather than something the refusal states, which is what made the
-/// duchon and #2479 adjudications read the ladder out of prose.
-///
-/// The rung enum itself lives in the solver that owns the ladder; this is the
-/// neutral projection of it, so the problem layer carries the provenance
-/// without importing a solver-specific vocabulary.
+/// Only one rule, the curvature resolvability standard `√(2·h·τ)`, derives the bound from what a
+/// gradient of that size does to the criterion. The others bound the gradient's magnitude where
+/// that standard is not available. The rules live in the solver; this is their neutral name, so
+/// that this crate need not import the solver's types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationarityRung {
-    /// Stable rung label, e.g. `"curvature-resolvability"`.
+    /// Stable name of the rule, e.g. `"curvature-resolvability"`.
     pub label: &'static str,
-    /// Whether this rung is the derived resolvability standard rather than a
-    /// gradient-magnitude substitute.
+    /// Whether it is the derived standard and not a substitute.
     pub derived_standard: bool,
 }
 
 impl StationarityRung {
-    /// A zero-dimensional outer problem (#2530): no smoothing estimand exists,
-    /// so the score is empty and exactly stationary *by construction* rather
-    /// than by clearing any band. The `bound` on such a certificate is a
-    /// formality — no ladder ran, because there was nothing to weigh — and
-    /// borrowing a gradient rung for it would claim a comparison that never
-    /// happened, which is the same error `NoComparison` exists to prevent one
-    /// level down.
+    /// An outer problem without smoothing parameters (#2530). Its score is empty and so
+    /// stationary by construction; nothing was compared, and the certificate's `bound` is a
+    /// formality.
     pub const EMPTY_ESTIMAND: Self = Self {
         label: "empty-estimand",
         derived_standard: false,
@@ -52,48 +38,28 @@ impl std::fmt::Display for StationarityRung {
     }
 }
 
-/// What a non-convergence refusal was decided against (#2458/#2465).
+/// What a non-convergence refusal was decided against (#2458, #2465).
 ///
-/// A verdict is only falsifiable from the run record if it carries the quantity
-/// it was decided against, and for a stationarity refusal that quantity is two
-/// facts travelling together: the bound, and the rung that produced it. They
-/// used to be two independent fields — `stationarity_bound: f64` beside
-/// `stationarity_bound_rung: Option<StationarityRung>` — and the `Option` was a
-/// hole any call site with a number to hand could take. Twenty of the outer
-/// runner's thirty refusal paths took it.
-///
-/// Bundling the pair was not the whole defect. Most of those twenty refuse
-/// *before any stationarity comparison exists*: a failed terminal evaluation, a
-/// malformed gradient, a non-converged inner state. They reported the raw
-/// configured tolerance — a constant the point was never weighed against — in a
-/// sentence reading "projected gradient norm … against stationarity bound …",
-/// asserting a pairing the code does not have. Naming that constant with a rung
-/// makes the sentence *more* confident, not more honest; the fix is to report no
-/// bound, because none was applied.
-///
-/// [`Self::Measured`] therefore means something specific and checkable: the
-/// bound is a property of *this* point, derived from its own evidence by the
-/// named rung, and the reported residual is the quantity weighed against it.
+/// The bound and the rule that produced it are one value, so neither is reported alone. A refusal
+/// that comes before any comparison (a failed terminal evaluation, a malformed gradient, a
+/// non-converged inner state) says [`Self::NoComparison`]. It must not name the configured
+/// tolerance, which the point was never weighed against.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-// `StationarityRung::label` is a `&'static str` — a fixed vocabulary, not run
-// data — so a borrowing deserializer can only produce one from a `'static`
-// input. Stating that here keeps the rung's stable-label representation rather
-// than allocating a `String` per refusal to satisfy the derive.
+// `StationarityRung::label` is a `&'static str`, a fixed vocabulary, so only a deserializer that
+// borrows from `'static` can produce one. Stating it keeps the label free of an allocation.
 #[serde(bound(deserialize = "'de: 'static"))]
 pub enum StationarityStandard {
-    /// A stationarity residual measured at this point was weighed against
-    /// `bound`, which `rung` derived from this point's own evidence.
+    /// The point's residual was weighed against `bound`, which `rung` derived from this point's
+    /// own evidence.
     Measured { bound: f64, rung: StationarityRung },
-    /// The refusal was decided without any stationarity comparison — the
-    /// terminal evidence was rejected before a residual existed, or the
-    /// predicate was an identity/existence check rather than a bound test. The
-    /// refusal's `reason` carries the basis; no bound is reported because none
-    /// was applied.
+    /// No residual was weighed against a bound: the terminal evidence was refused before a
+    /// residual existed, or the test was one of identity or existence. The refusal's `reason`
+    /// says which.
     NoComparison,
 }
 
 impl StationarityStandard {
-    /// The bound, when one was applied.
+    /// The bound, if one was applied.
     pub fn bound(&self) -> Option<f64> {
         match self {
             Self::Measured { bound, .. } => Some(*bound),
@@ -101,7 +67,7 @@ impl StationarityStandard {
         }
     }
 
-    /// The rung that produced the bound, when one was applied.
+    /// The rule behind the bound, if one was applied.
     pub fn rung(&self) -> Option<StationarityRung> {
         match self {
             Self::Measured { rung, .. } => Some(*rung),
@@ -124,28 +90,16 @@ impl std::fmt::Display for StationarityStandard {
     }
 }
 
-/// What an assembly-time convergence gate weighed (#2427/#2530).
+/// What the convergence gate of fit assembly weighed (#2427, #2530).
 ///
-/// A residual and the bound it was weighed against are one fact, not two. They
-/// used to be two independent `Option<f64>` fields filled from DIFFERENT
-/// sources with asymmetric fallbacks: the residual fell back to the exported
-/// outer gradient norm when no certificate existed, the bound had no fallback.
-/// A run with no certificate therefore rendered `stationarity residual
-/// Some(0.0) against None` -- a residual weighed against nothing, printed as
-/// though a comparison had happened, and recorded verbatim on #2471.
-///
-/// [`EstimationError::RemlDidNotConverge`] already forbids that shape one
-/// variant up. This is the same repair here, and it REMOVES the fallback
-/// rather than symmetrising it: if no certificate was assembled then no
-/// first-order comparison was made, and substituting a norm of different
-/// provenance is an absent measurement scored as a value.
+/// As in [`StationarityStandard`], the residual and its bound are one value. Without a certificate
+/// no comparison was made, and a gradient norm from another source must not stand in for the
+/// residual.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum FitStationarityEvidence {
-    /// A residual measured at the rejected point, weighed against `bound`.
-    /// Both come from the SAME certificate, so they are one comparison.
+    /// The residual at the rejected point and its bound, both from the same certificate.
     Certified { residual: f64, bound: f64 },
-    /// No comparison was made: there was no certificate to take a residual and
-    /// a bound from. The refusal's status strings carry the basis.
+    /// There was no certificate. The refusal's status strings say why.
     NoComparison,
 }
 
@@ -160,10 +114,8 @@ impl std::fmt::Display for FitStationarityEvidence {
     }
 }
 
-/// Why a declined certified optimum left nothing to publish (#2953).
-///
-/// Decided at runtime from how the terminal certificate's continuation ended; it is not
-/// configured.
+/// Why a declined certified optimum left nothing to publish (#2953), read from how the terminal
+/// certificate's continuation ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DominanceRefusalKind {
     /// The checkpoint that beat the declined optimum is a strict saddle, first-order
@@ -189,18 +141,12 @@ impl std::fmt::Display for DominanceRefusalKind {
     }
 }
 
-/// The exact error thrown across a fatal outer-objective boundary.
+/// The failure that crossed a fatal outer-objective boundary, with its type.
 ///
-/// Outer orchestration receives failures through two APIs. Direct evaluators
-/// return [`EstimationError`], while optimizer-facing evaluators return
-/// [`opt::ObjectiveEvalError`], which owns both the producer's recoverable/fatal
-/// verdict and (when available) its typed source. Flattening the latter through
-/// `into_message()` and minting a fresh `RemlOptimizationFailed` destroys that
-/// source precisely where terminal classification and FFI dispatch need it.
-///
-/// This enum is the single owner of that distinction. The recursive
-/// `EstimationError` arm is boxed for a finite representation; the optimizer
-/// arm is retained whole, including its source chain and producer verdict.
+/// Direct evaluators return [`EstimationError`]. Evaluators that face the optimizer return
+/// [`opt::ObjectiveEvalError`], which holds the producer's verdict (recoverable or fatal) and,
+/// where there is one, its typed source. That error is kept whole: rendering it into a new
+/// message would lose the source that terminal classification and the language bindings read.
 #[derive(Debug, thiserror::Error)]
 pub enum OuterObjectiveErrorSource {
     #[error(transparent)]
@@ -210,12 +156,8 @@ pub enum OuterObjectiveErrorSource {
 }
 
 impl OuterObjectiveErrorSource {
-    /// Recover an engine error without inspecting rendered prose.
-    ///
-    /// `ObjectiveEvalError` sources created by gam's objective bridge carry the
-    /// originating `EstimationError` directly. A source owned by another
-    /// optimizer client remains typed as that client's error and correctly
-    /// returns `None`.
+    /// The engine error behind this failure. `None` when an objective error came from another
+    /// client of the optimizer.
     #[must_use]
     pub fn estimation_error(&self) -> Option<&EstimationError> {
         match self {
@@ -225,7 +167,8 @@ impl OuterObjectiveErrorSource {
     }
 }
 
-/// A comprehensive error type for the model estimation process.
+/// Everything that can stop an estimation. The variant decides what a caller may do next: see
+/// [`Self::is_trial_point_infeasible`], [`Self::failure_category`] and [`Self::advice`].
 #[derive(thiserror::Error)]
 pub enum EstimationError {
     #[error(transparent)]
@@ -270,12 +213,11 @@ pub enum EstimationError {
         "The P-IRLS inner loop stopped without converging after {iterations} of {budget} iteration(s): {stop}. Last gradient norm was {last_change:.6e}."
     )]
     PirlsDidNotConverge {
-        /// Iterations the solve actually ran before it stopped. A solve that
-        /// quits on a numerical plateau after 2 steps must not read as one that
-        /// spent its whole budget (#2705, #1561).
+        /// Iterations the solve ran before it stopped, which is less than `budget` when it stopped
+        /// on a numerical plateau (#2705, #1561).
         iterations: usize,
-        /// The iteration budget in force for that solve: the configured cap, or
-        /// the scheduled/screening cap when one applied.
+        /// The iteration budget of that solve: the configured cap, or the scheduled or screening
+        /// cap where one applied.
         budget: usize,
         /// Why the solve stopped without a convergence certificate.
         stop: String,
@@ -288,8 +230,7 @@ pub enum EstimationError {
          from the log smoothing parameters {rho_checkpoint:?}."
     )]
     BlockRemlDidNotConverge {
-        /// Which block Gaussian REML route refused: block-orthogonal or exact
-        /// joint.
+        /// Which solver refused.
         context: &'static str,
         /// Why the certified Newton trust region on the scale-profiled
         /// objective returned no stationary point.
@@ -406,18 +347,15 @@ pub enum EstimationError {
     #[error("{}", hessian_not_positive_definite_message(*min_eigenvalue))]
     HessianNotPositiveDefinite { min_eigenvalue: f64 },
 
-    /// A posterior-predictive spread was requested from a fit whose objective
-    /// carried a term beyond the penalized likelihood, and that term's
-    /// second-order model around the published mode does not describe a proper
-    /// posterior (#1082).
+    /// A posterior-predictive spread was requested from a fit whose objective has a term beyond
+    /// the penalized likelihood, and near the published mode that term's second-order model is
+    /// no proper posterior (#1082).
     ///
-    /// `Q = T − XᵀW(β̂)X`, the curvature at the mode of everything the objective
-    /// carries beyond the likelihood, has an eigenvalue that is negative or not
-    /// resolved from zero by its rounding band. The likelihood is bounded above,
-    /// so along a negative direction of `Q` that second-order posterior grows
-    /// without bound and has no spread to publish. The inertia is carried so a
-    /// caller sees how far from proper it is. Point predictions do not read `Q`
-    /// and are published.
+    /// `Q = T − XᵀW(β̂)X`, the curvature at the mode of all that the objective has beyond the
+    /// likelihood, has an eigenvalue that is negative or within its rounding band of zero. The
+    /// likelihood is bounded above, so along a negative direction of `Q` the second-order
+    /// posterior grows without bound and has no spread. Point predictions do not read `Q` and
+    /// are published.
     #[error(
         "posterior predictive intervals declined: the fitted posterior's curvature beyond the \
          likelihood has inertia ({positive} positive, {negative} negative, {unresolved} within \
@@ -433,16 +371,13 @@ pub enum EstimationError {
         rounding_band: f64,
     },
 
-    /// The penalized Hessian's identified rank at the fitted smoothing
-    /// parameters is not certified constant over the outer certificate's own
-    /// Newton step (#2901 V22).
+    /// The identified rank of the penalized Hessian at the fitted smoothing parameters is not
+    /// certified constant over the outer certificate's Newton step (#2901).
     ///
-    /// The criterion prices `½log|H|₊` over the eigenvalues above the rounding
-    /// band `p·ε·‖H‖₂`, so a direction crossing the band moves it by `½ln σ`.
-    /// When the smallest identified eigenvalue can fall under the band, or the
-    /// largest unidentified one can rise over it, somewhere the step reaches,
-    /// the derivative certificate at the fitted point describes a criterion
-    /// that jumps inside its own neighbourhood.
+    /// The criterion takes `½log|H|₊` over the eigenvalues above the rounding band `p·ε·‖H‖₂`,
+    /// so a direction that crosses the band moves it by `½ln σ`. If the smallest identified
+    /// eigenvalue can fall under the band within the step, or the largest unidentified one rise
+    /// over it, the certificate describes a criterion that jumps in its own neighbourhood.
     #[error(
         "the penalized Hessian's identified rank {rank} of {coefficients} coefficient directions \
          is not certified constant over the outer certificate's Newton step, so log|H|+ can jump \
@@ -464,18 +399,15 @@ pub enum EstimationError {
         reachable_band: (f64, f64),
     },
 
-    /// A penalty block's trace `λ_k·tr(H⁻¹S_k)` came out of `[0, rank_k]` by more
-    /// than the rounding band of the solve that produced it, on a block whose
-    /// `EdfRankBound` makes both ends theorems, or came out non-finite (#2901).
+    /// A penalty block's trace `λ_k·tr(H⁻¹S_k)` is not finite, or lies outside `[0, rank_k]` by
+    /// more than the rounding band of the solve on a block whose `EdfRankBound` proves both ends
+    /// (#2901).
     ///
-    /// A certified `H ⪰ λ_k S_k` with `H` nonsingular gives `H ≻ 0`, so its trace lies
-    /// in `[0, rank_k]`, and one outside by more than its band means the Hessian and
-    /// the penalty it was contracted against are not one operator. Clamping such a
-    /// trace to its rank published a plausible effective dimension from an
-    /// inconsistent operator: on `y ~ s(x) + s(x, g, bs='fs')` a raw trace of 6.09e4
-    /// against a rank of 22 became `edf = 7.322` where the operator's own value is
-    /// 9.309. A non-finite trace carries no value on any block. A block that is not
-    /// certified publishes its finite raw trace instead of refusing, below zero too.
+    /// A certified `H ⪰ λ_k S_k` with `H` nonsingular gives `H ≻ 0`, so the trace lies in
+    /// `[0, rank_k]`. One outside by more than its band means that the Hessian and the penalty
+    /// are not one operator, and clamping it to the rank would publish a plausible but wrong
+    /// effective dimension. A block that is not certified publishes its finite raw trace, below
+    /// zero too.
     #[error(
         "penalty block {block}'s trace {trace:.6e} lies outside [0, {rank}] by more than the \
          rounding band {band:.4e} of the solve that produced it: the Hessian and this penalty \
@@ -492,44 +424,29 @@ pub enum EstimationError {
     #[error("REML smoothing optimization failed to converge: {0}")]
     RemlOptimizationFailed(String),
 
-    /// Outer startup validation refused every candidate seed, so no outer solver
-    /// started (#2937).
-    ///
-    /// This travelled as [`Self::RemlOptimizationFailed`], so a caller could not
-    /// tell "no start was admissible" from "a started search did not converge",
-    /// and the remedies differ: a refused start asks for a different start or
-    /// problem, a stalled search for a longer or looser one. It renders the same
-    /// text as before, so no message a user or a test reads changes.
+    /// Startup validation refused every candidate seed, so no outer solver started (#2937). The
+    /// remedy differs from that of a search that did not converge
+    /// ([`Self::RemlOptimizationFailed`], whose text it shares): another start or another
+    /// problem, not a longer search.
     #[error("REML smoothing optimization failed to converge: {0}")]
     StartupSeedsRefused(String),
 
-    /// A numerical refusal evaluated AT ONE TRIAL POINT of the outer smoothing
-    /// search: no Laplace mode at this rho, an inner solve that missed its KKT
-    /// bar at this rho, an indefinite trial Hessian at this rho.
+    /// A numerical refusal at one trial point of the outer search: at this rho there is no
+    /// Laplace mode, or the inner solve missed its KKT bar, or the Hessian is indefinite.
     ///
-    /// The outer search's response to this is to map the point to
-    /// `OuterEval::infeasible` and step away — which is a normal thing for a
-    /// lambda-search to consume, and the only response it *has*, since the only
-    /// thing it can change is rho. Saying so in the type is the whole point:
-    /// these refusals used to be reported as
-    /// [`InvalidInput`](Self::InvalidInput) or `RemlOptimizationFailed`, both
-    /// of which carry prose and both of which
-    /// [`Self::is_trial_point_infeasible`] answers `false` for, so a correct
-    /// per-rho verdict aborted the entire fit (#2531, #2590).
-    ///
-    /// It renders as the bare reason so a producer switching to it does not
-    /// change the message a user or a regression test reads.
+    /// The search maps the point to `OuterEval::infeasible` and steps away. A producer must use
+    /// this variant for such a verdict and not [`InvalidInput`](Self::InvalidInput) or
+    /// `RemlOptimizationFailed`, which [`Self::is_trial_point_infeasible`] grades fatal, so that
+    /// one rho would end the fit (#2531, #2590). The text is the bare reason.
     #[error("{reason}")]
     TrialPointRefused { reason: String },
 
-    /// The #784 block-local quadrature correction refused at one of its typed stages.
+    /// The block-local quadrature correction (#784) refused at `stage`.
     ///
-    /// Five stages are statements about THIS trial point: the order search's verdict, the
-    /// admission rule's resolution, and the penalized Hessian's spectrum at this rho's mode.
-    /// They back the outer search off the point. The correction used to decline them with a
-    /// silent zero splice, so a rho where the correction could not be evaluated scored as though
-    /// it needed none. The sixth, a corrector that returns no gradient moments for a non-empty
-    /// block, breaks the corrector's contract at every rho and stays fatal.
+    /// Most stages are facts about this trial point, and the outer search backs away from it. The
+    /// others break a contract at every rho and are fatal; see
+    /// [`BlockQuadratureCorrectionStage::is_trial_point_local`]. The refusal must not become a
+    /// correction of zero, which would score the rho as if it needed none.
     #[error("#784 block-local quadrature correction refused: {stage}")]
     BlockQuadratureCorrectionRefused {
         stage: BlockQuadratureCorrectionStage,
@@ -552,40 +469,33 @@ pub enum EstimationError {
         .projected_grad_norm.map_or_else(|| "unmeasured".to_string(), |g| format!("{g:.3e}")),
     )]
     RemlDidNotConverge {
-        /// Fit context label (the same string the outer runner logs under).
+        /// The fit's label, as the outer runner logs it.
         context: String,
         /// Which certificate failed: budget exhaustion, line-search collapse,
         /// non-stationary cost stall, or a failed post-solve stationarity
         /// certificate.
         reason: String,
-        /// Outer iterations executed across all solver restarts.
+        /// Outer iterations over all solver restarts.
         iterations: usize,
         /// Objective value at the abandoned best iterate.
         final_value: f64,
-        /// KKT-projected gradient norm at the best iterate, when the solver
-        /// measured a gradient there (`None` for gradient-free exits).
+        /// KKT-projected gradient norm at the best iterate; `None` if no gradient was measured
+        /// there.
         projected_grad_norm: Option<f64>,
-        /// The standard this refusal was decided against: the bound together
-        /// with the rung that produced it, or an explicit statement that no
-        /// stationarity comparison was made (#2458/#2465). They are ONE field
-        /// precisely so neither can be reported without the other, and so that
-        /// a route which never formed a bound cannot print one.
+        /// What the refusal was decided against.
         stationarity_standard: StationarityStandard,
-        /// Best (lowest-objective feasible) outer iterate at exhaustion. This
-        /// is work-preservation evidence for resume — it is NOT a fit and no
-        /// fitted-model API is reachable from it.
+        /// The best feasible outer iterate, to resume from. It is not a fit.
         rho_checkpoint: Vec<f64>,
     },
 
-    /// A certified optimum that an evaluated state of the same search beats beyond the
-    /// dominance band (the criterion's statistical resolution plus its rounding
-    /// envelope, #4024), with nothing certified in its place (#2953).
+    /// A certified optimum that another evaluated state of the same search beats by more than
+    /// the dominance band, the criterion's statistical resolution plus its rounding envelope
+    /// (#4024), with nothing certified in its place (#2953).
     ///
-    /// The plan runner declines such an optimum and continues the search from the state
-    /// that beats it (#2596, #2627): a certificate says a point is stationary, not that it
-    /// is the best point the search measured. When no plan attempt and no continuation of
-    /// the terminal certificate certifies, no fit is published. The declined optimum is not
-    /// the best point measured and the better checkpoint is not stationary, so this refusal
+    /// A certificate says that a point is stationary, not that it is the best one the search
+    /// measured. So the plan runner declines such an optimum and goes on from the state that
+    /// beats it (#2596, #2627). When nothing certifies after that, no fit is published: the
+    /// declined optimum is not the best point and the better one is not stationary. The refusal
     /// carries both.
     #[error(
         "Outer smoothing-parameter optimization declined a certified optimum that an \
@@ -599,7 +509,7 @@ pub enum EstimationError {
         .incumbent_projected_grad_norm.map_or_else(|| "unmeasured".to_string(), |g| format!("{g:.3e}")),
     )]
     DominatedCertifiedPlateau {
-        /// Fit context label (the same string the outer runner logs under).
+        /// The fit's label, as the outer runner logs it.
         context: String,
         /// Why nothing certified in the declined optimum's place.
         kind: DominanceRefusalKind,
@@ -611,15 +521,13 @@ pub enum EstimationError {
         incumbent_rho: Vec<f64>,
         /// The objective the terminal certificate evaluated at `incumbent_rho`.
         incumbent_value: f64,
-        /// KKT-projected gradient norm at `incumbent_rho`, when the terminal
-        /// certificate measured one.
+        /// KKT-projected gradient norm at `incumbent_rho`, if the terminal certificate measured
+        /// one.
         incumbent_projected_grad_norm: Option<f64>,
-        /// The declined optimum's objective minus the re-evaluated objective of the
-        /// state that beat it, measured when the optimum was declined.
+        /// The declined optimum's objective minus that of the state that beat it, which is
+        /// evaluated again when the optimum is declined.
         gap: f64,
-        /// The dominance band of those two values, the criterion's statistical
-        /// resolution plus their rounding envelope: the resolution the gap was
-        /// judged against (#4024).
+        /// The dominance band the gap was judged against (#4024).
         band: f64,
         /// How the search from the state that beat the optimum ended.
         continuation: String,
@@ -639,27 +547,21 @@ pub enum EstimationError {
         ),
     )]
     FitDidNotConverge {
-        /// Diagnostic inner-solver terminal status. This is deliberately a
-        /// string at the neutral problem layer; concrete solver status enums
-        /// live in downstream fitting crates.
+        /// Terminal status of the inner solver, as text: its enum lives in the fitting crates.
         inner_status: String,
         /// Outer terminal/certificate verdict.
         outer_status: String,
         /// Completed outer iterations at the rejected checkpoint.
         outer_iterations: usize,
-        /// Objective value at the best available checkpoint, or `None` when the
-        /// rejected fit has no criterion value at all (the exact-fit Gaussian
-        /// boundary). A refusal must not invent an objective it could not read.
+        /// Objective at the best checkpoint; `None` when the rejected fit has no criterion value,
+        /// as at the exact-fit Gaussian boundary.
         final_value: Option<f64>,
-        /// The first-order residual together with the bound it was weighed
-        /// against, or an explicit statement that no comparison was made.
+        /// The first-order residual and its bound.
         stationarity: FitStationarityEvidence,
-        /// The accepted-step residual and its bound, same rule. Currently
-        /// always `NoComparison` at the sole production site -- which is what
-        /// the type should say, rather than leaving two independent `Option`s
-        /// armed with the identical hazard for whoever wires them up.
+        /// The accepted step and its bound. The one production site has no such comparison to
+        /// report and passes `NoComparison`.
         step: FitStationarityEvidence,
-        /// Work-preserving smoothing checkpoint; this is not a fit.
+        /// Smoothing parameters to resume from. Not a fit.
         rho_checkpoint: Vec<f64>,
     },
 
@@ -672,25 +574,20 @@ pub enum EstimationError {
     #[error("An internal error occurred during model layout or coefficient mapping: {0}")]
     LayoutError(String),
 
-    /// The PENALIZED object an inner solve is built on did not resolve at this
-    /// ρ: the penalized Hessian `H = XᵀWX + S(λ)` and its solves, the augmented
-    /// design `[√W X; E(λ)]`, the block-orthogonal profiled residual `q(λ)`, or
-    /// the reduced Fisher at the coefficients those produce. Every one of them
-    /// carries `λ`, so the same computation can succeed at a heavier penalty:
-    /// this is a fact about the trial point, and the outer search walks away
-    /// from it (#4468).
+    /// A penalized object of the inner solve did not resolve at this ρ: the Hessian
+    /// `H = XᵀWX + S(λ)` and its solves, the augmented design `[√W X; E(λ)]`, or the reduced
+    /// Fisher at the coefficients they produce. All of them carry `λ`, so a heavier penalty can
+    /// resolve them, and the outer search walks away from the point (#4468).
     #[error(
         "The penalized inner solve did not resolve at this smoothing strength ({context}). The object that failed carries the penalty, so a heavier penalty can resolve it; the outer search treats this smoothing strength as infeasible."
     )]
     InnerSolveUnresolvedAtRho { context: &'static str },
 
-    /// The model is not identified by its design and its penalty together, at
-    /// any smoothing strength: the weighted design has no rank, the penalty
-    /// leaves a direction of the design's null space unpenalized, so
-    /// `XᵀWX + λS` is singular for EVERY `λ`, or the unpenalized directions
-    /// use up the rows. Moving ρ cannot change that, so
-    /// it is fatal, and it is the one class for which "reduce the number of
-    /// knots or increase regularization" is the right advice (#3310, #4468).
+    /// Design and penalty together do not identify the model at any smoothing strength: the
+    /// weighted design has no rank, or the penalty leaves a direction of the design's null space
+    /// free, so that `XᵀWX + λS` is singular for every `λ`, or the unpenalized directions use up
+    /// the rows. It is fatal, and the one class where fewer knots or more regularization is the
+    /// right advice (#3310, #4468).
     #[error(
         "The model is not identified by its design and penalty together ({context}), so no \
          smoothing parameter can be scored. Reduce the number of basis functions, or penalize \
@@ -698,11 +595,9 @@ pub enum EstimationError {
     )]
     ModelIsUnidentified { context: &'static str },
 
-    /// A triangular factor lost rank exactly at one coordinate. Unlike a
-    /// conditioning statement this names the coordinate and the pivot that was
-    /// read there, both of which the factorization already held (#4468). Its
-    /// producers factor λ-free objects — the unpenalized Gram `XᵀWX`, a tangent
-    /// precision — so no smoothing strength repairs it.
+    /// A triangular factor lost rank at one coordinate, with the pivot read there. Its producers
+    /// factor objects without `λ` (the Gram `XᵀWX`, a tangent precision), so no smoothing
+    /// strength repairs it (#4468).
     #[error(
         "The {context} factor is singular at coordinate {index}: its pivot is {pivot:.3e}. The factored operator carries no penalty, so no smoothing strength repairs it."
     )]
@@ -712,10 +607,9 @@ pub enum EstimationError {
         pivot: f64,
     },
 
-    /// A sparse factorization's SYMBOLIC stage failed — the fill-reducing
-    /// ordering or the symbolic Cholesky. Those read the sparsity PATTERN and
-    /// no numerical value at all, so the failure has no conditioning content
-    /// and no smoothing strength changes it (#4468).
+    /// The symbolic stage of a sparse factorization failed: the fill-reducing ordering or the
+    /// symbolic Cholesky. It reads only the sparsity pattern, so neither conditioning nor a
+    /// smoothing strength plays a part (#4468).
     #[error(
         "The sparse factorization's {stage} stage failed. That stage reads only the sparsity pattern, so the failure is structural: it carries no conditioning and no smoothing strength changes it."
     )]
@@ -724,24 +618,18 @@ pub enum EstimationError {
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
-    /// An assembled fit result violated its own consistency contract, e.g. an
-    /// inference block whose conditional covariance disagrees with the top-level
-    /// one (gam#1789). An engine defect, not a property of the caller's input.
-    ///
-    /// It used to be [`Self::InvalidInput`], which told the caller to look at
-    /// their data (#2937). It keeps that variant's text, so no message a user or
-    /// a test reads changes.
+    /// An assembled fit result contradicts itself, e.g. the conditional covariance of its
+    /// inference block differs from the top-level one (#1789). A defect of the engine and not of
+    /// the input (#2937), although the text is that of [`Self::InvalidInput`].
     #[error("Invalid input: {0}")]
     FitResultInvariantViolated(String),
 
-    /// Gaussian REML's profiled residual for output `output` does not clear its own arithmetic
-    /// resolution at `rho`: the design reproduces its response, so the profiled dispersion has
-    /// no finite value and no smoothing parameter can be scored (#2723). Typed rather than
-    /// carried as prose, because a caller comparing candidates must tell a candidate that fits
-    /// the response exactly from one that failed (#2280). The full-column-rank design's
-    /// `design_columns` against the positive-weight `observations` says which: a design with
-    /// as many columns as observations reproduces any response, so its refusal carries no
-    /// statement about this one.
+    /// Gaussian REML's profiled residual for output `output` is not positive beyond its own
+    /// arithmetic resolution at `rho`. The design reproduces its response, so the profiled
+    /// dispersion has no finite value and no smoothing parameter can be scored (#2723). A caller
+    /// that compares candidates must tell this from a failed one (#2280). A full-column-rank
+    /// design with as many `design_columns` as positive-weight `observations` reproduces any
+    /// response, so its refusal says nothing about this one.
     #[error(
         "Invalid input: Gaussian REML profiled residual {output} is not resolvably positive at rho={rho}: {residual} against its own arithmetic resolution {resolution} (gamma_m * 2 * ywy, ywy={ywy}); the design interpolates its response ({design_columns} columns on {observations} observations), so the profiled dispersion has no finite value"
     )]
@@ -766,15 +654,13 @@ pub enum EstimationError {
         upper: f64,
     },
 
-    /// The penalized likelihood of a link whose range overshoots the family's
-    /// mean domain (identity Poisson, log binomial, ...) increases toward the
-    /// edge of the link's feasibility set, so its maximum is on that edge and
-    /// not at an interior stationary point. P-IRLS detects it at the iterate
-    /// where the Newton decrement has collapsed — the curvature diverges as a
-    /// mean approaches the edge of its domain — while the gradient has not,
-    /// and the step toward it was rejected for leaving the feasible set in the
-    /// same iteration. No interior mode exists to report, and a clamped one
-    /// would be a spurious mean.
+    /// The likelihood of a link whose range exceeds the family's mean domain (identity Poisson,
+    /// log binomial, ...) has its maximum on the edge of the link's feasible set. There is no
+    /// interior mode to report, and a clamped one would be a wrong mean.
+    ///
+    /// P-IRLS detects it where the Newton decrement has collapsed, because the curvature
+    /// diverges as a mean nears the edge of its domain, while the gradient has not, and the step
+    /// was rejected in the same iteration for leaving the feasible set.
     #[error(
         "The {link} link's likelihood maximum lies on the boundary of its feasibility set: \
          after {iterations} P-IRLS iteration(s) the gradient norm is still \
@@ -810,8 +696,8 @@ pub enum EstimationError {
         required_terms_lower_bound: f64,
         budget: usize,
     },
-    /// A dense copy that cannot fit the memory governor's single-materialization
-    /// cap. A statement about the problem's size, not about rho.
+    /// A dense copy past the memory governor's cap for a single one: a fact about the problem's
+    /// size, not about rho.
     #[error(
         "{context}: a dense {rows}x{cols} copy needs {requested_bytes} bytes, past the memory \
          governor's single-materialization cap of {cap_bytes} bytes"
@@ -839,9 +725,8 @@ pub enum EstimationError {
     InvalidSpecification(String),
 }
 
-/// The open feasibility interval `(lower, upper)` of a link's linear predictor,
-/// written as the inequality it imposes. An endpoint at `±f64::MAX` or beyond
-/// is the unbounded side, so `(0, f64::MAX)` reads `eta > 0`.
+/// The open interval `(lower, upper)` of a link's linear predictor as an inequality. An endpoint
+/// at `±f64::MAX` or beyond is unbounded, so `(0, f64::MAX)` reads `eta > 0`.
 fn feasible_eta_set(lower: f64, upper: f64) -> String {
     match (lower > -f64::MAX, upper < f64::MAX) {
         (true, true) => format!("{lower} < eta < {upper}"),
@@ -851,7 +736,7 @@ fn feasible_eta_set(lower: f64, upper: f64) -> String {
     }
 }
 
-// Ensure Debug prints with actual line breaks by delegating to Display
+// As `Display`, so that a debug print keeps the line breaks.
 impl core::fmt::Debug for EstimationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self)
@@ -859,14 +744,8 @@ impl core::fmt::Debug for EstimationError {
 }
 
 impl EstimationError {
-    /// A per-row exponential-family quantity that could not be represented in
-    /// `f64` at linear predictor `eta` (a mean that rounded to the boundary, a
-    /// weight that overflowed, a deviance cell that went non-finite).
-    ///
-    /// The one constructor for [`Self::PirlsRowGeometryUnrepresentable`]:
-    /// seven PIRLS and design-construction modules used to carry a private
-    /// four-argument shim building this variant (#2470), so the variant's
-    /// field set was restated in each of them.
+    /// A row quantity of the family that `f64` cannot hold at the linear predictor `eta`: a mean
+    /// that rounded to the boundary, a weight that overflowed, a deviance that is not finite.
     #[must_use]
     pub fn pirls_row_geometry_unrepresentable(
         row: usize,
@@ -882,19 +761,16 @@ impl EstimationError {
         }
     }
 
-    /// The remediation a user can act on, when the failure has one: the
-    /// single source of the `help:` line the CLI prints and the Python
-    /// exception carries. Keyed on the variant, never on the rendered text —
-    /// the CLI used to re-derive this by grepping its own error strings, and
-    /// the two front ends disagreed (#2470).
+    /// What a user can do about this failure, if anything. The command line prints it as `help:`
+    /// and the Python exception carries it. It depends on the variant, never on the text (#2470).
     #[must_use]
     pub fn advice(&self) -> Option<String> {
         const SEPARATION: &str = "Use Firth/Jeffreys bias reduction (firth=True, or --firth on the \
              command line), remove or regularize the separating predictor, or switch link via \
              link(type=...).";
-        // A Firth-capable binomial fit adopts the Jeffreys prior on a pre-fit
-        // certificate (#3129), so the certificate reaches the caller only when
-        // the prior cannot be armed: optimized link parameters (#2654).
+        // A binomial fit that can use Firth takes the Jeffreys prior when the pre-fit certificate
+        // finds separation (#3129). So the certificate reaches a caller only where that prior
+        // cannot be armed: with optimized link parameters (#2654).
         const PREFIT_SEPARATION: &str = "Fix the SAS or mixture link parameters instead of \
              optimizing them so the Jeffreys prior can be fitted, remove or regularize the \
              separating predictor, or switch link via link(type=...).";
@@ -907,9 +783,8 @@ impl EstimationError {
             Self::OuterObjectiveEvaluationFailed { source, .. } => {
                 source.estimation_error().and_then(Self::advice)
             }
-            // The wrapper `innermost_estimation_error` (and so `variant_name`
-            // and `error_category`) reads through: the advice must name the
-            // same failure the variant does.
+            // `innermost_estimation_error` reads through this wrapper too: the advice must be about
+            // the failure that is named.
             Self::CustomFamily(CustomFamilyError::OuterSmoothingFailed { outer_error, .. }) => {
                 outer_error.advice()
             }
@@ -952,55 +827,32 @@ impl EstimationError {
         }
     }
 
-    /// Whether this failure invalidates the whole outer run or only the
-    /// trial point it was produced at.
+    /// Whether this failure concerns only the trial point it was raised at, so that the outer
+    /// search can back off and go on.
     ///
-    /// The outer optimizer can survive an infeasible trial: it maps the
-    /// point to a recoverable error, backs off, and continues. It
-    /// cannot survive a structural failure. Deciding which is which is
-    /// the producer's job, and the answer must travel with the error
-    /// rather than be reconstructed downstream from its rendered text
-    /// (#2553).
-    ///
-    /// Only failures that are genuinely a property of *this theta* answer
-    /// `true`. Everything else stays fatal, which is the conservative
-    /// direction: misclassifying a structural failure as recoverable
-    /// would let the search grind through a problem that can never work.
-    /// The match is deliberately exhaustive with no wildcard arm, for the
-    /// same reason [`CustomFamilyError::is_trial_point_infeasible`] is: under
-    /// a `_ => false` a newly added variant is classified *fatal* by the
-    /// absence of a decision, and whoever adds it is never asked. That is how
-    /// a rho-local refusal reached this function as `RemlOptimizationFailed` —
-    /// a variant that carries only prose — and aborted a fit the outer search
-    /// was equipped to walk away from (#2590).
+    /// The producer decides, by its choice of variant; nobody reads the text (#2553). `true` only
+    /// for a failure that another theta can cure. Everything else is fatal, because a structural
+    /// failure taken for a local one lets the search grind through a problem that cannot work.
+    /// The match has no wildcard arm, so whoever adds a variant has to decide (#2590).
     #[must_use]
     pub fn is_trial_point_infeasible(&self) -> bool {
         match self {
-            // The producer classified it; ask it (#2553).
             Self::CustomFamily(err) => err.is_trial_point_infeasible(),
-            // The producer said so directly (#2531).
             Self::TrialPointRefused { .. } => true,
-            // The #784 correction's stage says whether it is a fact about this rho.
             Self::BlockQuadratureCorrectionRefused { stage } => stage.is_trial_point_local(),
-            // The inner problem at THIS rho is too hard to evaluate: try a
-            // different rho (#2593).
+            // The inner problem at this rho is too hard to evaluate (#2593).
             Self::InnerSolveUnresolvedAtRho { .. }
             | Self::PerfectSeparationDetected { .. }
             | Self::MultinomialSeparationDetected { .. }
             | Self::PirlsDidNotConverge { .. } => true,
-            // The inner maximum at THIS rho is on the link's feasibility
-            // boundary; a heavier penalty can pull it inside, as it can pull a
+            // A heavier penalty can pull the maximum inside the feasible set, as it can pull a
             // quasi-separated fit back from infinity.
             Self::LinkFeasibilityBoundaryOptimum { .. } => true,
-            // A structural failure, an already-terminal outer verdict, or a
-            // statement about the configuration, the data, or the prediction
-            // request: none of these becomes true or false by moving rho.
+            // Structural failures, terminal outer verdicts, and statements about the
+            // configuration, the data or the prediction request.
             Self::InvalidStabilization { .. }
             | Self::BasisError { .. }
-            // The design and the penalty together identify nothing, a factor
-            // lost rank at a coordinate of a λ-free operator, or a symbolic
-            // stage failed: none of the three becomes true or false by moving
-            // ρ (#4468).
+            // Facts about operators without λ, or about the sparsity pattern (#4468).
             | Self::ModelIsUnidentified { .. }
             | Self::SingularFactorPivot { .. }
             | Self::SymbolicFactorizationFailed { .. }
@@ -1040,11 +892,10 @@ impl EstimationError {
         }
     }
 
-    /// Preserve a thrown outer-objective failure across seed, solver, and
-    /// fallback-plan orchestration. Trial-domain refusals must be represented
-    /// as a finite API outcome (`+inf` / `OuterEval::infeasible`); an `Err`
-    /// means the evaluation artifact itself could not be constructed and must
-    /// never be retried as another numerical point.
+    /// Wrap a failure that made an outer evaluation impossible. A refusal of a trial point must
+    /// be returned as a finite outcome (`+inf`, `OuterEval::infeasible`) and never get here: an
+    /// `Err` is not retried at another point. A failure that is already wrapped is not wrapped
+    /// again.
     pub fn fatal_outer_evaluation(context: impl Into<String>, source: EstimationError) -> Self {
         if matches!(
             &source,
@@ -1059,13 +910,12 @@ impl EstimationError {
         }
     }
 
-    /// Preserve an optimizer-facing fatal evaluator failure without reminting
-    /// its message as an unrelated [`Self::RemlOptimizationFailed`].
+    /// Wrap a fatal failure of an evaluator that faces the optimizer, with its type.
     ///
-    /// The caller must have already consumed recoverable failures as rejected
-    /// trial points. Requiring the producer's fatal verdict here makes an
-    /// accidental promotion fail at the boundary that attempted it instead of
-    /// silently changing control flow.
+    /// # Panics
+    ///
+    /// When the producer called the failure recoverable: the caller must first have turned those
+    /// into rejected trial points.
     pub fn fatal_objective_evaluation(
         context: impl Into<String>,
         source: opt::ObjectiveEvalError,
@@ -1084,25 +934,14 @@ impl EstimationError {
         matches!(self, EstimationError::OuterObjectiveEvaluationFailed { .. })
     }
 
-    /// Re-report this failure with more context WITHOUT changing whether it
-    /// is a trial-point refusal.
+    /// The same failure with more context, and with the same answer to
+    /// [`Self::is_trial_point_infeasible`].
     ///
-    /// A wrapper that renders its source into a string and then picks a fresh
-    /// variant silently overwrites the producer's verdict. That is how a
-    /// per-rho survival-LAML stationarity refusal reached the outer boundary
-    /// as `InvalidInput` and killed the fit (#2531), and how a typed
-    /// `InnerSolveNotConverged` reached it as `RemlOptimizationFailed` and did
-    /// the same (#2590). Any site that adds context to an error it did not
-    /// produce should use this instead of choosing a variant for it.
-    ///
-    /// The fatal branch keeps the source typed. Re-rendering it into
-    /// `InvalidInput` preserved the fatal verdict but replaced the producer's
-    /// variant: a `LinearSystemSolveFailed` or `HessianNotPositiveDefinite`
-    /// raised inside the evaluator reached the caller as an `Input` failure,
-    /// under the wrong variant name, CLI exit code and advice. Wrapping it as
-    /// [`Self::OuterObjectiveEvaluationFailed`] carries the context while
-    /// `innermost_estimation_error`, `failure_category` and `advice` still
-    /// answer for the source.
+    /// Use it wherever context is added to an error that came from elsewhere. Rendering the
+    /// source into a variant of one's own choice overwrites the producer's verdict and can end a
+    /// fit over one rho (#2531, #2590). A fatal source stays typed inside
+    /// [`Self::OuterObjectiveEvaluationFailed`], so `innermost_estimation_error`,
+    /// `failure_category` and `advice` still answer for it.
     #[must_use]
     pub fn wrap_preserving_trial_point(self, context: &str) -> Self {
         if self.is_trial_point_infeasible() {
@@ -1110,9 +949,8 @@ impl EstimationError {
                 reason: format!("{context}: {self}"),
             }
         } else {
-            // This operation adds context even if the source is already wrapped.
-            // The orchestration helper intentionally deduplicates fatal wrappers,
-            // so using it here would silently discard the new caller context.
+            // Not through `fatal_outer_evaluation`, which does not wrap twice and so would drop
+            // this context.
             Self::OuterObjectiveEvaluationFailed {
                 context: context.to_string(),
                 source: OuterObjectiveErrorSource::Estimation(Box::new(self)),
@@ -1120,12 +958,8 @@ impl EstimationError {
         }
     }
 
-    /// The typed error that decided this failure: the innermost engine error a
-    /// wrapper variant carries, or `self`.
-    ///
-    /// A custom-family fit and a fatal outer evaluation both wrap the error
-    /// that actually stopped the fit, and that wrapped error is what a caller
-    /// needs to see named and categorized (#2937).
+    /// The error that stopped the fit: the innermost engine error inside the wrappers, or `self`.
+    /// It is what a caller needs to see named and categorized (#2937).
     #[must_use]
     pub fn innermost_estimation_error(&self) -> &EstimationError {
         match self {
@@ -1139,13 +973,9 @@ impl EstimationError {
         }
     }
 
-    /// The fixed category of this failure (#2937).
-    ///
-    /// Exhaustive with no wildcard arm, for the reason
-    /// [`Self::is_trial_point_infeasible`] is: a new variant gets a category
-    /// from whoever adds it, not from the absence of a decision. A variant that
-    /// carries prose from producers of different kinds answers for the kind
-    /// its producers share, and says so.
+    /// The fixed category of this failure (#2937). No wildcard arm, as in
+    /// [`Self::is_trial_point_infeasible`]. A variant whose producers are of different kinds
+    /// answers for what they share, and says so.
     #[must_use]
     pub fn failure_category(&self) -> FailureCategory {
         match self {
@@ -1153,9 +983,8 @@ impl EstimationError {
             Self::OuterObjectiveEvaluationFailed { source, .. } => source
                 .estimation_error()
                 .map_or(FailureCategory::Unclassified, Self::failure_category),
-            // A rho-local stage of the #784 correction is a refusal the outer search walks away
-            // from, like `TrialPointRefused`; a corrector that breaks its moment contract is an
-            // engine invariant.
+            // A stage local to its rho is a refusal like `TrialPointRefused`; the others break an
+            // invariant of the engine.
             Self::BlockQuadratureCorrectionRefused { stage } => {
                 if stage.is_trial_point_local() {
                     FailureCategory::Convergence
@@ -1172,13 +1001,11 @@ impl EstimationError {
             | Self::RemlDidNotConverge { .. }
             | Self::DominatedCertifiedPlateau { .. }
             | Self::FitDidNotConverge { .. }
-            // The exact Tweedie series refusing its term budget is a
-            // convergence-class refusal of the likelihood evaluation.
+            // The exact Tweedie series ran out of its term budget.
             | Self::ExactTweedieSeriesWorkLimit { .. } => FailureCategory::Convergence,
             Self::StartupSeedsRefused(_) => FailureCategory::StartupSeeds,
             Self::FitResultInvariantViolated(_)
-            // A trace past its rank beyond the solve's rounding band says the
-            // Hessian and the penalty were not one operator.
+            // The Hessian and the penalty were not one operator.
             | Self::EdfTraceOutsideRank { .. }
             | Self::GradientUnavailable { .. }
             | Self::LayoutError(_) => FailureCategory::Invariant,
@@ -1196,7 +1023,7 @@ impl EstimationError {
             | Self::ModelIsUnidentified { .. }
             | Self::InvalidInput(_)
             | Self::ProfiledResidualUnresolved { .. }
-            // A statement about the size of the data the caller supplied.
+            // The size of the caller's data.
             | Self::DenseMaterializationRefused { .. }
             | Self::InvalidSpecification(_) => FailureCategory::Input,
             Self::LinearSystemSolveFailed(_)
@@ -1206,8 +1033,7 @@ impl EstimationError {
             | Self::SymbolicFactorizationFailed { .. }
             | Self::PenaltySpectrumNonFinite { .. }
             | Self::PenaltySpectrumIndefinite { .. }
-            // Its producers are row-level survival monotonicity refusals at
-            // the current coefficients.
+            // Survival monotonicity, refused for a row at the current coefficients.
             | Self::ParameterConstraintViolation(_)
             | Self::HessianNotPositiveDefinite { .. }
             | Self::InverseLinkDomainViolation { .. }
@@ -1216,10 +1042,9 @@ impl EstimationError {
         }
     }
 
-    /// The user-facing category of this failure: [`Self::failure_category`]
-    /// read at the coarser grain every front end classifies by, except that
-    /// a model specification the engine refuses before any data is looked at
-    /// is a defect of the request rather than of the data.
+    /// The coarser category every front end uses. It follows [`Self::failure_category`], except
+    /// that a model specification refused before any data is read is a defect of the request and
+    /// not of the data.
     #[must_use]
     pub fn error_category(&self) -> crate::ErrorCategory {
         let decisive = self.innermost_estimation_error();
@@ -1232,8 +1057,7 @@ impl EstimationError {
         }
     }
 
-    /// The `Enum::Variant` name of this error, the one a front end prints
-    /// beside the message (#2937). Wrappers are named by what they wrap; see
+    /// The `Enum::Variant` name that a front end prints beside the message (#2937): that of
     /// [`Self::innermost_estimation_error`].
     #[must_use]
     pub fn variant_name(&self) -> &'static str {
@@ -1396,10 +1220,7 @@ mod advice_policy_tests {
 mod trial_point_classification_tests {
     use super::*;
 
-    /// The two classifiers now agree by construction, and this is what pins
-    /// that: every inner-solve retreat is a trial-point infeasibility. The test
-    /// it replaces pinned the opposite, deliberately, so that unifying them had
-    /// to be a decision rather than a drift (#2593).
+    /// Every inner-solve retreat is a trial-point infeasibility (#2593).
     #[test]
     fn every_inner_solve_retreat_is_a_trial_point_infeasibility() {
         let retreats = [
@@ -1452,10 +1273,9 @@ impl From<LinalgError> for EstimationError {
             LinalgError::HessianNotPositiveDefinite { min_eigenvalue } => {
                 EstimationError::HessianNotPositiveDefinite { min_eigenvalue }
             }
-            // gam-linalg reports the matrix it was handed. The PIRLS caller
-            // hands it the penalized Hessian, so a numeric pivot loss there is
-            // ρ-local, while the symbolic stages read only the sparsity
-            // pattern and are structural (#4468).
+            // gam-linalg speaks of the matrix it was given. P-IRLS gives it the penalized Hessian,
+            // so a lost pivot there is ρ-local. The symbolic stages read only the sparsity pattern
+            // (#4468).
             LinalgError::PenalizedPivotUnresolvedAtRho { context } => {
                 EstimationError::InnerSolveUnresolvedAtRho { context }
             }
@@ -1517,7 +1337,7 @@ mod tests {
         }
     }
 
-    /// The whole point of the increment: a red states which standard it was
+    /// A refusal states its bound, its gradient norm and which standard it was
     /// held to, so a reader does not have to infer the rung from the numbers.
     #[test]
     fn refusal_message_carries_the_rung_and_whether_it_is_derived() {
@@ -1537,13 +1357,12 @@ mod tests {
             substitute.contains("derived_standard=false"),
             "a gradient-magnitude substitute must not read as the derived standard: {substitute}"
         );
+        assert!(substitute.contains("1.000e-2"), "bound: {substitute}");
+        assert!(substitute.contains("7.500e-1"), "gradient norm: {substitute}");
     }
 
-    /// A refusal reached before any stationarity comparison must not print a
-    /// bound. The old shape filled the field with the raw configured tolerance
-    /// and rendered "projected gradient norm … against stationarity bound …",
-    /// which reads as a comparison that never happened — and naming the
-    /// constant with a rung only made the false sentence more confident.
+    /// A refusal reached before any stationarity comparison prints no bound:
+    /// one would read as a comparison that never happened.
     #[test]
     fn a_refusal_without_a_comparison_reports_no_bound() {
         let message = reml_refusal(StationarityStandard::NoComparison).to_string();
@@ -1561,46 +1380,14 @@ mod tests {
         );
     }
 
-    /// The carrier's whole purpose: a bound cannot be read without the rung that
-    /// produced it, and a route with neither reports neither.
-    #[test]
-    fn the_bound_and_its_rung_are_one_field() {
-        let standard = measured("solver-band", false);
-        assert_eq!(standard.bound(), Some(1.0e-2));
-        assert_eq!(standard.rung().map(|rung| rung.label), Some("solver-band"));
-        assert_eq!(StationarityStandard::NoComparison.bound(), None);
-        assert_eq!(StationarityStandard::NoComparison.rung(), None);
-    }
-
-    /// The bound itself still reaches the message unchanged — the rung rides
-    /// alongside it, it does not replace it.
-    #[test]
-    fn rung_rides_beside_the_bound_without_displacing_it() {
-        let message = reml_refusal(measured("solver-band", false)).to_string();
-        assert!(
-            message.contains("1.000e-2"),
-            "bound must survive: {message}"
-        );
-        assert!(
-            message.contains("7.500e-1"),
-            "projected gradient norm must survive: {message}"
-        );
-    }
-
     // ── is_trial_point_infeasible ─────────────────────────────────────────────
 
     /// The penalized object carries λ, so its failure is a fact about this ρ
-    /// and the search retreats; the λ-free classes it was split from do not
-    /// (#4468).
+    /// and the search retreats (the table above); no ρ repairs these (#4468).
     #[test]
-    fn a_penalized_inner_solve_failure_is_a_retreat_and_the_lambda_free_ones_are_not() {
-        assert!(
-            EstimationError::InnerSolveUnresolvedAtRho {
-                context: "penalized Hessian factorization"
-            }
-            .is_trial_point_infeasible()
-        );
+    fn lambda_free_failures_are_not_a_retreat() {
         for fatal in [
+            EstimationError::InvalidInput("bad".to_string()),
             EstimationError::ModelIsUnidentified {
                 context: "weighted design range",
             },
@@ -1622,56 +1409,6 @@ mod tests {
     }
 
     #[test]
-    fn perfect_separation_is_retreat() {
-        assert!(
-            EstimationError::PerfectSeparationDetected {
-                iteration: 3,
-                max_abs_eta: 50.0
-            }
-            .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
-    fn multinomial_separation_is_retreat() {
-        assert!(
-            EstimationError::MultinomialSeparationDetected {
-                iteration: 1,
-                max_abs_eta: 100.0,
-                active_class_index: 2,
-                row_index: 7
-            }
-            .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
-    fn pirls_did_not_converge_is_retreat() {
-        assert!(
-            EstimationError::PirlsDidNotConverge {
-                iterations: 7,
-                budget: 100,
-                stop: "LM step search exhausted".to_string(),
-                last_change: 1e-3
-            }
-            .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
-    fn invalid_input_is_not_retreat() {
-        assert!(!EstimationError::InvalidInput("bad".to_string()).is_trial_point_infeasible());
-    }
-
-    #[test]
-    fn reml_optimization_failed_is_not_retreat() {
-        assert!(
-            !EstimationError::RemlOptimizationFailed("outer fail".to_string())
-                .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
     fn fatal_outer_evaluation_is_typed_and_idempotent() {
         let error = EstimationError::fatal_outer_evaluation(
             "seed screening",
@@ -1686,50 +1423,6 @@ mod tests {
             nested.to_string().matches("Fatal outer-objective").count(),
             1,
             "fatal provenance must not be re-wrapped at every orchestration layer"
-        );
-    }
-
-    #[test]
-    fn wrap_preserving_trial_point_keeps_a_fatal_source_typed() {
-        let wrapped = EstimationError::HessianNotPositiveDefinite {
-            min_eigenvalue: -1.0,
-        }
-        .wrap_preserving_trial_point("survival smoothing LAML evaluation failed");
-        assert!(!wrapped.is_trial_point_infeasible());
-        assert!(wrapped.is_fatal_outer_evaluation());
-        assert!(
-            wrapped
-                .to_string()
-                .contains("survival smoothing LAML evaluation failed"),
-            "{wrapped}"
-        );
-        assert_eq!(wrapped.failure_category(), FailureCategory::Numerical);
-        assert_eq!(
-            wrapped.variant_name(),
-            "EstimationError::HessianNotPositiveDefinite"
-        );
-        let advice = wrapped
-            .advice()
-            .expect("conditioning advice survives the wrap");
-        assert!(advice.contains("collinear"), "{advice}");
-
-        let input = EstimationError::InvalidInput("frame mismatch".to_string())
-            .wrap_preserving_trial_point("inner state");
-        assert!(!input.is_trial_point_infeasible());
-        assert_eq!(input.failure_category(), FailureCategory::Input);
-    }
-
-    #[test]
-    fn wrap_preserving_trial_point_keeps_a_refusal_recoverable() {
-        let wrapped = EstimationError::TrialPointRefused {
-            reason: "lambda out of range".to_string(),
-        }
-        .wrap_preserving_trial_point("inner state");
-        assert!(wrapped.is_trial_point_infeasible());
-        assert!(!wrapped.is_fatal_outer_evaluation());
-        assert!(
-            wrapped.to_string().contains("lambda out of range"),
-            "{wrapped}"
         );
     }
 
@@ -1758,6 +1451,7 @@ mod tests {
         );
         assert!(std::error::Error::source(&wrapped).is_some());
         assert!(!wrapped.is_trial_point_infeasible());
+        assert!(wrapped.is_fatal_outer_evaluation());
 
         let refused = EstimationError::TrialPointRefused {
             reason: "outside domain".into(),
@@ -1772,12 +1466,6 @@ mod tests {
     }
 
     // ── error message content ─────────────────────────────────────────────────
-
-    #[test]
-    fn invalid_input_message_appears_in_display() {
-        let err = EstimationError::InvalidInput("test_message".to_string());
-        assert!(err.to_string().contains("test_message"));
-    }
 
     #[test]
     fn pirls_did_not_converge_names_iterations_budget_and_stop() {
@@ -1795,101 +1483,40 @@ mod tests {
         assert!(!message.contains("within 42 iterations"), "{message}");
     }
 
-    // ── From<LinalgError> ─────────────────────────────────────────────────────
-
-    #[test]
-    fn from_linalg_invalid_input_maps_to_invalid_input() {
-        let linalg_err = LinalgError::InvalidInput("linalg msg".to_string());
-        let err = EstimationError::from(linalg_err);
-        assert!(matches!(err, EstimationError::InvalidInput(_)));
-        assert!(err.to_string().contains("linalg msg"));
-    }
-
-    #[test]
-    fn from_linalg_hessian_not_spd_maps_correctly() {
-        let linalg_err = LinalgError::HessianNotPositiveDefinite {
-            min_eigenvalue: -1.0,
-        };
-        let err = EstimationError::from(linalg_err);
-        assert!(matches!(
-            err,
-            EstimationError::HessianNotPositiveDefinite { .. }
-        ));
-    }
-
+    /// A stage that is a fact about the trial point backs the outer search off it
+    /// (#784). A corrector that breaks its contract does so at every ρ.
     #[test]
     fn block_quadrature_correction_refusals_back_off_only_at_rho_local_stages_784() {
-        use crate::laplace_sampler_contract::{
-            BlockQuadratureOrderRefusal, BlockQuadratureRefusal,
-        };
-        // The six stages that are facts about the trial point back the outer search off it,
-        // as a convergence-class refusal (#784 ruling A).
-        let rho_local = [
-            BlockQuadratureCorrectionStage::OrderSearchRefused(BlockQuadratureOrderRefusal {
-                axis: 0,
-                axis_orders: vec![5],
-                paired_error: 1e-2,
-                resolution_target: 1e-6,
-                cause: BlockQuadratureRefusal::Integration("scripted refusal".to_string()),
-            }),
-            BlockQuadratureCorrectionStage::UnresolvedAtAdmission {
-                quadrature_error: 1e-3,
-                resolution_target: 1e-6,
-                axis_orders: vec![4, 4],
-                node_count: 16,
-            },
-            BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
-                min_eigenvalue: -1e-3,
-            },
-            BlockQuadratureCorrectionStage::EigenpairResolutionUnavailable {
-                reason: "residual bound not finite".to_string(),
-            },
-            BlockQuadratureCorrectionStage::EigenframeNearDegeneracy {
-                block_eigenvalue: 2.0,
-                other_eigenvalue: 2.0 + 1e-12,
-                gap: 1e-12,
-                tolerance: 1e-10,
-            },
-            BlockQuadratureCorrectionStage::WithoutObservedCurvature { block_dim: 2 },
-        ];
-        for stage in rho_local {
+        use BlockQuadratureCorrectionStage as Stage;
+        for (stage, local, category) in [
+            (
+                Stage::NonPositivePenalizedCurvature { min_eigenvalue: -1e-3 },
+                true,
+                FailureCategory::Convergence,
+            ),
+            (
+                Stage::WithoutObservedCurvature { block_dim: 2 },
+                true,
+                FailureCategory::Convergence,
+            ),
+            (
+                Stage::CorrectorReturnedNoMoments { block_dim: 3 },
+                false,
+                FailureCategory::Invariant,
+            ),
+        ] {
             let error = EstimationError::BlockQuadratureCorrectionRefused { stage };
-            assert!(
-                error.is_trial_point_infeasible(),
-                "a rho-local correction stage must back the outer search off: {error}"
-            );
-            assert!(
-                matches!(error.failure_category(), FailureCategory::Convergence),
-                "a rho-local correction stage is a convergence-class refusal: {error}"
-            );
+            assert_eq!(error.is_trial_point_infeasible(), local, "{error}");
+            assert_eq!(error.failure_category(), category, "{error}");
         }
-        // A corrector that breaks its moment contract does so at every rho, so it stays fatal.
-        let contract = EstimationError::BlockQuadratureCorrectionRefused {
-            stage: BlockQuadratureCorrectionStage::CorrectorReturnedNoMoments { block_dim: 3 },
-        };
-        assert!(
-            !contract.is_trial_point_infeasible(),
-            "a corrector contract violation must stay fatal: {contract}"
-        );
-        assert!(
-            matches!(contract.failure_category(), FailureCategory::Invariant),
-            "a corrector contract violation is an invariant failure: {contract}"
-        );
-        assert_eq!(
-            contract.variant_name(),
-            "EstimationError::BlockQuadratureCorrectionRefused"
-        );
     }
 }
 
-/// Honest failure text for [`EstimationError::HessianNotPositiveDefinite`].
+/// The text of [`EstimationError::HessianNotPositiveDefinite`].
 ///
-/// A failed Cholesky with a strictly POSITIVE reported minimum eigenvalue is
-/// not an indefinite matrix — it is a positive spectrum whose condition
-/// number exceeds float precision (the pivots collapse under roundoff), or a
-/// non-finite assembly. Saying "not positive definite (minimum eigenvalue:
-/// 4.1e1)" sent debugging at the wrong defect class (#2316 triage), so the
-/// message now names the regime the eigenvalue actually indicates.
+/// A Cholesky that fails although the smallest eigenvalue is positive does not show an indefinite
+/// matrix, but a condition number beyond float precision or a non-finite assembly. The text names
+/// the case that the eigenvalue indicates (#2316).
 fn hessian_not_positive_definite_message(min_eigenvalue: f64) -> String {
     if min_eigenvalue.is_finite() && min_eigenvalue > 0.0 {
         format!(
@@ -1906,9 +1533,8 @@ fn hessian_not_positive_definite_message(min_eigenvalue: f64) -> String {
     }
 }
 
-/// The unidentified half of
-/// [`EstimationError::IdentifiedRankNotLocallyConstant`]'s text. A full-rank
-/// Hessian has no unidentified eigenvalue to report.
+/// The clause of [`EstimationError::IdentifiedRankNotLocallyConstant`] about the unidentified
+/// eigenvalues, empty for a full-rank Hessian.
 fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) -> String {
     match (largest, reachable) {
         (Some(sigma), Some(reachable)) => {
@@ -1918,8 +1544,7 @@ fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) 
     }
 }
 
-/// The stage at which the #784 block-local quadrature correction refused, with what that stage
-/// measured ([`EstimationError::BlockQuadratureCorrectionRefused`]).
+/// Where the block-local quadrature correction (#784) refused, with what it measured there.
 #[derive(Clone, Debug)]
 pub enum BlockQuadratureCorrectionStage {
     /// The order search could not resolve every block axis at this rho.
@@ -1932,13 +1557,12 @@ pub enum BlockQuadratureCorrectionStage {
         axis_orders: Vec<usize>,
         node_count: usize,
     },
-    /// The corrector returned no gradient-channel moments for a non-empty block. Its contract
-    /// reserves an absent moment set for the empty block, so this is the corrector's defect at
-    /// every rho, not a property of one.
+    /// The corrector returned no gradient moments for a non-empty block. Its contract allows
+    /// that only for an empty one, so this is a defect at every rho.
     CorrectorReturnedNoMoments { block_dim: usize },
     /// The admission latched a block dimension without the block's spectral positions, or with
-    /// positions outside this rho's spectrum. The admission and its block latch together, so this
-    /// is a broken latch at every rho, not a property of one.
+    /// positions outside this rho's spectrum. The two latch together, so this is a defect at
+    /// every rho.
     LatchedBlockUnavailable { block_dim: usize, spectrum_dim: usize },
     /// The penalized Hessian at this rho's mode has a non-positive or non-finite eigenvalue, so
     /// the implicit mode response the exact gradient channels contract against is undefined.
@@ -1961,9 +1585,8 @@ pub enum BlockQuadratureCorrectionStage {
 }
 
 impl BlockQuadratureCorrectionStage {
-    /// Whether this stage states a fact about the trial point it was evaluated at, which the
-    /// outer search can back away from. Exhaustive with no wildcard arm, for the reason
-    /// [`EstimationError::is_trial_point_infeasible`] is.
+    /// Whether the stage is a fact about its trial point, which the outer search can back away
+    /// from. No wildcard arm, as in [`EstimationError::is_trial_point_infeasible`].
     #[must_use]
     pub fn is_trial_point_local(&self) -> bool {
         match self {

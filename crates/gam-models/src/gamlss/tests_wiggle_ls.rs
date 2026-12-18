@@ -100,12 +100,9 @@ pub(crate) fn the_binomial_location_scale_family_computes_on_the_specs_it_is_han
         .expect("the family carries an exact joint gradient")
         .gradient;
     let reference_gradient = built_on_specs
-        .exact_newton_joint_gradient_from_designs(
-            &states,
-            &dense(&threshold_dense),
-            &dense(&reduced_log_sigma_dense),
-        )
+        .exact_newton_joint_gradient_evaluation(&states, &specs)
         .expect("reference joint gradient")
+        .expect("the reference family carries an exact joint gradient")
         .gradient;
     assert_eq!(gradient.len(), width, "#3015: the joint gradient takes the specs' width");
     for (index, (value, reference)) in gradient.iter().zip(reference_gradient.iter()).enumerate() {
@@ -162,80 +159,6 @@ pub(crate) fn the_binomial_location_scale_family_computes_on_the_specs_it_is_han
         );
         offset += p;
     }
-}
-
-#[test]
-pub(crate) fn nonwiggle_family_joint_exacthessian_directional_derivative_matches_finite_difference()
-{
-    let n = 8usize;
-    let y = Array1::from_vec(vec![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
-    let weights = Array1::from_vec(vec![1.0; n]);
-    let threshold_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        Array2::from_shape_fn((n, 2), |(i, j)| {
-            let t = i as f64 / (n as f64 - 1.0);
-            match j {
-                0 => 1.0,
-                1 => (2.0 * std::f64::consts::PI * t).sin(),
-                _ => unreachable!(),
-            }
-        }),
-    ));
-    let log_sigma_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        Array2::from_shape_fn((n, 2), |(i, j)| {
-            let t = i as f64 / (n as f64 - 1.0);
-            match j {
-                0 => 1.0,
-                1 => t - 0.5,
-                _ => unreachable!(),
-            }
-        }),
-    ));
-    let family = BinomialLocationScaleFamily {
-        y: y.clone(),
-        weights: weights.clone(),
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        threshold_design: Some(threshold_design.clone()),
-        log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: false,
-    };
-
-    let rebuild_states = |beta_t: &Array1<f64>, beta_ls: &Array1<f64>| {
-        vec![
-            ParameterBlockState {
-                beta: beta_t.clone(),
-                eta: threshold_design.matrixvectormultiply(beta_t),
-            },
-            ParameterBlockState {
-                beta: beta_ls.clone(),
-                eta: log_sigma_design.matrixvectormultiply(beta_ls),
-            },
-        ]
-    };
-
-    let beta_t = array![0.2, -0.1];
-    let beta_ls = array![-0.15, 0.08];
-    let states = rebuild_states(&beta_t, &beta_ls);
-    let base_h = family
-        .exact_newton_joint_hessian(&states)
-        .expect("joint hessian")
-        .expect("expected joint exact hessian");
-    let direction = array![0.2, 0.3, -0.15, 0.1];
-    let analytic = family
-        .exact_newton_joint_hessian_directional_derivative(&states, &direction)
-        .expect("joint dH")
-        .expect("expected joint exact dH");
-
-    let eps = 1e-6;
-    let dir_t = direction.slice(s![0..beta_t.len()]).to_owned();
-    let dir_ls = direction.slice(s![beta_t.len()..]).to_owned();
-    let states_plus = rebuild_states(&(&beta_t + &(eps * &dir_t)), &(&beta_ls + &(eps * &dir_ls)));
-    let h_plus = family
-        .exact_newton_joint_hessian(&states_plus)
-        .expect("plus joint hessian")
-        .expect("expected plus joint hessian");
-    let fd = (h_plus - base_h) / eps;
-    gam_test_support::assert_matrix_derivativefd(&fd, &analytic, 2e-3, "nonwiggle joint dH");
 }
 
 #[test]
@@ -1328,123 +1251,6 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
     (family, states)
 }
 
-/// The Hessian of every row of the binomial location-scale wiggle family against
-/// an independent tower (#932).
-///
-/// For each row `i` and basis column `j` an order-2 tower over `(η_t, η_ls, βw_j)`
-/// composes `q = q0 + Σ_k βw_k B_k(q0)` and then the loss. Its Hessian block is
-/// the row's channel Hessian with the wiggle channels contracted with
-/// `(B_j, B'_j)`, for probit, logit and cloglog.
-#[test]
-pub(crate) fn binomial_location_scale_wiggle_order2_rows_match_jet_tower_932() {
-    use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
-    use gam_math::jet_tower::Tower2;
-
-    let (probit_family, states) = bls_wiggle_workspace_fixture();
-    let n = probit_family.y.len();
-
-    for link in [
-        InverseLink::Standard(StandardLink::Probit),
-        InverseLink::Standard(StandardLink::Logit),
-        InverseLink::Standard(StandardLink::CLogLog),
-    ] {
-        // Designs, knots and the block etas are link-independent (`q0` and the
-        // wiggle basis do not depend on the binomial link), so reuse them and
-        // swap only `link_kind` for each arm.
-        let family = BinomialLocationScaleWiggleFamily {
-            y: probit_family.y.clone(),
-            weights: probit_family.weights.clone(),
-            link_kind: link.clone(),
-            threshold_design: probit_family.threshold_design.clone(),
-            log_sigma_design: probit_family.log_sigma_design.clone(),
-            wiggle_knots: probit_family.wiggle_knots.clone(),
-            wiggle_degree: probit_family.wiggle_degree,
-            policy: probit_family.policy.clone(),
-            jeffreys_armed: probit_family.jeffreys_armed,
-        };
-
-        let LikelihoodRows { rows, basis } = family
-            .likelihood_rows(&states, 0)
-            .expect("wiggle rows");
-
-        let eta_t = &states[BinomialLocationScaleWiggleFamily::BLOCK_T].eta;
-        let eta_ls = &states[BinomialLocationScaleWiggleFamily::BLOCK_LOG_SIGMA].eta;
-        let etaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].eta;
-        let betaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].beta;
-
-        let core0 = binomial_location_scale_core(
-            &family.y,
-            &family.weights,
-            eta_t,
-            eta_ls,
-            Some(etaw),
-            &family.link_kind,
-        )
-        .expect("binomial location-scale core");
-
-        // The bases the rows use, and `B''` for the order-2 composition.
-        let [b0, d0] = [&basis[0], &basis[1]];
-        let dd0 = family
-            .wiggle_basiswith_options(core0.q0.view(), BasisOptions::second_derivative())
-            .expect("wiggle second-derivative basis");
-        let pw = b0.ncols();
-
-        for i in 0..n {
-            let qi = core0.q0[i] + etaw[i];
-            let (m1, m2, _m3) = binomial_neglog_q_derivatives_dispatch(
-                family.y[i],
-                family.weights[i],
-                qi,
-                core0.mu[i],
-                core0.dmu_dq[i],
-                core0.d2mu_dq2[i],
-                core0.d3mu_dq3[i],
-                &family.link_kind,
-            );
-
-            // Non-wiggle index q0 = -η_t · exp(-η_ls) over axes (η_t, η_ls);
-            // axis 2 is reserved for the per-column wiggle amplitude.
-            let eta_t_t = Tower2::<3>::variable(eta_t[i], 0);
-            let eta_ls_t = Tower2::<3>::variable(eta_ls[i], 1);
-
-            let q0_tower = (eta_t_t * -1.0) * (eta_ls_t * -1.0).exp();
-
-            for j in 0..pw {
-                let mut q = q0_tower;
-                for k in 0..pw {
-                    let coef = if k == j {
-                        Tower2::<3>::variable(betaw[j], 2)
-                    } else {
-                        Tower2::<3>::constant(betaw[k])
-                    };
-                    let basis_k = q0_tower.compose_unary([b0[[i, k]], d0[[i, k]], dd0[[i, k]]]);
-                    q = q + coef * basis_k;
-                }
-                let nll = q.compose_unary([0.0, m1, m2]);
-                let h = nll.h;
-
-                let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
-
-                let (_, row) = rows[i].gradient_hessian();
-                let (b, d) = (b0[[i, j]], d0[[i, j]]);
-                for (entry, tower, channels) in [
-                    ("tt", h[0][0], row[0][0]),
-                    ("tl", h[0][1], row[0][1]),
-                    ("ll", h[1][1], row[1][1]),
-                    ("tw", h[0][2], row[0][2] * b + row[0][3] * d),
-                    ("lw", h[1][2], row[1][2] * b + row[1][3] * d),
-                    ("ww", h[2][2], row[2][2] * b * b),
-                ] {
-                    assert!(
-                        close(tower, channels),
-                        "{link:?} {entry}[{i},{j}]: tower={tower:.9e} channels={channels:.9e}"
-                    );
-                }
-            }
-        }
-    }
-}
-
 /// Release speed gate for the Hessian of a binomial location-scale wiggle row
 /// (#932): one evaluation in Taylor coordinates, whose cost does not grow with
 /// the basis width `pw`, must beat `pw` independent `Tower2<3>` compositions.
@@ -1720,145 +1526,10 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
     );
 }
 
-/// #932: at βw = 0 the WIGGLE joint-Hessian assembler must reduce EXACTLY to
-/// the (already tower-pinned) non-wiggle assembler on the (η_t, η_ls) block.
-///
-/// The canonical wiggle row program differentiates the composed index `q = q0 +
-/// Σ_j βw_j·B_j(q0)` through `m = B'·βw + 1` and `g2 = B''·βw`; its
-/// `coeff_tw_*` / `coeff_lw_*` / `coeff_ww` cross blocks are the #736 genus. A
-/// full wiggle tower is
-/// a larger unit (#932 comment), but one structurally-certain invariant is
-/// cheap and independent: at `βw = 0` we have `m = 1`, `g2 = 0`, `etaw = 0`, so
-/// `q = q0` and the wiggle base coefficients collapse to the non-wiggle ones
-/// (`coeff_tt = hessian_coeff(m1, m2, q0_t, q0_t, 0)`, etc.). Therefore the
-/// wiggle joint Hessian's top-left `(pt+pls)` block must equal the non-wiggle
-/// `exact_newton_joint_hessian_from_designs` joint matrix built from the SAME
-/// data — two INDEPENDENT hand assemblers (the non-wiggle one is itself pinned
-/// to the single-source tower by
-/// `binomial_location_scale_joint_hessian_matches_single_sourced_tower_932`),
-/// so agreement transitively pins the wiggle base block to the tower and would
-/// catch a typo in the wiggle base chain. Across probit / logit / cloglog.
-#[test]
-pub(crate) fn binomial_wiggle_joint_hessian_reduces_to_nonwiggle_at_zero_betaw_932() {
-    let n = 10usize;
-    let pt = 3usize;
-    let pls = 2usize;
-    let xt = Array2::from_shape_fn((n, pt), |(i, j)| {
-        ((i as f64) * 0.17 + (j as f64) * 0.29).sin() * 0.4 + 0.2
-    });
-    let xls = Array2::from_shape_fn((n, pls), |(i, j)| {
-        ((i as f64) * 0.23 + (j as f64) * 0.41).cos() * 0.3
-    });
-    let beta_t = array![0.20, -0.10, 0.05];
-    let beta_ls = array![0.30, -0.15];
-    let eta_t = xt.dot(&beta_t);
-    let eta_ls = xls.dot(&beta_ls);
-    let y = Array1::from_iter((0..n).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }));
-    let weights = Array1::from_iter((0..n).map(|i| 0.5 + 0.2 * i as f64));
-    let q_seed = Array1::linspace(-1.0, 1.0, n);
-    let (_wiggle_block, knots) =
-        BinomialLocationScaleWiggleFamily::buildwiggle_block_input(q_seed.view(), 2, 3, 2, false)
-            .expect("wiggle block");
-
-    for link in [
-        InverseLink::Standard(StandardLink::Probit),
-        InverseLink::Standard(StandardLink::Logit),
-        InverseLink::Standard(StandardLink::CLogLog),
-    ] {
-        let threshold_design =
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xt.clone()));
-        let log_sigma_design =
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xls.clone()));
-        let wiggle_family = BinomialLocationScaleWiggleFamily {
-            y: y.clone(),
-            weights: weights.clone(),
-            link_kind: link.clone(),
-            threshold_design: Some(threshold_design),
-            log_sigma_design: Some(log_sigma_design),
-            wiggle_knots: knots.clone(),
-            wiggle_degree: 2,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            jeffreys_armed: false,
-        };
-        // βw = 0 ⇒ etaw = 0, m = 1, g2 = 0, q = q0.
-        let q0 = Array1::from_iter(
-            eta_t
-                .iter()
-                .zip(eta_ls.iter())
-                .map(|(&t, &l)| binomial_location_scale_q0(t, exp_sigma_from_eta_scalar(l))),
-        );
-        let wiggle_design_current = wiggle_family
-            .wiggle_design(q0.view())
-            .expect("current wiggle basis");
-        let pw = wiggle_design_current.ncols();
-        let beta_w = Array1::<f64>::zeros(pw);
-        let eta_w = Array1::<f64>::zeros(n);
-        let wiggle_states = vec![
-            ParameterBlockState {
-                beta: beta_t.clone(),
-                eta: eta_t.clone(),
-            },
-            ParameterBlockState {
-                beta: beta_ls.clone(),
-                eta: eta_ls.clone(),
-            },
-            ParameterBlockState {
-                beta: beta_w,
-                eta: eta_w,
-            },
-        ];
-        let h_wiggle = wiggle_family
-            .exact_newton_joint_hessian(&wiggle_states)
-            .expect("wiggle joint Hessian")
-            .expect("wiggle joint Hessian present");
-        assert_eq!(h_wiggle.dim(), (pt + pls + pw, pt + pls + pw));
-
-        // Non-wiggle reference on identical data / states.
-        let nonwiggle_family = BinomialLocationScaleFamily {
-            y: y.clone(),
-            weights: weights.clone(),
-            link_kind: link.clone(),
-            threshold_design: None,
-            log_sigma_design: None,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            jeffreys_armed: false,
-        };
-        let nonwiggle_states = vec![
-            ParameterBlockState {
-                beta: beta_t.clone(),
-                eta: eta_t.clone(),
-            },
-            ParameterBlockState {
-                beta: beta_ls.clone(),
-                eta: eta_ls.clone(),
-            },
-        ];
-        let h_nonwiggle = nonwiggle_family
-            .exact_newton_joint_hessian_from_designs(&nonwiggle_states, &xt, &xls)
-            .expect("non-wiggle joint Hessian")
-            .expect("non-wiggle joint Hessian present");
-        assert_eq!(h_nonwiggle.dim(), (pt + pls, pt + pls));
-
-        // The wiggle (η_t, η_ls) top-left block must equal the non-wiggle joint
-        // Hessian exactly (both are analytic; βw = 0 makes them the same model).
-        for a in 0..(pt + pls) {
-            for b in 0..(pt + pls) {
-                let w = h_wiggle[[a, b]];
-                let nw = h_nonwiggle[[a, b]];
-                assert!(
-                    (w - nw).abs() <= 1e-9 * (1.0 + nw.abs()),
-                    "{link:?}: wiggle (β_w=0) joint Hessian [{a}][{b}] {w:.9e} != \
-                     non-wiggle {nw:.9e}"
-                );
-            }
-        }
-    }
-}
-
 /// #2387 contract for the observed joint Hessian and its ψ tower (supersedes
 /// the #684 Fisher-cross-zero pin). Production deliberately builds the
-/// OBSERVED Wood–Pya–Säfken LAML curvature (`gaussian_locscale_observed_joint_
-/// row_coeffs`: `mm = w`, `ml = 2κm`, `ll = κ′(a−n) + 2κ²n`; see #1561 — the
+/// OBSERVED Wood–Pya–Säfken LAML curvature (the Gaussian row's Hessian:
+/// `mm = w`, `ml = 2κm`, `ll = κ′(a−n) + 2κ²n`; see #1561 — the
 /// old block-Fisher object zeroed `ml`, dropped the cross-block Schur deficit
 /// and biased λ̂_σ upward). The fixtures carry NONZERO residuals, so the
 /// observed `2κm` cross is genuinely nonzero here and a Fisher-zero pin is
@@ -1984,22 +1655,22 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         let rows = family
             .get_or_compute_row_scalars(&states[0].eta, &states[1].eta)
             .expect("row scalars");
-        let (mm, ml, ll) = gaussian_locscale_observed_joint_row_coeffs(&rows);
         let mut expected = Array2::<f64>::zeros((total, total));
         for i in 0..n {
+            let [[mm, ml], [_, ll]] = rows.row(i).gradient_hessian().1;
             for a in 0..p_mu {
                 for b in 0..p_mu {
-                    expected[[a, b]] += xmu[[i, a]] * mm[i] * xmu[[i, b]];
+                    expected[[a, b]] += xmu[[i, a]] * mm * xmu[[i, b]];
                 }
                 for b in 0..p_ls {
-                    let v = xmu[[i, a]] * ml[i] * xls[[i, b]];
+                    let v = xmu[[i, a]] * ml * xls[[i, b]];
                     expected[[a, p_mu + b]] += v;
                     expected[[p_mu + b, a]] += v;
                 }
             }
             for a in 0..p_ls {
                 for b in 0..p_ls {
-                    expected[[p_mu + a, p_mu + b]] += xls[[i, a]] * ll[i] * xls[[i, b]];
+                    expected[[p_mu + a, p_mu + b]] += xls[[i, a]] * ll * xls[[i, b]];
                 }
             }
         }

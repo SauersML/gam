@@ -14,9 +14,7 @@ pub(crate) fn joint_hessian_has_cross_block_coupling(
         .map(|state| state.beta.len())
         .sum::<usize>();
     if hessian.nrows() != total || hessian.ncols() != total {
-        // Shape disagreement is handled (loudly) by the symmetrizer/consumers;
-        // here we only answer the coupling question and must not claim coupling
-        // for a malformed matrix.
+        // The consumers report a wrong shape; it is no evidence of coupling.
         return false;
     }
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(block_states.len());
@@ -175,21 +173,11 @@ pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_blocks<
     })
 }
 
-/// Block-diagonal aggregator for the joint second directional derivative.
+/// The joint second directional derivative of the Hessian, block-diagonal from each block's
+/// `D²H_b[u_b, v_b]`; zero when the joint Hessian does not depend on β.
 ///
-/// Mirrors `exact_newton_joint_hessian_directional_derivative_from_blocks`:
-/// for a beta-independent joint Hessian the answer is identically zero;
-/// otherwise we ask each block for `D²H_b[u_b, v_b]` via
-/// `exact_newton_hessian_second_directional_derivative` and place those
-/// per-block contributions on the joint diagonal.
-///
-/// The previous default returned `Some(zeros)` for beta-independent and
-/// `None` (no aggregation at all) for beta-dependent families, silently
-/// dropping the per-block `d²H` overrides that families like
-/// `OneBlockQuarticExactFamily` provide for the outer Hessian's drift
-/// contribution.  Aggregating here mirrors the first-derivative path so
-/// outer REML receives the curvature term whenever the per-block
-/// `exact_newton_hessian_second_directional_derivative` is implemented.
+/// A block's `D²H` moves the curvature of the outer criterion, so one that a family supplies must
+/// not be dropped here.
 pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_blocks<
     F: CustomFamily + ?Sized,
 >(
@@ -370,8 +358,6 @@ mod tests {
             },
         ];
 
-        // Strictly block-diagonal (per-block curvature, zero off-blocks): the
-        // trait default shape, NOT coupling.
         let block_diagonal = array![
             [1.0_f64, 0.5, 0.0, 0.0],
             [0.5, 1.0, 0.0, 0.0],
@@ -383,9 +369,6 @@ mod tests {
             "block-diagonal joint Hessian must not be treated as coupled"
         );
 
-        // A single nonzero off-diagonal-block entry (and its transpose) is
-        // genuine cross-block curvature the block-diagonal default can never
-        // produce, so it must be trusted as coupled.
         let mut coupled = block_diagonal.clone();
         coupled[[0, 2]] = 1.0e-9;
         coupled[[2, 0]] = 1.0e-9;
@@ -394,9 +377,6 @@ mod tests {
             "a nonzero off-diagonal block must be detected as coupling"
         );
 
-        // A matrix whose dimension disagrees with the total β width is
-        // malformed; the probe must answer the coupling question with `false`
-        // rather than claim coupling for a mis-shaped Hessian.
         let wrong_shape = Array2::<f64>::zeros((3, 3));
         assert!(
             !joint_hessian_has_cross_block_coupling(&wrong_shape, &states),

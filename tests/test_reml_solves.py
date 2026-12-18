@@ -40,7 +40,7 @@ FAST = np.sin(np.outer(np.arange(ROWS) / ROWS, [14.0, 19.0, 25.0]))
 BLOCKS = {
     "designs": [_design(), FAST],
     "penalties": [PENALTY, np.diag([0.5, 1.0, 2.0])],
-    "y": _response() + FAST @ [[0.4], [-0.3], [0.2]],
+    "y": _response(2) + FAST @ [[0.4, 0.1], [-0.3, 0.5], [0.2, -0.2]],
     "weights": WEIGHTS,
 }
 OUTPUTS = ("lambda", "coefficients", "fitted", "reml_score", "edf")
@@ -185,19 +185,6 @@ def test_a_constraint_that_binds_holds_with_equality() -> None:
     np.testing.assert_allclose(fit["coefficients"][1], 3.0, atol=1e-8)
 
 
-def test_orthogonal_blocks_have_the_fit_of_any_blocks() -> None:
-    basis = np.linalg.qr(np.random.default_rng(2).standard_normal((ROWS, 7)))[0]
-    designs, penalties = [basis[:, :4], basis[:, 4:]], [np.diag([1.0, 2.0, 3.0, 4.0]), np.eye(3)]
-    y = basis @ np.array([2.0, -1.0, 0.5, 0.3, 1.0, -2.0, 0.8]) + 0.05 * _response()[:, 0]
-    joint = reml.gaussian_reml_fit_blocks(designs, penalties, y)
-    apart = reml.gaussian_reml_fit_blocks_orthogonal(designs, penalties, y)
-    np.testing.assert_allclose(
-        np.concatenate(apart["coefficients"]), joint["coefficients"], rtol=1e-5
-    )
-    for name in ("lambdas", "fitted", "reml_score", "edf"):
-        np.testing.assert_allclose(apart[name], joint[name], rtol=1e-5, err_msg=name)
-
-
 def test_a_ridge_fit_solves_its_normal_equations() -> None:
     x, y = np.stack([_design(), _design(0.4)]), np.stack([_response(2)] * 2)
     weights, counts = np.stack([WEIGHTS, WEIGHTS[::-1]]), [ROWS, 30]
@@ -258,7 +245,7 @@ def test_a_wrong_input_of_the_other_fits_is_named() -> None:
     with pytest.raises(ValueError, match=r"row_offsets\[1\] must be a whole number"):
         reml.gaussian_reml_fit_batched(_design(), _response(), [0, 20.5, ROWS], PENALTY)
     with pytest.raises(ValueError, match="y must have one column"):
-        reml.gaussian_reml_fit_blocks(**BLOCKS | {"y": _response(2)})
+        _constrained(3.0)(**ONE)
     with pytest.raises(ValueError, match=r"designs\[1\]\[0, 0\] must be finite; got inf"):
         designs = [_design(), np.full((ROWS, 3), np.inf)]
         reml.gaussian_reml_fit_blocks(**BLOCKS | {"designs": designs})

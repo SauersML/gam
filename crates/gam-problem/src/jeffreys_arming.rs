@@ -1,4 +1,4 @@
-//! Typed evidence that a custom-family fit armed its Jeffreys/Firth prior (#979).
+//! Why a fit armed its Jeffreys/Firth prior (#979), and which refusals prove that it may.
 
 use serde::{Deserialize, Serialize};
 
@@ -6,99 +6,86 @@ use crate::custom_family_error::{
     CustomFamilyError, InnerConvergenceTerminalState, JointNewtonTerminalReason,
 };
 
-/// Why a custom-family fit armed its Jeffreys/Firth prior (#979, Jeffreys ruling (b)).
+/// The proof on which a fit armed its Jeffreys/Firth prior (#979).
 ///
-/// A family with a separation or under-identification regime fits its unarmed
-/// objective first, and arms once, only when that fit's own refusal proves the
-/// unarmed objective has no finite stationary point with positive-definite
-/// information on the identified span. Each variant is one such proof, carrying
-/// the numbers it was decided on. No variant is a band picked here: each verdict
-/// is the producing solver's own certificate.
+/// A family whose data may be separated or not identify the model fits without the prior first. It
+/// arms once, and only when that fit's own refusal proves that the objective has no finite
+/// stationary point with positive-definite information on the identified span. Each variant is one
+/// such proof, with the numbers the producing solver decided on; no threshold is chosen here.
 ///
-/// Every field is finite, so the evidence survives a saved model's JSON round
-/// trip.
+/// Every field is finite, so the evidence survives a saved model's JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum JeffreysArmingEvidence {
-    /// The inner joint Newton stopped while still descending a ray that block
-    /// `block`'s penalty opposes but does not close at the selected strength.
+    /// The inner joint Newton stopped while it descended a ray that the penalty of `block`
+    /// opposes but does not close at the selected strength.
     DescendingRay {
         block: usize,
-        /// `ln r`, the rise in the block's log strengths that would close it.
+        /// `ln r`, how much the block's log strengths would have to rise to close it.
         log_strength_ratio: f64,
         /// `∇(−ℓ)·δ` along the accepted step.
         likelihood_slope: f64,
         /// `(λ_b S_b β)·δ` along the accepted step.
         penalty_slope: f64,
-        /// The accepted step `δ` the solve was still descending, in raw joint
-        /// coefficient order: the direction a family's measured Jeffreys span can
-        /// state (#979).
+        /// The accepted step `δ` in raw joint coefficient order.
         direction: Vec<f64>,
     },
-    /// The inner joint Newton stopped while its accepted step still descended
-    /// the penalized objective and no block's penalty rose along it (gam#4592),
-    /// so no `rho` bounds it.
+    /// The inner joint Newton stopped while it descended a step along which no block's penalty
+    /// rose, so no `rho` bounds it (#4592).
     UnpenalizedStalledRay {
         /// `∇(−ℓ)·δ` over the whole accepted step.
         likelihood_slope: f64,
         /// `(S_λβ)·δ` over the whole accepted step, at most zero.
         penalty_slope: f64,
     },
-    /// The penalized Hessian has a numerical null space at the terminal iterate.
-    /// `nullity` is the constrained fixed-point certificate's count, or `None`
-    /// when the KKT refusal report diagnosed the rank deficiency without a count.
+    /// The penalized Hessian has `nullity` numerical null directions at the last iterate.
     NullPenalizedHessian { nullity: usize },
-    /// The inner state went non-finite. Each flag says whether that decision
-    /// value was still finite when the divergence guard fired.
+    /// The inner state became non-finite. Each flag says whether that value was still finite.
     DivergentInnerState {
         residual_finite: bool,
         objective_finite: bool,
         log_likelihood_finite: bool,
     },
-    /// A first-order stationary point whose exact penalized Hessian has
-    /// resolvable negative curvature.
+    /// A first-order stationary point whose exact penalized Hessian has negative curvature
+    /// beyond its resolution.
     StrictSaddle { stationarity_residual: f64 },
-    /// The fit certified a constrained mode whose cone-truncated posterior is
-    /// proved improper: the precision curves down along a feasible direction
-    /// that leaves the active face. The counts are the negative inertia of the
-    /// ambient precision `H`, of the reduced precision `M` on the constraint
-    /// normals, and of `ZᵀHZ` on the lineality space. `copositive_minimum` is
-    /// `min wᵀMw` over the simplex when the certificate computed it.
+    /// The fit certified a constrained mode, but its posterior, truncated to the cone, is
+    /// improper: the precision curves down along a feasible direction that leaves the active
+    /// face. The counts are the negative inertia of the precision `H`, of the reduced precision
+    /// `M` on the constraint normals, and of `ZᵀHZ` on the lineality space. `copositive_minimum`
+    /// is `min wᵀMw` over the simplex, where the certificate computed it.
     ImproperConePosterior {
         ambient_negative: usize,
         reduced_negative: usize,
         lineality_negative: usize,
         copositive_minimum: Option<f64>,
     },
-    /// The fit certified an unconstrained mode whose penalized information is
-    /// singular on `ker(S_λ)`, the `unreached_dim` directions no smoothing
-    /// parameter reaches (#3164): `λ_min` of the reduced information there is at
-    /// or below the Jeffreys plan's own numerical zero `information_floor`. No
-    /// `λ` can bound those directions, so the Laplace posterior is improper and
-    /// the certified mode is a point on a likelihood ray the solve stopped on
-    /// once its decrement fell below the objective's resolution.
+    /// The fit certified an unconstrained mode, but its penalized information is singular on
+    /// `ker(S_λ)`, the `unreached_dim` directions that no smoothing parameter reaches (#3164):
+    /// the smallest eigenvalue there is at or below the numerical zero `information_floor` of the
+    /// Jeffreys plan. The Laplace posterior is improper, and the mode is a point on a likelihood
+    /// ray where the solve stopped once its decrement fell below the objective's resolution.
     ImproperPenaltyNullPosterior {
         unreached_dim: usize,
         information_min: f64,
         information_floor: f64,
     },
-    /// The pre-fit certificate found a threshold on one realized design column
-    /// that separates the binary outcomes, so the likelihood has no finite
-    /// maximizer along that column.
+    /// Before the fit: a threshold on one design column separates the binary outcomes, so the
+    /// likelihood has no finite maximizer along that column.
     PrefitColumnSeparation {
         column_index: usize,
         threshold: f64,
         positive_above_threshold: bool,
     },
-    /// The pre-fit certificate found a direction in the realized design's
-    /// parametric columns that separates the binary outcomes with this minimum
-    /// signed margin, so the likelihood has no finite maximizer along it.
+    /// Before the fit: a direction in the design's parametric columns separates the binary
+    /// outcomes with this smallest signed margin, so the likelihood has no finite maximizer
+    /// along it.
     PrefitLinearSeparation {
         column_indices: Vec<usize>,
         min_signed_margin: f64,
     },
-    /// The Bernoulli marginal-slope pre-fit certificate found a threshold on
-    /// the latent score `z` that separates the binary outcomes, so the pooled
-    /// probit likelihood of `y` on `z` (the rigid pilot) has no finite mode.
+    /// Before a Bernoulli marginal-slope fit: a threshold on the latent score `z` separates the
+    /// binary outcomes, so the pooled probit likelihood of `y` on `z` (the rigid pilot) has no
+    /// finite mode.
     PrefitLatentScoreSeparation {
         threshold: f64,
         positive_above_threshold: bool,
@@ -106,9 +93,7 @@ pub enum JeffreysArmingEvidence {
 }
 
 impl JeffreysArmingEvidence {
-    /// One sentence naming why the Jeffreys prior was armed, written for a
-    /// fit's summary. Every surface that reports the estimator reads this, so
-    /// the Python summary, the model repr and the CLI say the same thing.
+    /// Why the prior was armed, in one sentence. Every summary of a fit prints this one.
     #[must_use]
     pub fn reason(&self) -> String {
         match self {
@@ -168,14 +153,12 @@ impl JeffreysArmingEvidence {
 }
 
 impl crate::EstimationError {
-    /// The separation certificate this refusal carries, or `None` when it does
-    /// not prove the binomial likelihood has no finite maximizer.
+    /// The proof of separation in this refusal, or `None`.
     ///
-    /// Only the pre-fit separation certificates are proofs. A solve that did
-    /// not converge, a railed smoothing strength or a refused cubature says the
-    /// fit did not finish, not that the likelihood is unbounded, so none of
-    /// them may switch the estimator. A wrapper is read through to the error
-    /// that decided it, and a declined plateau through its terminal refusal.
+    /// Only the certificates taken before the fit are proofs. A solve that did not converge, a
+    /// smoothing strength at its bound or a refused cubature says that the fit did not finish, not
+    /// that the likelihood is unbounded, so none of them may switch the estimator. A wrapper is
+    /// read through to the error that decided it, a declined plateau to its terminal refusal.
     #[must_use]
     pub fn separation_arming_evidence(&self) -> Option<JeffreysArmingEvidence> {
         match self.innermost_estimation_error() {
@@ -212,42 +195,20 @@ impl crate::EstimationError {
 }
 
 impl CustomFamilyError {
-    /// The Jeffreys arming evidence this refusal carries, or `None` when it
-    /// proves nothing about the unarmed objective's stationary points.
+    /// The proof in this refusal, or `None` if it says nothing about the stationary points of the
+    /// objective without the prior. The match over the joint-Newton reasons has no wildcard arm,
+    /// so whoever adds one has to grade it.
     ///
-    /// A whole-search refusal is read through the typed refusal of its last
-    /// objective evaluation (see [`CustomFamilyError::OuterSmoothingFailed`]),
-    /// and falls back to its `search_inner_refusal` when that one proves nothing.
-    /// The match over joint-Newton terminal reasons is exhaustive, so a new
-    /// reason must be graded when it is added.
+    /// A refusal of the whole search ([`CustomFamilyError::OuterSmoothingFailed`]) is read through
+    /// its `last_refusal`, because the search stepped away from every earlier one (#2943). If that
+    /// proves nothing, `search_inner_refusal` is read. The search certified no point at all, and a
+    /// ray at one `rho` it visited is evidence about the family's likelihood, which is what the
+    /// prior bounds: moving to another `rho` does not undo a separation. A fit that succeeds
+    /// cannot be armed this way, since its search returns `Ok`.
     ///
-    /// # Why the fallback, and what #2943 still decides
-    ///
-    /// #2943 established that `last_refusal` wins, because the search stepped
-    /// away from `search_inner_refusal` and it proves nothing about the
-    /// objective where the search ended. That precedence is unchanged: a last
-    /// refusal carrying evidence still arms, and the earlier one is never
-    /// consulted over it.
-    ///
-    /// What changed is the case where `last_refusal` carries NO evidence. There
-    /// is no "objective where the search ended" for the earlier refusal to be
-    /// wrong about: `OuterSmoothingFailed` is raised only when the search
-    /// certified nothing anywhere, so the fit is about to refuse while holding a
-    /// proof that some `rho` it visited has an inner objective with no finite
-    /// minimizer. Arming is a decision about the FAMILY — whether its likelihood
-    /// has a separation or under-identification regime the Firth prior bounds —
-    /// and a ray at one visited `rho` is evidence about that likelihood. Moving
-    /// to another `rho` afterwards does not un-separate the data.
-    ///
-    /// This cannot arm a fit that succeeds: a search that certifies returns
-    /// `Ok`, and the certified path reads only its own posterior evidence.
-    ///
-    /// The same two fields are read in the OPPOSITE order one level up, by
-    /// `FitFailure::terminal_inner_refusal`, which prefers `search_inner_refusal`
-    /// and falls back to `last_refusal`. That is what renders the inner refusal a
-    /// reader is SHOWN. Before this fallback the displayed refusal and the armed
-    /// refusal could be different objects, so a fit could print a descending ray
-    /// and its closing strength while arming saw nothing at all (#4566).
+    /// `FitFailure::terminal_inner_refusal`, which picks the refusal a reader is shown, prefers
+    /// the two in the opposite order. The fallback keeps a fit from printing a descending ray that
+    /// arming did not see (#4566).
     #[must_use]
     pub fn jeffreys_arming_evidence(&self) -> Option<JeffreysArmingEvidence> {
         let Self::InnerSolveNotConverged {
@@ -307,9 +268,8 @@ impl CustomFamilyError {
                 objective_finite: objective.is_finite(),
                 log_likelihood_finite: log_likelihood.is_finite(),
             }),
-            // Budget, trust-region, contraction and active-set verdicts, and a
-            // non-finite curvature entry, say the solve did not finish. They do
-            // not say the objective has no finite stationary point.
+            // These say that the solve did not finish, not that the objective has no finite
+            // stationary point.
             JointNewtonTerminalReason::CycleBudget
             | JointNewtonTerminalReason::FullyRejectedAtTrustRegionFloor { .. }
             | JointNewtonTerminalReason::SlowGeometricRate { .. }
@@ -323,12 +283,11 @@ impl CustomFamilyError {
         })
     }
 
-    /// Restate the descending ray this refusal carries, in both refusals of a whole
-    /// search (#2943). A refusal that carries no ray is unchanged.
+    /// Rewrite the descending ray in this refusal, or in both refusals of a whole search (#2943).
+    /// A refusal without a ray stays.
     ///
-    /// The inner solve states its ray in its own coordinates: reduced coefficients,
-    /// and one strength per penalty. Whoever passes the refusal on restates it in
-    /// those of the reader (#979).
+    /// The inner solve states its ray in reduced coefficients and one strength per penalty.
+    /// Whoever passes the refusal on restates it in the coordinates of the reader (#979).
     pub fn restate_descending_ray(
         &mut self,
         restate: &dyn Fn(&mut crate::custom_family_error::RayRestoration),
@@ -391,20 +350,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_last_evaluation_refusal_wins_and_the_search_record_is_the_fallback_2943_4566() {
-        // A whole-search refusal carries two refusals (gam#2943). `last_refusal`
-        // is the typed refusal of the search's last objective evaluation and
-        // WINS: the search stepped away from `search_inner_refusal`, so it proves
-        // nothing about the objective where the search ended, and it is never
-        // consulted over one that does.
-        //
-        // It is consulted when `last_refusal` proves nothing (gam#4566). A
-        // whole-search refusal is raised only when the search certified nowhere,
-        // so there is no ended-at objective for the earlier refusal to be wrong
-        // about, and refusing while holding a proof that a visited rho has an
-        // unbounded inner objective discards the only evidence the fit has.
-        let stalled = joint_newton_refusal(
+    fn stalled_on_a_ray() -> CustomFamilyError {
+        joint_newton_refusal(
             JointNewtonTerminalReason::StalledOnDescendingRay {
                 residual: 1.0e-1,
                 residual_tol: 1.0e-6,
@@ -420,65 +367,67 @@ mod tests {
                 },
             },
             false,
-        );
-        let evidence = stalled.jeffreys_arming_evidence();
-        assert!(evidence.is_some(), "the fixture must carry arming evidence");
-        let nullity = joint_newton_refusal(
+        )
+    }
+
+    fn ray_evidence(direction: Vec<f64>) -> JeffreysArmingEvidence {
+        JeffreysArmingEvidence::DescendingRay {
+            block: 1,
+            log_strength_ratio: 0.75,
+            likelihood_slope: -3.0,
+            penalty_slope: 1.4,
+            direction,
+        }
+    }
+
+    fn null_hessian() -> CustomFamilyError {
+        joint_newton_refusal(
             JointNewtonTerminalReason::NullPenalizedHessian {
                 residual: 1.0e-1,
                 residual_tol: 1.0e-6,
                 nullity: 2,
             },
             false,
-        );
-        assert!(
-            nullity.jeffreys_arming_evidence().is_some()
-                && nullity.jeffreys_arming_evidence() != evidence,
-            "the whole-search record must carry evidence distinct from the last refusal's"
-        );
-        let budget_only = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false);
+        )
+    }
+
+    fn budget_only() -> CustomFamilyError {
+        joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false)
+    }
+
+    /// A whole-search refusal with its last refusal and its search record.
+    fn search(
+        last_refusal: Option<CustomFamilyError>,
+        search_inner_refusal: Option<CustomFamilyError>,
+    ) -> CustomFamilyError {
+        CustomFamilyError::OuterSmoothingFailed {
+            reason: "outer smoothing optimization failed".to_string(),
+            last_refusal: last_refusal.map(Box::new),
+            search_inner_refusal: search_inner_refusal.map(Box::new),
+            outer_error: std::sync::Arc::new(crate::EstimationError::RemlOptimizationFailed(
+                "outer smoothing optimization failed".to_string(),
+            )),
+        }
+    }
+
+    /// The refusal of the search's last evaluation wins: the search stepped
+    /// away from the recorded one, which says nothing about where it ended
+    /// (gam#2943). The record is read only when the last refusal proves
+    /// nothing, since it is then the only evidence the fit has (gam#4566).
+    #[test]
+    fn the_last_evaluation_refusal_wins_and_the_search_record_is_the_fallback_2943_4566() {
+        let ray = Some(ray_evidence(vec![0.1, -0.2, 0.3]));
+        for (last_refusal, record, evidence) in [
+            (Some(stalled_on_a_ray()), Some(null_hessian()), ray.clone()),
+            (None, Some(stalled_on_a_ray()), ray.clone()),
+            (Some(budget_only()), Some(stalled_on_a_ray()), ray.clone()),
+            (Some(stalled_on_a_ray()), None, ray),
+            (None, None, None),
+        ] {
+            assert_eq!(search(last_refusal, record).jeffreys_arming_evidence(), evidence);
+        }
         assert_eq!(
-            budget_only.jeffreys_arming_evidence(),
-            None,
-            "the no-evidence ending must carry no evidence"
-        );
-        let search = |last_refusal: Option<CustomFamilyError>,
-                      search_inner_refusal: Option<CustomFamilyError>| {
-            CustomFamilyError::OuterSmoothingFailed {
-                reason: "outer smoothing optimization failed".to_string(),
-                last_refusal: last_refusal.map(Box::new),
-                search_inner_refusal: search_inner_refusal.map(Box::new),
-                outer_error: std::sync::Arc::new(crate::EstimationError::RemlOptimizationFailed(
-                    "outer smoothing optimization failed".to_string(),
-                )),
-            }
-        };
-        assert_eq!(
-            search(Some(stalled.clone()), Some(nullity)).jeffreys_arming_evidence(),
-            evidence,
-            "the last evaluation's refusal arms the search, never the whole-search record"
-        );
-        assert_eq!(
-            search(None, Some(stalled.clone())).jeffreys_arming_evidence(),
-            evidence,
-            "a search whose last evaluation refused with nothing typed must still arm on the \
-             ray it holds: it is refusing, so there is no ended-at objective the ray is wrong \
-             about, and the ray is the only evidence about the likelihood it has"
-        );
-        assert_eq!(
-            search(Some(budget_only), Some(stalled.clone())).jeffreys_arming_evidence(),
-            evidence,
-            "a cycle-budget ending proves nothing about the objective's stationary points, so \
-             it does not displace the ray; a refusal that proves nothing must not outrank one \
-             that proves something"
-        );
-        assert_eq!(
-            search(Some(stalled.clone()), None).jeffreys_arming_evidence(),
-            evidence,
-            "the fallback must not disturb the case it falls back FROM"
-        );
-        assert_eq!(
-            CustomFamilyError::fit_ended_without_certified_inner_mode(stalled)
+            CustomFamilyError::fit_ended_without_certified_inner_mode(stalled_on_a_ray())
                 .jeffreys_arming_evidence(),
             None,
             "a fit-ending refusal is minted above every arming consumer and never arms"
@@ -487,47 +436,6 @@ mod tests {
 
     #[test]
     fn jeffreys_arming_evidence_reads_each_certified_refusal_979() {
-        let ray = RayRestoration {
-            block: 1,
-            rho_indices: vec![2],
-            log_strength_ratio: 0.75,
-            likelihood_slope: -3.0,
-            penalty_slope: 1.4,
-            block_step_inf: 0.2,
-            direction: std::sync::Arc::from(vec![0.1, -0.2, 0.3]),
-        };
-        let stalled = joint_newton_refusal(
-            JointNewtonTerminalReason::StalledOnDescendingRay {
-                residual: 1.0e-1,
-                residual_tol: 1.0e-6,
-                cycles: 9,
-                ray,
-            },
-            false,
-        );
-        let ray_evidence = JeffreysArmingEvidence::DescendingRay {
-            block: 1,
-            log_strength_ratio: 0.75,
-            likelihood_slope: -3.0,
-            penalty_slope: 1.4,
-            direction: vec![0.1, -0.2, 0.3],
-        };
-        assert_eq!(stalled.jeffreys_arming_evidence(), Some(ray_evidence.clone()));
-
-        // A slow rate says the solve did not finish. The prior changes the estimator, so
-        // it needs a ray that was read.
-        let slow = joint_newton_refusal(
-            JointNewtonTerminalReason::SlowGeometricRate {
-                rate_per_cycle: 0.9,
-                window_cycles: 4,
-                projected_cycles_to_tolerance: 120,
-                residual: 1.0e-1,
-                residual_tol: 1.0e-6,
-            },
-            false,
-        );
-        assert_eq!(slow.jeffreys_arming_evidence(), None);
-
         // gam#4592: a stall whose accepted step still descends with no block's
         // penalty rising along it names the unpenalized ray, and arms on it; the
         // outer seed loop reads it as a ray no strength closes.
@@ -542,14 +450,6 @@ mod tests {
             },
             false,
         );
-        let unpenalized_stall_evidence = JeffreysArmingEvidence::UnpenalizedStalledRay {
-            likelihood_slope: -7.26e-3,
-            penalty_slope: -5.82e-5,
-        };
-        assert_eq!(
-            stalled_unpenalized.jeffreys_arming_evidence(),
-            Some(unpenalized_stall_evidence.clone())
-        );
         assert_eq!(
             stalled_unpenalized.descending_ray_exit(),
             Some(crate::custom_family_error::DescendingRayExit::Unpenalized)
@@ -560,19 +460,6 @@ mod tests {
                 .contains("no penalty strength closes this ray"),
             "the refusal names the unpenalized ray: {stalled_unpenalized}"
         );
-
-        let nullity = joint_newton_refusal(
-            JointNewtonTerminalReason::NullPenalizedHessian {
-                residual: 1.0e-1,
-                residual_tol: 1.0e-6,
-                nullity: 2,
-            },
-            false,
-        );
-        assert_eq!(
-            nullity.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::NullPenalizedHessian { nullity: 2 })
-        );
         let divergent = joint_newton_refusal(
             JointNewtonTerminalReason::NonFiniteInnerState {
                 residual: f64::NAN,
@@ -581,108 +468,96 @@ mod tests {
             },
             false,
         );
-        let divergent_evidence = JeffreysArmingEvidence::DivergentInnerState {
-            residual_finite: false,
-            objective_finite: true,
-            log_likelihood_finite: false,
-        };
-        assert_eq!(divergent.jeffreys_arming_evidence(), Some(divergent_evidence.clone()));
-
         let saddle = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, true);
-        assert_eq!(
-            saddle.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::StrictSaddle {
-                stationarity_residual: 2.5e-2
-            })
-        );
-
-        // A whole-search refusal is read through its last objective refusal.
-        let search = |last_refusal: Option<CustomFamilyError>| {
-            CustomFamilyError::OuterSmoothingFailed {
-                reason: "outer smoothing optimization failed".to_string(),
-                last_refusal: last_refusal.map(Box::new),
-                search_inner_refusal: None,
-                outer_error: std::sync::Arc::new(crate::EstimationError::RemlOptimizationFailed(
-                    "outer smoothing optimization failed".to_string(),
-                )),
-            }
-        };
-        assert_eq!(
-            search(Some(stalled)).jeffreys_arming_evidence(),
-            Some(ray_evidence.clone())
-        );
-        assert_eq!(search(None).jeffreys_arming_evidence(), None);
-
-        // The fit lifts the ray's direction where the refusal leaves it, through the
-        // last refusal of a whole search, and a refusal without a ray is unchanged.
-        let double = |ray: &mut RayRestoration| {
-            ray.direction = ray.direction.iter().map(|value| 2.0 * value).collect();
-        };
-        let mut lifted = search(Some(joint_newton_refusal(
-            JointNewtonTerminalReason::StalledOnDescendingRay {
-                residual: 1.0e-1,
-                residual_tol: 1.0e-6,
-                cycles: 9,
-                ray: RayRestoration {
-                    block: 1,
-                    rho_indices: vec![2],
-                    log_strength_ratio: 0.75,
-                    likelihood_slope: -3.0,
-                    penalty_slope: 1.4,
-                    block_step_inf: 0.2,
-                    direction: std::sync::Arc::from(vec![0.1, -0.2, 0.3]),
+        let certified = [
+            (stalled_on_a_ray(), ray_evidence(vec![0.1, -0.2, 0.3])),
+            (
+                stalled_unpenalized,
+                JeffreysArmingEvidence::UnpenalizedStalledRay {
+                    likelihood_slope: -7.26e-3,
+                    penalty_slope: -5.82e-5,
                 },
-            },
-            false,
-        )));
-        lifted.restate_descending_ray(&double);
-        assert_eq!(
-            lifted.jeffreys_arming_evidence(),
-            Some(JeffreysArmingEvidence::DescendingRay {
-                block: 1,
-                log_strength_ratio: 0.75,
-                likelihood_slope: -3.0,
-                penalty_slope: 1.4,
-                direction: vec![0.2, -0.4, 0.6],
-            })
-        );
-        let mut budget_only = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false);
-        budget_only.restate_descending_ray(&double);
-        assert_eq!(budget_only.jeffreys_arming_evidence(), None);
-
-        // Negative controls: an unfinished solve is not evidence, whichever exit
-        // reported it.
-        let not_contracting = joint_newton_refusal(
-            JointNewtonTerminalReason::ResidualNotContracting {
-                rate_per_cycle: 1.2,
-                window_cycles: 4,
-                residual: 1.0e-1,
-                residual_tol: 1.0e-6,
-            },
-            false,
-        );
-        assert_eq!(not_contracting.jeffreys_arming_evidence(), None);
-        let budget = joint_newton_refusal(JointNewtonTerminalReason::CycleBudget, false);
-        assert_eq!(budget.jeffreys_arming_evidence(), None);
-        assert_eq!(
-            search(Some(not_contracting)).jeffreys_arming_evidence(),
-            None
-        );
-        assert_eq!(
-            CustomFamilyError::trial_point("no Laplace mode at this rho").jeffreys_arming_evidence(),
-            None
-        );
-
-        // The evidence survives a saved model's JSON round trip.
+            ),
+            (
+                null_hessian(),
+                JeffreysArmingEvidence::NullPenalizedHessian { nullity: 2 },
+            ),
+            (
+                divergent,
+                JeffreysArmingEvidence::DivergentInnerState {
+                    residual_finite: false,
+                    objective_finite: true,
+                    log_likelihood_finite: false,
+                },
+            ),
+            (
+                saddle,
+                JeffreysArmingEvidence::StrictSaddle {
+                    stationarity_residual: 2.5e-2,
+                },
+            ),
+        ];
         let separation = JeffreysArmingEvidence::PrefitLinearSeparation {
             column_indices: vec![0, 2],
             min_signed_margin: 0.125,
         };
-        for evidence in [ray_evidence, divergent_evidence, separation, unpenalized_stall_evidence] {
+        let mut saved = vec![separation];
+        for (refusal, evidence) in certified {
+            assert_eq!(refusal.jeffreys_arming_evidence(), Some(evidence.clone()), "{refusal}");
+            saved.push(evidence);
+        }
+        // The evidence survives a saved model's JSON round trip.
+        for evidence in saved {
             let wire = serde_json::to_string(&evidence).unwrap();
             let restored: JeffreysArmingEvidence = serde_json::from_str(&wire).unwrap();
             assert_eq!(restored, evidence);
         }
+
+        // The prior changes the estimator, so an unfinished solve is not
+        // evidence, whichever exit reported it.
+        for unfinished in [
+            joint_newton_refusal(
+                JointNewtonTerminalReason::SlowGeometricRate {
+                    rate_per_cycle: 0.9,
+                    window_cycles: 4,
+                    projected_cycles_to_tolerance: 120,
+                    residual: 1.0e-1,
+                    residual_tol: 1.0e-6,
+                },
+                false,
+            ),
+            joint_newton_refusal(
+                JointNewtonTerminalReason::ResidualNotContracting {
+                    rate_per_cycle: 1.2,
+                    window_cycles: 4,
+                    residual: 1.0e-1,
+                    residual_tol: 1.0e-6,
+                },
+                false,
+            ),
+            budget_only(),
+            CustomFamilyError::trial_point("no Laplace mode at this rho"),
+        ] {
+            assert_eq!(unfinished.jeffreys_arming_evidence(), None, "{unfinished}");
+        }
+    }
+
+    /// The fit lifts the ray's direction where the refusal leaves it, through the
+    /// last refusal of a whole search, and a refusal without a ray is unchanged.
+    #[test]
+    fn restating_a_descending_ray_reaches_through_a_whole_search_refusal() {
+        let double = |ray: &mut RayRestoration| {
+            ray.direction = ray.direction.iter().map(|value| 2.0 * value).collect();
+        };
+        let mut lifted = search(Some(stalled_on_a_ray()), None);
+        lifted.restate_descending_ray(&double);
+        assert_eq!(
+            lifted.jeffreys_arming_evidence(),
+            Some(ray_evidence(vec![0.2, -0.4, 0.6]))
+        );
+        let mut no_ray = budget_only();
+        no_ray.restate_descending_ray(&double);
+        assert_eq!(no_ray.jeffreys_arming_evidence(), None);
     }
 
     #[test]
