@@ -125,11 +125,6 @@ path = "bench/cargo_benches/spatial_basis_construction.rs"
 harness = false
 
 [[bench]]
-name = "bvn_large_scale_shape"
-path = "bench/cargo_benches/bvn_large_scale_shape.rs"
-harness = false
-
-[[bench]]
 name = "margslope_flex_large_scale_hv"
 path = "bench/cargo_benches/margslope_flex_large_scale_hv.rs"
 harness = false
