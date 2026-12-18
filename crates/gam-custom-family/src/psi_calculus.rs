@@ -350,7 +350,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                     drift,
                     ld_s,
                     b_depends_on_beta,
-                    is_penalty_like: false,
                 }
             })
             .collect())

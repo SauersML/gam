@@ -1067,12 +1067,6 @@ fn run_exact_joint_spatial_optimization(
         Some(|ctx: &mut &mut SpatialJointContext<'_>| {
             ctx.reset();
         }),
-        None::<
-            fn(
-                &mut &mut SpatialJointContext<'_>,
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, EstimationError>,
-        >,
     );
 
     // #2676: publish the criterion's EXACT invariance so the outer certificate
@@ -2956,7 +2950,7 @@ pub(crate) fn exact_joint_outer_problem(
 #[cfg(test)]
 mod exact_joint_outer_step_budget_tests {
     use super::*;
-    use gam_problem::{Derivative, EfsEval, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
 
     #[test]
     fn a_distant_kernel_scale_is_reached_without_a_per_iteration_step_budget() {
@@ -2993,7 +2987,6 @@ mod exact_joint_outer_step_budget_tests {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
         let result = problem
             .run(&mut objective, "exact-joint step budget")
@@ -3370,12 +3363,6 @@ where
                     ctx.terminal_mode = None;
                 })
             }),
-            None::<
-                fn(
-                    &mut &mut NBlockExactJointState<'_, Mode>,
-                    &Array1<f64>,
-                ) -> Result<gam_problem::EfsEval, EstimationError>,
-            >,
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this

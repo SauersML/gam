@@ -1081,7 +1081,7 @@ impl<'a> RemlState<'a> {
     }
 
     /// The bundle at `rho` with fitted observation rows, for consumers that
-    /// read them (post-fit inference, ext-coordinate builders, EFS).
+    /// read them (post-fit inference, ext-coordinate builders).
     pub(crate) fn obtain_eval_bundle(
         &self,
         rho: &Array1<f64>,
@@ -1163,9 +1163,6 @@ impl<'a> RemlState<'a> {
     /// Firth objective's, so `inner_kkt_residual_original_basis` declines there (gam#1821), as it
     /// does at a constrained mode.
     ///
-    /// The answer is needed before any inner solve, because a criterion with the term is not an EFS
-    /// fixed point. It agrees with the answer per evaluation: a declared constraint set always goes
-    /// to the dense backend.
     pub(crate) fn fit_prices_constrained_laplace(&self) -> bool {
         let declares_rows = self
             .linear_constraints
@@ -2611,8 +2608,7 @@ mod stateless_pirls_tests {
         /// removed: no PIRLS-cache lookup or insert, no warm-start I/O, no
         /// adaptive LM-lambda hint, no outer-cap reads and no feedback writes.
         /// The KKT certificate is still enforced on the converged mode. The
-        /// math is bit-identical to the non-EFS branch of
-        /// `execute_pirls_if_needed`.
+        /// math is that of `execute_pirls_if_needed`.
         pub(crate) fn execute_pirls_stateless_for_test(
             &self,
             rho: &Array1<f64>,

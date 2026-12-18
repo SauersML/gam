@@ -453,9 +453,6 @@ pub const DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES: usize = 1200;
 /// * the ARC bridge and the host BFGS stuck-stall escapes license another
 ///   filled cost-stall window only after resolved descent or a smaller incumbent
 ///   residual (`CostStallGuard::license_continuation`);
-/// * the per-atom walk carries `FixedPointProgress`, which stops
-///   at an evaluation buying neither a resolved improvement nor a contraction of
-///   its step (#3176);
 /// * the device BFGS walk carries opt's native cost stall.
 ///
 /// **Termination argument.** Every one of those certificates is a test on

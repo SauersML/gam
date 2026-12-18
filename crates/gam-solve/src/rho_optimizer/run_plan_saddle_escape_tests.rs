@@ -96,9 +96,7 @@ impl OuterObjective for BimodalTerminalObjective {
             hessian: Derivative::Unavailable,
             n_params: 1,
             psi_dim: 0,
-            fixed_point_available: false,
             prefer_gradient_only: false,
-            disable_fixed_point: true,
         }
     }
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
@@ -287,7 +285,6 @@ fn certify_mints_saddle_escape_reseed_at_interior_saddle() {
         |_: &mut (), rho: &Array1<f64>| Ok(saddle_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(saddle_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let rejection = audit_stationary_point(
         &mut obj,
@@ -394,7 +391,6 @@ fn certify_mints_saddle_escape_reseed_at_railed_saddle_2155() {
         |_: &mut (), rho: &Array1<f64>| Ok(railed_saddle_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(railed_saddle_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let rejection =
         audit_stationary_point_in(
@@ -453,7 +449,6 @@ fn outer_search_escapes_railed_saddle_and_certifies_minimum_2155() {
         |_: &mut (), rho: &Array1<f64>| Ok(railed_saddle_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(railed_saddle_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut obj, "railed-saddle-escape pipeline #2155")
@@ -493,7 +488,6 @@ fn outer_search_escapes_interior_saddle_and_certifies_minimum() {
         |_: &mut (), rho: &Array1<f64>| Ok(saddle_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(saddle_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut obj, "saddle-escape pipeline #2357")
@@ -560,7 +554,6 @@ fn criterion_contradicts_a_lying_hessian_and_the_point_certifies_2612() {
         |_: &mut (), rho: &Array1<f64>| Ok(lying_hessian_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(lying_hessian_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = audit_stationary_point(
         &mut obj,
@@ -630,7 +623,6 @@ fn audit_with_curvature(
             Ok(eval(rho))
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     audit_stationary_point(
         &mut obj,
@@ -747,7 +739,6 @@ fn escape_reaches_a_descent_below_the_old_fixed_ladder_2612() {
         |_: &mut (), rho: &Array1<f64>| Ok(narrow_well_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(narrow_well_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let rejection = audit_stationary_point(
         &mut obj,
@@ -945,7 +936,6 @@ fn a_descent_below_the_criterion_resolution_is_not_an_escape_2612() {
         |_: &mut (), rho: &Array1<f64>| Ok(unresolvable_well_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(unresolvable_well_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = audit_stationary_point(
         &mut obj,
@@ -1062,7 +1052,6 @@ fn saddle_escape_reseed_travels_to_the_box_face_on_a_monotone_ridge_2612() {
         |_: &mut (), rho: &Array1<f64>| Ok(ridge_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(ridge_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let rejection =
         audit_stationary_point_in(&mut obj, problem.config(), array![0.0, 0.0], "monotone-ridge #2612")
@@ -1124,7 +1113,6 @@ fn saddle_escape_expansion_does_not_overshoot_a_genuine_well_2612() {
         |_: &mut (), rho: &Array1<f64>| Ok(saddle_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(saddle_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let rejection = audit_stationary_point(
         &mut obj,
@@ -1173,7 +1161,6 @@ fn outer_search_clears_a_monotone_ridge_on_the_gradient_only_plan_2612() {
         |_: &mut (), rho: &Array1<f64>| Ok(ridge_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(ridge_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut obj, "monotone-ridge pipeline #2612")
@@ -1279,7 +1266,6 @@ fn outer_search_reaches_a_corner_minimum_that_needs_more_than_one_escape_2612() 
         |_: &mut (), rho: &Array1<f64>| Ok(corner_cost(rho)),
         |_: &mut (), rho: &Array1<f64>| Ok(corner_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut obj, "corner-minimum pipeline #2612")
@@ -1419,9 +1405,7 @@ impl OuterObjective for RecordingValley {
             hessian: Derivative::Analytic,
             n_params: 2,
             psi_dim: 0,
-            fixed_point_available: false,
             prefer_gradient_only: true,
-            disable_fixed_point: true,
         }
     }
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
@@ -1756,7 +1740,6 @@ fn stationary_point_with_refused_trials_3036(
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     )
 }
 

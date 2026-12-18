@@ -691,12 +691,6 @@ mod constant_curvature_kappa_range_identification_tests {
                 })
             },
             None::<fn(&mut ConstantCurvatureProfile<'_>)>,
-            None::<
-                fn(
-                    &mut ConstantCurvatureProfile<'_>,
-                    &Array1<f64>,
-                ) -> Result<gam_problem::EfsEval, EstimationError>,
-            >,
         );
         let route = plan(&objective.capability());
         assert_eq!(

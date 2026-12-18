@@ -73,7 +73,6 @@ fn run_recording(problem: &OuterProblem) -> (Result<OuterResult, EstimationError
             Ok(eval)
         },
         None::<fn(&mut Trail)>,
-        None::<fn(&mut Trail, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let outcome = problem.run(&mut obj, "permuted checkpoint order 2902");
     (outcome, obj.state)

@@ -1200,7 +1200,7 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
 
 /// Drives a two-block exact-joint κ optimization with the canonical
 /// zero-work test closures (cost = total design ncols + penalty count;
-/// flat gradient/Hessian; trivial EFS) and returns the resolved result.
+/// flat gradient/Hessian) and returns the resolved result.
 /// Shared verbatim across the Matérn- and Duchon-freezing pins; only the
 /// final `.expect` diagnostic differs, passed via `expect_msg`.
 ///

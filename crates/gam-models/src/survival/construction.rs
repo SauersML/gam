@@ -1123,12 +1123,6 @@ where
         cost_fn,
         eval_fn,
         None::<fn(&mut ())>,
-        None::<
-            fn(
-                &mut (),
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, crate::model_types::EstimationError>,
-        >,
     );
     let result = problem
         .run(&mut obj, context)

@@ -72,7 +72,6 @@ fn run_fixture_seed(
             Ok(railed_and_well(theta[0], side, centre))
         },
         None::<fn(&mut Vec<f64>)>,
-        None::<fn(&mut Vec<f64>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     std::thread::sleep(delay);
     let outcome = problem.run_certified(&mut obj, "multistart fixture");
@@ -272,7 +271,6 @@ fn run_flat_well_seed(
             Ok(flat_well(theta[0]))
         },
         None::<fn(&mut usize)>,
-        None::<fn(&mut usize, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     std::thread::sleep(delay);
     let outcome = problem.run_certified(&mut obj, "flat well");
@@ -1024,7 +1022,6 @@ fn run_convex_well_seed(
             Ok(convex_well(theta[0]))
         },
         None::<fn(&mut usize)>,
-        None::<fn(&mut usize, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let outcome = problem.run_certified(&mut obj, "convex well");
     (outcome, obj.state)
@@ -1142,7 +1139,6 @@ fn a_multistart_follows_the_criterion_once_from_its_winner() {
                         })
                     },
                     None::<fn(&mut ())>,
-                    None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
                 );
                 let outcome = seed_problem.run_certified(&mut obj, "level tail");
                 let end = outcome.as_ref().ok().map(|found| found.rho()[0]);
@@ -1221,7 +1217,6 @@ fn admitted_after(floor: Option<f64>, script: Vec<OuterEval>) -> bool {
             Ok(script.pop_front().unwrap_or_else(|| convex_well(theta[0])))
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut guarded = handle.guard(&mut inner, (array![-8.0], array![8.0]), "release guard");
     for step in 0..steps {
@@ -1436,7 +1431,6 @@ fn search_two_wells(start: f64) -> Result<OuterResult, EstimationError> {
         |_: &mut (), theta: &Array1<f64>| Ok(two_wells(theta[0]).cost),
         |_: &mut (), theta: &Array1<f64>| Ok(two_wells(theta[0])),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     problem.run(&mut obj, "two wells")
 }
