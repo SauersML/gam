@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       machine:
-        description: "Which runner: 1, 2 to 8 beside it when many questions wait, or timed for the questions that measure time"
+        description: "Which runner: 1, 2 to 8 beside it when many questions wait, or timed and timed2 for the questions that measure time"
         default: "1"
 
 concurrency:
@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
       - uses: SauersML/gam/.github/actions/warm-target@main
         with:
-          kinds: ${{ inputs.machine == 'timed' && 'none' || 'test' }}
+          kinds: ${{ startsWith(inputs.machine, 'timed') && 'none' || 'test' }}
       - name: A user for the questions, without sudo and without a view of the token
         run: |
           sudo useradd --create-home question
@@ -46,12 +46,12 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
           QUESTIONS_AS: question
-          TIMED: ${{ inputs.machine == 'timed' && '1' || '' }}
+          TIMED: ${{ startsWith(inputs.machine, 'timed') && '1' || '' }}
           CARGO_HOME: /home/runner/.cargo
           RUSTUP_HOME: /home/runner/.rustup
           # This runner builds again and again, so it keeps what each crate's last build learned. That makes slower
           # programs, so not where time is measured.
-          CARGO_INCREMENTAL: ${{ inputs.machine == 'timed' && '0' || '1' }}
+          CARGO_INCREMENTAL: ${{ startsWith(inputs.machine, 'timed') && '0' || '1' }}
         # The token goes in on standard input and is in nobody's environment.
         run: exec env -u TOKEN python3 -u "$RUNNER_TEMP/answer.py" <<< "$TOKEN"
       - name: Give back the question it was at
