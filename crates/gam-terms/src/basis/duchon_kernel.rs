@@ -604,7 +604,7 @@ impl DuchonKernel {
         interpolation: Option<&(RadialScalarKind, radial_profile::RadialProfile)>,
     ) -> Result<(), BasisError> {
         match (&self.radial, interpolation) {
-            (RadialKernel::Power(kernel), _) => row.mapv_inplace(|r| kernel.eval(r)),
+            (RadialKernel::Power(kernel), _) => row.mapv_inplace(|r| kernel.value(r)),
             (RadialKernel::Blended(_), Some((kind, profile))) => {
                 for r in &mut row {
                     *r = profile.eval_or_exact(kind, *r)?.0;

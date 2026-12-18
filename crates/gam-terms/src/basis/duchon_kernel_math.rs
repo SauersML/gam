@@ -350,6 +350,10 @@ impl LogPower {
         Self { c, power, lowered: 0, whole, log, pure }
     }
 
+    fn of_whole_power(power: i32, log: f64, pure: f64) -> Self {
+        Self { c: 1.0, power: f64::from(power), lowered: 0, whole: Some(power), log, pure }
+    }
+
     #[inline(always)]
     fn exponent(&self) -> f64 {
         self.power - f64::from(self.lowered)
@@ -864,16 +868,14 @@ pub(crate) fn duchon_center_expansion_past(
             if term.log == 0.0 && term.pure == 0.0 {
                 break;
             }
-            *sum += term.value(1.0, z);
+            *sum += term.value(z);
             term = term.derivative().over_r();
         }
     };
     let twice_b = 2 * (p_order + s_order) as i32 - k_dim as i32;
     if s_order == 0 {
         // Without a Matérn factor the kernel is its first power alone, in any unit of length.
-        let (c, logarithm) = polyharmonic_constant(p_order as f64, k_dim);
-        let (log, pure) = if logarithm { (c, 0.0) } else { (0.0, c) };
-        add(out, LogPower { exponent: twice_b, log, pure }, r);
+        add(out, LogPower::polyharmonic(p_order as f64, k_dim), r);
         return;
     }
     let z = kappa * r;
@@ -882,8 +884,8 @@ pub(crate) fn duchon_center_expansion_past(
         let exponent = 2 * step as i32;
         // The logarithm that stays is `ln r = ln z − ln κ`.
         let pure = if step < head { -term.log * kappa.ln() } else { term.pure };
-        add(out, LogPower { exponent, log: term.log, pure }, z);
-        add(out, LogPower { exponent: twice_b + exponent, log: 0.0, pure: term.odd }, z);
+        add(out, LogPower::of_whole_power(exponent, term.log, pure), z);
+        add(out, LogPower::of_whole_power(twice_b + exponent, 0.0, term.odd), z);
         // Past `p + s` the terms fall like those of an exponential series. An order without a
         // value at the center adds up infinities of both signs, and `NaN` equals nothing.
         let settled = out.iter().zip(&before).all(|(now, then)| now == then || !now.is_finite());
