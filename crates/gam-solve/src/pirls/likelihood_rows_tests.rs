@@ -2,7 +2,7 @@
 //! the entry before it, starting from the log-likelihood.
 
 use super::*;
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, SasLinkSpec, StandardLink};
+use gam_problem::{BetaLogisticState, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 
 fn rows(likelihood: &GlmLikelihoodSpec, y: f64, eta: f64, weight: f64) -> LikelihoodRows {
     let [y, eta, weight] = [y, eta, weight].map(|value| Array1::from_elem(1, value));
@@ -72,14 +72,11 @@ fn each_family_has_rows_that_are_the_derivatives_of_its_log_likelihood() {
     let beta = LikelihoodSpec::new(Family::Beta { phi: 3.5 }, InverseLink::Standard(Link::Logit));
     check(&GlmLikelihoodSpec::canonical(beta), 0.35, -0.3);
 
-    let shape = SasLinkSpec { initial_epsilon: 0.3, initial_log_delta: -0.2 };
-    let sas = crate::mixture_link::state_from_sasspec(shape).expect("a SAS link");
-    let beta_logistic =
-        crate::mixture_link::state_from_beta_logisticspec(shape).expect("a beta-logistic link");
+    let beta_logistic = BetaLogisticState { epsilon: 0.3, log_delta: -0.2 };
     let links = [Link::Logit, Link::Probit, Link::CLogLog, Link::LogLog, Link::Cauchit]
         .map(InverseLink::Standard)
         .into_iter()
-        .chain([InverseLink::Sas(sas), InverseLink::BetaLogistic(beta_logistic)]);
+        .chain([InverseLink::BetaLogistic(beta_logistic)]);
     for link in links {
         let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(Family::Binomial, link));
         // The outer places are on both sides of the series of a small cloglog or loglog probability.

@@ -193,7 +193,7 @@ pub(crate) fn binomial_location_scale_log_likelihood(
 /// to 1: probit q ≳ 8.3, logit q ≳ 36.7, cloglog q ≳ 3.6. The mirror lower
 /// tail keeps full precision. The expected information must respect the
 /// label swap `(y, q) → (1 − y, −q)` of the symmetric links, and that form
-/// broke it. Links without a closed-form complement (the mixture/SAS/
+/// broke it. Links without a closed-form complement (the mixture and
 /// beta-logistic families and the non-Bernoulli standard links) keep the
 /// `μ`-jet form, which is what `fisher_weight_jet5_for_inverse_link` does
 /// for them too. There `f‴` costs one more inverse-link derivative, so it is

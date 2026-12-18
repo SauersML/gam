@@ -1,4 +1,4 @@
-//! The shape of a blended, SAS or beta-logistic link is fitted with the coefficients. The
+//! The shape of a blended or beta-logistic link is fitted with the coefficients. The
 //! likelihood of the fit, and with it the AIC, was read at the shape the search starts from.
 
 use csv::StringRecord;
@@ -24,7 +24,7 @@ fn the_likelihood_is_read_at_the_fitted_link() {
     let data = encode_recordswith_inferred_schema(headers, rows).expect("a table");
     let config = FitConfig { family: Some("binomial".to_string()), ..FitConfig::default() };
     let mut wrong = Vec::new();
-    for link in ["blended(logit, probit)", "sas", "beta-logistic"] {
+    for link in ["blended(logit, probit)", "beta-logistic"] {
         let fit = fit_from_formula(&format!("y ~ x + link(type={link})"), &data, &config);
         let FitResult::Standard(fit) = fit.unwrap_or_else(|error| panic!("{link}: {error}")) else {
             panic!("{link}: not the standard fit");

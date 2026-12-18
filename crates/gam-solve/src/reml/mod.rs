@@ -2,7 +2,7 @@ use self::inner_strategy::GeometryBackendKind;
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
-use gam_problem::{OuterEval, PsiDerivative, SasLinkState};
+use gam_problem::{BetaLogisticState, OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -1684,13 +1684,9 @@ mod tests {
     /// the observed one, and both follow the design.
     #[test]
     fn learned_link_moving_design_curvature_matches_central_differences() {
-        let shape = crate::mixture_link::state_from_sasspec(gam_problem::SasLinkSpec {
-            initial_epsilon: 0.4,
-            initial_log_delta: -0.3,
-        })
-        .expect("a SAS state");
-        MovingDesign::new(InverseLink::Sas(shape), false, None)
-            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "SAS link");
+        let shape = BetaLogisticState { epsilon: 0.4, log_delta: -0.3 };
+        MovingDesign::new(InverseLink::BetaLogistic(shape), false, None)
+            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "beta-logistic link");
     }
 
     /// A declared constraint, slack or active, keeps the mode, Hessian,
@@ -3497,7 +3493,7 @@ pub(crate) struct InnerProblemIdentity {
     /// Gamma shape, Beta precision, dispersion), as bits; zero is "not frozen".
     pub(crate) frozen_scales: [u64; 5],
     pub(crate) mixture_link: Option<gam_problem::MixtureLinkState>,
-    pub(crate) sas_link: Option<SasLinkState>,
+    pub(crate) beta_logistic: Option<BetaLogisticState>,
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
     pub(crate) student_t: Option<(u64, u64)>,
     pub(crate) rho_prior: gam_problem::RhoPrior,
@@ -3788,7 +3784,7 @@ pub(crate) const OUTER_EVAL_LRU_CAPACITY: usize = 8;
 /// CORRECTNESS: the key starts with `Vec<u64>` of `f64::to_bits` (with ±0
 /// canonicalized) and appends the outer P-IRLS cap. Every
 /// other input to `OuterEval` — design matrix, prior weights, offset, penalty
-/// structure, link/SAS/mixture state, Firth/Jeffreys configuration, and the
+/// structure, link state, Firth/Jeffreys configuration, and the
 /// rho-prior — is immutable for the lifetime of the state that owns the cache.
 /// Inner fidelity is not immutable: the search-time cap deliberately changes it.
 /// Including that cap prevents a full-fidelity terminal request from
@@ -4198,7 +4194,7 @@ pub(crate) struct RemlState<'a> {
     pub(crate) p: usize,
     pub(crate) config: Arc<RemlConfig>,
     pub(crate) runtime_mixture_link_state: Option<gam_problem::MixtureLinkState>,
-    pub(crate) runtime_sas_link_state: Option<SasLinkState>,
+    pub(crate) runtime_beta_logistic_state: Option<BetaLogisticState>,
     pub(crate) nullspace_dims: Vec<usize>,
     pub(crate) coefficient_lower_bounds: Option<Array1<f64>>,
     pub(crate) linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,

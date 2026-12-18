@@ -84,15 +84,15 @@ fn standard_family_state(saved: &Value) -> &serde_json::Map<String, Value> {
     family_state
 }
 
-/// The SAS link-parameter covariance round-trips through its canonical home,
+/// The covariance of the link parameters round-trips through its canonical home,
 /// `fit_result.fitted_link`, which is what link-uncertainty prediction reads.
-fn assert_loaded_sas_covariance(payload: &FittedModelPayload, expected: &Array2<f64>) {
+fn assert_loaded_link_covariance(payload: &FittedModelPayload, expected: &Array2<f64>) {
     let fit = payload
         .fit_result
         .as_ref()
         .expect("loaded standard model carries its canonical fit_result");
-    let FittedLinkState::Sas { covariance, .. } = &fit.fitted_link else {
-        panic!("expected a SAS fitted link, got {:?}", fit.fitted_link);
+    let FittedLinkState::BetaLogistic { covariance, .. } = &fit.fitted_link else {
+        panic!("expected a beta-logistic link, got {:?}", fit.fitted_link);
     };
     assert_eq!(covariance.as_ref(), Some(expected));
 }
@@ -212,7 +212,7 @@ fn minimal_standard_model_with_group_metadata(
             link: Some(StandardLink::Identity),
             latent_cloglog_state: None,
             mixture_state: None,
-            sas_state: None,
+            beta_logistic_state: None,
         },
         "gaussian".to_string(),
     );
@@ -261,25 +261,23 @@ fn saved_model_group_metadata_is_optional_and_roundtrips() {
 }
 
 #[test]
-fn save_and_load_syncs_standard_sas_state_from_fit_result() {
-    let log_delta = -0.4;
-    let sas_state =
-        gam::mixture_link::sas_link_state_from_raw(0.25, log_delta).expect("valid sas state");
+fn save_and_load_syncs_standard_beta_logistic_state_from_fit_result() {
+    let shape = gam::types::BetaLogisticState { epsilon: 0.25, log_delta: -0.4 };
     let covariance =
         Array2::from_shape_vec((2, 2), vec![0.1, 0.02, 0.02, 0.2]).expect("2x2 covariance");
     let mut payload = FittedModelPayload::new(
         "y ~ x".to_string(),
         FittedFamily::Standard {
-            likelihood: LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(sas_state)),
+            likelihood: LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::BetaLogistic(shape)),
             link: None,
             latent_cloglog_state: None,
             mixture_state: None,
-            sas_state: None,
+            beta_logistic_state: None,
         },
-        "binomial-sas".to_string(),
+        "binomial-beta-logistic".to_string(),
     );
-    payload.fit_result = Some(minimal_fit_result(FittedLinkState::Sas {
-        state: sas_state,
+    payload.fit_result = Some(minimal_fit_result(FittedLinkState::BetaLogistic {
+        state: shape,
         covariance: Some(covariance.clone()),
     }));
     payload.data_schema = Some(gam::inference::model::DataSchema { columns: vec![] });
@@ -292,13 +290,7 @@ fn save_and_load_syncs_standard_sas_state_from_fit_result() {
     });
 
     let model = FittedModel::from_payload(payload);
-    let saved_state = model
-        .saved_sas_state()
-        .expect("saved sas state")
-        .expect("expected synchronized sas state");
-    assert_eq!(saved_state.epsilon, sas_state.epsilon);
-    assert_eq!(saved_state.log_delta, sas_state.log_delta);
-    assert_eq!(saved_state.delta, sas_state.delta);
+    assert_eq!(model.saved_beta_logistic_state().expect("the state"), Some(shape));
 
     let dir = tempdir().expect("temp dir");
     let path = dir.path().join("model.json");
@@ -312,20 +304,17 @@ fn save_and_load_syncs_standard_sas_state_from_fit_result() {
         Some(&serde_json::json!({
             "response": "Binomial",
             "link": {
-                "Sas": sas_state
+                "BetaLogistic": shape
             }
         }))
     );
-    // The coarse `link` tag is `Option<StandardLink>`, and `StandardLink` only
-    // carries the stateless links (Logit/Probit/CLogLog/Identity/Log). SAS is a
-    // parametric link whose full state lives in `likelihood.link = {"Sas": ..}`
-    // and in the synchronized `sas_state` below, so it has no `StandardLink`
-    // representation and the coarse tag stays null.
+    // `link` names a link without a state. This one has its state in `likelihood.link` and in the
+    // synchronized `beta_logistic_state` below.
     assert_eq!(family_state.get("link"), Some(&Value::Null));
     assert_eq!(
-        family_state.get("sas_state"),
-        Some(&serde_json::to_value(sas_state).expect("sas state json")),
-        "serialized model should include synchronized family_state.sas_state"
+        family_state.get("beta_logistic_state"),
+        Some(&serde_json::to_value(shape).expect("the state")),
+        "serialized model should include synchronized family_state.beta_logistic_state"
     );
     assert_eq!(family_state.get("latent_cloglog_state"), Some(&Value::Null));
     assert_eq!(family_state.get("mixture_state"), Some(&Value::Null));
@@ -339,15 +328,9 @@ fn save_and_load_syncs_standard_sas_state_from_fit_result() {
     );
 
     let loaded = FittedModel::load_from_path(&path).expect("load model");
-    let loaded_state = loaded
-        .saved_sas_state()
-        .expect("loaded sas state")
-        .expect("expected loaded sas state");
-    assert_eq!(loaded_state.epsilon, sas_state.epsilon);
-    assert_eq!(loaded_state.log_delta, sas_state.log_delta);
-    assert_eq!(loaded_state.delta, sas_state.delta);
+    assert_eq!(loaded.saved_beta_logistic_state().expect("the state"), Some(shape));
     let payload = loaded.payload();
-    assert_loaded_sas_covariance(&payload, &covariance);
+    assert_loaded_link_covariance(&payload, &covariance);
     assert_eq!(payload.training_headers, Some(vec!["x".to_string()]));
     assert_eq!(payload.training_feature_ranges, Some(vec![(-1.5, 2.25)]));
 }
@@ -365,7 +348,7 @@ fn save_and_load_syncs_standard_latent_cloglog_state_from_fit_result() {
             link: Some(StandardLink::CLogLog),
             latent_cloglog_state: None,
             mixture_state: None,
-            sas_state: None,
+            beta_logistic_state: None,
         },
         "latent-cloglog-binomial".to_string(),
     );
@@ -423,7 +406,7 @@ fn save_and_load_syncs_standard_latent_cloglog_state_from_fit_result() {
         "serialized model should include synchronized family_state.latent_cloglog_state"
     );
     assert_eq!(family_state.get("mixture_state"), Some(&Value::Null));
-    assert_eq!(family_state.get("sas_state"), Some(&Value::Null));
+    assert_eq!(family_state.get("beta_logistic_state"), Some(&Value::Null));
     assert_eq!(
         saved_model_payload(&saved).get("training_headers"),
         Some(&serde_json::json!(["x", "z"]))

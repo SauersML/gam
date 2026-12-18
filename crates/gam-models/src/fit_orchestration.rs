@@ -55,7 +55,7 @@ use crate::wiggle::{WiggleBlockConfig, WigglePenaltyMetadata};
 
 use gam_data::ColumnKindTag;
 
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
+use gam_solve::mixture_link::state_fromspec;
 
 use gam_terms::smooth::{
     LinearTermSpec, SpatialLengthScaleOptimizationOptions, TermCollectionDesign,
@@ -73,8 +73,8 @@ use gam_terms::smooth::build_term_collection_design;
 use crate::survival::PenaltyBlock;
 
 use gam_problem::{
-    InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,
-    ResponseColumnKind, ResponseFamily, SasLinkSpec, StandardLink, WigglePenaltyConfig,
+    BetaLogisticState, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction,
+    MixtureLinkSpec, ResponseColumnKind, ResponseFamily, StandardLink, WigglePenaltyConfig,
 };
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};

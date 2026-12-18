@@ -11,8 +11,8 @@ pub struct StandardFitOptionsInputs {
     pub latent_cloglog: Option<LatentCLogLogState>,
     pub mixture_link: Option<MixtureLinkSpec>,
     pub optimize_mixture: bool,
-    pub sas_link: Option<SasLinkSpec>,
-    pub optimize_sas: bool,
+    pub beta_logistic: Option<BetaLogisticState>,
+    pub optimize_beta_logistic: bool,
     pub linear_constraints: Option<gam_solve::pirls::LinearInequalityConstraints>,
     pub firth_bias_reduction: bool,
 }
@@ -30,8 +30,8 @@ pub fn canonical_standard_fit_options(
         latent_cloglog: inputs.latent_cloglog,
         mixture_link: inputs.mixture_link,
         optimize_mixture: inputs.optimize_mixture,
-        sas_link: inputs.sas_link,
-        optimize_sas: inputs.optimize_sas,
+        beta_logistic: inputs.beta_logistic,
+        optimize_beta_logistic: inputs.optimize_beta_logistic,
         // Posterior covariance is always computed so `predict --uncertainty`
         // works for every family.
         compute_inference: true,

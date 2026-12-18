@@ -25,13 +25,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::estimate::EstimationError;
 use crate::mixture_link::{
     CLOGLOG_POLYNOMIALS, InverseLinkJet, beta_logistic_inverse_link_jet, component_complement,
-    component_derivatives, component_inverse_link_jet, component_mean, sas_inverse_link_jet,
+    component_derivatives, component_inverse_link_jet, component_mean,
 };
 use gam_math::probability::erfcx_nonnegative;
 use gam_math::quadrature::{GaussHermiteRule, gauss_hermite_rule};
 use gam_problem::types::{
-    GlmLikelihoodSpec, InverseLink, LinkComponent, LinkFunction, MixtureLinkState, ResponseFamily,
-    SasLinkState, StandardLink,
+    BetaLogisticState, GlmLikelihoodSpec, InverseLink, LinkComponent, LinkFunction,
+    MixtureLinkState, ResponseFamily, StandardLink,
 };
 const SQRT_2: f64 = std::f64::consts::SQRT_2;
 const QUADRATURE_EXP_LOG_MAX: f64 = 700.0;
@@ -1457,9 +1457,6 @@ pub(crate) fn integrated_inverse_link_jet(
         LinkFunction::Cauchit => {
             integrated_component_jet(quadctx, LinkComponent::Cauchit, mu, sigma)
         }
-        LinkFunction::Sas => Err(EstimationError::InvalidInput(
-            "state-less integrated SAS jet is unsupported; use SAS-aware prediction APIs with explicit (epsilon, log_delta)".to_string(),
-        )),
         LinkFunction::BetaLogistic => Err(EstimationError::InvalidInput(
             "state-less integrated Beta-Logistic jet is unsupported; use link-aware prediction APIs with explicit (delta, epsilon)".to_string(),
         )),
@@ -1602,25 +1599,13 @@ pub fn integrated_inverse_link_jetwith_state(
     mu: f64,
     sigma: f64,
     mixture_link_state: Option<&MixtureLinkState>,
-    sas_link_state: Option<&SasLinkState>,
+    beta_logistic_state: Option<&BetaLogisticState>,
 ) -> Result<IntegratedInverseLinkJet, EstimationError> {
     if let Some(state) = mixture_link_state {
         return integrated_mixture_jet(quadctx, mu, sigma, state);
     }
-    if matches!(link, LinkFunction::Sas) {
-        let sas = sas_link_state.ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "state-less integrated SAS jet is unsupported; explicit SasLinkState is required"
-                    .to_string(),
-            )
-        })?;
-        return Ok(integrated_pointwise_jet(mu, sigma, |x| {
-            sas_inverse_link_jet(x, sas.epsilon, sas.log_delta)
-                .expect("normal quadrature nodes must be finite")
-        }));
-    }
     if matches!(link, LinkFunction::BetaLogistic) {
-        let state = sas_link_state.ok_or_else(|| {
+        let state = beta_logistic_state.ok_or_else(|| {
             EstimationError::InvalidInput(
                 "state-less integrated Beta-Logistic jet is unsupported; explicit link state is required"
                     .to_string(),
@@ -1664,7 +1649,7 @@ pub fn integrated_family_moments_jet(
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let spec = &likelihood.spec;
     let mixture_link_state: Option<&MixtureLinkState> = spec.link.mixture_state();
-    let sas_link_state: Option<&SasLinkState> = spec.link.sas_state();
+    let beta_logistic_state: Option<&BetaLogisticState> = spec.link.beta_logistic_state();
     match &spec.response {
         ResponseFamily::Binomial => match &spec.link {
             InverseLink::Standard(StandardLink::Logit) => {
@@ -1707,25 +1692,6 @@ pub fn integrated_family_moments_jet(
                 "Binomial+LatentCLogLog integrated moments require an explicit latent cloglog inverse-link state"
                     .to_string(),
             )),
-            InverseLink::Sas(_) => {
-                let jet = integrated_inverse_link_jetwith_state(
-                    quadctx,
-                    LinkFunction::Sas,
-                    e,
-                    se,
-                    mixture_link_state,
-                    sas_link_state,
-                )?;
-                let mean = jet.mean;
-                Ok(IntegratedMomentsJet {
-                    mean,
-                    variance: mean * (1.0 - mean),
-                    d1: jet.d1,
-                    d2: jet.d2,
-                    d3: jet.d3,
-                    mode: jet.mode,
-                })
-            }
             InverseLink::BetaLogistic(_) => {
                 let jet = integrated_inverse_link_jetwith_state(
                     quadctx,
@@ -1733,7 +1699,7 @@ pub fn integrated_family_moments_jet(
                     e,
                     se,
                     mixture_link_state,
-                    sas_link_state,
+                    beta_logistic_state,
                 )?;
                 let mean = jet.mean;
                 Ok(IntegratedMomentsJet {
@@ -1835,7 +1801,7 @@ pub fn integrated_family_moments_jet(
                 e,
                 se,
                 mixture_link_state,
-                sas_link_state,
+                beta_logistic_state,
             )?;
             let mean = (1.0 - jet.mean).clamp(0.0, 1.0);
             Ok(IntegratedMomentsJet {
@@ -2038,9 +2004,8 @@ pub(crate) fn settled_trapezoid<const N: usize>(
 /// [`settled_trapezoid`] in `z`, or in `t` with `x = sinh t` where the range covers the
 /// origin: that map keeps unit steps where inverse links bend, near the origin, and
 /// stretches them geometrically where links are flat, so the node count barely
-/// depends on `sigma`. No fixed rule serves every link: the sinh-arcsinh link grows
-/// doubly exponentially off the real axis, and 21 Gauss–Hermite nodes left `1e-5` in
-/// its slope at `sigma = 0.35`.
+/// depends on `sigma`. No fixed rule serves every link: a Gauss–Hermite rule left 8 to
+/// 14% in the slope of cauchit at `sigma = 5`.
 fn integrate_normal<const N: usize>(
     mu: f64,
     sigma: f64,
@@ -3091,10 +3056,9 @@ mod tests {
     /// neighbours to one far past the link's bend.
     #[test]
     fn link_jets_without_a_closed_form_are_accurate_at_every_spread() {
-        let links: [(&str, &dyn Fn(f64) -> InverseLinkJet); 4] = [
+        let links: [(&str, &dyn Fn(f64) -> InverseLinkJet); 3] = [
             ("cauchit", &|x| component_inverse_link_jet(LinkComponent::Cauchit, x)),
             ("loglog", &|x| component_inverse_link_jet(LinkComponent::LogLog, x)),
-            ("sas", &|x| sas_inverse_link_jet(x, 0.7, 0.6).expect("finite node")),
             ("beta-logistic", &|x| beta_logistic_inverse_link_jet(x, -1.6, 0.2)),
         ];
         for (name, point) in links {
@@ -3426,18 +3390,14 @@ mod tests {
     #[test]
     fn integrated_family_moments_read_the_state_of_a_link() {
         let ctx = QuadratureContext::new();
-        let sas = crate::mixture_link::state_from_sasspec(gam_problem::types::SasLinkSpec {
-            initial_epsilon: 0.3,
-            initial_log_delta: -0.2,
-        })
-        .expect("sas state should reconstruct from raw parameters");
+        let shape = BetaLogisticState { epsilon: 0.3, log_delta: -0.2 };
         let blend = crate::mixture_link::state_fromspec(&gam_problem::types::MixtureLinkSpec {
             components: vec![LinkComponent::Logit, LinkComponent::Probit],
             initial_rho: ndarray::array![0.35],
         })
         .expect("mixture state should reconstruct from rho");
         let (mu, sigma) = (0.2, 0.5);
-        for link in [InverseLink::Sas(sas), InverseLink::Mixture(blend)] {
+        for link in [InverseLink::BetaLogistic(shape), InverseLink::Mixture(blend)] {
             let exact = reference_jet(mu, sigma, |x| {
                 crate::mixture_link::inverse_link_jet_for_inverse_link(&link, x).expect("finite node")
             });

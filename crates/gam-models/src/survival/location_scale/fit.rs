@@ -148,14 +148,12 @@ fn finalized_survival_location_scale_fit(
 }
 
 /// The inverse link's free shape parameters, in the order its parameter partials
-/// use: `(ε, log δ)` for SAS and BetaLogistic, the free ρ for a mixture, none for
+/// use: `(ε, log δ)` for BetaLogistic, the free ρ for a mixture, none for
 /// any other link. They are family-owned outer coordinates that the LAML selects
 /// together with ρ (#2904).
 fn inverse_link_shape(link: &InverseLink) -> Array1<f64> {
     match link {
-        InverseLink::Sas(state) | InverseLink::BetaLogistic(state) => {
-            Array1::from_vec(vec![state.epsilon, state.log_delta])
-        }
+        InverseLink::BetaLogistic(state) => Array1::from_vec(vec![state.epsilon, state.log_delta]),
         InverseLink::Mixture(state) => state.rho.clone(),
         InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => Array1::zeros(0),
     }
@@ -174,17 +172,8 @@ fn inverse_link_with_shape(
         ));
     }
     match link {
-        InverseLink::Sas(_) => gam_solve::mixture_link::state_from_sasspec(gam_problem::SasLinkSpec {
-            initial_epsilon: shape[0],
-            initial_log_delta: shape[1],
-        })
-        .map(InverseLink::Sas),
         InverseLink::BetaLogistic(_) => {
-            gam_solve::mixture_link::state_from_beta_logisticspec(gam_problem::SasLinkSpec {
-                initial_epsilon: shape[0],
-                initial_log_delta: shape[1],
-            })
-            .map(InverseLink::BetaLogistic)
+            gam_problem::BetaLogisticState::new(shape[0], shape[1]).map(InverseLink::BetaLogistic)
         }
         InverseLink::Mixture(state) => {
             gam_solve::mixture_link::state_fromspec(&gam_problem::MixtureLinkSpec {

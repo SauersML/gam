@@ -357,7 +357,7 @@ mod tests {
                 link: Some(gam_problem::types::StandardLink::Identity),
                 latent_cloglog_state: None,
                 mixture_state: None,
-                sas_state: None,
+                beta_logistic_state: None,
             },
             "expectile(0.9)".to_string(),
         );

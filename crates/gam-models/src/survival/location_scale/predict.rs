@@ -22,7 +22,6 @@ pub(crate) fn validate_predict_inverse_link(
         | InverseLink::Standard(StandardLink::Cauchit)
         | InverseLink::Standard(StandardLink::Identity)
         | InverseLink::LatentCLogLog(_)
-        | InverseLink::Sas(_)
         | InverseLink::BetaLogistic(_)
         | InverseLink::Mixture(_) => Ok(()),
     }
@@ -131,7 +130,7 @@ pub(crate) fn inverse_link_log_survival_checked(
 pub(crate) fn inverse_link_survival_probvalue(inverse_link: &InverseLink, eta: f64) -> f64 {
     match inverse_link {
         // SAFETY: survival families register only Probit/Logit/CLogLog/
-        // Identity/LatentCLogLog/Sas/BetaLogistic/Mixture inverse links;
+        // Identity/LatentCLogLog/BetaLogistic/Mixture inverse links;
         // `validate_predict_inverse_link` rejects the log and reciprocal
         // links upstream, so the `None` arm is unreachable on a validated
         // survival model. A NaN sentinel there would silently corrupt the
@@ -142,7 +141,6 @@ pub(crate) fn inverse_link_survival_probvalue(inverse_link: &InverseLink, eta: f
             })
         }
         InverseLink::LatentCLogLog(_)
-        | InverseLink::Sas(_)
         | InverseLink::BetaLogistic(_)
         | InverseLink::Mixture(_) => inverse_link_survival_prob_checked(inverse_link, eta)
             .expect("validated inverse link should evaluate during prediction"),

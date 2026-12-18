@@ -125,7 +125,6 @@ pub(crate) fn validate_survival_location_scale_spec(
         | InverseLink::Standard(StandardLink::Cauchit)
         | InverseLink::Standard(StandardLink::Identity)
         | InverseLink::LatentCLogLog(_)
-        | InverseLink::Sas(_)
         | InverseLink::BetaLogistic(_)
         | InverseLink::Mixture(_) => {}
     }

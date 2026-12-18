@@ -70,7 +70,7 @@ fn start_intercept(
         InverseLink::Standard(StandardLink::Cauchit) => {
             Some((std::f64::consts::PI * (prevalence - 0.5)).tan())
         }
-        InverseLink::Sas(_) | InverseLink::BetaLogistic(_) | InverseLink::Mixture(_) => {
+        InverseLink::BetaLogistic(_) | InverseLink::Mixture(_) => {
             intercept_by_bisection(inverse_link, prevalence)
                 .or_else(|| standard_normal_quantile(prevalence).ok())
         }
