@@ -52,6 +52,11 @@
   residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
   bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
   bounds leave free, as in all other fits.
+- **A smooth with more functions than `x` has values is no longer refused by chance.** What rounding
+  leaves of a bend that no row sees was read as data, about 1e-17 of it, and the smoothing was then also
+  tried at a strength of 1e-50. `s(x, bs="ps", k=5)` on two values of `x` could end in "positive-definite
+  Hessian required" or in a variance of -7e52. A search that also chooses a length scale, and that of the
+  survival marginal-slope model, now reads penalties on the same columns together, as all others do.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two
