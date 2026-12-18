@@ -2,28 +2,13 @@ use super::*;
 use super::rail_face::RailFaceLimitOutcome;
 use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
 
-// Re-exported here while the shared EFS contract lives in `gam-problem`.
 pub use gam_problem::EfsEval;
 
-/// Outcome of [`OuterObjective::seed_inner_state`].
+/// Outcome of [`OuterObjective::seed_inner_state`] when it is not an error.
 ///
-/// Distinguishes two non-error outcomes that callers handle differently:
-///
-/// - [`SeedOutcome::Installed`] — the objective owns an inner-β slot and the
-///   provided β has been stored there. The next `eval*` will warm-start from
-///   this β.
-/// - [`SeedOutcome::NoSlot`] — the objective has no inner-β slot at all. The
-///   provided β is silently discarded. This is the contract reply for
-///   objectives whose inner iterate is conceptually empty (e.g. line-search
-///   bridges, fixed-spec objectives).
-///
-/// Genuine seeding failures (wrong dimension when a slot exists, internal
-/// allocation faults, …) are reported via `Err(EstimationError)`.
-///
-/// The non-error variants are distinct because the outer cache warm-start path
-/// (`OuterProblem::run`) reads a `(ρ, β)` pair from disk; if the objective has
-/// no β slot it must log loudly ("β-bearing checkpoint silently degraded to
-/// ρ-only resume") so cache provenance is auditable.
+/// - [`SeedOutcome::Installed`]: the β is stored and the next `eval*` starts from it.
+/// - [`SeedOutcome::NoSlot`]: the objective has no place for an inner β, and it is discarded. The
+///   warm start from disk (`OuterProblem::run`) logs that a checkpoint with a β resumes in ρ only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedOutcome {
     /// The objective installed the provided β into its inner-β slot.
@@ -126,10 +111,8 @@ impl std::fmt::Display for CriterionRank {
 ///   (`OuterEval::infeasible()`) still reads as infeasible but names no reason.
 /// - `eval_cost()` is used only for cost-based optimization paths.
 /// - `eval()` is the main evaluation path (cost + gradient + optional Hessian).
-/// - `eval_efs()` is used only by the EFS solver. It runs the inner solve,
-///   builds the `InnerSolution`, and computes the EFS step vector. The default
-///   implementation returns an error; only objectives that support EFS need
-///   to override it.
+/// - `eval_efs()` runs the inner solve and returns the per-coordinate step of the
+///   per-atom fixed point. The default returns an error.
 /// - `reset()` restores state to a clean baseline (for multi-start).
 pub trait OuterObjective {
     /// Declare what this objective can compute analytically.
@@ -162,9 +145,7 @@ pub trait OuterObjective {
         }
     }
 
-    /// Evaluate cost + EFS step vector. Only needed when the plan selects
-    /// `Solver::Efs`. The default returns an error indicating EFS is not
-    /// supported by this objective.
+    /// Cost and per-coordinate fixed-point step, for the per-atom route.
     fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
         Err(EstimationError::RemlOptimizationFailed(format!(
             "EFS evaluation not implemented for this objective at rho_dim={}",
@@ -226,53 +207,23 @@ pub trait OuterObjective {
         })
     }
 
-    /// Directions of the outer coordinate along which this criterion is EXACTLY
-    /// constant by construction, at `theta` (#2676).
+    /// Directions of the outer coordinate at `theta` along which this criterion is constant by
+    /// construction (#2676): orthonormal columns, `theta.len() x d`, or `None` when the objective
+    /// declares none.
     ///
-    /// Orthonormal columns, `theta.len() x d`, or `None` when the objective
-    /// declares no such invariance — which is the default and which reproduces
-    /// every pre-#2676 verdict bit for bit.
+    /// A penalized criterion sees λ only through `Σ λ_i βᵀS_iβ`, so a `w` with `Σ w_i S_i = 0`
+    /// leaves it unchanged along `λ + s·w`. In `ρ = log λ`, with `t = diag(λ)⁻¹w` and
+    /// `H_ρ = diag(λ) H_λ diag(λ) + diag(g_ρ)`, the curvature there is `tᵀH_ρt = Σ g_k t_k²`: a
+    /// function of the gradient, which the certificate has already judged. Judging it again as
+    /// curvature would decide the certificate on a rounding residual, so these directions are
+    /// deflated before any test of definiteness. [`crate::penalty_invariance`] has the derivation
+    /// and what deflating can't hide.
     ///
-    /// A penalized criterion sees `lambda` only through
-    /// `sum_i lambda_i beta' S_i beta`, so any `w` with `sum_i w_i S_i = 0`
-    /// leaves it unchanged along `lambda + s w`. Lifted to `rho = log lambda`
-    /// by `t = diag(lambda)^{-1} w`, the exact chain rule
-    /// `H_rho = diag(lambda) H_lambda diag(lambda) + diag(g_rho)` gives
-    /// `t' H_rho t = sum_k g_k t_k^2` — the curvature there is a function of the
-    /// GRADIENT, which the certificate has separately judged against its
-    /// stationarity bound. Judging it again as curvature, against a floor that
-    /// is the same quantity's absolute value, decides the certificate on a
-    /// rounding residual.
-    ///
-    /// The certificate therefore deflates these directions before any PSD test
-    /// and judges their orthogonal complement by the unchanged rule. See
-    /// [`crate::penalty_invariance`] for the derivation, what deflating cannot
-    /// hide, and why a wider floor is the wrong answer.
-    ///
-    /// # Who has opted in, and who has not
-    ///
-    /// Installed by the two REML arms and the spatial joint arm, whose criterion
-    /// is built on a [`gam_terms::construction::CanonicalPenalty`] bundle that
-    /// `PenaltyMapInvariance` reads directly.
-    ///
-    /// NOT installed on two routes that also set `require_measured_psd`,
-    /// because on both of them the map from the penalty layout onto the outer
-    /// rho vector is not derivable from where the objective is built — and a
-    /// WRONG map deflates a direction the criterion is not flat along, which is
-    /// strictly worse than deflating nothing:
-    ///
-    /// * the **custom-family** route, whose penalties live as
-    ///   `ParameterBlockSpec::penalties` plus (for the one family that has them)
-    ///   a `JointPenaltyBundle`;
-    /// * the **n-block exact-joint spatial** route, whose criterion is a
-    ///   caller-supplied evaluator (`exact_fn`) rather than a `RemlState`, so
-    ///   the block-major concatenation of per-block penalties into rho is the
-    ///   caller's contract and not visible here.
-    ///
-    /// Both keep the default, which is exactly the pre-#2676 behaviour, so
-    /// nothing on them regresses. Neither carries a #2676 fixture: the
-    /// `geo_disease_*_matern` cells route through `standard REML` and
-    /// `iso-kappa joint REML`, both of which do install it.
+    /// The two REML arms and the spatial joint arm install it; their criterion stands on
+    /// [`gam_terms::construction::CanonicalPenalty`], which `PenaltyMapInvariance` reads. The
+    /// custom-family route and the n-block spatial route don't, because the map from their
+    /// penalties to ρ isn't visible where the objective is built, and a wrong map would deflate a
+    /// direction the criterion is not flat along.
     fn criterion_invariant_directions(&mut self, theta: &Array1<f64>) -> Option<Array2<f64>> {
         log::trace!(
             "[#2676] this objective declares no criterion invariance (theta_dim={})",
@@ -317,36 +268,19 @@ pub trait OuterObjective {
     /// Restore to a clean baseline for the next multi-start candidate.
     fn reset(&mut self);
 
-    /// Whether this objective owns a terminal *coefficient* mode whose bitwise
-    /// identity fit assembly will later bind against the certified outer value.
+    /// Whether this objective owns a terminal coefficient mode that fit assembly later binds bit
+    /// for bit against the certified outer value.
     ///
-    /// The certification sequence (`run.rs`) installs the terminal state twice
-    /// at `result.rho`: once via [`Self::finalize_outer_result`] (which the
-    /// mode-owning evaluator uses to install its coefficient mode) and once via
-    /// the analytic re-evaluation inside `certify_outer_optimality` (which sets
-    /// `result.final_value`). On a nonconvex profiled objective those two
-    /// evaluations can settle in *different* coefficient basins unless each is
-    /// forced to re-install from the same clean baseline through [`Self::reset`]
-    /// — otherwise they prime the inner solve off whatever warm state the
-    /// preceding diagnostic/finalize left behind, and the mode's objective and
-    /// the certified value disagree by a whole basin (measured: `9.1931e2` vs
-    /// `9.1671e2` on the cause-specific survival gate).
+    /// The terminal state is installed twice at `result.rho`: by [`Self::finalize_outer_result`]
+    /// and by the evaluation inside `certify_outer_optimality`. With several inner modes the two
+    /// can settle in different ones, each warm-started from what the step before left behind, and
+    /// then the mode's objective and the certified value disagree by a whole basin. `true` forces
+    /// the terminal [`Self::reset`] (`terminal_state_is_reset`), so both start from the same clean
+    /// state; otherwise only `config.inner_progress` does. It doesn't change what
+    /// `inner_solve_converged` reads.
     ///
-    /// That terminal reset (`terminal_state_is_reset`) is otherwise gated on
-    /// `config.inner_progress`, which the REML/mixture objectives wire but a
-    /// terminal-mode-owning closure objective need not, so without this hook
-    /// the reset would not fire and the bitwise bind could spuriously fail on
-    /// a bimodal inner solve. Returning `true` here forces the terminal reset
-    /// independently of the progress channel, so `finalize` and `certify`
-    /// provably come from one fresh evaluation at `rho_star`. It deliberately
-    /// does NOT touch the `inner_solve_converged(config.inner_progress)` gate:
-    /// an objective that owns a terminal mode but does not populate the
-    /// channel's convergence atomic keeps its own stateful convergence
-    /// semantics.
-    ///
-    /// The default is `false`: an objective that owns no terminal coefficient
-    /// mode retains the very state its evaluation at `result.rho` depends on and
-    /// must not be reset.
+    /// The default is `false`: an objective without such a mode depends on the state its evaluation
+    /// at `result.rho` left and must not be reset.
     fn owns_terminal_coefficient_mode(&self) -> bool {
         false
     }
@@ -368,9 +302,8 @@ pub trait OuterObjective {
     /// Optional analytic evaluation order that must own the final installed
     /// objective state, independently of the solver plan that found `rho`.
     ///
-    /// The default follows the solver (`EFS` finalizes through `eval_efs`,
-    /// BFGS through first order, ARC through second order). Stateful profiled
-    /// objectives may override this when only one evaluator produces the
+    /// The default follows the solver (BFGS finalizes through first order, ARC
+    /// through second order). Stateful profiled objectives may override this when only one evaluator produces the
     /// ownership payload consumed by fit assembly.
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
         None
@@ -390,19 +323,11 @@ pub trait OuterObjective {
             "[OUTER] finalize: re-installing best rho into the objective (solver {:?})",
             plan.solver
         );
-        let order = self.terminal_eval_order().or(match plan.solver {
-            Solver::Efs | Solver::HybridEfs => None,
-            Solver::Bfgs => Some(OuterEvalOrder::ValueAndGradient),
-            Solver::Arc => Some(OuterEvalOrder::ValueGradientHessian),
+        let order = self.terminal_eval_order().unwrap_or(match plan.solver {
+            Solver::Bfgs => OuterEvalOrder::ValueAndGradient,
+            Solver::Arc => OuterEvalOrder::ValueGradientHessian,
         });
-        match order {
-            Some(order) => {
-                self.eval_with_order(rho, order)?;
-            }
-            None => {
-                self.eval_efs(rho)?;
-            }
-        }
+        self.eval_with_order(rho, order)?;
         Ok(())
     }
 }
@@ -475,8 +400,8 @@ pub struct ClosureObjective<
     /// Optional inner-state seeding closure. Objectives with PIRLS / Newton
     /// inner state install cached β here before the first outer eval.
     pub(crate) seed_fn: Option<Fseed>,
-    /// Analytic evaluator that must install the terminal owned state even when
-    /// the selected optimization plan itself used EFS.
+    /// Analytic evaluator that must install the terminal owned state, whatever
+    /// order the solver itself finalizes at.
     pub(crate) terminal_eval_order: Option<OuterEvalOrder>,
 }
 
@@ -778,32 +703,12 @@ where
         }
     }
 }
-/// Classify an [`EstimationError`] for the outer objective boundary and
-/// carry it across as a typed source.
+/// Carry an [`EstimationError`] across the outer objective boundary as a typed source.
 ///
-/// # Why this is not a substring match
-///
-/// Recoverability is a property of what failed, and only the producer
-/// knows it. This function used to decide it by testing whether the
-/// *rendered message* contained a marker string, because the variant it
-/// received — `CustomFamilyError::UnsupportedConfiguration` — meant "the
-/// configuration is structurally unsupported" while the condition it
-/// actually carried was "the inner solve missed its KKT condition at this
-/// one theta". The marker existed to undo that mismatch after the fact.
-///
-/// The consequence was #2553: the same variant was classified RECOVERABLE
-/// at a call site that could still see its type and FATAL here, where
-/// only the text was left, so a trial the optimizer was equipped to
-/// survive aborted the whole fit. A verdict carried in prose is one
-/// `format!` away from silently changing meaning.
-///
-/// Both halves are fixed at their roots. The producer emits
-/// [`CustomFamilyError::InnerSolveNotConverged`], a variant that *means*
-/// the trial point is infeasible, and `is_trial_point_infeasible` is an
-/// exhaustive match over the variants rather than a guess. `opt`'s
-/// `ObjectiveEvalError` then carries the originating error as a typed
-/// source, so any later layer that needs the classification downcasts to
-/// it instead of re-deriving one.
+/// Only the producer knows whether a failure is recoverable, so the variant decides it:
+/// `is_trial_point_infeasible` is an exhaustive match, and `opt`'s `ObjectiveEvalError` keeps the
+/// error for any later layer to downcast to. A verdict read from the rendered message made the same
+/// failure recoverable at one call site and fatal here (#2553).
 pub(crate) fn into_objective_error(context: &str, err: EstimationError) -> ObjectiveEvalError {
     let kind = if err.is_trial_point_infeasible() {
         ObjectiveEvalKind::Recoverable
@@ -928,23 +833,14 @@ pub(crate) fn validate_second_order_seed_hessian(
     Ok(())
 }
 
-// ─── Permutation-invariant outer coordinate canonicalization ──────────
+// On a flat double-penalty REML valley the search resolves differently depending on the order of
+// the penalty blocks, because its start and its tie-breaks work in index order (#1539, #1538). The
+// problem is symmetric under a permutation of the blocks. So the optimizer always sees one
+// canonical order, and the optimized ρ is mapped back.
 //
-// The additive-term-order (#1539) and tensor-margin-order (#1538) invariance
-// bugs share one root cause: the outer smoothing-parameter optimizer resolves
-// a flat double-penalty REML valley differently depending on the ORDER the
-// penalty blocks are presented (seed placement, multistart, and tie-breaking
-// all operate in native penalty-index order). The design and penalty are
-// symmetric up to a block permutation, so the cure is permutation-invariance
-// by construction: present the optimizer an identical CANONICAL coordinate
-// layout regardless of native order, then map the optimized ρ back.
-//
-// The canonical order is a stable sort of the native coordinates by their
-// structural key (see `PenaltyCoordinate::canonical_structural_key`), which is
-// derived purely from each penalty's rotation-/placement-invariant content —
-// never from its native position. Two formula orders therefore yield the SAME
-// canonical layout, so the optimizer's seeding/multistart/tie-break all run on
-// byte-identical coordinates and select identical λ̂.
+// That order is a stable sort by the structural key
+// (`PenaltyCoordinate::canonical_structural_key`), which depends only on each penalty's content and
+// never on its position.
 
 /// Canonical→native index map: `perm[c]` is the native coordinate placed at
 /// canonical position `c`.
@@ -1697,7 +1593,7 @@ mod trial_infeasibility_classification_tests {
         });
         assert!(err.is_trial_point_infeasible());
 
-        let objective_err = into_objective_error("outer fixed-point evaluation", err);
+        let objective_err = into_objective_error("outer evaluation", err);
         assert!(
             objective_err.is_recoverable(),
             "an infeasible trial must let the outer search back off, not abort the fit"
@@ -1705,7 +1601,7 @@ mod trial_infeasibility_classification_tests {
         assert!(
             objective_err
                 .message()
-                .starts_with("outer fixed-point evaluation: "),
+                .starts_with("outer evaluation: "),
             "context must prefix the message: {}",
             objective_err.message()
         );
@@ -1732,7 +1628,7 @@ mod trial_infeasibility_classification_tests {
             reason: "this family does not support the requested link".to_string(),
         });
         assert!(!err.is_trial_point_infeasible());
-        assert!(into_objective_error("outer EFS eval", err).is_fatal());
+        assert!(into_objective_error("outer eval", err).is_fatal());
     }
 
     /// The two failures render with overlapping text but classify

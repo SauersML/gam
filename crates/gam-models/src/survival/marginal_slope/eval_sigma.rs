@@ -220,7 +220,7 @@ impl SurvivalMarginalSlopeFamily {
                     for idx in range {
                         let weighted = row_iter[idx];
                         ll -= weighted.weight
-                            * self.row_neglog_flex_value(weighted.index, block_states)?;
+                            * self.flex_row_value(weighted.index, block_states)?;
                     }
                     Ok(ll)
                 },

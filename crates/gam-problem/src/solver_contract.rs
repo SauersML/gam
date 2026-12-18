@@ -61,7 +61,7 @@ pub enum Derivative {
 ///   the seed eval and locks the route then. This is the historical
 ///   default for code paths where `Derivative::Analytic` made the
 ///   declaration and the seed loop branched on `seed_eval.hessian`.
-/// - `Unavailable`: no analytic Hessian. The planner picks BFGS / EFS
+/// - `Unavailable`: no analytic Hessian. The planner picks BFGS
 ///   per the gradient declaration and the rest of the capability.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DeclaredHessianForm {
@@ -139,48 +139,18 @@ impl std::fmt::Debug for OuterEval {
     }
 }
 
-/// Result bundle returned by the EFS (extended Fellner–Schall) evaluation
-/// path. Pure data: families compute the additive step and the optional
-/// curvature/gradient diagnostics; the solver consumes them.
+/// One evaluation of the per-atom fixed point: the criterion and each strength's
+/// own additive step in log λ.
 #[derive(Clone, Debug)]
 pub struct EfsEval {
     /// REML/LAML cost at the current rho (for convergence monitoring and
     /// comparing candidates).
     pub cost: f64,
-    /// Additive steps. Length = n_rho + n_ext_coords.
-    ///
-    /// For pure EFS: steps for non-penalty-like coordinates are 0.0.
-    /// For hybrid EFS: ρ-coords get standard EFS multiplicative steps,
-    /// ψ-coords get preconditioned gradient steps `Δψ = -α G⁺ g_ψ`.
+    /// Additive steps, one for each strength.
     pub steps: Vec<f64>,
     /// Current coefficient vector β̂ from the inner P-IRLS solve.
     /// The next evaluation at this coordinate starts from it.
     pub beta: Option<Array1<f64>>,
-    /// Raw REML/LAML gradient restricted to the ψ block (design-moving coords).
-    ///
-    /// Present only when the hybrid EFS strategy is active. Used by the
-    /// outer iteration for backtracking on the ψ step: if the combined
-    /// (ρ-EFS, ψ-gradient) step does not decrease V(θ), the ψ step size
-    /// α is halved while keeping the ρ-EFS step fixed.
-    ///
-    /// This avoids re-evaluating the gradient during backtracking since
-    /// the gradient was already computed as part of the hybrid EFS eval.
-    pub psi_gradient: Option<Array1<f64>>,
-    /// Indices into the full θ vector that correspond to ψ (design-moving)
-    /// coordinates. Used by the backtracking logic to selectively scale
-    /// only the ψ portion of the step.
-    pub psi_indices: Option<Vec<usize>>,
-    /// Number of consecutive successful inner solves that returned to the same
-    /// banked incumbent after a non-monotone boundary mutation.
-    ///
-    /// `None` means the objective has no restored-incumbent certificate.  `Some`
-    /// is reset to zero whenever the objective banks a genuinely better model.
-    /// Two consecutive restorations are the minimal evidence of recurrence: one
-    /// restoration can be a one-off repair, while the second establishes that
-    /// changing the outer coordinate has returned to the same stationary fitted
-    /// state again.  Fixed-point runners may terminate on that certificate even
-    /// when the raw update keeps moving along an objective-flat parameter ridge.
-    pub consecutive_restored_incumbents: Option<usize>,
 }
 
 #[cfg(test)]

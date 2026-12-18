@@ -447,13 +447,6 @@ pub fn log_backend_inventory_once() {
 }
 
 #[inline]
-pub fn try_fast_ab_broadcast_b_batched(
-    a: ndarray::ArrayView3<'_, f64>,
-    b: ndarray::ArrayView2<'_, f64>,
-) -> Option<ndarray::Array3<f64>> {
-    linalg_dispatch::try_fast_ab_broadcast_b_batched(a, b)
-}
-#[inline]
 pub fn try_solve_lower_triangular_matrix(
     lower: ndarray::ArrayView2<'_, f64>,
     rhs: ndarray::ArrayView2<'_, f64>,

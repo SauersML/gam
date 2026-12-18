@@ -296,27 +296,17 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         options,
         layout: &label_layout,
         rho_prior: &rho_prior,
-        canonical_start: starting_mode.as_ref(),
         hessian_declared,
     };
-    // One complete search from `problem`'s seeds with its own state. The search raises
-    // `force_cold` to leave a stall that its history of modes caused (#2349), and advances
+    // One complete search from `problem`'s seeds with its own state. The search advances
     // `accepted_steps`, so that only an accepted step's mode seeds the next one (#2668).
     let run_search = |family: &F, problem: OuterProblem| {
-        let force_cold = Arc::new(AtomicBool::new(false));
         let accepted_steps = Arc::new(AtomicUsize::new(0));
-        let problem = problem.with_stuck_stall_cold_reeval_signal(
-            Arc::clone(&force_cold),
-            Arc::clone(&accepted_steps),
-        );
+        let problem = problem.with_accepted_step_counter(Arc::clone(&accepted_steps));
         let mut objective = problem
             .build_objective_with_eval_order(
-                CustomOuterState::new_with_cold_signal(
-                    starting_mode.clone(),
-                    force_cold,
-                    accepted_steps,
-                )
-                .with_fixed_starts(fixed_starts.clone()),
+                CustomOuterState::with_accepted_steps(starting_mode.clone(), accepted_steps)
+                    .with_fixed_starts(fixed_starts.clone()),
                 |outer: &mut CustomOuterState, rho: &Array1<f64>| {
                     let eval = criterion.evaluate(family, outer, rho, OuterEvalOrder::Value)?;
                     Ok(eval.cost)
@@ -375,11 +365,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             },
             Err(error) => (
                 Err(error),
-                CustomOuterState::new_with_cold_signal(
-                    starting_mode.clone(),
-                    Arc::default(),
-                    Arc::default(),
-                ),
+                CustomOuterState::with_accepted_steps(starting_mode.clone(), Arc::default()),
             ),
         }
     } else {

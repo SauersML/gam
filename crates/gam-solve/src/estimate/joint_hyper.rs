@@ -145,7 +145,7 @@ pub struct ExternalJointHyperEvaluator<'a> {
     /// Cached design revision counter from the upstream
     /// `SingleBlockExactJointDesignCache` (or n-block analogue). When the
     /// caller threads a revision through `evaluate_with_order` /
-    /// `evaluate_efs` / `evaluate_cost_only`, the evaluator can detect ψ-
+    /// `evaluate_cost_only`, the evaluator can detect ψ-
     /// invariant repeat calls (cost-only line-search probes, fall-through
     /// memoization) and short-circuit `reset_surface`'s O(Σ pₖ³) canonical
     /// rebuild plus the bundle/PIRLS cache wipes. `None` means "no
@@ -524,37 +524,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             &hyper_dirs,
             order,
         )
-    }
-
-    pub fn evaluate_efs(
-        &mut self,
-        x: &DesignMatrix,
-        s_list: &[BlockwisePenalty],
-        nullspace_dims: &[usize],
-        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
-        theta: &Array1<f64>,
-        rho_dim: usize,
-        hyper_dirs: Vec<DirectionalHyperParam>,
-        warm_start_beta: Option<ArrayView1<'_, f64>>,
-        context: &str,
-        design_revision: Option<u64>,
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        self.anchor_fit_nuisance(theta.len() - rho_dim)?;
-        let hyper_dirs = self.prepare_eval_state(
-            x,
-            s_list,
-            nullspace_dims,
-            linear_constraints,
-            theta,
-            rho_dim,
-            hyper_dirs,
-            warm_start_beta,
-            context,
-            design_revision,
-        )?;
-        let rho = theta.slice(s![..rho_dim]).to_owned();
-        self.reml_state
-            .compute_efs_steps_with_psi_ext(&rho, &hyper_dirs)
     }
 
     /// Reset the inner surface for a value-only evaluation. This is the

@@ -924,28 +924,17 @@ fn log_survival_panel_arclength(mu: f64, sigma: f64, z_lo: f64, z_hi: f64) -> f6
     (z_hi - z_lo) + 2.0 / sigma * ((r_hi - r_lo) - ((1.0 + r_hi) / (1.0 + r_lo)).ln())
 }
 
-/// The order the DERIVATIVE-TOWER panel is placed at, for every request that
-/// asks for one (#2714).
+/// The order the panel of the derivative tower is placed at, whatever order is asked for (#2714).
 ///
-/// The placement below widens the window (`drop`) and adds nodes with the order
-/// it is placed for. Reading that order off whatever the caller happened to ask
-/// for makes `σ^j ∂_μ^j S` a function of THE REQUEST as well as of `(μ, σ)` —
-/// and the consumers ask for different orders at the same `(μ, σ)` inside one
-/// fit. `log_kernel_bundle` passes `max_k`, which the latent row program derives
-/// from `base_max_k + 2·max_primary_increment + max_suffix_increment`, i.e. from
-/// whether the caller wanted a value, a gradient, a Hessian or a contracted
-/// third: `4`, `5`, `6` and `7` on the same row. So the gradient and the Hessian
-/// paired with it were reading the same integral off four different rules, and
-/// the Hessian was not exactly the derivative of the gradient — the fault class
-/// this issue is about, one level below where it was found.
+/// The placement widens the window (`drop`) and adds nodes with the order it is placed for. One fit
+/// asks for different orders at the same `(μ, σ)`: `log_kernel_bundle` passes a `max_k` that
+/// depends on whether the caller wants a value, a gradient, a Hessian or a contracted third
+/// derivative. Placed by the request, the gradient and the Hessian would come from different rules,
+/// and the Hessian would not be exactly the derivative of the gradient. One placement makes entry
+/// `j` a property of `(μ, σ)` alone.
 ///
-/// Pinning the placement makes entry `j` a property of `(μ, σ)` alone.
-///
-/// The VALUE route pays nothing for it. `order = 0` requests keep their own
-/// order-0 placement, which is already a function of `(μ, σ)` alone, and that is
-/// the placement every `ln S` in the tree comes off — a bundle evaluates
-/// `max_k + 1` of them against one tower, so the tower's `~1.2×` node count is
-/// a few percent of the bundle and the hot path is byte-identical.
+/// A request for order 0 keeps its own placement, which is a function of `(μ, σ)` already; every
+/// `ln S` comes from that one.
 const LOG_SURVIVAL_TOWER_PANEL_ORDER: usize = LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER;
 
 /// The order a panel is PLACED at, given the order a caller asked to be

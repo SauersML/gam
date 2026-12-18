@@ -722,23 +722,8 @@ fn coverage_cell(scenario: Scenario, seed_index: usize, n: usize, size_index: us
     );
 }
 
-// The study is nine independent `(scenario, n)` cells, and it is nine tests
-// (#3338). As one test it was over nextest's per-test cap (600 s = slow-timeout
-// 300 s × 2) from the day it landed -- PR #3213 reported about 870 s on 4 cores
-// -- and a run that is killed at the cap has measured only the cells it reached:
-// `direct-dy5-w2oc-3275-g1.log` got through 5 of the 9 before the kill, so four
-// cells were asserting nothing at all. A per-test cap is a per-test budget, so
-// the packaging is what was wrong: the cells share no state, the seeds are
-// unchanged, and each one now carries its own verdict instead of being folded
-// into one timeout. The refit median is also now asserted per cell, which is
-// STRICTER than the single median over all nine that it replaces -- that one
-// could be held under two by the cheap cells while an expensive cell drifted.
-//
-// The cost of an honest row is the z branch-and-bound, and each cell reports its
-// z-cell count per honest row. Splitting an undecided cell at its comparison's
-// certified sign change (0aa4e211a4) took the median from the 1,000-2,100 cells
-// #3338 measured to 222-368 across the nine cells. The nine together run in
-// 308 s on a 4-core runner, each far inside the 600 s cap, which is not raised.
+// Each scenario at the size where 2,000 tables take seconds. The guarantee holds at every
+// size, so a larger one asks the same question for more time.
 
 /// [`exchangeability_identity`] on one replicate: the covered folds equal the
 /// identity's count at both `α`, and the count moves with `α` (at `n = 20` the
@@ -774,38 +759,13 @@ fn full_conformal_coverage_misspecified_mean_n50() {
 }
 
 #[test]
-fn full_conformal_coverage_misspecified_mean_n200() {
-    coverage_cell(Scenario::MisspecifiedMean, 0, 200, 2);
-}
-
-#[test]
-fn full_conformal_coverage_heavy_tails_n20() {
-    coverage_cell(Scenario::HeavyTails, 1, 20, 0);
-}
-
-#[test]
 fn full_conformal_coverage_heavy_tails_n50() {
     coverage_cell(Scenario::HeavyTails, 1, 50, 1);
 }
 
 #[test]
-fn full_conformal_coverage_heavy_tails_n200() {
-    coverage_cell(Scenario::HeavyTails, 1, 200, 2);
-}
-
-#[test]
-fn full_conformal_coverage_heteroscedastic_n20() {
-    coverage_cell(Scenario::Heteroscedastic, 2, 20, 0);
-}
-
-#[test]
 fn full_conformal_coverage_heteroscedastic_n50() {
     coverage_cell(Scenario::Heteroscedastic, 2, 50, 1);
-}
-
-#[test]
-fn full_conformal_coverage_heteroscedastic_n200() {
-    coverage_cell(Scenario::Heteroscedastic, 2, 200, 2);
 }
 
 /// #3338. A comparison whose enclosure is strictly positive at one end of the

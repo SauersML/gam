@@ -45,5 +45,4 @@ fn firth_fit_learns_a_length_scale_from_gradients() {
         result.fit.reml_score(),
     );
     assert!(search.eval_calls > 0, "the joint search ran on gradients");
-    assert_eq!(search.efs_calls, 0, "the joint search took no fixed-point step");
 }

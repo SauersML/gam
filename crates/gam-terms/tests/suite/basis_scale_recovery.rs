@@ -3,8 +3,8 @@
 use gam_terms::basis::{
     BasisBuildResult, CenterStrategy, ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability,
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
-    build_constant_curvature_basis, build_spherical_spline_basis,
-    constant_curvature_kernel_psi_jets,
+    build_constant_curvature_basis, build_constant_curvature_basis_psi_derivatives,
+    build_spherical_spline_basis,
 };
 use gam_terms::smooth::build_pca_smooth_basis;
 use ndarray::{Array2, array};
@@ -105,17 +105,16 @@ fn sphere_constant_curvature_and_pca_obey_their_non_euclidean_gauges_2315() {
     };
     let reference = build_constant_curvature_basis(chart_data.view(), &reference_spec).unwrap();
     let reference_jets =
-        constant_curvature_kernel_psi_jets(chart_data.view(), centers.view(), kappa, length_scale)
-            .unwrap();
+        build_constant_curvature_basis_psi_derivatives(chart_data.view(), &reference_spec).unwrap();
     // An all-zero derivative implementation would satisfy scale equivariance
     // vacuously, so both curvature derivative orders need resolved witnesses.
     let first_curvature_witness = reference_jets
-        .d_kappa
+        .design_kappa
         .iter()
         .map(|value| value.abs())
         .fold(0.0_f64, f64::max);
     let second_curvature_witness = reference_jets
-        .d_kappa2
+        .design_kappa2
         .iter()
         .map(|value| value.abs())
         .fold(0.0_f64, f64::max);
@@ -126,34 +125,22 @@ fn sphere_constant_curvature_and_pca_obey_their_non_euclidean_gauges_2315() {
         let scaled_centers = centers.mapv(|value| factor * value);
         let scaled_kappa = kappa / factor.powi(2);
         let scaled_length = length_scale * factor;
-        let actual = build_constant_curvature_basis(
-            scaled_data.view(),
-            &ConstantCurvatureBasisSpec {
-                center_strategy: CenterStrategy::UserProvided(scaled_centers.clone()),
-                kappa: scaled_kappa,
-                length_scale: scaled_length,
-                ..reference_spec.clone()
-            },
-        )
-        .unwrap();
+        let scaled_spec = ConstantCurvatureBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(scaled_centers),
+            kappa: scaled_kappa,
+            length_scale: scaled_length,
+            ..reference_spec.clone()
+        };
+        let actual = build_constant_curvature_basis(scaled_data.view(), &scaled_spec).unwrap();
         // K=l*(exp(-d/l)-1) carries one length power; each kappa derivative
         // adds two because kappa rescales with inverse squared chart length.
         assert_geometry_scaled(&actual, &reference, factor, 2e-8);
-        let jets = constant_curvature_kernel_psi_jets(
-            scaled_data.view(),
-            scaled_centers.view(),
-            scaled_kappa,
-            scaled_length,
-        )
-        .unwrap();
-        assert_matrix_scaled(&jets.value, &reference_jets.value, factor, 2e-8);
-        assert_matrix_scaled(&jets.d_kappa, &reference_jets.d_kappa, factor.powi(3), 2e-8);
-        assert_matrix_scaled(
-            &jets.d_kappa2,
-            &reference_jets.d_kappa2,
-            factor.powi(5),
-            3e-7,
-        );
+        let jets =
+            build_constant_curvature_basis_psi_derivatives(scaled_data.view(), &scaled_spec)
+                .unwrap();
+        let (first, second) = (factor.powi(3), factor.powi(5));
+        assert_matrix_scaled(&jets.design_kappa, &reference_jets.design_kappa, first, 2e-8);
+        assert_matrix_scaled(&jets.design_kappa2, &reference_jets.design_kappa2, second, 3e-7);
     }
 
     let data = array![

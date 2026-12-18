@@ -636,7 +636,7 @@ _MARKER_SAMPLES: dict[str, tuple[str, str]] = {
     ),
     "_KAPPA_PHASE_SUMMARY_PATTERN": (
         "[KAPPA-PHASE-SUMMARY] n_rows=400000 log_kappa_dim=2 n_cost=12 cost_total_s=5.1840 n_eval=5 "
-        "eval_total_s=43.8270 n_efs=2 efs_total_s=4.2196 optim_total_s=53.2306",
+        "eval_total_s=43.8270 optim_total_s=53.2306",
         "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s=",
     ),
     "_OUTER_NONFINITE_PATTERN": (
@@ -880,8 +880,8 @@ class MarkerPatternTests(unittest.TestCase):
 
         match = _RUNNER._KAPPA_PHASE_SUMMARY_PATTERN.search(
             "[KAPPA-PHASE-SUMMARY] n_rows=400000 log_kappa_dim=2 n_cost=12 "
-            "cost_total_s=5.1840 n_eval=5 eval_total_s=43.8270 n_efs=2 "
-            "efs_total_s=4.2196 design_revision_delta=1 optim_total_s=53.2306"
+            "cost_total_s=5.1840 n_eval=5 eval_total_s=43.8270 "
+            "design_revision_delta=1 optim_total_s=53.2306"
         )
         assert match is not None
         self.assertEqual(match.group("n_rows"), "400000")
@@ -889,7 +889,6 @@ class MarkerPatternTests(unittest.TestCase):
         self.assertEqual(match.group("n_cost"), "12")
         self.assertAlmostEqual(float(match.group("cost_total_s")), 5.1840)
         self.assertEqual(match.group("n_eval"), "5")
-        self.assertEqual(match.group("n_efs"), "2")
         self.assertAlmostEqual(float(match.group("optim_total_s")), 53.2306)
 
     def test_bfgs_summary_pattern_covers_all_outcome_variants(self) -> None:
@@ -986,7 +985,7 @@ class PhaseSummaryAggregationTests(unittest.TestCase):
         )
         lines.append(
             "[KAPPA-PHASE-SUMMARY] n_rows=400000 log_kappa_dim=2 n_cost=0 cost_total_s=0.0000 "
-            "n_eval=31 eval_total_s=24.0000 n_efs=0 efs_total_s=0.0000 "
+            "n_eval=31 eval_total_s=24.0000 "
             "optim_total_s=24.0000"
         )
         lines.append("[PHASE] my-fit fit end elapsed=24.0s")

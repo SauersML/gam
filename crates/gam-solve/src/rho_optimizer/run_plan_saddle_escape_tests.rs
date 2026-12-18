@@ -135,20 +135,8 @@ impl OuterObjective for BimodalTerminalObjective {
     fn finalize_outer_result(
         &mut self,
         rho: &Array1<f64>,
-        plan: &OuterPlan,
+        _: &OuterPlan,
     ) -> Result<(), EstimationError> {
-        // This fixture's whole premise is the warm-started, DERIVATIVE-bearing
-        // inner solve of `basin_solve` (see `eval_with_order`). A solver that
-        // never requests derivatives would not exercise the parity flip these
-        // tests measure, so refuse it rather than record an install whose
-        // meaning the assertions do not cover.
-        if matches!(plan.solver, Solver::Efs | Solver::HybridEfs) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "bimodal terminal fixture reached finalize under solver {:?}, which never \
-                 requests a derivative-bearing evaluation",
-                plan.solver
-            )));
-        }
         // Install the owned coefficient mode: record the objective value the
         // mode carries, exactly as the custom-family evaluator does.
         let installed = self.basin_solve(rho).cost;
@@ -1460,14 +1448,8 @@ impl OuterObjective for RecordingValley {
     fn finalize_outer_result(
         &mut self,
         rho: &Array1<f64>,
-        plan: &OuterPlan,
+        _: &OuterPlan,
     ) -> Result<(), EstimationError> {
-        if matches!(plan.solver, Solver::Efs | Solver::HybridEfs) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "the recording valley declares no fixed point, yet finalize ran under {:?}",
-                plan.solver
-            )));
-        }
         // Stateless: installing a point is recording it.
         self.requests.push(ValleyRequest::Finalize(rho.clone()));
         Ok(())
