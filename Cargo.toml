@@ -39,8 +39,10 @@ resolver = "3"
 # Every crate inherits these with `[lints] workspace = true`. The clippy ones are
 # read by the `cargo clippy` of the compile gate; the group is off, so a lint is
 # on because it is listed here. Paths they forbid are in clippy.toml.
+# A leftover import stops no build, or it would hide the errors in every crate behind
+# it; the gate refuses all warnings on its own (CARGO_BUILD_WARNINGS=deny).
 [workspace.lints.rust]
-warnings = "deny"
+warnings = "warn"
 
 [workspace.lints.clippy]
 all = { level = "allow", priority = -1 }

@@ -13,9 +13,12 @@ mark() { # NAME COMMIT EXIT-CODE LOG
   [ "$3" -eq 0 ] || conclusion=failure
   python3 - "$4" > "$RUNNER_TEMP/errors" <<'PY'
 import re, sys
+# The errors, then the warnings, so that a leftover is known at once.
 text = re.sub(r"\x1b\[[0-9;]*m", "", open(sys.argv[1], errors="replace").read())
 blocks = re.split(r"\n(?=(?:error|warning)(?:\[|:)|E   |FAILED |\s*(?:Checking|Compiling|Finished) )", text)
-print("\n".join(dict.fromkeys(b for b in blocks if re.match(r"error|E   |FAILED ", b)))[:60000])
+errors = [b for b in blocks if re.match(r"error|E   |FAILED ", b)]
+warnings = [b for b in blocks if b.startswith("warning") and "--> " in b]
+print("\n".join(dict.fromkeys(errors + warnings))[:60000])
 PY
   jq -n --arg name "$1" --arg sha "$2" --arg conclusion "$conclusion" --rawfile text "$RUNNER_TEMP/errors" \
     --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
@@ -37,8 +40,11 @@ judge() { # all checks of the commit that is checked out; sets `bad`
   bad=0
   # `--locked` refuses a Cargo.lock the manifests have drifted from; a plain check
   # would rewrite it and pass, and the drift would first fail at publish time.
-  if run compiles cargo check --locked --workspace --all-targets --keep-going; then
-    run lints cargo clippy --locked --workspace --all-targets --keep-going || bad=1
+  # Whether main compiles and whether it is tidy are two verdicts: a warning is refused
+  # by the second only, after every crate has been looked at. So neither takes the
+  # RUSTFLAGS=-D warnings that warm-target exports.
+  if run compiles env -u RUSTFLAGS cargo check --locked --workspace --all-targets --keep-going; then
+    run lints env -u RUSTFLAGS CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --keep-going || bad=1
   else
     bad=1
   fi
