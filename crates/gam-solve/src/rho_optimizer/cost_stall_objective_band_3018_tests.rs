@@ -564,7 +564,7 @@ fn drive_first_order_batches_3018(
     let mut bridge = OuterFirstOrderBridge {
         obj: &mut obj,
         layout: OuterThetaLayout::new(1, 0),
-        inner_progress: Some(feedback.clone()),
+        inner_progress: Some(feedback),
         first_order_evals: 0,
         last_value_grad_rho: None,
         value_probe_cache: Vec::new(),
@@ -585,16 +585,7 @@ fn drive_first_order_batches_3018(
     let mut unreported = Vec::new();
     for iter in 0..=steps {
         let rho = (iter + 1) as f64 * step;
-        let escapes = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
-        let outcome = FirstOrderObjective::eval_grad(&mut bridge, &array![rho]);
-        assert_cold_solves_follow_the_search_3005(
-            &feedback,
-            bridge.cost_stall.as_ref(),
-            escapes,
-            outcome.is_ok(),
-            false,
-        );
-        if outcome.is_err() {
+        if FirstOrderObjective::eval_grad(&mut bridge, &array![rho]).is_err() {
             stopped = true;
             break;
         }

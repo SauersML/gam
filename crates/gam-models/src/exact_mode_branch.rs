@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// What a coefficient-mode branch and its driver tell each other about the outer walk.
 ///
 /// `accepted_steps` is advanced by the optimizer's accept observer on every outer
-/// step it accepts, through `OuterProblem::with_stuck_stall_cold_reeval_signal`
+/// step it accepts, through `OuterProblem::with_accepted_step_counter`
 /// (#2613, #2668). `walk_resets` is advanced by the objective's reset, which the
 /// driver fires before each seed's walk and before terminal certification.
 /// `mode_was_followed` is the branch's answer: whether the latest evaluation solved its
@@ -20,18 +20,16 @@ pub struct OuterWalkSignals {
 }
 
 impl OuterWalkSignals {
-    /// `problem` with its accept observer advancing `accepted_steps`, through the
-    /// channel the custom-family outer loop subscribes with (#2668). The cold-reeval
-    /// pulse that channel also carries is inert here: no exact-joint driver reads it.
+    /// `problem` with its accept observer advancing `accepted_steps`, as in the
+    /// custom-family outer loop (#2668).
     pub(crate) fn subscribe(
         signals: Option<&Self>,
         problem: gam_solve::rho_optimizer::OuterProblem,
     ) -> gam_solve::rho_optimizer::OuterProblem {
         match signals {
-            Some(signals) => problem.with_stuck_stall_cold_reeval_signal(
-                Arc::new(AtomicBool::new(false)),
-                Arc::clone(&signals.accepted_steps),
-            ),
+            Some(signals) => {
+                problem.with_accepted_step_counter(Arc::clone(&signals.accepted_steps))
+            }
             None => problem,
         }
     }
