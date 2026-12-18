@@ -301,9 +301,9 @@ impl ReducedRoot {
         triangle.slice_move(ndarray::s![..kept, ..])
     }
 
-    /// Write the minimiser `d` into `direction_out` and return `‖Qᵀq‖²`, the
-    /// damped Newton decrement. `firth_hessian` converts the Fisher direction to
-    /// the exact objective direction through the same triangle.
+    /// Write the minimiser `d` into `direction_out` and return the squared decrement of the damped
+    /// system, `gᵀ(RᵀR)⁻¹g = ‖Qᵀq‖²`. With a `firth_hessian` `HΦ` both are those of `RᵀR − HΦ`,
+    /// through the same triangle.
     pub(super) fn solve(
         self,
         firth_hessian: Option<&Array2<f64>>,
@@ -360,17 +360,18 @@ impl ReducedRoot {
         if !array_is_finite(direction_out) {
             crate::bail_invalid_estim!("PIRLS square-root direction is non-finite");
         }
-        let decrement = projected_residual.dot(&projected_residual);
-        if let Some(hphi) = firth_hessian {
-            let fisher_direction = direction_out.clone();
-            let lower = r.t().to_owned();
-            correct_fisher_direction_for_firth_hessian_from_root_factor(
-                &lower,
-                hphi,
-                &fisher_direction,
-                direction_out,
-            )?;
-        }
+        let decrement = match firth_hessian {
+            None => projected_residual.dot(&projected_residual),
+            Some(hphi) => {
+                let fisher_direction = direction_out.clone();
+                correct_fisher_direction_for_firth_hessian_from_root_factor(
+                    &r.t().to_owned(),
+                    hphi,
+                    &fisher_direction,
+                    direction_out,
+                )?
+            }
+        };
         log::debug!(
             "[STAGE] PIRLS square-root newton solve p={} rows={} backward_error={:.3e} damped_decrement_sq={:.3e}",
             p,
@@ -391,6 +392,8 @@ impl ReducedRoot {
 ///
 /// `C = I - L⁻¹ HΦ L⁻ᵀ`, `C y = Lᵀ d₀`, `d = L⁻ᵀ y`.
 ///
+/// Returns the squared decrement `gᵀH⁻¹g = (Lᵀd₀)ᵀ y`, whose factors are as well resolved as `d₀`.
+///
 /// Thus the small cancelled vector `g` is never formed or recovered through
 /// `H₀ d₀`; all operations act on the accurately resolved direction `d₀`.
 /// Failure of the strict congruence Cholesky means the requested damping does
@@ -401,7 +404,7 @@ fn correct_fisher_direction_for_firth_hessian_from_root_factor(
     firth_hessian: &Array2<f64>,
     fisher_direction: &Array1<f64>,
     direction_out: &mut Array1<f64>,
-) -> Result<(), EstimationError> {
+) -> Result<f64, EstimationError> {
     let p = fisher_root_lower.nrows();
     if fisher_root_lower.ncols() != p
         || firth_hessian.dim() != (p, p)
@@ -468,7 +471,7 @@ fn correct_fisher_direction_for_firth_hessian_from_root_factor(
         *direction_out = Array1::zeros(p);
     }
     direction_out.assign(&direction);
-    Ok(())
+    Ok(transformed_rhs.dot(&transformed_direction))
 }
 
 #[cfg(test)]
@@ -749,6 +752,9 @@ mod square_root_solve_tests {
         }
     }
 
+    /// The step and its decrement are those of `AᵀA − HΦ`, and the score is never formed. The
+    /// decrement was once that of `AᵀA` alone. At a saddle there is no factor, and the refusal says
+    /// so by its kind: the damping grows, and the mode's certificate has no decrement.
     #[test]
     fn firth_congruence_preserves_the_root_direction_without_reforming_the_score() {
         let root = array![[1.0e3, 1.0e3], [1.0, -1.0], [0.0, 1.0]];
@@ -758,7 +764,7 @@ mod square_root_solve_tests {
         let firth_hessian = array![[0.20, 0.03], [0.03, 0.15]];
         let mut corrected = Array1::<f64>::zeros(2);
 
-        solve_root_rows(
+        let decrement = solve_root_rows(
             &root,
             &root_residual,
             root.ncols(),
@@ -772,7 +778,15 @@ mod square_root_solve_tests {
         let true_hessian = &fisher_hessian - &firth_hessian;
         let residual = true_hessian.dot(&corrected) - fisher_hessian.dot(&exact_root_direction);
         assert!(inf_norm(residual.iter().copied()) < 1.0e-8);
-        assert!(array_is_finite(&corrected));
+        let expected = corrected.dot(&true_hessian.dot(&corrected));
+        assert!((decrement - expected).abs() < 1.0e-9 * expected, "{decrement} for {expected}");
+        let of_the_root_alone = root_residual.dot(&root_residual);
+        assert!((decrement - of_the_root_alone).abs() > 1.0e-2 * expected);
+
+        let saddle = array![[0.0, 0.0], [0.0, 1.0e7]];
+        let refused =
+            solve_root_rows(&root, &root_residual, root.ncols(), Some(&saddle), &mut corrected);
+        assert!(matches!(refused, Err(EstimationError::LinearSystemSolveFailed(_))));
     }
 }
 

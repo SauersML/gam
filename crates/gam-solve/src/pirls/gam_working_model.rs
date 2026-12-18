@@ -306,18 +306,17 @@ impl<'a> GamWorkingModel<'a> {
         })
     }
 
-    /// Solve the damped Fisher/penalty Newton system through its augmented square
-    /// root `[W^{1/2} X; E; sqrt(λ D²)]`: the root the state carries, or one
-    /// [`ReducedRoot`] block of rows at a time.
+    /// The damped Newton direction of the objective through the augmented square root
+    /// `[W^{1/2} X; E; sqrt(λ D²)]` of the Fisher system, and its squared decrement: the root the
+    /// state carries, or one [`ReducedRoot`] block of rows at a time.
     /// Every coordinate design takes the same route, so the live storage follows
     /// the block height and `p`, never `n`.
-    fn solve_fisher_direction_from_root(
+    fn solve_newton_direction_from_root(
         &self,
         beta: &Coefficients,
         state: &WorkingState,
         loop_lambda: f64,
         lm_d2: &Array1<f64>,
-        firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
         let p = state.gradient.len();
@@ -335,7 +334,7 @@ impl<'a> GamWorkingModel<'a> {
         if let Some(root) = self.state_root_at(beta, state) {
             let root = root.clone();
             if damping.iter().all(|&energy| energy == 0.0) {
-                return root.solve(firth_hessian, direction_out);
+                return root.solve(state.firth.hessian(), direction_out);
             }
             let mut below = Array2::<f64>::zeros((p, p + 1).f());
             for (j, energy) in damping.iter().enumerate() {
@@ -343,7 +342,7 @@ impl<'a> GamWorkingModel<'a> {
             }
             return root
                 .stack(ReducedRoot::from_rows(below)?)
-                .solve(firth_hessian, direction_out);
+                .solve(state.firth.hessian(), direction_out);
         }
         let n = self.lasthessian_weights.len();
         if let Some(i) = self
@@ -421,7 +420,7 @@ impl<'a> GamWorkingModel<'a> {
         root.ok_or_else(|| {
             EstimationError::InvalidInput("PIRLS square-root solve has no rows".to_string())
         })?
-        .solve(firth_hessian, direction_out)
+        .solve(state.firth.hessian(), direction_out)
     }
 
     /// Convert the working model into its final state for outer REML consumption.
@@ -968,14 +967,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         if !self.prepare_root_solve(beta, state, "square-root operand")? {
             return Ok(false);
         }
-        self.solve_fisher_direction_from_root(
-            beta,
-            state,
-            loop_lambda,
-            lm_d2,
-            state.firth.hessian(),
-            direction_out,
-        )?;
+        self.solve_newton_direction_from_root(beta, state, loop_lambda, lm_d2, direction_out)?;
         Ok(true)
     }
 
@@ -987,15 +979,13 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         if !self.prepare_root_solve(beta, state, "decrement")? {
             return Ok(None);
         }
-        let mut direction = Array1::<f64>::zeros(state.gradient.len());
-        let unit_diagonal = Array1::<f64>::ones(state.gradient.len());
-        self.solve_fisher_direction_from_root(
+        let p = state.gradient.len();
+        self.solve_newton_direction_from_root(
             beta,
             state,
             0.0,
-            &unit_diagonal,
-            None,
-            &mut direction,
+            &Array1::ones(p),
+            &mut Array1::zeros(p),
         )
         .map(Some)
     }

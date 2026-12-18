@@ -368,13 +368,19 @@ fn decrement_evidence_of_model<M: WorkingModel + ?Sized>(
     inequalities: Option<&LinearInequalityConstraints>,
     dev_scale: f64,
 ) -> Result<ExactNewtonDecrementEvidence, EstimationError> {
-    if inequalities.is_none()
-        && let Some(decrement_sq) = model.exact_unconstrained_decrement_sq(beta, state)?
-    {
-        return Ok(ExactNewtonDecrementEvidence {
-            decrement_sq: Some(decrement_sq),
-            threshold: exact_newton_decrement_threshold(state, dev_scale),
-        });
+    let own = match inequalities {
+        Some(_) => None,
+        None => model.exact_unconstrained_decrement_sq(beta, state).transpose(),
+    };
+    if let Some(own) = own {
+        let decrement_sq = match own {
+            Ok(decrement_sq) => Some(decrement_sq),
+            // The curvature has no Cholesky factor. A saddle has no decrement.
+            Err(EstimationError::LinearSystemSolveFailed(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let threshold = exact_newton_decrement_threshold(state, dev_scale);
+        return Ok(ExactNewtonDecrementEvidence { decrement_sq, threshold });
     }
     Ok(exact_newton_decrement_evidence(state, beta.as_ref(), inequalities, dev_scale))
 }
