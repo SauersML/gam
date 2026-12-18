@@ -787,7 +787,7 @@ impl std::fmt::Display for CurvatureEvidence {
 
 /// What second-order admissibility a certificate can claim (#2578). `Unevaluated` is the
 /// absence of evidence: it does not refuse, because a route with no analytic Hessian
-/// (EFS/fixed-point, the support-sparse grouped-LAML lane) is legitimate, but a consumer that
+/// (the support-sparse grouped-LAML lane) is legitimate, but a consumer that
 /// needs a second-order guarantee can tell it from `Admissible`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurvatureAdmissibility {

@@ -2,7 +2,6 @@ use super::*;
 use super::rail_face::RailFaceLimitOutcome;
 use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
 
-// Re-exported here while the shared EFS contract lives in `gam-problem`.
 pub use gam_problem::EfsEval;
 
 /// Outcome of [`OuterObjective::seed_inner_state`] when it is not an error.
@@ -112,10 +111,8 @@ impl std::fmt::Display for CriterionRank {
 ///   (`OuterEval::infeasible()`) still reads as infeasible but names no reason.
 /// - `eval_cost()` is used only for cost-based optimization paths.
 /// - `eval()` is the main evaluation path (cost + gradient + optional Hessian).
-/// - `eval_efs()` is used only by the EFS solver. It runs the inner solve,
-///   builds the `InnerSolution`, and computes the EFS step vector. The default
-///   implementation returns an error; only objectives that support EFS need
-///   to override it.
+/// - `eval_efs()` runs the inner solve and returns the per-coordinate step of the
+///   per-atom fixed point. The default returns an error.
 /// - `reset()` restores state to a clean baseline (for multi-start).
 pub trait OuterObjective {
     /// Declare what this objective can compute analytically.
@@ -148,9 +145,7 @@ pub trait OuterObjective {
         }
     }
 
-    /// Evaluate cost + EFS step vector. Only needed when the plan selects
-    /// `Solver::Efs`. The default returns an error indicating EFS is not
-    /// supported by this objective.
+    /// Cost and per-coordinate fixed-point step, for the per-atom route.
     fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
         Err(EstimationError::RemlOptimizationFailed(format!(
             "EFS evaluation not implemented for this objective at rho_dim={}",
@@ -307,9 +302,8 @@ pub trait OuterObjective {
     /// Optional analytic evaluation order that must own the final installed
     /// objective state, independently of the solver plan that found `rho`.
     ///
-    /// The default follows the solver (`EFS` finalizes through `eval_efs`,
-    /// BFGS through first order, ARC through second order). Stateful profiled
-    /// objectives may override this when only one evaluator produces the
+    /// The default follows the solver (BFGS finalizes through first order, ARC
+    /// through second order). Stateful profiled objectives may override this when only one evaluator produces the
     /// ownership payload consumed by fit assembly.
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
         None
@@ -329,19 +323,11 @@ pub trait OuterObjective {
             "[OUTER] finalize: re-installing best rho into the objective (solver {:?})",
             plan.solver
         );
-        let order = self.terminal_eval_order().or(match plan.solver {
-            Solver::Efs | Solver::HybridEfs => None,
-            Solver::Bfgs => Some(OuterEvalOrder::ValueAndGradient),
-            Solver::Arc => Some(OuterEvalOrder::ValueGradientHessian),
+        let order = self.terminal_eval_order().unwrap_or(match plan.solver {
+            Solver::Bfgs => OuterEvalOrder::ValueAndGradient,
+            Solver::Arc => OuterEvalOrder::ValueGradientHessian,
         });
-        match order {
-            Some(order) => {
-                self.eval_with_order(rho, order)?;
-            }
-            None => {
-                self.eval_efs(rho)?;
-            }
-        }
+        self.eval_with_order(rho, order)?;
         Ok(())
     }
 }
@@ -414,8 +400,8 @@ pub struct ClosureObjective<
     /// Optional inner-state seeding closure. Objectives with PIRLS / Newton
     /// inner state install cached β here before the first outer eval.
     pub(crate) seed_fn: Option<Fseed>,
-    /// Analytic evaluator that must install the terminal owned state even when
-    /// the selected optimization plan itself used EFS.
+    /// Analytic evaluator that must install the terminal owned state, whatever
+    /// order the solver itself finalizes at.
     pub(crate) terminal_eval_order: Option<OuterEvalOrder>,
 }
 
@@ -1607,7 +1593,7 @@ mod trial_infeasibility_classification_tests {
         });
         assert!(err.is_trial_point_infeasible());
 
-        let objective_err = into_objective_error("outer fixed-point evaluation", err);
+        let objective_err = into_objective_error("outer evaluation", err);
         assert!(
             objective_err.is_recoverable(),
             "an infeasible trial must let the outer search back off, not abort the fit"
@@ -1615,7 +1601,7 @@ mod trial_infeasibility_classification_tests {
         assert!(
             objective_err
                 .message()
-                .starts_with("outer fixed-point evaluation: "),
+                .starts_with("outer evaluation: "),
             "context must prefix the message: {}",
             objective_err.message()
         );
@@ -1642,7 +1628,7 @@ mod trial_infeasibility_classification_tests {
             reason: "this family does not support the requested link".to_string(),
         });
         assert!(!err.is_trial_point_infeasible());
-        assert!(into_objective_error("outer EFS eval", err).is_fatal());
+        assert!(into_objective_error("outer eval", err).is_fatal());
     }
 
     /// The two failures render with overlapping text but classify

@@ -1800,12 +1800,6 @@ fn an_exhausted_arc_budget_refuses_instead_of_retrying_2817() {
                  iteration, but the pass converged at rho={:?}",
                 result.rho
             ),
-            PlanRunOutcome::FirstOrderFallbackRequested(request) => {
-                panic!("an ARC pass requested a first-order fallback: {}", request.reason())
-            }
-            PlanRunOutcome::FixedPointContinuationRequested(request) => {
-                panic!("an ARC pass requested a fixed-point continuation: {}", request.refusal)
-            }
             PlanRunOutcome::DominatedPlateau(dominated) => panic!(
                 "fixture precondition: one pass over the quartic returns its exhausted \
                  checkpoint, but it declined a dominated certified winner at cost {:.6e}",

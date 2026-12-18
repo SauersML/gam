@@ -557,26 +557,6 @@ pub(crate) fn hyper_coord_drift_operators(drift: &HyperCoordDrift) -> Vec<Arc<dy
     operators
 }
 
-pub(crate) fn hyper_coord_drift_operator_arc(
-    drift: &HyperCoordDrift,
-    dim_hint: usize,
-) -> Option<Arc<dyn HyperOperator>> {
-    let mut operators = hyper_coord_drift_operators(drift);
-    if operators.is_empty() {
-        return None;
-    }
-
-    if drift.dense.is_none() && operators.len() == 1 {
-        return Some(operators.pop().expect("single operator drift"));
-    }
-
-    Some(Arc::new(CompositeHyperOperator {
-        dense: drift.dense.clone(),
-        operators,
-        dim_hint,
-    }))
-}
-
 /// `∂H/∂θ|_β` of an extended coordinate plus its β̂-motion `correction`.
 pub(crate) fn hyper_coord_total_drift_result(
     drift: &HyperCoordDrift,
@@ -698,9 +678,8 @@ pub(crate) fn efs_q_eff_with_gamma_rate(
 /// smoothing-parameter priors, Firth bias-reduction — enter `g_full = g_base + g_extra`,
 /// the multiplicative target shifts by exactly the right amount,
 /// `1 − 2·g_full/q_eff = (d − t − 2·g_extra)/q_eff`. No per-augmentation
-/// post-correction is needed in `compute_efs_update` /
-/// `compute_hybrid_efs_update`. The line search in the outer
-/// fixed-point bridge handles the only thing this formula can't —
+/// post-correction is needed in `compute_efs_update`. The line search of the
+/// per-atom walk handles the only thing this formula can't —
 /// non-PSD penalty derivatives that flip the descent direction.
 ///
 /// The update solves the multiplicative model of the gradient along `ρ_i`
@@ -714,7 +693,7 @@ pub(crate) fn efs_q_eff_with_gamma_rate(
 /// Three regimes:
 /// - **Stable (`q_eff > 0`, `2·g_full < q_eff`)**: the model's root,
 ///   `Δ = log(1 − 2·g_full/q_eff)`, taken whole. Its length is the outer
-///   fixed-point bridge's to decide: it clips the step to the outer domain and
+///   per-atom walk's to decide: it clips the step to the outer domain and
 ///   contracts it by the cost line search. A per-coordinate box on it (#2902)
 ///   slowed every walk whose root lay farther away than the box, with no
 ///   property of the problem behind the box's width.
@@ -735,30 +714,6 @@ pub(crate) fn efs_log_step_from_grad(q_eff: f64, g_full: f64) -> Option<f64> {
         Some(relative.ln_1p())
     } else {
         Some(relative)
-    }
-}
-
-pub(crate) fn trace_hinv_cached_drift_cross(
-    hop: &dyn HessianFactorization,
-    left_dense: Option<&Array2<f64>>,
-    left_op: Option<&dyn HyperOperator>,
-    right_dense: Option<&Array2<f64>>,
-    right_op: Option<&dyn HyperOperator>,
-) -> f64 {
-    match (left_op, right_op) {
-        (Some(left), Some(right)) => hop.trace_hinv_operator_cross(left, right),
-        (Some(left), None) => hop.trace_hinv_matrix_operator_cross(
-            right_dense.expect("right dense drift should be cached"),
-            left,
-        ),
-        (None, Some(right)) => hop.trace_hinv_matrix_operator_cross(
-            left_dense.expect("left dense drift should be cached"),
-            right,
-        ),
-        (None, None) => hop.trace_hinv_product_cross(
-            left_dense.expect("left dense drift should be cached"),
-            right_dense.expect("right dense drift should be cached"),
-        ),
     }
 }
 

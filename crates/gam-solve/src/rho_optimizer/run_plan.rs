@@ -1722,112 +1722,6 @@ pub(crate) fn run_outer_with_plan(
                     result
                 })
             }
-            Solver::Efs => {
-                match run_fixed_point_outer_solver(
-                    obj,
-                    layout,
-                    config,
-                    context,
-                    seed,
-                    *the_plan,
-                    "EFS",
-                    "fixed-point solver failed",
-                ) {
-                    Ok(result) => {
-                        started_seeds += 1;
-                        Ok(result)
-                    }
-                    Err(FixedPointOuterRunError::SeedRejected(err)) => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(FixedPointOuterRunError::IterationRejected(mut request)) => {
-                        log::debug!(
-                            "[OUTER] {context}: EFS trial refused after {} finite iteration(s) \
-                             at cost={:.6e}; continuing the exact incumbent with the \
-                             analytic-gradient fallback: {}",
-                            request.checkpoint.iterations,
-                            request.checkpoint.sample.value,
-                            request.refusal,
-                        );
-                        // The attempt's earlier seeds spent iterations too (#2817).
-                        request.checkpoint.iterations =
-                            request.checkpoint.iterations.saturating_add(spent_seed_iterations);
-                        return Ok(PlanRunOutcome::FixedPointContinuationRequested(request));
-                    }
-                    Err(FixedPointOuterRunError::ImmediateFallback(request)) => {
-                        // This seed's own evaluation asked, but the attempt's earlier
-                        // seeds already spent iterations (#2817).
-                        return Ok(PlanRunOutcome::FirstOrderFallbackRequested(
-                            request.with_spent_iterations(spent_seed_iterations),
-                        ));
-                    }
-                    Err(FixedPointOuterRunError::Failed(err)) => {
-                        started_seeds += 1;
-                        Err(err)
-                    }
-                }
-            }
-            Solver::HybridEfs => {
-                match run_fixed_point_outer_solver(
-                    obj,
-                    layout,
-                    config,
-                    context,
-                    seed,
-                    *the_plan,
-                    "HybridEFS",
-                    "hybrid EFS solver failed",
-                ) {
-                    Ok(result) => {
-                        started_seeds += 1;
-                        Ok(result)
-                    }
-                    Err(FixedPointOuterRunError::SeedRejected(err)) => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(FixedPointOuterRunError::IterationRejected(mut request)) => {
-                        log::debug!(
-                            "[OUTER] {context}: HybridEFS trial refused after {} finite \
-                             iteration(s) at cost={:.6e}; continuing the exact incumbent \
-                             with the analytic-gradient fallback: {}",
-                            request.checkpoint.iterations,
-                            request.checkpoint.sample.value,
-                            request.refusal,
-                        );
-                        // The attempt's earlier seeds spent iterations too (#2817).
-                        request.checkpoint.iterations =
-                            request.checkpoint.iterations.saturating_add(spent_seed_iterations);
-                        return Ok(PlanRunOutcome::FixedPointContinuationRequested(request));
-                    }
-                    Err(FixedPointOuterRunError::ImmediateFallback(request)) => {
-                        // This seed's own evaluation asked, but the attempt's earlier
-                        // seeds already spent iterations (#2817).
-                        return Ok(PlanRunOutcome::FirstOrderFallbackRequested(
-                            request.with_spent_iterations(spent_seed_iterations),
-                        ));
-                    }
-                    Err(FixedPointOuterRunError::Failed(err)) => {
-                        started_seeds += 1;
-                        Err(err)
-                    }
-                }
-            }
         };
 
         let seed_elapsed = t_seed_start.elapsed().as_secs_f64();
@@ -2193,9 +2087,6 @@ mod zz_ray_restoration_reasons_2695_tests;
 #[path = "run_plan_tests.rs"]
 mod run_plan_tests;
 
-#[cfg(test)]
-#[path = "run_fixed_point_continuation_tests.rs"]
-mod run_fixed_point_continuation_tests;
 
 #[cfg(test)]
 #[path = "run_trial_inner_nonconvergence_retreat_2943_tests.rs"]

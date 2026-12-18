@@ -339,9 +339,9 @@ pub(crate) struct OuterConfig {
 ///   stuck-stall escapes, license another filled cost-stall window only after
 ///   resolved descent or a smaller incumbent residual
 ///   (`opt::StallMonitor::license_continuation`).
-/// - The fixed-point and per-atom walks carry `FixedPointProgress`, which
-///   stops at an evaluation that buys neither a resolved improvement nor a
-///   contraction of its step (#3176).
+/// - The per-atom walk carries `FixedPointProgress`, which stops at an
+///   evaluation that buys neither a resolved improvement nor a contraction of its
+///   step (#3176).
 /// - The device BFGS walk carries opt's native cost stall.
 ///
 /// A stationary point stops on the certificate's own rungs. The 200-iteration
@@ -485,14 +485,11 @@ impl OuterProblem {
         self.prefer_gradient_only = prefer_gradient_only;
         self
     }
-    /// Forbid the planner from selecting EFS/HybridEfs, even when the
-    /// objective implements `eval_efs()` and the coordinate structure would
-    /// otherwise make pure/hybrid EFS eligible.
+    /// Keep the per-atom fixed point away from this criterion even at a size where
+    /// it would take over.
     ///
-    /// Callers use this for families where the Wood-Fasiolo structural
-    /// property is known not to hold (e.g. GAMLSS/location-scale with
-    /// β-dependent joint Hessian), so EFS would stagnate and burn budget
-    /// before the automatic cascade falls back to gradient-based BFGS.
+    /// Callers use this where the Wood–Fasiolo property is known not to hold, for
+    /// instance under a joint Hessian that moves with β (GAMLSS/location-scale).
     pub fn with_disable_fixed_point(mut self, disable: bool) -> Self {
         self.disable_fixed_point = disable;
         self
@@ -911,8 +908,6 @@ impl OuterProblem {
 pub(crate) enum PlanRunOutcome {
     Converged(OuterResult),
     Exhausted(OuterResult),
-    FirstOrderFallbackRequested(FirstOrderFallbackRequest),
-    FixedPointContinuationRequested(FixedPointContinuationRequest),
     /// A certified candidate an evaluated state beat (#2596, #2627); see
     /// [`DominatedPlateau`].
     DominatedPlateau(DominatedPlateau),
@@ -1046,11 +1041,6 @@ pub enum OuterConvergedVia {
         residual_grad_norm: f64,
         certificate_bound: f64,
     },
-    /// Fellner–Schall model-state fixed point (#2235 verdict 2): two
-    /// consecutive outer evaluations restored the same banked incumbent, so a
-    /// further outer update provably does not change the fitted state. The
-    /// analytic first-order certificate is still taken at the incumbent.
-    RecurrentIncumbent { consecutive_restores: usize },
     /// Stationary-at-asymptote (#2348 Inc 1 / #2299 layer 3): the interior
     /// (non-railed) coordinates are gradient-stationary, and every coordinate
     /// railed at the infinite-/zero-smoothing box bound is certified on a
@@ -1067,7 +1057,6 @@ impl OuterConvergedVia {
         match self {
             Self::GradientStationary => "converged_stationary",
             Self::CriterionFlat { .. } => "converged_criterion_flat",
-            Self::RecurrentIncumbent { .. } => "incumbent_stationary",
             Self::AsymptoteStationary { .. } => "converged_asymptote_rail",
         }
     }
@@ -1083,11 +1072,8 @@ enum OuterTermination {
     /// The solver exhausted or refused without claiming convergence.
     Exhausted,
     /// The solver claimed convergence, but no terminal analytic certificate
-    /// currently authorizes the point. `proposed_via` is reserved for the
-    /// recurrent-incumbent fixed-point signal that certification must corroborate.
-    SolverClaimed {
-        proposed_via: Option<OuterConvergedVia>,
-    },
+    /// currently authorizes the point.
+    SolverClaimed,
     /// A terminal analytic certificate authorizes the point and records why.
     Certified(OuterConvergedVia),
 }
@@ -1095,7 +1081,7 @@ enum OuterTermination {
 impl OuterTermination {
     fn from_solver_claim(claimed: bool) -> Self {
         if claimed {
-            Self::SolverClaimed { proposed_via: None }
+            Self::SolverClaimed
         } else {
             Self::Exhausted
         }
@@ -1112,32 +1098,15 @@ impl OuterTermination {
     fn certified_via(self) -> Option<OuterConvergedVia> {
         match self {
             Self::Certified(via) => Some(via),
-            Self::Exhausted | Self::SolverClaimed { .. } => None,
-        }
-    }
-
-    fn proposed_via(self) -> Option<OuterConvergedVia> {
-        match self {
-            Self::SolverClaimed { proposed_via } => proposed_via,
-            Self::Exhausted | Self::Certified(_) => None,
+            Self::Exhausted | Self::SolverClaimed => None,
         }
     }
 
     /// Revoke any earlier screening certificate before measuring a new
-    /// screening/mint verdict. Only the model-state recurrent-incumbent signal
-    /// survives as a proposal; ordinary gradient/rail verdicts must be re-earned.
+    /// screening/mint verdict: every verdict must be earned again.
     fn begin_certification(&mut self) {
-        let proposed_via = match *self {
-            Self::SolverClaimed {
-                proposed_via: Some(via @ OuterConvergedVia::RecurrentIncumbent { .. }),
-            }
-            | Self::Certified(via @ OuterConvergedVia::RecurrentIncumbent { .. }) => Some(via),
-            Self::Exhausted
-            | Self::SolverClaimed { .. }
-            | Self::Certified(_) => None,
-        };
         if !matches!(*self, Self::Exhausted) {
-            *self = Self::SolverClaimed { proposed_via };
+            *self = Self::SolverClaimed;
         }
     }
 
@@ -1146,10 +1115,10 @@ impl OuterTermination {
     }
 
     /// A refused analytic pass may retain the factual solver claim for resume
-    /// policy, but never a proposed or certified success verdict.
+    /// policy, but never a certified success verdict.
     fn refuse_certificate(&mut self) {
         if !matches!(*self, Self::Exhausted) {
-            *self = Self::SolverClaimed { proposed_via: None };
+            *self = Self::SolverClaimed;
         }
     }
 }
@@ -1179,10 +1148,6 @@ pub enum OuterResultOrigin {
     /// ARC exhausted its budget on a last iterate WORSE than the best feasible
     /// iterate it had seen, so the best iterate was substituted (#1371/#1476).
     ArcBestIterateSubstitution,
-    /// A fixed-point walk (EFS / HybridEFS) exhausted its budget on a last iterate
-    /// WORSE than the best iterate it had evaluated, so the best iterate was
-    /// substituted, as ARC does (#1371, #2817).
-    FixedPointBestIterateSubstitution,
     /// ARC hit a run of infeasible probes with no synchronized Hessian, so a
     /// checkpoint was rebuilt from the stored best iterate.
     ArcInfeasibleStallCheckpoint,
@@ -2595,7 +2560,7 @@ fn audit_outer_value_agreement(
 /// sample can certify the scalar objective. Missing, malformed, non-finite, or
 /// split-objective evidence is non-convergence: an optimizer status bit cannot
 /// substitute for a stationarity certificate. Exact analytic curvature is
-/// checked when the objective declares it and can materialize it; BFGS/EFS
+/// checked when the objective declares it and can materialize it; BFGS
 /// solver geometry is never mistaken for objective curvature.
 /// Which derivative fidelity a certification pass is allowed to spend.
 ///
@@ -4484,22 +4449,17 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     if probes_ran {
         own_certified_point_again(obj, config, context, result)?;
     }
-    // #2235/#2241 — record WHICH certificate concluded this run. A
-    // Fellner–Schall model-state fixed point was pre-stamped by the runner and
-    // is preserved (this analytic certificate is its corroborating evidence);
-    // otherwise the verdict is decided by which stationarity band the measured
-    // projected gradient actually cleared: the solver's own tolerance
-    // (gradient-stationary) or only the widened flat certificate band
+    // #2235/#2241 — record WHICH certificate concluded this run: the stationarity
+    // band the measured projected gradient actually cleared, the solver's own
+    // tolerance (gradient-stationary) or only the widened flat certificate band
     // (criterion-flat, #2241).
-    let via = match result.termination.proposed_via() {
-        Some(via @ OuterConvergedVia::RecurrentIncumbent { .. }) => via,
-        _ if certified_projected_grad_norm <= solver_bound => {
-            OuterConvergedVia::GradientStationary
-        }
-        _ => OuterConvergedVia::CriterionFlat {
+    let via = if certified_projected_grad_norm <= solver_bound {
+        OuterConvergedVia::GradientStationary
+    } else {
+        OuterConvergedVia::CriterionFlat {
             residual_grad_norm: certified_projected_grad_norm,
             certificate_bound: stationarity_bound,
-        },
+        }
     };
     result.termination.certify(via);
     log::debug!("[CERTIFICATE] {context}: {}", native_certificate_summary(&certificate, config));
@@ -5328,14 +5288,6 @@ pub enum OperatorTrustRegionStopReason {
     /// [`Self::IterationBudget`] because "ran out of budget" and "could not
     /// take a step" call for different repairs.
     SolverFailure,
-    /// The fixed-point map proposed a step below its step-norm threshold.
-    ///
-    /// A small step is not stationarity: on an EFS penalty coordinate the update
-    /// is a ratio of traces, not the gradient the certificate bounds. This used
-    /// to map to [`Self::Converged`]. `run_fixed_point_outer_solver` judges the
-    /// stop with the screening certificate instead, so this label records which
-    /// test fired and never stands for convergence (#2817).
-    StepNormStall,
 }
 
 /// Roundoff-relative scale below which a drop in the certified objective between
@@ -6035,18 +5987,6 @@ pub(crate) fn run_outer_uncertified(
     // state beat it. It rides on the result this loop returns, so a terminal refusal
     // reports it instead of losing it.
     let mut dominated_plateau: Option<DominatedPlateauRecord> = None;
-    // A recoverable refusal at the point proposed by EFS says nothing against
-    // the finite incumbent that proposed it.  Carry that incumbent across the
-    // plan boundary exactly once; the analytic-gradient fallback must resume
-    // it before any unrelated seed is considered.
-    let mut fixed_point_continuation: Option<FixedPointContinuationCheckpoint> = None;
-    // A fixed-point walk can stop normally while its mandatory analytic
-    // screening certificate disproves the proposed root.  `run_outer_with_plan`
-    // returns that state as `Exhausted`, not `Converged`; retain its best finite
-    // checkpoint so the already-declared analytic-gradient fallback starts
-    // there instead of replaying the same refuted fixed-point walk or throwing
-    // away useful work.
-    let mut refuted_fixed_point_continuation: Option<OuterResult> = None;
     // The lowest finite state an earlier attempt of THIS ladder ended at without a
     // claim (#3306). A degraded plan changes how the search moves, not the
     // objective, so it resumes that state instead of re-searching from the seed:
@@ -6075,15 +6015,12 @@ pub(crate) fn run_outer_uncertified(
     // certified 21.5395 from there and nothing from the derived start.
     let mut ladder_incumbent: Option<OuterResult> = None;
     let mut walled_incumbent: Option<OuterResult> = None;
-    // Iterations spent by attempts whose results this function discards: a plan
-    // the degraded ladder replaces, a fixed-point walk handed to BFGS.
+    // Iterations spent by attempts whose results this function discards.
     // `OuterResult.iterations` is the total across solver restarts and these are
     // the restarts, so the returned result carries them (#2817).
     let mut spent_iterations: usize = 0;
 
-    'plan_attempts: for (attempt_idx, attempt_cap) in
-        attempts.iter().chain(attempts.last()).enumerate()
-    {
+    for (attempt_idx, attempt_cap) in attempts.iter().chain(attempts.last()).enumerate() {
         let the_plan = plan(attempt_cap);
         if attempt_idx == attempts.len() {
             // The solver that stopped at the wall would only stop there again.
@@ -6125,61 +6062,10 @@ pub(crate) fn run_outer_uncertified(
                 incumbent.final_grad_norm,
             );
         }
-        if let Some(checkpoint) = fixed_point_continuation.take() {
-            if !matches!(the_plan.solver, Solver::Bfgs) {
-                return Err(EstimationError::RemlOptimizationFailed(format!(
-                    "{context}: fixed-point continuation requires analytic-gradient BFGS, \
-                     but the next declared plan is {the_plan}"
-                )));
-            }
-            attempt_config.initial_rho = Some(checkpoint.point.clone());
-            attempt_config.initial_inner_seed = checkpoint.inner_seed.clone();
-            // This is a mid-run finite incumbent, not a terminal certificate
-            // imported from a prior fit.  Leaving the original config's cache
-            // provenance set could let the zero-iteration resume path accept
-            // the checkpoint without ever running the promised BFGS polish.
-            attempt_config.initial_rho_is_prior_terminal_certificate = false;
-            // The finite incumbent is the continuation's single start.
-            log::debug!(
-                "[OUTER] {context}: resuming {the_plan} first from the last finite {:?} \
-                 incumbent after {} iteration(s) of its plan attempt: cost={:.6e}, \
-                 |step|={:.3e}, inner_beta={}",
-                checkpoint.plan_used.solver,
-                checkpoint.iterations,
-                checkpoint.sample.value,
-                checkpoint.sample.step.dot(&checkpoint.sample.step).sqrt(),
-                checkpoint
-                    .inner_seed
-                    .as_ref()
-                    .map_or(0, |seed| seed.beta.len()),
-            );
-        }
-        if let Some(checkpoint) = refuted_fixed_point_continuation.take() {
-            if !matches!(the_plan.solver, Solver::Bfgs) {
-                return Err(EstimationError::RemlOptimizationFailed(format!(
-                    "{context}: an analytically refuted fixed point requires \
-                     analytic-gradient BFGS, but the next declared plan is {the_plan}"
-                )));
-            }
-            attempt_config.initial_rho = Some(checkpoint.rho.clone());
-            attempt_config.initial_inner_seed = None;
-            attempt_config.initial_rho_is_prior_terminal_certificate = false;
-            // The checkpoint is the continuation's single start.
-            log::debug!(
-                "[OUTER] {context}: analytic screening refuted the {:?} fixed point; \
-                 resuming {the_plan} first from its best finite checkpoint after {} \
-                 iteration(s): cost={:.6e}",
-                checkpoint.plan_used.solver,
-                checkpoint.iterations,
-                checkpoint.final_value,
-            );
-        }
-
         // An exhausted iteration budget is a refusal, not a reason to rerun the
         // search for more iterations: the checkpoint and its iteration ledger go to
         // the certificate, which mints only a stationary point (SPEC rules 21 and
-        // 23, #2817). Only a strategy change the plan itself requests continues the
-        // attempt with another solver.
+        // 23, #2817).
         let outcome = match run_outer_with_plan(
             obj,
             &attempt_config,
@@ -6188,45 +6074,7 @@ pub(crate) fn run_outer_uncertified(
             &the_plan,
             true,
         ) {
-            Ok(PlanRunOutcome::Converged(result)) => Ok(result),
-            Ok(PlanRunOutcome::FirstOrderFallbackRequested(request)) => {
-                log::trace!(
-                    "[OUTER] {context}: attempt {} (plan={the_plan}) requested a joint \
-                     first-order fallback: {}",
-                    attempt_idx + 1,
-                    request.reason(),
-                );
-                last_error = Some(EstimationError::RemlOptimizationFailed(
-                    request.reason().to_string(),
-                ));
-                spent_iterations = spent_iterations.saturating_add(request.spent_iterations());
-                continue 'plan_attempts;
-            }
-            Ok(PlanRunOutcome::FixedPointContinuationRequested(request)) => {
-                let has_bfgs_fallback = attempts
-                    .get(attempt_idx + 1)
-                    .is_some_and(|next| matches!(plan(next).solver, Solver::Bfgs));
-                if !has_bfgs_fallback {
-                    return Err(EstimationError::RemlOptimizationFailed(format!(
-                        "{context}: {:?} refused a trial after {} iteration(s) of its \
-                         plan attempt at rho={} (cost={:.6e}), but no analytic-gradient BFGS \
-                         continuation is declared: {}",
-                        request.checkpoint.plan_used.solver,
-                        request.checkpoint.iterations,
-                        request.checkpoint.point,
-                        request.checkpoint.sample.value,
-                        request.refusal,
-                    )));
-                }
-                last_error = Some(EstimationError::RemlOptimizationFailed(format!(
-                    "{:?} continuation requested after rho-local trial refusal: {}",
-                    request.checkpoint.plan_used.solver, request.refusal,
-                )));
-                spent_iterations =
-                    spent_iterations.saturating_add(request.checkpoint.iterations);
-                fixed_point_continuation = Some(request.checkpoint);
-                continue 'plan_attempts;
-            }
+            Ok(PlanRunOutcome::Converged(result) | PlanRunOutcome::Exhausted(result)) => Ok(result),
             Ok(PlanRunOutcome::DominatedPlateau(dominated)) => {
                 log::debug!(
                     "[OUTER] {context}: attempt {} (plan={the_plan}) declined a certified \
@@ -6250,47 +6098,6 @@ pub(crate) fn run_outer_uncertified(
                     }),
                 );
                 Ok(dominated.incumbent)
-            }
-            Ok(PlanRunOutcome::Exhausted(result)) => {
-                // `Exhausted` is a proof-bearing outcome: every solver
-                // claim in this plan failed the mandatory analytic
-                // screening certificate.  A fixed-point solver may still
-                // leave `solver_claimed_convergence == true` on the retained
-                // checkpoint because its heuristic update was zero.  Do
-                // not collapse that checkpoint back into success below;
-                // continue it with the analytic-gradient fallback that the
-                // capability ladder already declared.
-                //
-                // #2822 — the same holds for a walk that stopped without a claim: the
-                // unprogressing-walk guard and the iteration cap both hand back the best
-                // iterate the walk evaluated. The declared BFGS attempt runs either way,
-                // and it resumes from that checkpoint rather than restarting at the seed.
-                // Restarting discarded the walk: planted-circle SAE fits stopped their EFS
-                // walk at |Pg| ≈ 1e-3 on the guard (each step's decrease ~g²/h sits far
-                // under the 1/(2n) resolution), BFGS re-ran from the seed, and the
-                // terminal certificate refused the EFS checkpoint it could not beat.
-                let has_bfgs_fallback = attempts
-                    .get(attempt_idx + 1)
-                    .is_some_and(|next| matches!(plan(next).solver, Solver::Bfgs));
-                if matches!(the_plan.solver, Solver::Efs | Solver::HybridEfs)
-                    && has_bfgs_fallback
-                {
-                    log::debug!(
-                        "[OUTER] {context}: {:?} stopped (solver claim: {}), but no \
-                         candidate passed analytic screening; continuing the best finite \
-                         checkpoint with analytic-gradient BFGS",
-                        the_plan.solver,
-                        result.solver_claimed_convergence(),
-                    );
-                    last_error = Some(EstimationError::RemlOptimizationFailed(format!(
-                        "{:?} checkpoint was refuted by analytic screening",
-                        the_plan.solver,
-                    )));
-                    spent_iterations = spent_iterations.saturating_add(result.iterations);
-                    refuted_fixed_point_continuation = Some(result);
-                    continue 'plan_attempts;
-                }
-                Ok(result)
             }
             Err(e) => Err(e),
         };
@@ -6394,15 +6201,15 @@ pub(crate) fn run_outer_uncertified(
 /// requires all-penalty-like coordinates, a working `eval_efs` hook,
 /// fixed-point not disabled, and a frontier-scale ρ-dimension. This is the
 /// single auto-switch predicate; `plan` keeps selecting the
-/// dense or standard-EFS solver for everything below the frontier threshold.
+/// dense solver for everything below the frontier threshold.
 pub(crate) fn is_per_atom_efs_frontier(cap: &OuterCapability) -> bool {
     crate::estimate::reml::per_atom_efs::per_atom_efs_eligible(cap)
 }
 
 /// Auto-switch entry point: when `cap` is frontier-scale per-atom-EFS-eligible,
 /// run the per-atom decoupled EFS primary and return its [`OuterResult`];
-/// otherwise return `Ok(None)` so the caller falls through to the existing dense
-/// / standard-EFS path via [`OuterProblem::run`] / [`run_outer`].
+/// otherwise return `Ok(None)` so the caller falls through to the dense
+/// path via [`OuterProblem::run`] / [`run_outer`].
 ///
 /// Builds the same bounded seed and tolerance/budget the standard plan path
 /// uses, takes the same single derived start (initial-ρ if supplied, else the
@@ -6496,32 +6303,6 @@ pub(crate) fn outer_search_bounds_template(
         .unwrap_or_else(|| outer_model_domain_bounds_template(config, n))
 }
 
-pub(crate) fn outer_tolerance(value: f64) -> Result<Tolerance, EstimationError> {
-    Tolerance::new(value)
-        .map_err(|err| EstimationError::InvalidInput(format!("outer tolerance is invalid: {err}")))
-}
-
-/// The step norm below which a fixed-point map has nothing left to resolve.
-///
-/// A map's proposed step is computed from traces and logs, so its own roundoff
-/// is `√ε` relative to the coordinate it moves: a component below
-/// `√ε·(1 + |θ_i|)` cannot be told from the map's arithmetic. Every coordinate
-/// of the search box satisfies `|θ_i| ≤ max|bound|`, so a step whose every
-/// component sits at that resolution has Euclidean norm at most
-/// `√n·√ε·(1 + max|bound|)`. `opt::FixedPoint` stops once the projected step
-/// reaches this norm, and `run_fixed_point_outer_solver` then judges the point
-/// with the screening certificate. The threshold decides when that judgement is
-/// spent, never what it concludes. It replaces the absolute `config.tolerance`,
-/// which denominated a stationarity claim in step currency (#2817).
-pub(crate) fn fixed_point_step_resolution(config: &OuterConfig, n_params: usize) -> f64 {
-    let (lower, upper) = outer_search_bounds_template(config, n_params);
-    let box_scale = lower
-        .iter()
-        .chain(upper.iter())
-        .fold(0.0_f64, |scale, bound| scale.max(bound.abs()));
-    f64::EPSILON.sqrt() * (n_params.max(1) as f64).sqrt() * (1.0 + box_scale)
-}
-
 /// The criterion's resolution in its own absolute units: the statistical
 /// resolution `τ_stat = 1/(2·n_eff)` over the declared information count
 /// ([`OuterProblemSize::statistical_resolution`], C3).
@@ -6534,7 +6315,7 @@ pub(crate) fn fixed_point_step_resolution(config: &OuterConfig, n_params: usize)
 /// negative-curvature adjudication's falsifiable range. One
 /// step's decrease is not the decrease left: the cost-stall guard's
 /// resolved-descent test charges each value its resolution
-/// ([`sample_resolution`](super::bridges::sample_resolution)), and the fixed-point
+/// ([`sample_resolution`](super::bridges::sample_resolution)), and the per-atom
 /// walk each value its own rounding (#3176). A decrease below
 /// `τ_stat` moves no reported quantity by more than the `n^{-1/2}` sampling
 /// error the inference built on the optimum already carries; it does not move
@@ -6851,70 +6632,14 @@ pub(crate) fn outer_max_iterations(value: usize) -> Result<MaxIterations, Estima
         .map_err(|err| EstimationError::InvalidInput(format!("outer max_iter is invalid: {err}")))
 }
 
-pub(crate) enum FixedPointOuterRunError {
-    SeedRejected(ObjectiveEvalError),
-    IterationRejected(FixedPointContinuationRequest),
-    ImmediateFallback(FirstOrderFallbackRequest),
-    Failed(EstimationError),
-}
-
-/// Last complete fixed-point incumbent preceding a refused trial point.
+/// Keeps an objective's typed refusal across an `opt` solver's return, which
+/// hands back only the message.
 ///
-/// `opt::FixedPoint` currently returns only the refused evaluation's message;
-/// it does not return its still-finite incumbent on `ObjectiveFailed`.  This
-/// carrier preserves the exact optimizer state needed to continue with a
-/// different algorithm: outer point, criterion, proposed fixed-point step,
-/// fixed-point status, the iterations its plan attempt completed (every seed the
-/// attempt started, this walk included), plan, and the matching inner
-/// coefficient state when the EFS producer supplied one.
-#[derive(Clone, Debug)]
-pub(crate) struct FixedPointContinuationCheckpoint {
-    pub(crate) point: Array1<f64>,
-    pub(crate) sample: FixedPointSample,
-    pub(crate) iterations: usize,
-    pub(crate) plan_used: OuterPlan,
-    pub(crate) inner_seed: Option<BoundInnerSeed>,
-}
-
-/// Typed request to continue a fixed-point incumbent after one rho-local
-/// refusal.
-///
-/// The refusal remains an [`ObjectiveEvalError`] all the way through the plan
-/// boundary, so the fallback decision is based on the producer's recoverable
-/// verdict rather than on message text.
-#[derive(Clone, Debug)]
-pub(crate) struct FixedPointContinuationRequest {
-    pub(crate) checkpoint: FixedPointContinuationCheckpoint,
-    pub(crate) refusal: ObjectiveEvalError,
-}
-
-/// Carries a fixed-point objective's complete typed refusal across the lossy
-/// `opt` fixed-point return boundary.
-///
-/// `OuterFixedPointBridge::eval_step` returns a typed `ObjectiveEvalError`
-/// whose kind is the producer's verdict: `Recoverable` for a refusal that is
-/// a property of THIS rho (a non-finite cost, a non-finite EFS step, a
-/// bubbled `RemlOptimizationFailed`, or any `EstimationError` for which
-/// `is_trial_point_infeasible()` answers true), `Fatal` only for a structural
-/// failure. `opt::FixedPoint::run` then does `err.into_message()` and hands
-/// back `FixedPointError::ObjectiveFailed { message }`. This adapter retains
-/// the original error in a publication slot, so its producer verdict, typed
-/// source, and any first-order routing request all survive.
-///
-/// `run_fixed_point_outer_solver` used to answer that String with an
-/// unconditional `fatal_outer_evaluation`, and `is_fatal_outer_evaluation()`
-/// is a hard `return Err(e)` in BOTH the seed loop (`run_plan.rs`) and the
-/// strategy ladder (`run.rs`). So one recoverable per-rho refusal at outer
-/// iteration k killed the remaining seeds and the entire fallback ladder --
-/// including the `disable_fixed_point` BFGS plan `automatic_fallback_attempts`
-/// builds for precisely this situation. The SEED evaluation in the same
-/// function never had this bug: it still holds the typed error there and asks
-/// `is_recoverable()`. Only the iterations lost the verdict, in transit.
-///
-/// This adapter is the publication slot that gets it back -- the same device
-/// `recurrent_incumbent_exit` uses to hand a value out of a moved bridge. The
-/// slot is written on EVERY evaluation (cleared to `None` on success), so an
-/// error can never be read stale.
+/// The kind of an `ObjectiveEvalError` is the producer's verdict: `Recoverable`
+/// for a refusal that is a property of this ρ, `Fatal` for a structural failure.
+/// A fatal verdict ends the seed loop and the whole search, so a recoverable one
+/// must not lose its kind on the way back. The slot is written on every
+/// evaluation and cleared on success, so an error is never read stale.
 pub(crate) struct RetainingObjective<ObjFn> {
     inner: ObjFn,
     last_error: Arc<Mutex<Option<ObjectiveEvalError>>>,
@@ -6967,427 +6692,6 @@ where
         let outcome = self.inner.eval_hessian(x);
         self.publish(&outcome);
         outcome
-    }
-}
-
-impl<ObjFn> FixedPointObjective for RetainingObjective<ObjFn>
-where
-    ObjFn: FixedPointObjective,
-{
-    fn eval_step(&mut self, x: &Array1<f64>) -> Result<FixedPointSample, ObjectiveEvalError> {
-        let outcome = self.inner.eval_step(x);
-        self.publish(&outcome);
-        outcome
-    }
-}
-
-/// Retains every successful fixed-point sample as well as the typed error
-/// retained by [`RetainingObjective`].
-///
-/// A failed evaluation belongs to the proposed *next* point.  Therefore it
-/// must not overwrite `incumbent`: that slot remains the exact last finite
-/// point from which another solver can continue. `best_iterate` keeps the
-/// lowest finite sample, which a budget-exhausted walk publishes when its last
-/// iterate is worse (#2817).
-pub(crate) struct RetainingFixedPointObjective<ObjFn> {
-    inner: RetainingObjective<ObjFn>,
-    incumbent: Arc<Mutex<FixedPointContinuationCheckpoint>>,
-    best_iterate: Arc<Mutex<FixedPointContinuationCheckpoint>>,
-    evaluated_inner_seed: Arc<Mutex<Option<BoundInnerSeed>>>,
-    successful_iterations: usize,
-    plan_used: OuterPlan,
-}
-
-impl<ObjFn> RetainingFixedPointObjective<ObjFn> {
-    pub(crate) fn new(
-        inner: ObjFn,
-        last_error: Arc<Mutex<Option<ObjectiveEvalError>>>,
-        incumbent: Arc<Mutex<FixedPointContinuationCheckpoint>>,
-        best_iterate: Arc<Mutex<FixedPointContinuationCheckpoint>>,
-        evaluated_inner_seed: Arc<Mutex<Option<BoundInnerSeed>>>,
-        plan_used: OuterPlan,
-    ) -> Self {
-        Self {
-            inner: RetainingObjective::new(inner, last_error),
-            incumbent,
-            best_iterate,
-            evaluated_inner_seed,
-            successful_iterations: 0,
-            plan_used,
-        }
-    }
-}
-
-impl<ObjFn> FixedPointObjective for RetainingFixedPointObjective<ObjFn>
-where
-    ObjFn: FixedPointObjective,
-{
-    fn eval_step(&mut self, x: &Array1<f64>) -> Result<FixedPointSample, ObjectiveEvalError> {
-        let outcome = self.inner.eval_step(x);
-        if let Ok(sample) = &outcome {
-            self.successful_iterations = self.successful_iterations.saturating_add(1);
-            let inner_seed = self
-                .evaluated_inner_seed
-                .lock()
-                .expect("fixed-point inner-state publication lock poisoned")
-                .clone()
-                .filter(|seed| outer_theta_bitwise_eq(&seed.theta, x));
-            let checkpoint = FixedPointContinuationCheckpoint {
-                point: x.clone(),
-                sample: sample.clone(),
-                iterations: self.successful_iterations,
-                plan_used: self.plan_used,
-                inner_seed,
-            };
-            {
-                let mut best = self
-                    .best_iterate
-                    .lock()
-                    .expect("fixed-point best-iterate publication lock poisoned");
-                if sample.value.is_finite()
-                    && (!best.sample.value.is_finite() || sample.value < best.sample.value)
-                {
-                    *best = checkpoint.clone();
-                }
-            }
-            *self
-                .incumbent
-                .lock()
-                .expect("fixed-point incumbent publication lock poisoned") = checkpoint;
-        }
-        outcome
-    }
-}
-
-/// Judge a fixed-point stop that is not itself a stationarity claim (a
-/// step-norm stop, or a walk that stopped buying criterion improvement) by the
-/// screening certificate the plan applies to every claim. A certified point is
-/// returned as the walk's answer. A refused one is handed, as `continuation`,
-/// to the analytic-gradient plan that `automatic_fallback_attempts` declares
-/// for this capability; without that plan it is a resumable checkpoint, not a
-/// candidate.
-fn judge_fixed_point_stop(
-    obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    context: &str,
-    label: &str,
-    stop: &str,
-    mut result: OuterResult,
-    continuation: FixedPointContinuationCheckpoint,
-) -> Result<OuterResult, FixedPointOuterRunError> {
-    match certify_outer_optimality_with_fidelity(
-        obj,
-        config,
-        context,
-        &mut result,
-        CertificationFidelity::Screening,
-    ) {
-        Ok(certificate) => {
-            result.criterion_certificate = Some(certificate);
-            Ok(result)
-        }
-        Err(refusal)
-            if config.fallback_policy == FallbackPolicy::Automatic
-                && obj.capability().gradient == Derivative::Analytic =>
-        {
-            log::debug!(
-                "[OUTER] {context}: {label} {stop} stop after {} iteration(s) at \
-                 cost={:.6e} is not stationary; continuing it with the \
-                 analytic-gradient plan: {refusal}",
-                result.iterations,
-                result.final_value,
-            );
-            Err(FixedPointOuterRunError::IterationRejected(
-                FixedPointContinuationRequest {
-                    checkpoint: continuation,
-                    refusal: ObjectiveEvalError::recoverable_from(refusal),
-                },
-            ))
-        }
-        Err(_) => {
-            result.termination = OuterTermination::Exhausted;
-            Ok(result)
-        }
-    }
-}
-
-pub(crate) fn run_fixed_point_outer_solver(
-    obj: &mut dyn OuterObjective,
-    layout: OuterThetaLayout,
-    config: &OuterConfig,
-    context: &str,
-    seed: &Array1<f64>,
-    the_plan: OuterPlan,
-    label: &str,
-    failure_prefix: &str,
-) -> Result<OuterResult, FixedPointOuterRunError> {
-    // Judge the seed before walking from it. The walk's own stop is a step-norm
-    // test, never stationarity (see the certificate after the walk), so a seed
-    // that is already stationary is walked anyway: a smoothing parameter on its
-    // rail keeps proposing an outward EFS step, and nothing short of the
-    // unprogressing-walk stop ends it. On the ISLR `Default` logistic fit the
-    // #784 corrected continuation starts from the certified Laplace optimum, which
-    // is stationary under the correction too (the BFGS continuation later
-    // certified it at zero iterations, |g| = 5.9e-6), yet the walk spent ~60
-    // corrected evaluations there. The screening certificate is the one the walk's
-    // stop is judged by, so passing it here is the same claim with zero steps.
-    // A refusal is no verdict on the walk; it proceeds from the same seed.
-    if obj.capability().gradient == Derivative::Analytic {
-        let mut seed_result = OuterResult::new(seed.clone(), f64::NAN, 0, true, the_plan);
-        if let Ok(certificate) = certify_outer_optimality_with_fidelity(
-            obj,
-            config,
-            context,
-            &mut seed_result,
-            CertificationFidelity::Screening,
-        ) {
-            log::debug!(
-                "[OUTER] {context}: {label} seed is already stationary at cost={:.6e}; \
-                 no fixed-point step taken",
-                seed_result.final_value,
-            );
-            seed_result.criterion_certificate = Some(certificate);
-            return Ok(seed_result);
-        }
-    }
-    // Shared publication slot for the recurrent-restored-incumbent stop
-    // (#2235 verdict 2): the bridge is moved into the driver, so the streak
-    // count comes back through this cell and is stamped onto the returned
-    // `OuterResult` below.
-    let recurrent_incumbent_exit = Arc::new(Mutex::new(None));
-    // Publication slot for the unprogressing-walk stop (#2817), read below the
-    // same way.
-    let unprogressing_exit = Arc::new(Mutex::new(None));
-    let evaluated_inner_seed = Arc::new(Mutex::new(None));
-    let mut objective = OuterFixedPointBridge {
-        obj: &mut *obj,
-        layout,
-        config,
-        evaluated_inner_seed: Arc::clone(&evaluated_inner_seed),
-        last_restored_incumbent_streak: None,
-        recurrent_incumbent_exit: Arc::clone(&recurrent_incumbent_exit),
-        // The same criterion resolution the gradient routes' cost-stall guard
-        // uses, and its first-order window.
-        progress: FixedPointProgress::new(),
-        unprogressing_exit: Arc::clone(&unprogressing_exit),
-    };
-    let seed_sample = match objective.eval_step(seed) {
-        Ok(sample) => sample,
-        Err(err) if first_order_fallback_request(&err).is_some() => {
-            let request = first_order_fallback_request(&err)
-                .expect("guard established a typed first-order fallback request")
-                .clone();
-            return Err(FixedPointOuterRunError::ImmediateFallback(request));
-        }
-        Err(err) if err.is_recoverable() => {
-            return Err(FixedPointOuterRunError::SeedRejected(err));
-        }
-        Err(err) => {
-            return Err(FixedPointOuterRunError::Failed(
-                EstimationError::fatal_objective_evaluation(
-                    "outer fixed-point seed evaluation",
-                    err,
-                ),
-            ));
-        }
-    };
-    let (lo, hi) = outer_search_bounds_template(config, layout.n_params);
-    let bounds = outer_bounds(&lo, &hi).map_err(FixedPointOuterRunError::Failed)?;
-    // The map's step at its own arithmetic resolution, not an absolute
-    // tolerance: this stop only decides when screening is spent (below).
-    let tol = outer_tolerance(fixed_point_step_resolution(config, layout.n_params))
-        .map_err(FixedPointOuterRunError::Failed)?;
-    let max_iter =
-        outer_max_iterations(config.max_iter).map_err(FixedPointOuterRunError::Failed)?;
-    // Publication slot for the complete producer error from the last failed
-    // `eval_step`. `opt::FixedPoint` returns only its message, so this is the
-    // ownership channel for the typed source and routing request.
-    let last_step_error: Arc<Mutex<Option<ObjectiveEvalError>>> = Arc::new(Mutex::new(None));
-    let seed_inner_state = evaluated_inner_seed
-        .lock()
-        .expect("fixed-point inner-state publication lock poisoned")
-        .clone()
-        .filter(|inner_seed| outer_theta_bitwise_eq(&inner_seed.theta, seed));
-    let seed_checkpoint = FixedPointContinuationCheckpoint {
-        point: seed.clone(),
-        sample: seed_sample.clone(),
-        iterations: 0,
-        plan_used: the_plan,
-        inner_seed: seed_inner_state,
-    };
-    // The best finite iterate the walk evaluated, kept beside the last one: a
-    // budget-exhausted walk must not publish a worse point than it passed
-    // through (#2817).
-    let best_iterate = Arc::new(Mutex::new(seed_checkpoint.clone()));
-    let incumbent = Arc::new(Mutex::new(seed_checkpoint));
-    let objective = RetainingFixedPointObjective::new(
-        objective,
-        Arc::clone(&last_step_error),
-        Arc::clone(&incumbent),
-        Arc::clone(&best_iterate),
-        Arc::clone(&evaluated_inner_seed),
-        the_plan,
-    );
-    // The driver owns the bridge, and the bridge borrows `obj`; scoping the
-    // driver releases that borrow so a step stop can be judged on `obj` below.
-    let outcome = {
-        let mut optimizer = FixedPoint::new(seed.clone(), objective)
-            // Seed validation already paid the complete EFS inner solve. Reuse that
-            // exact sample so iteration zero neither repeats the expensive solve nor
-            // mistakes two evaluations at the identical rho for recurrent incumbent
-            // evidence (#2241).
-            .with_initial_sample(seed.clone(), seed_sample)
-            .with_bounds(bounds)
-            .with_tolerance(tol)
-            .with_max_iterations(max_iter);
-        optimizer.run()
-    };
-    match outcome {
-        Ok(sol) => {
-            let mut result = solution_into_outer_result(sol, true, the_plan);
-            // Stamp the model-state fixed-point stop when the bridge published
-            // one. Analytic screening corroborates that claim downstream.
-            if let Some(consecutive_restores) =
-                recurrent_incumbent_exit.lock().ok().and_then(|slot| *slot)
-            {
-                result.termination = OuterTermination::SolverClaimed {
-                    proposed_via: Some(OuterConvergedVia::RecurrentIncumbent {
-                        consecutive_restores,
-                    }),
-                };
-                return Ok(result);
-            }
-            // The bridge stopped a walk at an evaluation that bought neither a
-            // resolved improvement nor a contraction of its step (#2817, #3176).
-            // That is no convergence claim: the best iterate the
-            // walk evaluated is the point it leaves behind. It is judged below
-            // exactly as a step-norm stop is, because an unprogressing EFS walk
-            // is the same failure: the ratio-of-traces map has
-            // stopped moving the criterion, which says nothing about the
-            // gradient. On the K=1 generated-seed circle (#2153) the walk
-            // stalled 32 iterations in at |g| = 7.3e-3, and publishing that
-            // stall as the plan's terminal checkpoint skipped the analytic-
-            // gradient continuation the capability declares.
-            if let Some(evaluations) = unprogressing_exit.lock().ok().and_then(|slot| *slot) {
-                let best = best_iterate
-                    .lock()
-                    .expect("fixed-point best-iterate publication lock poisoned")
-                    .clone();
-                let (mut checkpoint, continuation) = if best.sample.value.is_finite()
-                    && (!result.final_value.is_finite() || best.sample.value < result.final_value)
-                {
-                    let mut substituted = OuterResult::new(
-                        best.point.clone(),
-                        best.sample.value,
-                        result.iterations.max(evaluations),
-                        false,
-                        the_plan,
-                    );
-                    substituted.origin = OuterResultOrigin::FixedPointBestIterateSubstitution;
-                    (substituted, best)
-                } else {
-                    let last = incumbent
-                        .lock()
-                        .expect("fixed-point incumbent publication lock poisoned")
-                        .clone();
-                    (result, last)
-                };
-                checkpoint.termination = OuterTermination::Exhausted;
-                return judge_fixed_point_stop(
-                    obj,
-                    config,
-                    context,
-                    label,
-                    "unprogressing-walk",
-                    checkpoint,
-                    continuation,
-                );
-            }
-            // Every other stop is a step-norm test: the map proposed a step below
-            // `config.tolerance`, through the bridge's per-coordinate test or opt's
-            // L2 test. A small step is not stationarity. The EFS update is a ratio
-            // of traces whose ZERO is the stationarity equation, but its magnitude
-            // is not denominated in the gradient the certificate bounds. On an SAE
-            // manifold fit the walk stopped after 7m32s and
-            // screening then refused the point at |Pg| = 2.010 against a band of
-            // 9.699e-5. The seed was abandoned there, and the refuted checkpoint
-            // reached the analytic-gradient plan only after every remaining seed
-            // had stopped the same way.
-            //
-            // So the stop is judged here, by the screening certificate the plan
-            // applies to every claim, while this incumbent can still be continued.
-            let continuation = incumbent
-                .lock()
-                .expect("fixed-point incumbent publication lock poisoned")
-                .clone();
-            judge_fixed_point_stop(obj, config, context, label, "step-norm", result, continuation)
-        }
-        Err(FixedPointError::MaxIterationsReached { last_solution }) => {
-            let step_norm = last_solution.final_step_norm.expect(
-                "a fixed-point max-iteration solution must carry its final accepted step norm",
-            );
-            log::debug!(
-                "[OUTER warning] {context}: {label} hit max_iter={} at final_value={:.6e} step_norm={:.3e}",
-                config.max_iter,
-                last_solution.final_value,
-                step_norm,
-            );
-            let best = best_iterate
-                .lock()
-                .expect("fixed-point best-iterate publication lock poisoned")
-                .clone();
-            if best.sample.value.is_finite()
-                && (!last_solution.final_value.is_finite()
-                    || best.sample.value < last_solution.final_value)
-            {
-                log::debug!(
-                    "[OUTER] {context}: {label} budget-exhaustion last iterate (value={:.6e}) \
-                     is worse than the best iterate it evaluated (value={:.6e}, iteration {}); \
-                     substituting the best iterate (#2817)",
-                    last_solution.final_value,
-                    best.sample.value,
-                    best.iterations,
-                );
-                let mut result = OuterResult::new(
-                    best.point,
-                    best.sample.value,
-                    last_solution.iterations,
-                    false,
-                    the_plan,
-                );
-                result.origin = OuterResultOrigin::FixedPointBestIterateSubstitution;
-                return Ok(result);
-            }
-            Ok(solution_into_outer_result(*last_solution, false, the_plan))
-        }
-        Err(FixedPointError::ObjectiveFailed { .. }) => {
-            let error = last_step_error
-                .lock()
-                .expect("fixed-point objective error publication lock poisoned")
-                .take()
-                .expect("FixedPoint::ObjectiveFailed must follow a failed classified eval_step");
-            if error.is_recoverable() {
-                let checkpoint = incumbent
-                    .lock()
-                    .expect("fixed-point incumbent publication lock poisoned")
-                    .clone();
-                return Err(FixedPointOuterRunError::IterationRejected(
-                    FixedPointContinuationRequest {
-                        checkpoint,
-                        refusal: error,
-                    },
-                ));
-            }
-            Err(FixedPointOuterRunError::Failed(
-                EstimationError::fatal_objective_evaluation(
-                    "outer fixed-point evaluation",
-                    error,
-                ),
-            ))
-        }
-        Err(e) => Err(FixedPointOuterRunError::Failed(
-            EstimationError::RemlOptimizationFailed(format!("{failure_prefix}: {e:?}")),
-        )),
     }
 }
 
