@@ -1288,7 +1288,7 @@ impl<'a> RemlState<'a> {
                 }
             })),
             firth_dense_operator,
-            // A link with a shape takes the dense builder.
+            // A link with a shape takes a dense bundle.
             expected_curvature: None,
             penalty_pseudologdet: OnceLock::new(),
             penalized_root: OnceLock::new(),

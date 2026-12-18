@@ -116,7 +116,7 @@ fn requests_at_one_rho_price_one_spectral_operator() {
     let operator = |mode| {
         let bundle = state.obtain_outer_eval_bundle(&rho).expect("bundle");
         state
-            .build_auto_assembly(&rho, &bundle, mode, false)
+            .build_assembly(&rho, &bundle, mode, false)
             .expect("assembly")
             .solution
             .hessian_op
