@@ -359,28 +359,6 @@ pub(crate) fn first_order_correction(
     let hessian = reml_state.objective_innerhessian(rho).map_err(|error| error.to_string())?;
     let beta = fit.beta_transformed.as_ref();
     let p = beta.len();
-    let (cholesky, identified);
-    let sensitivity = match hessian.cholesky(faer::Side::Lower) {
-        Ok(factor) => {
-            cholesky = factor;
-            crate::sensitivity::FitSensitivity::from_faer_cholesky(&cholesky)
-        }
-        // Each right-hand side lies in `range(S_k)`, orthogonal to `null(H)`, where the
-        // minimum-norm solve is exact (#2901).
-        Err(refusal) => {
-            identified = super::identified_hessian::IdentifiedHessianInverse::from_dense(
-                &hessian,
-                fit.reparam_result.e_transformed.nrows(),
-            )
-            .map_err(|error| {
-                format!(
-                    "the inner Hessian is not positive definite ({refusal:?}), nor on its \
-                     identified subspace ({error})"
-                )
-            })?;
-            identified.sensitivity()
-        }
-    };
     let mut slopes = Array2::<f64>::zeros((p, rho.len()));
     for (index, penalty) in penalties.iter().enumerate() {
         let block = penalty.col_range.clone();
@@ -389,10 +367,30 @@ pub(crate) fn first_order_correction(
             .slice_mut(s![block, index])
             .assign(&(penalty.root.t().dot(&image) * lambdas[index]));
     }
-    let response = sensitivity
-        .mode_response(slopes.view())
-        .ok_or("the response of the mode to the smoothing parameters has no finite solution")?;
-    let slopes = fit.reparam_result.qs.dot(&response);
+    let response = match hessian.cholesky(faer::Side::Lower) {
+        Ok(factor) => {
+            factor.solve_mat_in_place(&mut slopes);
+            slopes
+        }
+        // Each right-hand side lies in `range(S_k)`, orthogonal to `null(H)`, where the
+        // minimum-norm solve is exact (#2901).
+        Err(refusal) => super::identified_hessian::IdentifiedHessianInverse::from_dense(
+            &hessian,
+            fit.reparam_result.e_transformed.nrows(),
+        )
+        .map_err(|error| {
+            format!(
+                "the inner Hessian is not positive definite ({refusal:?}), nor on its identified \
+                 subspace ({error})"
+            )
+        })?
+        .apply(&slopes),
+    };
+    if response.iter().any(|value| !value.is_finite()) {
+        return Err("the response of the mode to the smoothing parameters has no finite solution"
+            .to_string());
+    }
+    let slopes = fit.reparam_result.qs.dot(&-response);
     Ok(FirstOrderCorrection {
         factor: slopes.dot(&inverted.root),
         rho_covariance: inverted.inverse(),

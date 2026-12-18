@@ -296,22 +296,6 @@ impl PenaltySubspaceTrace {
         let proj_a = gam_linalg::faer_ndarray::fast_atv(&self.u_s, a);
         gam_linalg::faer_ndarray::fast_av(&self.u_s, &proj_a)
     }
-
-    /// View this projected trace kernel as the unified `FitSensitivity`
-    /// (#935) over the rank-deficient LAML convention `K = U_S · H_proj⁻¹ ·
-    /// U_Sᵀ`. The trace machinery stays here; the *inverse action* is the
-    /// shared operator, so no site can disagree about what `H⁻¹` means.
-    ///
-    /// `K a` is the minimum-norm solution of `H v = a` within `range(S₊)`, and stands for `H⁻¹ a`
-    /// in every per-coordinate formula of the outer gradient and Hessian. The full solve amplifies
-    /// a component of `a` outside that range by `1/σ_min` of `H` on the active normals, about 10¹²
-    /// on a large survival marginal-slope fit, where outer gradients of 10¹⁴ refused every seed.
-    /// The criterion `½ log|M|₊` does not see that subspace, so dropping the component changes no
-    /// correction; `ProjectedKktResidual::projected_into_reduced_range` certifies that this kernel
-    /// does not see it either. It costs `O(p·r + r²)` and the `r × r` solve.
-    pub fn sensitivity(&self) -> crate::sensitivity::FitSensitivity<'_> {
-        crate::sensitivity::FitSensitivity::from_projected(&self.u_s, &self.h_proj_inverse)
-    }
 }
 
 /// An orthonormal `p × r` basis `B` and the eigenvalues `σ` a mode-response kernel divides by on
