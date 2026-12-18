@@ -410,7 +410,7 @@ impl ConformalGlmFamily {
     /// [s_lo, s_hi]` that also holds in floating point: the computed ends are
     /// widened by a rounding bound on `exp`, the products and the sums, so a
     /// count sitting exactly on an end (the count `0` at the score of `0`)
-    /// is never rounded out of it.
+    /// is never rounded out of it. No response is negative.
     fn response_enclosure(self, eta_lo: f64, eta_hi: f64, s_lo: f64, s_hi: f64) -> (f64, f64) {
         let pad = |eta: f64, s: f64| {
             let mu = eta.exp();
@@ -422,7 +422,7 @@ impl ConformalGlmFamily {
             16.0 * f64::EPSILON * scale * (1.0 + eta.abs())
         };
         (
-            self.response_of_score(eta_lo, s_lo) - pad(eta_lo, s_lo),
+            (self.response_of_score(eta_lo, s_lo) - pad(eta_lo, s_lo)).max(0.0),
             self.response_of_score(eta_hi, s_hi) + pad(eta_hi, s_hi),
         )
     }
@@ -497,6 +497,17 @@ enum Verdict {
     Undecided,
 }
 
+/// A piece of the test score's range that one solve speaks for.
+struct Leaf {
+    /// What the rank rule says of every score in it; `None` where no solve certifies.
+    verdict: Option<Verdict>,
+    s: (f64, f64),
+    /// An enclosure of the responses with those scores.
+    z: (f64, f64),
+    /// The coefficients of its solve.
+    beta: Array1<f64>,
+}
+
 /// Gradient-side quantities at one iterate.
 struct State {
     score: Array1<f64>,
@@ -559,14 +570,17 @@ fn strength_step(y: f64) -> (f64, f64) {
     (first, (first + width).min((width + 1.0).powi(2)) - 1.0)
 }
 
-/// The maximal runs of consecutive integers that `runs` of integers cover, sorted.
-fn merged_runs(mut runs: Vec<ConformalInterval>) -> Vec<ConformalInterval> {
+/// The maximal pieces that `runs` cover, sorted. Two that are no further apart than `gap` are one:
+/// `1` for runs of counts and `0` on the line.
+fn merged_runs(mut runs: Vec<ConformalInterval>, gap: f64) -> Vec<ConformalInterval> {
     runs.retain(|run| run.lo <= run.hi);
     runs.sort_by(|a, b| a.lo.total_cmp(&b.lo));
     let mut merged = Vec::<ConformalInterval>::new();
     for run in runs {
         match merged.last_mut() {
-            Some(last) if run.lo <= last.hi + 1.0 => last.hi = last.hi.max(run.hi),
+            Some(last) if run.lo <= last.hi + gap => {
+                *last = ConformalInterval::closed(last.lo, last.hi.max(run.hi));
+            }
             _ => merged.push(run),
         }
     }
@@ -1179,6 +1193,7 @@ impl GlmFullConformalSubstrate {
                 .filter(|&z| self.count_member(row, z, u_tie, &twin, tau))
                 .map(|z| ConformalInterval::closed(z, z))
                 .collect(),
+            1.0,
         )
     }
 
@@ -1238,7 +1253,7 @@ impl GlmFullConformalSubstrate {
             let range = (shared_from, f64::INFINITY);
             runs.extend(refit.count_set(row, tau, u_tie, k_max, &twin, range));
         }
-        Ok(merged_runs(runs))
+        Ok(merged_runs(runs, 1.0))
     }
 
     /// The cap on the rounded augmented responses the strengths of level `z` are
@@ -1607,12 +1622,70 @@ impl GlmFullConformalSubstrate {
         (tail_score > 0.0 && tail_score.is_finite()).then_some(tail_score)
     }
 
+    /// The leaves of `[s_bot, s_top]` from left to right: the interval is bisected, one tilted
+    /// solve for each piece, until the rank rule decides a piece or no narrower one can be decided.
+    fn walk(
+        &self,
+        row: &TestRow<'_>,
+        (s_bot, s_top): (f64, f64),
+        start: Array1<f64>,
+        self_weight: f64,
+        tau: f64,
+    ) -> Vec<Leaf> {
+        let anything = (0.0, f64::INFINITY);
+        let mut leaves = Vec::new();
+        let mut stack = vec![(s_bot, s_top, start)];
+        while let Some((a, b, warm)) = stack.pop() {
+            let m = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            let Ok(node) = self.solve(row, Augmentation::Tilt(m), &warm) else {
+                leaves.push(Leaf { verdict: None, s: (a, b), z: anything, beta: warm });
+                continue;
+            };
+            let e = node.error + 2.0 * half * node.lever_star;
+            let verdict = node.certifies(e).then(|| {
+                let t_hi = a.abs().max(b.abs());
+                let t_lo = if a <= 0.0 && 0.0 <= b { 0.0 } else { a.abs().min(b.abs()) };
+                self.verdict(&node, e, t_lo, t_hi, self_weight, tau, None)
+            });
+            let narrower_helps = match verdict {
+                // It shrinks only the width's part of `e`, not the solve's own error.
+                None => node.certifies(node.error),
+                Some(Verdict::Undecided) => half > node.score_floor(),
+                Some(Verdict::Member | Verdict::NonMember) => false,
+            };
+            if narrower_helps && m > a && m < b {
+                stack.push((m, b, node.beta.clone()));
+                stack.push((a, m, node.beta));
+                continue;
+            }
+            let decided = verdict.is_some();
+            let z = if decided { self.responses(&node, e, (a, b)) } else { anything };
+            leaves.push(Leaf { verdict, s: (a, b), z, beta: node.beta });
+        }
+        leaves
+    }
+
+    /// An enclosure of the responses whose scores lie in `s` and whose fits lie within
+    /// `H̃`-distance `e` of `node`.
+    fn responses(&self, node: &Node, e: f64, s: (f64, f64)) -> (f64, f64) {
+        let slack = node.lever_star * e;
+        self.family.response_enclosure(node.eta_star - slack, node.eta_star + slack, s.0, s.1)
+    }
+
+    /// An enclosure of the response with the test score `s`, by its own solve: the slack is the
+    /// error of that solve alone. `None` when it does not certify.
+    fn image(&self, row: &TestRow<'_>, s: f64, warm: &Array1<f64>) -> Option<(f64, f64)> {
+        let node = self.solve(row, Augmentation::Tilt(s), warm).ok()?;
+        node.certifies(node.error).then(|| self.responses(&node, node.error, (s, s)))
+    }
+
     /// Certified walk over the test-score coordinate for the count families, for
     /// the counts `from..=to`, where `to` may be infinite.
     ///
     /// The candidate counts map increasingly onto test scores `s ∈ [s(from),
     /// min(s(to), s_tail)]`, and the response fit at `z` is the tilt fit at `s = u_*(z)`,
-    /// so the score interval is bisected as in [`Self::continuous_set`], one
+    /// so the score interval is bisected ([`Self::walk`]), one
     /// solve deciding a whole sub-interval. A run of member pieces covers the
     /// counts strictly inside the images of its end scores, each mapped by its
     /// own certified solve; the counts inside those images' slack, inside an
@@ -1653,97 +1726,6 @@ impl GlmFullConformalSubstrate {
             // Even the smallest count scores past the tail: the set is empty.
             return Vec::new();
         }
-        #[derive(Clone, Copy, PartialEq)]
-        enum Kind {
-            Member,
-            NonMember,
-            Undecided,
-            Unknown,
-        }
-        struct Leaf {
-            kind: Kind,
-            s_lo: f64,
-            s_hi: f64,
-            z_lo: f64,
-            z_hi: f64,
-            warm: Array1<f64>,
-        }
-        let mut leaves = Vec::<Leaf>::new();
-        let mut stack = vec![(s_bot, s_top, start)];
-        while let Some((a, b, warm)) = stack.pop() {
-            let m = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            let splittable = m > a && m < b;
-            let unknown = |warm| Leaf {
-                kind: Kind::Unknown,
-                s_lo: a,
-                s_hi: b,
-                z_lo: from,
-                z_hi: to,
-                warm,
-            };
-            let node = match self.solve(row, Augmentation::Tilt(m), &warm) {
-                Ok(node) => node,
-                Err(_) => {
-                    leaves.push(unknown(warm));
-                    continue;
-                }
-            };
-            let e = node.error + 2.0 * half * node.lever_star;
-            if !node.certifies(e) {
-                // Narrower pieces shrink only the width term; a solve whose
-                // own error does not certify gains nothing from a split.
-                if splittable && node.certifies(node.error) {
-                    stack.push((m, b, node.beta.clone()));
-                    stack.push((a, m, node.beta));
-                } else {
-                    leaves.push(unknown(node.beta));
-                }
-                continue;
-            }
-            let (t_lo, t_hi) = if a <= 0.0 && 0.0 <= b {
-                (0.0, a.abs().max(b.abs()))
-            } else {
-                (a.abs().min(b.abs()), a.abs().max(b.abs()))
-            };
-            let kind = match self.verdict(&node, e, t_lo, t_hi, u_tie, tau, None) {
-                Verdict::Member => Kind::Member,
-                Verdict::NonMember => Kind::NonMember,
-                Verdict::Undecided => {
-                    if splittable && half > node.score_floor() {
-                        stack.push((m, b, node.beta.clone()));
-                        stack.push((a, m, node.beta));
-                        continue;
-                    }
-                    Kind::Undecided
-                }
-            };
-            let slack = node.lever_star * e;
-            let (z_lo, z_hi) =
-                self.family
-                    .response_enclosure(node.eta_star - slack, node.eta_star + slack, a, b);
-            leaves.push(Leaf {
-                kind,
-                s_lo: a,
-                s_hi: b,
-                z_lo,
-                z_hi,
-                warm: node.beta,
-            });
-        }
-        // The image `[z(s) lower, z(s) upper]` of one score by its own solve,
-        // whose slack is the solve error alone.
-        let image = |s: f64, warm: &Array1<f64>| -> Option<(f64, f64)> {
-            let node = self.solve(row, Augmentation::Tilt(s), warm).ok()?;
-            if !node.certifies(node.error) {
-                return None;
-            }
-            let slack = node.lever_star * node.error;
-            Some(
-                self.family
-                    .response_enclosure(node.eta_star - slack, node.eta_star + slack, s, s),
-            )
-        };
         // The counts `lo..=hi` of a real range that lie in `from..=to`.
         let counts = |lo: f64, hi: f64| (lo.max(from).ceil(), hi.min(to).floor());
         let mut ranges = Vec::<ConformalInterval>::new();
@@ -1756,45 +1738,37 @@ impl GlmFullConformalSubstrate {
                 z += 1.0;
             }
         };
-        // Leaves come off the stack left to right.
-        let mut i = 0;
-        while i < leaves.len() {
-            let kind = leaves[i].kind;
-            let mut j = i;
-            while j + 1 < leaves.len() && leaves[j + 1].kind == kind {
-                j += 1;
-            }
-            let (first, last) = (&leaves[i], &leaves[j]);
-            match kind {
-                Kind::NonMember => {}
-                Kind::Unknown => {
-                    let (lo, hi) = counts(first.z_lo, last.z_hi);
-                    ranges.push(ConformalInterval::closed(lo, hi));
-                }
-                Kind::Undecided => push_exact(first.z_lo, last.z_hi, &mut exact),
-                Kind::Member => {
+        for run in self
+            .walk(row, (s_bot, s_top), start, u_tie, tau)
+            .chunk_by(|left, right| left.verdict == right.verdict)
+        {
+            let (first, last) = (&run[0], &run[run.len() - 1]);
+            match first.verdict {
+                Some(Verdict::NonMember) => {}
+                None => ranges.push(ConformalInterval::closed(from, to)),
+                Some(Verdict::Undecided) => push_exact(first.z.0, last.z.1, &mut exact),
+                Some(Verdict::Member) => {
                     // Counts strictly above the low end's image and strictly
                     // below the high end's are members; the counts inside
                     // each image are decided alone. An end whose solve does
                     // not certify keeps its leaf's wider bound.
-                    let lo = match image(first.s_lo, &first.warm) {
+                    let lo = match self.image(row, first.s.0, &first.beta) {
                         Some((z_min, z_max)) => {
                             push_exact(z_min, z_max, &mut exact);
                             z_max.floor() + 1.0
                         }
-                        None => first.z_lo.max(from).ceil(),
+                        None => first.z.0.max(from).ceil(),
                     };
-                    let hi = match image(last.s_hi, &last.warm) {
+                    let hi = match self.image(row, last.s.1, &last.beta) {
                         Some((z_min, z_max)) => {
                             push_exact(z_min, z_max, &mut exact);
                             z_min.ceil() - 1.0
                         }
-                        None => last.z_hi.floor(),
+                        None => last.z.1.floor(),
                     };
                     ranges.push(ConformalInterval::closed(lo.max(from), hi.min(to)));
                 }
             }
-            i = j + 1;
         }
         for (i, &is_twin) in twin.iter().enumerate() {
             if is_twin && (from..=to).contains(&self.y[i]) {
@@ -1807,7 +1781,7 @@ impl GlmFullConformalSubstrate {
             .into_iter()
             .partition(|&z| self.count_member(row, z, u_tie, twin, tau));
         ranges.extend(kept.into_iter().map(|z| ConformalInterval::closed(z, z)));
-        let mut merged = merged_runs(ranges);
+        let mut merged = merged_runs(ranges, 1.0);
         // A count decided out by its own solve leaves every range it is in.
         for z in dropped {
             merged = merged
@@ -1856,150 +1830,34 @@ impl GlmFullConformalSubstrate {
         if !(s_top < n) {
             return whole;
         }
-        struct Leaf {
-            included: bool,
-            s_lo: f64,
-            s_hi: f64,
-            z_lo: f64,
-            z_hi: f64,
-            warm: Array1<f64>,
-        }
-        let mut leaves = Vec::<Leaf>::new();
-        let mut stack = vec![(-1.0_f64, s_top, self.warm_start.clone())];
-        while let Some((a, b, warm)) = stack.pop() {
-            let m = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            let splittable = m > a && m < b;
-            let node = match self.solve(row, Augmentation::Tilt(m), &warm) {
-                Ok(node) => node,
-                Err(_) => {
-                    leaves.push(Leaf {
-                        included: true,
-                        s_lo: a,
-                        s_hi: b,
-                        z_lo: 0.0,
-                        z_hi: f64::INFINITY,
-                        warm,
-                    });
-                    continue;
-                }
-            };
-            let e = node.error + 2.0 * half * node.lever_star;
-            if !node.certifies(e) {
-                if splittable {
-                    stack.push((m, b, node.beta.clone()));
-                    stack.push((a, m, node.beta));
-                } else {
-                    leaves.push(Leaf {
-                        included: true,
-                        s_lo: a,
-                        s_hi: b,
-                        z_lo: 0.0,
-                        z_hi: f64::INFINITY,
-                        warm: node.beta,
-                    });
-                }
+        let leaves = self.walk(row, (-1.0, s_top), self.warm_start.clone(), tie_uniform, tau);
+        let excluded = |leaf: &Leaf| leaf.verdict == Some(Verdict::NonMember);
+        // `z` is increasing in `s`, so a run of leaves that are not excluded is one piece.
+        let mut pieces = Vec::new();
+        for run in leaves.chunk_by(|left, right| excluded(left) == excluded(right)) {
+            let (first, last) = (&run[0], &run[run.len() - 1]);
+            if excluded(first) {
                 continue;
             }
-            let (t_lo, t_hi) = if a <= 0.0 && 0.0 <= b {
-                (0.0, a.abs().max(b.abs()))
-            } else {
-                (a.abs().min(b.abs()), a.abs().max(b.abs()))
-            };
-            let included = match self.verdict(&node, e, t_lo, t_hi, tie_uniform, tau, None) {
-                Verdict::Member => true,
-                Verdict::NonMember => false,
-                Verdict::Undecided => {
-                    if splittable && half > node.score_floor() {
-                        stack.push((m, b, node.beta.clone()));
-                        stack.push((a, m, node.beta));
-                        continue;
-                    }
-                    true
-                }
-            };
-            let z_lo = (node.eta_star - node.lever_star * e).exp() * (1.0 + a);
-            let z_hi = (node.eta_star + node.lever_star * e).exp() * (1.0 + b);
-            leaves.push(Leaf {
-                included,
-                s_lo: a,
-                s_hi: b,
-                z_lo,
-                z_hi,
-                warm: node.beta,
-            });
-        }
-        // Leaves come off the stack left to right; consecutive included leaves
-        // form one run in s, hence one piece in z (z is increasing in s).
-        struct Run {
-            s_lo: f64,
-            s_hi: f64,
-            piece: ConformalInterval,
-            warm_lo: Array1<f64>,
-            warm_hi: Array1<f64>,
-        }
-        let mut runs = Vec::<Run>::new();
-        let mut in_run = false;
-        for leaf in leaves {
-            if leaf.included {
-                match runs.last_mut() {
-                    Some(last) if in_run => {
-                        last.s_hi = leaf.s_hi;
-                        last.piece.lo = last.piece.lo.min(leaf.z_lo);
-                        last.piece.hi = last.piece.hi.max(leaf.z_hi);
-                        last.warm_hi = leaf.warm;
-                    }
-                    _ => runs.push(Run {
-                        s_lo: leaf.s_lo,
-                        s_hi: leaf.s_hi,
-                        piece: ConformalInterval::closed(leaf.z_lo, leaf.z_hi),
-                        warm_lo: leaf.warm.clone(),
-                        warm_hi: leaf.warm,
-                    }),
-                }
+            let mut lo = run.iter().fold(f64::INFINITY, |lo, leaf| lo.min(leaf.z.0));
+            let mut hi = run.iter().fold(0.0_f64, |hi, leaf| hi.max(leaf.z.1));
+            // A leaf's responses carry its whole width's slack in `η_*`, and a decided leaf next to
+            // an excluded one ends on the exact boundary in `s`. So each end of the run is the image
+            // of its own score; the leaf's bound stays when that solve does not certify.
+            if first.s.0 > -1.0
+                && lo > 0.0
+                && let Some((image, _)) = self.image(row, first.s.0, &first.beta)
+            {
+                lo = lo.max(image);
             }
-            in_run = leaf.included;
+            if hi.is_finite()
+                && let Some((_, image)) = self.image(row, last.s.1, &last.beta)
+            {
+                hi = hi.min(image);
+            }
+            pieces.push(ConformalInterval::closed(lo, hi));
         }
-        // A leaf's z bounds carry its whole width's slack in `η_*`, and a
-        // decided leaf next to an excluded one ends on the exact boundary in
-        // `s`. The run's image is `[z(s_lo), z(s_hi)]`, so each endpoint is
-        // mapped by its own solve at that `s`, whose slack is the solve error
-        // alone; the leaf bounds stay when that solve does not certify.
-        let endpoint = |s: f64, warm: &Array1<f64>| -> Option<(f64, f64)> {
-            let node = self.solve(row, Augmentation::Tilt(s), warm).ok()?;
-            if !node.certifies(node.error) {
-                return None;
-            }
-            let slack = node.lever_star * node.error;
-            Some((
-                (node.eta_star - slack).exp() * (1.0 + s),
-                (node.eta_star + slack).exp() * (1.0 + s),
-            ))
-        };
-        let mut pieces = Vec::<ConformalInterval>::new();
-        for run in runs {
-            let mut piece = run.piece;
-            if run.s_lo > -1.0 && piece.lo > 0.0 {
-                if let Some((lo, _)) = endpoint(run.s_lo, &run.warm_lo) {
-                    piece.lo = piece.lo.max(lo);
-                }
-            }
-            if piece.hi.is_finite() {
-                if let Some((_, hi)) = endpoint(run.s_hi, &run.warm_hi) {
-                    piece.hi = piece.hi.min(hi);
-                }
-            }
-            pieces.push(piece);
-        }
-        pieces.sort_by(|p, q| p.lo.total_cmp(&q.lo));
-        let mut merged = Vec::<ConformalInterval>::new();
-        for piece in pieces {
-            match merged.last_mut() {
-                Some(last) if piece.lo <= last.hi => last.hi = last.hi.max(piece.hi),
-                _ => merged.push(piece),
-            }
-        }
-        merged
+        merged_runs(pieces, 0.0)
     }
 }
 
