@@ -717,25 +717,7 @@ pub(crate) fn run_outer_with_plan(
                     _ => "at its iteration budget",
                 };
                 let outcome = match ended {
-                    Ok(sol) => {
-                        // `opt` ends on a trial with a small enough gradient before it asks whether
-                        // that trial is lower (#3279). At λ → ∞ the gradient vanishes at any
-                        // height: one search stepped from 7857.5 onto the face at 26383.9 and
-                        // returned that. So the lower iterate the guard kept becomes this attempt's
-                        // checkpoint. Further down the claim loses to it, and the search goes on
-                        // from there (#2596, #2627).
-                        if let Some(best) = best_exit.filter(|best| {
-                            best.value.is_finite()
-                                && (!sol.final_value.is_finite()
-                                    || best.value < sol.final_value)
-                        }) {
-                            retain_best_outer_checkpoint(
-                                &mut best_checkpoint,
-                                best_iterate_checkpoint(best, sol.iterations, *the_plan),
-                            );
-                        }
-                        Ok(solution_into_outer_result(sol, true, *the_plan))
-                    }
+                    Ok(sol) => Ok(solution_into_outer_result(sol, true, *the_plan)),
                     // The budget ran out, or the regularization reached its ceiling without an
                     // accepted step (#2953). The best feasible iterate and not the last one (#1355,
                     // #1371): an indefinite Hessian can lead into a corner of the box, such as
@@ -873,7 +855,7 @@ pub(crate) fn run_outer_with_plan(
                             layout,
                             first_order_evals: 0,
                             last_value_grad_rho: None,
-                            value_probe_cache: Vec::new(),
+                            last_refusal: None,
                             cost_stall: Some(cost_stall_guard),
                             cost_stall_bounds: Some((lo.clone(), hi.clone())),
                             accepted_steps: Arc::clone(&accepted_steps),
