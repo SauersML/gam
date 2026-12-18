@@ -1,14 +1,5 @@
-//! Shared evaluation of the configured deterministic smoothing-parameter (ρ)
-//! prior objective.
-//!
-//! The cost / gradient / Hessian of the configured [`RhoPrior`] is the same
-//! math whether it is consumed by the custom-family outer objective or by the
-//! REML/LAML runtime; only the *invalid-prior policy* differs between callers.
-//! Custom-family handling surfaces malformed priors as hard errors, while the
-//! REML runtime folds them into the objective as `+inf` cost (and `NaN`
-//! gradient/Hessian) so the outer optimizer steps away from the offending
-//! region. This module owns the single source of truth for the prior math and
-//! lets each caller pick its policy explicitly via [`InvalidPriorPolicy`].
+//! The prior on the smoothing parameters: its cost, gradient and Hessian in `ρ`, for the REML/LAML
+//! criterion of every model.
 //!
 //! For a single coordinate `r` (a log-precision, `λ = exp(r)`):
 //!
@@ -22,12 +13,8 @@
 //!   grad `rate · λ − (shape − 1)`, Hessian `rate · λ`.
 //! * `Independent`    — one prior per coordinate; the same per-coordinate math
 //!   summed/stacked, with nested `Independent` priors rejected as invalid.
-//!
-//! The Hessian is diagonal and is returned as `Some` only when at least one
-//! diagonal entry is non-zero; an all-zero curvature contribution collapses to
-//! `None` so callers can skip adding an empty block.
 
-use gam_problem::RhoPrior;
+use gam_problem::{EstimationError, RhoPrior};
 use ndarray::{Array1, Array2};
 
 /// Calibrated exponential rate `θ = −ln(tail_prob) / upper` of a
@@ -35,7 +22,7 @@ use ndarray::{Array1, Array2};
 /// tail_prob` on the distance scale `d = exp(-ρ/2)`. Caller must validate the
 /// hyperparameters first; with `0 < tail_prob < 1` and `upper > 0` the result
 /// is finite and strictly positive.
-pub(crate) fn pc_prior_rate(upper: f64, tail_prob: f64) -> f64 {
+fn pc_prior_rate(upper: f64, tail_prob: f64) -> f64 {
     -tail_prob.ln() / upper
 }
 
@@ -50,45 +37,36 @@ pub(crate) fn pc_prior_rate(upper: f64, tail_prob: f64) -> f64 {
 ///
 /// The curvature is strictly positive (`θ > 0`), so the contribution is convex
 /// and always supplies usable outer-Hessian information.
-pub(crate) fn pc_prior_terms(theta: f64, r: f64) -> (f64, f64, f64) {
+fn pc_prior_terms(theta: f64, r: f64) -> (f64, f64, f64) {
     let e = (-0.5 * r).exp();
     (0.5 * r + theta * e, 0.5 - 0.5 * theta * e, 0.25 * theta * e)
 }
 
-/// What a caller wants done when the configured prior is malformed (e.g. a
-/// `Normal` with non-positive `sd`, a `GammaPrecision` with non-positive
-/// `shape`, an `Independent` whose length disagrees with `ρ`, or a nested
-/// `Independent`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvalidPriorPolicy {
-    /// Return a descriptive [`RhoPriorError`]. Used by custom-family handling,
-    /// which validates configuration up front and reports problems precisely.
-    HardError,
-    /// Saturate the contribution so the outer optimizer is repelled: cost is
-    /// `+inf` and gradient/Hessian entries are `NaN`. Used by the REML/LAML
-    /// runtime, where the prior is one additive term inside a search.
-    Saturate,
-}
-
-/// Structured malformed-prior diagnostic produced under
-/// [`InvalidPriorPolicy::HardError`].
+/// Why a prior is malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RhoPriorError {
-    /// A length / shape disagreement (e.g. an `Independent` prior whose number
-    /// of coordinates does not match `ρ`).
+    /// An `Independent` prior with another number of coordinates than `ρ`.
     DimensionMismatch { reason: String },
-    /// A structurally invalid prior, such as a nested `Independent` where a
-    /// scalar prior is required.
+    /// Parameters outside their range, or an `Independent` prior inside another.
     ConstraintViolation { reason: String },
 }
 
 impl RhoPriorError {
-    pub(crate) fn dimension_mismatch(reason: String) -> Self {
+    fn dimension_mismatch(reason: String) -> Self {
         RhoPriorError::DimensionMismatch { reason }
     }
 
-    pub(crate) fn constraint_violation(reason: String) -> Self {
+    fn constraint_violation(reason: String) -> Self {
         RhoPriorError::ConstraintViolation { reason }
+    }
+}
+
+impl From<RhoPriorError> for EstimationError {
+    fn from(error: RhoPriorError) -> Self {
+        match error {
+            RhoPriorError::DimensionMismatch { reason }
+            | RhoPriorError::ConstraintViolation { reason } => Self::InvalidInput(reason),
+        }
     }
 }
 
@@ -104,7 +82,7 @@ pub struct RhoPriorEval {
 /// Per-coordinate scalar contribution `(cost, grad, hess)` of one *scalar*
 /// prior at `r`, or a structured error when the scalar prior is malformed.
 /// Nested `Independent` priors are not scalar and are rejected here.
-pub(crate) fn scalar_terms(
+fn scalar_terms(
     prior: &RhoPrior,
     r: f64,
     context: &str,
@@ -157,40 +135,8 @@ pub(crate) fn scalar_terms(
     }
 }
 
-/// Saturated contribution returned (under [`InvalidPriorPolicy::Saturate`])
-/// when the prior is malformed: `+inf` cost, `NaN` gradient, `NaN` Hessian.
-pub(crate) fn saturated(len: usize) -> RhoPriorEval {
-    RhoPriorEval {
-        cost: f64::INFINITY,
-        gradient: Array1::from_elem(len, f64::NAN),
-        hessian: Some(Array2::from_elem((len, len), f64::NAN)),
-    }
-}
-
-/// Evaluate the configured ρ prior under the given invalid-prior `policy`.
-///
-/// On success returns the prior `cost`, `gradient`, and diagonal `hessian`
-/// (the latter `Some` only when non-zero). Under [`InvalidPriorPolicy::Saturate`]
-/// a malformed prior yields the saturated `+inf`/`NaN` contribution and never
-/// errors; under [`InvalidPriorPolicy::HardError`] it returns the structured
-/// [`RhoPriorError`].
-pub fn evaluate(
-    prior: &RhoPrior,
-    rho: &Array1<f64>,
-    policy: InvalidPriorPolicy,
-) -> Result<RhoPriorEval, RhoPriorError> {
-    match evaluate_strict(prior, rho) {
-        Ok(eval) => Ok(eval),
-        Err(err) => match policy {
-            InvalidPriorPolicy::HardError => Err(err),
-            InvalidPriorPolicy::Saturate => Ok(saturated(rho.len())),
-        },
-    }
-}
-
-/// Strict evaluation: always errors on a malformed prior. Policy mapping lives
-/// in [`evaluate`].
-pub(crate) fn evaluate_strict(prior: &RhoPrior, rho: &Array1<f64>) -> Result<RhoPriorEval, RhoPriorError> {
+/// The prior at `rho`. A malformed one is refused: no other `rho` repairs it.
+pub fn evaluate(prior: &RhoPrior, rho: &Array1<f64>) -> Result<RhoPriorEval, RhoPriorError> {
     let len = rho.len();
     let coordinates: Vec<(&RhoPrior, String)> = match prior {
         RhoPrior::Flat => {
@@ -225,13 +171,34 @@ pub(crate) fn evaluate_strict(prior: &RhoPrior, rho: &Array1<f64>) -> Result<Rho
     Ok(RhoPriorEval { cost, gradient, hessian: any_hessian.then_some(hessian) })
 }
 
+/// Add `rho_block` to the leading block of an outer Hessian, where there is one.
+pub fn add_rho_block_dense_to_hessian(
+    hessian: &mut Option<Array2<f64>>,
+    rho_block: &Array2<f64>,
+) -> Result<(), String> {
+    let (k, columns) = rho_block.dim();
+    if k != columns {
+        return Err(format!("rho-block Hessian update must be square, got {k}x{columns}"));
+    }
+    if let Some(h) = hessian {
+        if k > h.nrows() || k > h.ncols() {
+            return Err(format!(
+                "rho-block Hessian update shape mismatch: got {k}x{k}, outer Hessian is {}x{}",
+                h.nrows(),
+                h.ncols()
+            ));
+        }
+        let mut block = h.slice_mut(ndarray::s![..k, ..k]);
+        block += rho_block;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::InvalidPriorPolicy::{HardError, Saturate};
     use super::*;
     use ndarray::array;
 
-    /// Under both policies, which differ for a malformed prior only.
     #[test]
     fn the_slope_and_the_curvature_of_every_prior_are_those_of_its_cost() {
         let rho = array![-0.5, 0.25, 1.5, 0.7];
@@ -250,14 +217,9 @@ mod tests {
             let beside = |k: usize, step: f64| {
                 let mut rho = rho.clone();
                 rho[k] += step;
-                evaluate(&prior, &rho, HardError).expect("a valid prior")
+                evaluate(&prior, &rho).expect("a valid prior")
             };
             let here = beside(0, 0.0);
-            let other = evaluate(&prior, &rho, Saturate).expect("a valid prior");
-            assert_eq!(
-                (here.cost, &here.gradient, &here.hessian),
-                (other.cost, &other.gradient, &other.hessian)
-            );
             for k in 0..rho.len() {
                 let (below, above) = (beside(k, -1e-6), beside(k, 1e-6));
                 let slope = (above.cost - below.cost) / 2e-6;
@@ -279,7 +241,7 @@ mod tests {
             let prior = RhoPrior::PenalizedComplexity { upper, tail_prob };
             let below = |r: f64| tail_prob.powf((-0.5 * r).exp() / upper);
             for r in [-2.0 * upper.ln(), -2.0, -0.3, 0.0, 1.7, 4.0] {
-                let cost = evaluate(&prior, &array![r], HardError).expect("a valid prior").cost;
+                let cost = evaluate(&prior, &array![r]).expect("a valid prior").cost;
                 let density = 0.5 * pc_prior_rate(upper, tail_prob) * (-cost).exp();
                 let slope = (below(r + 1e-5) - below(r - 1e-5)) / 2e-5;
                 let off = (density - slope).abs();
@@ -289,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_prior_is_refused_or_repels_the_search() {
+    fn a_malformed_prior_is_refused() {
         let rho = array![0.0, 0.0];
         let complexity = |upper, tail_prob| RhoPrior::PenalizedComplexity { upper, tail_prob };
         let nested = RhoPrior::Independent(vec![RhoPrior::Flat]);
@@ -302,14 +264,10 @@ mod tests {
             complexity(1.0, f64::NAN),
             RhoPrior::Independent(vec![nested, RhoPrior::Flat]),
         ] {
-            let refusal = evaluate(&prior, &rho, HardError);
+            let refusal = evaluate(&prior, &rho);
             assert!(matches!(refusal, Err(RhoPriorError::ConstraintViolation { .. })), "{prior:?}");
-            let repelling = evaluate(&prior, &rho, Saturate).expect("a contribution");
-            assert_eq!(repelling.cost, f64::INFINITY);
-            assert!(repelling.gradient.iter().all(|value| value.is_nan()));
-            assert!(repelling.hessian.iter().flatten().all(|value| value.is_nan()));
         }
-        let short = evaluate(&RhoPrior::Independent(vec![RhoPrior::Flat]), &rho, HardError);
+        let short = evaluate(&RhoPrior::Independent(vec![RhoPrior::Flat]), &rho);
         assert!(matches!(short, Err(RhoPriorError::DimensionMismatch { .. })));
     }
 }

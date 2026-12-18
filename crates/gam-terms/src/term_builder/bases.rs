@@ -294,7 +294,7 @@ impl Smooth<'_> {
             None,
             size.degree,
             size.internal_knots,
-            false,
+            LeftToRows::Nothing,
             notes,
         )?;
         Ok(SmoothBasisSpec::FactorSmooth {
@@ -307,7 +307,6 @@ impl Smooth<'_> {
                     knotspec,
                     double_penalty: self.double_penalty()?,
                     identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: Default::default(),
                 },
                 flavour,
@@ -353,7 +352,16 @@ impl Smooth<'_> {
             let knotspec = BSplineKnotSpec::NaturalCubicRegression { knots };
             (CR_MARGIN_DEGREE, CR_MARGIN_PENALTY_ORDER, knotspec)
         } else {
-            let size = self.spline_size(x, usize::MAX, unique_count_column(x))?;
+            let distinct = unique_count_column(x);
+            let size = self.spline_size(x, usize::MAX, distinct)?;
+            let left = if size.inferred {
+                LeftToRows::NumberAndPlaces
+            } else if size.internal_knots + 2 <= distinct {
+                LeftToRows::Places
+            } else {
+                // More knots than there are values between the ends have no quantiles to be at.
+                LeftToRows::Nothing
+            };
             let knotspec = resolve_nonperiodic_bspline_knotspec(
                 self.options,
                 &self.names(),
@@ -362,7 +370,7 @@ impl Smooth<'_> {
                 domain,
                 size.degree,
                 size.internal_knots,
-                size.inferred,
+                left,
                 notes,
             )?;
             (size.degree, size.penalty_order, knotspec)
@@ -375,7 +383,6 @@ impl Smooth<'_> {
                 knotspec,
                 double_penalty: self.double_penalty()?,
                 identifiability,
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions,
             },
         })
@@ -494,7 +501,6 @@ impl Smooth<'_> {
                     BSplineIdentifiability::default(),
                     BSplineIdentifiabilityContext { periodic: true, ..Default::default() },
                 )?,
-                boundary: OneDimensionalBoundary::Cyclic { start, end },
                 boundary_conditions: Default::default(),
             },
         })
@@ -556,7 +562,6 @@ impl Smooth<'_> {
         let mut order: Vec<usize> = (0..dim).collect();
         order.sort_by_key(|&axis| self.cols[axis]);
         let mut marginalspecs = Vec::with_capacity(dim);
-        let mut periods = Vec::with_capacity(dim);
         for &axis in &order {
             let in_margin = |error: String| format!("tensor margin {axis}: {error}");
             let x = self.column(self.cols[axis]);
@@ -603,8 +608,6 @@ impl Smooth<'_> {
                 && degrees[axis].is_none_or(|degree| degree == CR_MARGIN_DEGREE)
                 && penalty_orders[axis].is_none_or(|order| order == CR_MARGIN_PENALTY_ORDER)
                 && k > 2;
-            let mut boundary = OneDimensionalBoundary::Open;
-            let mut period = None;
             let knotspec = if let Some(wrap) = wraps[axis] {
                 let (start, length) = if cyclic[axis] {
                     wrap.or_observed(range)
@@ -612,12 +615,9 @@ impl Smooth<'_> {
                     wrap.declared(range.0, &self.vars[axis])
                 }
                 .map_err(in_margin)?;
-                let end = start + length;
-                boundary = OneDimensionalBoundary::Cyclic { start, end };
-                period = Some(length);
                 // A margin is never refined on its own.
                 BSplineKnotSpec::PeriodicUniform {
-                    data_range: (start, end),
+                    data_range: (start, start + length),
                     num_basis: k,
                     adaptive: false,
                 }
@@ -643,13 +643,8 @@ impl Smooth<'_> {
                 // The one ridge acts on the null space the margins share.
                 double_penalty: false,
                 identifiability: BSplineIdentifiability::None,
-                boundary,
                 boundary_conditions: BSplineBoundaryConditions::default(),
             });
-            periods.push(period);
-        }
-        if periods.iter().all(Option::is_none) {
-            periods.clear();
         }
         let identifiability = parse_choice(
             options,
@@ -664,7 +659,6 @@ impl Smooth<'_> {
             feature_cols: order.iter().map(|&axis| self.cols[axis]).collect(),
             spec: TensorBSplineSpec {
                 marginalspecs,
-                periods,
                 double_penalty: self.double_penalty()?,
                 // Centring every margin leaves the main effects out.
                 identifiability: identifiability.unwrap_or(match self.kind {

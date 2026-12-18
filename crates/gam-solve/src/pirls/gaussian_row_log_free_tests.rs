@@ -87,7 +87,6 @@ fn gaussian_row_without_eager_log_is_bit_identical() {
         ResponseFamily::Gaussian,
         InverseLink::Standard(StandardLink::Identity),
     ));
-    let inverse_link = InverseLink::Standard(StandardLink::Identity);
     // (y, η, prior weight): ordinary rows, then each fallback edge.
     let cases: &[(f64, f64, f64)] = &[
         (0.3, -1.7, 1.0),
@@ -116,7 +115,6 @@ fn gaussian_row_without_eager_log_is_bit_identical() {
                 y,
                 eta,
                 &likelihood,
-                &inverse_link,
                 prior_weight,
                 log_measure_scale,
             )

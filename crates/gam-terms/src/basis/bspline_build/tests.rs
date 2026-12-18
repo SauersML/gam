@@ -274,7 +274,6 @@ fn a_natural_spline_takes_no_other_condition_at_an_end() {
         knotspec: BSplineKnotSpec::NaturalCubicRegression { knots: Array1::linspace(0.0, 1.0, 6) },
         double_penalty: true,
         identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions {
             left: BSplineEndpointBoundaryCondition::Clamped,
             right: BSplineEndpointBoundaryCondition::Free,

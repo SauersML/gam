@@ -6,7 +6,7 @@ use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 use gam_problem::FailureCategory;
 use gam_runtime::resource::MemoryGovernor;
 use gam_solve::rho_optimizer::OuterCriterionCertificate;
-use gam_terms::smooth::{AdaptiveResolution, LoneSmooth, NeededSizes, ScoredSize};
+use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
 use rayon::prelude::*;
 
 /// Grow every formula-default smooth basis while the converged fits' own
@@ -31,7 +31,8 @@ use rayon::prelude::*;
 ///   of the curve or surface, whatever its knots, so its two sizes have priors of one kind
 ///   without being nested: they only have to cover the same ranges with the same penalties and
 ///   null space ([`gam_terms::smooth::realized_basis_nests`]). So a curve on the fullest
-///   intervals can change to fewer even knots;
+///   intervals can change to fewer even knots, and one with a given number of knots at the
+///   quantiles to as many even ones;
 /// * the candidate's ceiling lies below the incumbent's floor
 ///   ([`CriterionBounds`]), both at the scale that the rows show
 ///   ([`certified_gain`]); a difference inside their errors is not evidence
@@ -494,7 +495,7 @@ fn needed_sizes(
     data: &Dataset,
     limit: &AdaptiveResolution,
     working: &gam_terms::smooth::WorkingData<'_>,
-    alone: impl Fn(&AdaptiveResolution) -> Option<LoneSmooth>,
+    alone: impl Fn(&AdaptiveResolution) -> Option<TermCollectionSpec>,
     larger: impl Fn(&AdaptiveResolution) -> Option<AdaptiveResolution>,
 ) -> Result<Option<NeededSizes>, gam_terms::basis::BasisError> {
     if let AdaptiveResolution::InternalKnots(limit) = limit {
@@ -512,7 +513,7 @@ fn needed_sizes(
     let mut scores = Vec::new();
     while let Some(size) = next.filter(|_| asks_for_a_larger_size(&scores)) {
         let score = match alone(&size) {
-            Some(smooth) => gam_terms::smooth::smooth_score(&smooth, working)?,
+            Some(model) => gam_terms::smooth::score_alone(data.values.view(), &model, working)?,
             None => None,
         };
         let Some(score) = score else {
@@ -975,10 +976,7 @@ fn open_term(
         }
         _ => support.clone(),
     };
-    let alone = |size: &AdaptiveResolution| {
-        let model = model_alone(result, basis, term_index, data, size)?;
-        LoneSmooth::build(values, &model).ok()
-    };
+    let alone = |size: &AdaptiveResolution| model_alone(result, basis, term_index, data, size);
     let larger = |size: &AdaptiveResolution| {
         let spare = (spare_rank + width(&current)).saturating_sub(width(size));
         chain_proposal(size, &support, directions, spare, width).map(|(size, _)| size)
@@ -1099,7 +1097,7 @@ fn adaptive_refinements(
             let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
             let next = gam_terms::smooth::refined_adaptive_resolution(&current, &support);
             let most = most.map(|size| size.resolution);
-            if let Some(proposed) = most.filter(|most| most.exceeds(&current)) {
+            if let Some(proposed) = most.filter(|most| *most != current) {
                 log::debug!("[growth] '{term_name}' {current}, evidence given up: {sizes:?}");
                 places.push(refinements.len());
                 choices.push(sizes);
@@ -1162,7 +1160,7 @@ fn adaptive_refinements(
         refinement.added_width = added_width;
         refinement.log_strength = Some(sizes[at].log_strength);
     }
-    refinements.retain(|refinement| refinement.proposed.exceeds(&refinement.current));
+    refinements.retain(|refinement| refinement.proposed != refinement.current);
     Ok(refinements)
 }
 
@@ -1170,7 +1168,7 @@ fn adaptive_refinements(
 mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FitResult, FormulaFitResult,
-        HALF_A_SPLIT, LoneSmooth, OuterCriterionCertificate, ScoredSize, StandardFitResult,
+        HALF_A_SPLIT, OuterCriterionCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
         criterion_bounds, excess_scale, fit_criterion_bounds, fit_once, joint_refinement_prefix,
         model_alone, partial_response, refit_start, sizes_within, smooth_alone, standard_result,
@@ -1180,6 +1178,7 @@ mod adaptive_spatial_resolution_tests {
     use gam_solve::rho_optimizer::{
         CriterionErrorBound, CurvatureEvidence, OuterStationarityCertificate,
     };
+    use gam_terms::smooth::LoneSmooth;
 
     fn width(resolution: &AdaptiveResolution) -> usize {
         match resolution {

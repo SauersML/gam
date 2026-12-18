@@ -5,7 +5,7 @@
 use crate::common::grid;
 use gam::terms::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotPlacement, BSplineKnotSpec,
-    OneDimensionalBoundary, PenaltySource, build_bspline_basis_1d,
+    PenaltySource, build_bspline_basis_1d,
 };
 use ndarray::{Array1, Array2};
 
@@ -15,24 +15,27 @@ fn bspline_penalties_have_norm_one_and_do_not_depend_on_the_unit() {
         // Uneven points from -3 to 3.
         let x: Array1<f64> =
             grid(200).iter().map(|t| unit * (6.0 * (0.4 * t + 0.6 * t * t) - 3.0)).collect();
-        let (boundary, identifiability) = if cyclic {
-            let boundary = OneDimensionalBoundary::Cyclic { start: -3.0 * unit, end: 3.0 * unit };
-            (boundary, BSplineIdentifiability::None)
+        let (knotspec, identifiability) = if cyclic {
+            let circle = BSplineKnotSpec::PeriodicUniform {
+                data_range: (-3.0 * unit, 3.0 * unit),
+                num_basis: 24,
+                adaptive: false,
+            };
+            (circle, BSplineIdentifiability::None)
         } else {
-            let centered = BSplineIdentifiability::WeightedSumToZero { weights: None };
-            (OneDimensionalBoundary::Open, centered)
+            let open = BSplineKnotSpec::Automatic {
+                num_internal_knots: 20,
+                placement: BSplineKnotPlacement::Uniform,
+                adaptive: false,
+            };
+            (open, BSplineIdentifiability::WeightedSumToZero { weights: None })
         };
         let spec = BSplineBasisSpec {
             degree: 3,
             penalty_order,
-            knotspec: BSplineKnotSpec::Automatic {
-                num_internal_knots: 20,
-                placement: BSplineKnotPlacement::Uniform,
-                adaptive: false,
-            },
+            knotspec,
             double_penalty: false,
             identifiability,
-            boundary,
             boundary_conditions: Default::default(),
         };
         let built = build_bspline_basis_1d(x.view(), &spec).expect("a basis");

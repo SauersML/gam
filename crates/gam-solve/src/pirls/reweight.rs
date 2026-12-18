@@ -3,7 +3,7 @@
 
 use super::{
     CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
-    PirlsStatus, WorkingModel, WorkingModelIterationInfo,
+    PirlsStatus, WorkingModel,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
     add_scaled_diagonal,
     compute_constraint_kkt_diagnostics, compute_lm_d2, constraint_geometry_is_certified,
@@ -446,12 +446,11 @@ fn certify_definite_at_mode(state: &WorkingState) -> Result<(), (f64, f64)> {
     }
 }
 
-/// Minimize the penalized objective from `beta`. `iteration_callback` hears of each accepted step.
+/// Minimize the penalized objective from `beta`.
 pub fn runworking_model_pirls<M>(
     model: &mut M,
     mut beta: Coefficients,
     options: &WorkingModelPirlsOptions,
-    mut iteration_callback: Option<&mut dyn FnMut(&WorkingModelIterationInfo)>,
 ) -> Result<WorkingModelPirlsResult, EstimationError>
 where
     M: WorkingModel + ?Sized,
@@ -561,7 +560,6 @@ where
     }
     let mut lastgradient_norm = f64::INFINITY;
     let mut last_deviance_change = f64::INFINITY;
-    let mut last_step_size = 0.0;
     let mut last_step_halving = 0usize;
     // The gain ratio of the last accepted step, for `final_accept_rho`.
     let mut last_iter_accept_rho: Option<f64> = None;
@@ -919,19 +917,14 @@ where
                         let candidategrad_norm = stationarity_norm(&accepted_state.gradient, &beta);
                         let deviance_change = actual_reduction;
 
-                        if let Some(observe) = iteration_callback.as_deref_mut() {
-                            observe(&WorkingModelIterationInfo {
-                                iteration: iter,
-                                deviance: accepted_state.deviance,
-                                gradient_norm: candidategrad_norm,
-                                step_size: 1.0,
-                                step_halving: attempts,
-                            });
-                        }
+                        log::trace!(
+                            "[PIRLS] iter {iter:>3} | deviance {:.6e} | |grad| \
+                             {candidategrad_norm:.3e} | trials {attempts}",
+                            accepted_state.deviance
+                        );
 
                         lastgradient_norm = candidategrad_norm;
                         last_deviance_change = deviance_change;
-                        last_step_size = 1.0;
                         last_step_halving = attempts;
                         max_abs_eta = accepted_state
                             .eta
@@ -1552,7 +1545,6 @@ where
         iterations,
         lastgradient_norm,
         last_deviance_change,
-        last_step_size,
         last_step_halving,
         max_abs_eta,
         min_penalized_deviance,

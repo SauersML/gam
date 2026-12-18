@@ -477,7 +477,7 @@ fn survival_family<'a>(
 /// - A marginal-slope model of one score without a time wiggle, score warp or
 ///   link deviation has `S = Φ(−η(q, b))`, and under a normal posterior `(q, b)`
 ///   is bivariate normal. The band is the central interval of that law
-///   ([`gam_solve::quadrature::central_response_interval_on_a_monotone_axis`]),
+///   ([`gam_solve::quadrature::central_response_interval`]),
 ///   taken on `η` and carried through the decreasing map `S = Φ(−η)`, which
 ///   preserves quantiles and keeps both ends resolved where `S` is within
 ///   rounding of a rail.

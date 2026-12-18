@@ -79,7 +79,7 @@ impl Reference {
                 "the fit at the averages of the smoothing parameters did not converge".to_string(),
             ));
         }
-        let hessian = map_hessian_to_original_basis(&pirls)?;
+        let hessian = map_hessian_to_original_basis(&pirls);
         let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
         let inverse_root = ModeInverse::of(state, &pirls, &lambdas)?.into_root();
         Ok(Self { place: Place { rho, lambdas, pirls, hessian }, inverse_root })

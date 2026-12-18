@@ -29,7 +29,7 @@ use gam_problem::{InverseLink, StandardLink};
 use gam_solve::mixture_link::state_fromspec;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-    BasisMetadata, BasisOptions, CurveFunctions, Dense, KnotSource, OneDimensionalBoundary,
+    BasisMetadata, BasisOptions, CurveFunctions, Dense, KnotSource,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
     generate_full_knot_vector_quantile, ispline_columns_varying_on, ispline_modelling_interval,
     ispline_value_and_first_derivative, quantile_knot_support,
@@ -1255,7 +1255,6 @@ fn ispline_time_penalties(
             knotspec: BSplineKnotSpec::Provided(knots.clone()),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         },
     )
@@ -3268,7 +3267,6 @@ fn time_margin_template(
             knotspec: knots,
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         },
     )

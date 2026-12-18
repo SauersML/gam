@@ -330,9 +330,8 @@ fn a_rank_is_that_of_the_factor_2959() {
     assert!(ranks(&whole_block(local.clone(), None))[0] < count);
     let penalty = whole_block(local, Some(hint));
     assert_eq!(ranks(&penalty), [count]);
-    let (found, _) =
-        canonicalize_penalty_specs_at_frozen_ranks(&[penalty], &[0], &[count], count, "test")
-            .expect("a root");
+    let found = canonicalize_penalty_specs_at_frozen_ranks(&[penalty], &[count], count, "test")
+        .expect("a root");
     let square = found[0].root.t().dot(&found[0].root);
     for (found, size) in square.diag().iter().zip(&sizes) {
         assert!((found / (size * size) - 1.0).abs() < 1e-6, "{square}");
@@ -348,14 +347,14 @@ fn a_trial_that_loses_a_charged_direction_is_refused_2469() {
     let at = |last: f64| {
         let local = turn.dot(&Array2::from_diag(&array![1.0, 0.5, last])).dot(&turn.t());
         let penalty = whole_block(local, None);
-        canonicalize_penalty_specs_at_frozen_ranks(&[penalty], &[0], &[3], 3, "test")
+        canonicalize_penalty_specs_at_frozen_ranks(&[penalty], &[3], 3, "test")
     };
     for last in [3e-17, -3e-17] {
         let refused = at(last).err().expect("a refusal");
         assert!(matches!(refused, EstimationError::TrialPointRefused { .. }), "{refused}");
         assert!(refused.to_string().contains("own rounding band"), "{refused}");
     }
-    assert_eq!(at(1e-6).expect("a penalty").0[0].root.nrows(), 3);
+    assert_eq!(at(1e-6).expect("a penalty")[0].root.nrows(), 3);
 }
 
 /// A Duchon spline has a ridge of `√ε` on its slopes, which it declares free. As charged ones they
@@ -368,7 +367,7 @@ fn a_declared_direction_is_free_though_its_eigenvalue_is_not_rounding_1561() {
     let single = array![1.0, 0.0, 0.0];
     let declare = |diagonal: &Array1<f64>, free: usize| {
         let penalty = whole_block(Array2::from_diag(diagonal), None);
-        canonicalize_penalty_specs(&[penalty], &[free], 3, "test").map(|(penalties, _)| penalties)
+        canonicalize_penalty_specs(&[penalty], &[free], 3, "test")
     };
     for (diagonal, declared, charged) in [
         (&conditioned, 0, vec![1.0, 0.5, ridge]),
@@ -377,7 +376,8 @@ fn a_declared_direction_is_free_though_its_eigenvalue_is_not_rounding_1561() {
     ] {
         let penalties = declare(diagonal, declared).expect("a penalty");
         let [penalty] = &penalties[..] else { panic!("{} penalties", penalties.len()) };
-        assert_eq!((penalty.root.nrows(), penalty.nullity), (charged.len(), 3 - charged.len()));
+        assert_eq!(penalty.root.nrows(), charged.len());
+        assert_eq!(penalty.nullity, 3 - charged.len());
         for (found, want) in penalty.positive_eigenvalues.iter().zip(&charged) {
             assert!((found - want).abs() < 1e-15, "{found} and not {want}");
         }

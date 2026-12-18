@@ -340,19 +340,9 @@ impl IsoKappaCriterion<'_> {
     /// The value alone, by the path that forms no derivative.
     fn value(&mut self, theta: &Array1<f64>) -> f64 {
         self.cache.ensure_theta(theta).unwrap_or_else(|e| panic!("design at {theta}: {e:?}"));
-        let design = self.cache.design();
+        let surface = trial_surface(self.cache.design(), None, "iso-κ gradient check: value");
         self.evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.as_ref(),
-                theta,
-                self.fixture.rho_dim,
-                None,
-                "iso-κ gradient check: value",
-                None,
-            )
+            .evaluate_cost_only(surface, theta, None)
             .unwrap_or_else(|e| panic!("value at {theta}: {e:?}"))
     }
 
@@ -371,7 +361,6 @@ impl IsoKappaCriterion<'_> {
             &mut self.evaluator,
             self.cache.design(),
             theta,
-            self.fixture.rho_dim,
             hyper_dirs,
             None,
             OuterEvalOrder::ValueAndGradient,
@@ -652,7 +641,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
             knotspec: BSplineKnotSpec::Generate { data_range: (0.0, 1.0), num_internal_knots: 4 },
             double_penalty: true,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         },
     });
@@ -688,7 +676,6 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
     let IsoKappaCriterion { cache, evaluator, .. } = fixture.criterion();
     let mut context = SpatialJointContext {
         data: fixture.data.view(),
-        rho_dim: fixture.rho_dim,
         kind: SpatialHyperKind::Isotropic,
         cache,
         evaluator,

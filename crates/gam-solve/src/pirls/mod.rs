@@ -112,7 +112,7 @@ pub use working_model_trait::WorkingModel;
 pub use state::{
     ExportedLaplaceCurvature, FirthDiagnostics, HessianCurvatureKind,
     PirlsCoordinateFrame, PirlsLinearSolvePath, PirlsResult, PirlsStatus,
-    WorkingModelIterationInfo, WorkingModelPirlsResult, WorkingState,
+    WorkingModelPirlsResult, WorkingState,
 };
 
 use loop_driver::assert_symmetric_tol;

@@ -40,19 +40,16 @@ pub(crate) enum WorkingRowRule<'a> {
 }
 
 impl<'a> WorkingRowRule<'a> {
-    pub(crate) fn new(
-        likelihood: &GlmLikelihoodSpec,
-        inverse_link: &'a InverseLink,
-    ) -> Result<Self, EstimationError> {
-        let response = &likelihood.spec.response;
-        if let Some(cell) = EdmCell::classify(response, inverse_link) {
+    pub(crate) fn new(likelihood: &'a GlmLikelihoodSpec) -> Result<Self, EstimationError> {
+        let LikelihoodSpec { response, link } = &likelihood.spec;
+        if let Some(cell) = EdmCell::classify(response, link) {
             return Ok(Self::Generic { cell, phi: fixed_glm_dispersion(likelihood)? });
         }
         let invalid = |error: gam_problem::InvalidLikelihoodScale| {
             EstimationError::InvalidInput(error.to_string())
         };
         Ok(match *response {
-            ResponseFamily::Binomial => Self::Bernoulli(inverse_link),
+            ResponseFamily::Binomial => Self::Bernoulli(link),
             ResponseFamily::Gaussian => {
                 let phi = fixed_glm_dispersion(likelihood)?;
                 let inv_phi = 1.0 / phi;
@@ -236,8 +233,7 @@ pub fn update_glmvectors_by_family(
     weights: &mut Array1<f64>,
     z: &mut Array1<f64>,
 ) -> Result<(), EstimationError> {
-    WorkingRowRule::new(likelihood, &likelihood.spec.link)?
-        .fill(y, eta, priorweights, mu, weights, z, None)
+    WorkingRowRule::new(likelihood)?.fill(y, eta, priorweights, mu, weights, z, None)
 }
 
 /// `(dW/d\eta, d^2W/d\eta^2)` of the working weight at `eta`.
@@ -247,11 +243,10 @@ pub fn update_glmvectors_by_family(
 /// and fourth derivatives of the row log-likelihood.
 pub(crate) fn computeworkingweight_derivatives_from_eta(
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     priorweights: ArrayView1<f64>,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-    let rows = WorkingRowRule::new(likelihood, inverse_link)?.rows(y, eta, priorweights)?;
+    let rows = WorkingRowRule::new(likelihood)?.rows(y, eta, priorweights)?;
     Ok((rows.iter().map(|row| row.c).collect(), rows.iter().map(|row| row.d).collect()))
 }

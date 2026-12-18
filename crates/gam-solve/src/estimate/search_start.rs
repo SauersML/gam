@@ -16,7 +16,6 @@ impl RemlState<'_> {
     /// under a reciprocal link), where no fit exists either.
     pub(crate) fn start_curvature_weights(&self) -> Result<Array1<f64>, EstimationError> {
         let mut pirls_config = self.config.as_pirls_config();
-        pirls_config.link_kind = self.runtime_inverse_link();
         self.hold_search_scale(&mut pirls_config.likelihood)?;
         pirls::start_working_weights(
             self.x(),

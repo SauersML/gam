@@ -67,11 +67,11 @@ fn analytic_hessian_candidate_screening_requires_only_first_order_evidence_2414(
     assert_eq!(objective.derivatives_asked(), [OuterEvalOrder::ValueAndGradient]);
 }
 
-/// A first-order search asks for the Hessian once, at its end (#2359). Derivatives are taken after
-/// it at the returned point alone. A Hessian that isn't the criterion's is found out there: along
-/// its direction of descent the criterion doesn't fall, and the verdict on the curvature is
-/// withdrawn (#2612, #2748). The plan names what the search walked on, which isn't the
-/// certificate's evidence (#2641).
+/// A first-order search asks for the Hessian once, at the point it returns (#2359). A Hessian that
+/// isn't the criterion's is found out there: along its direction of descent the criterion doesn't
+/// fall, and the verdict on the curvature is withdrawn (#2612, #2748). No minimum is shown then, so
+/// the slope is followed further out; otherwise no other point is looked at. The plan names what
+/// the search walked on, which isn't the certificate's evidence (#2641).
 #[test]
 fn the_hessian_is_asked_once_and_compared_with_the_criterion_2359() {
     for (bend, declared, first_order, solver) in [
@@ -95,13 +95,14 @@ fn the_hessian_is_asked_once_and_compared_with_the_criterion_2359() {
         assert_eq!(contradicted, bend != declared, "{bend} declared as {declared}: {curvature:?}");
         if first_order {
             let second = OuterEvalOrder::ValueGradientHessian;
-            let orders = objective.derivatives_asked();
-            assert_eq!(orders.iter().filter(|&&order| order == second).count(), 1, "{orders:?}");
+            let with_hessian = |(order, _): &&(OuterEvalOrder, Array1<f64>)| *order == second;
+            let asked: Vec<_> = objective.asked.iter().filter(with_hessian).collect();
+            assert!(matches!(asked[..], [(_, at)] if *at == found.rho), "{asked:?}");
             let mut after = objective.asked.iter().skip_while(|(order, _)| *order != second);
-            let elsewhere = after.find(|(order, rho)| {
+            let elsewhere = after.any(|(order, rho)| {
                 *order != OuterEvalOrder::Value && *rho != found.rho
             });
-            assert_eq!(elsewhere, None);
+            assert_eq!(elsewhere, contradicted);
         }
     }
 }

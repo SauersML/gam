@@ -200,6 +200,11 @@ mod tests {
     }
 
     #[test]
+    fn saved_survival_marginal_slope_posterior_of_a_smooth_slope_on_each_score() {
+        check("Surv(entry, exit, event) ~ x", "slope(z, s(x)) + slope(z2, s(x))", false, None);
+    }
+
+    #[test]
     fn saved_survival_marginal_slope_posterior_of_two_scores_with_an_estimated_law() {
         check("Surv(entry, exit, event) ~ x", "slope(z, x) + slope(z2, 1)", true, None);
     }

@@ -11,16 +11,18 @@
 //! have the same `N`, so its Gram matrix is a constant that no comparison of them sees.
 //!
 //! The ratios `g/s` do not depend on the coefficients that describe a function. So a smooth is
-//! scored in those of its builder, and never gets the ones it would have in a model.
+//! scored in those of its builder, and never gets the ones it would have in a model. A spline that
+//! is no more than its kernel is scored from that one ([`super::kernel_score`]), without a design.
 
+use super::kernel_score::KernelSmooth;
 use super::{
-    LocalSmoothTermBuild, TermCollectionSpec, WorkingData, build_single_local_smooth_term,
+    TermCollectionSpec, WorkingData, build_single_local_smooth_term,
     plan_joint_spatial_centers_for_term_blocks, term_collection_has_global_intercept,
 };
-use crate::basis::{ActivePenalty, BasisError, BasisWorkspace, PenaltySource};
+use crate::basis::{ActivePenalty, BasisBuildResult, BasisError, PenaltySource};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
-use gam_linalg::matrix::LinearOperator;
+use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 use gam_linalg::triangular::{
     back_substitution_lower_transpose, forward_substitution_lower_matrix,
     forward_substitution_lower_vector,
@@ -281,7 +283,7 @@ pub struct SmoothScore {
 /// The only smooth of a model, in the coefficients of its builder.
 #[derive(Clone)]
 pub struct LoneSmooth {
-    pub smooth: LocalSmoothTermBuild,
+    pub smooth: BasisBuildResult,
     /// Whether the model has a constant beside it.
     pub level: bool,
 }
@@ -294,12 +296,37 @@ impl LoneSmooth {
     ) -> Result<Self, BasisError> {
         let terms = std::slice::from_ref(&model.smooth_terms);
         let planned = plan_joint_spatial_centers_for_term_blocks(data, terms)?;
-        let mut workspace = BasisWorkspace::new();
         Ok(Self {
-            smooth: build_single_local_smooth_term(data, &planned[0][0], &mut workspace)?,
+            smooth: build_single_local_smooth_term(data, &planned[0][0])?,
             level: term_collection_has_global_intercept(model),
         })
     }
+}
+
+/// The score of the only smooth of `model` at the rows of `values` ([`smooth_score`]). `None` also
+/// for a size that the smooth can't have.
+pub fn score_alone(
+    values: ArrayView2<'_, f64>,
+    model: &TermCollectionSpec,
+    data: &WorkingData<'_>,
+) -> Result<Option<SmoothScore>, BasisError> {
+    if term_collection_has_global_intercept(model) {
+        let terms = std::slice::from_ref(&model.smooth_terms);
+        let Ok(planned) = plan_joint_spatial_centers_for_term_blocks(values, terms) else {
+            return Ok(None);
+        };
+        if let Ok(Some(kernel)) = KernelSmooth::of(values, &planned[0][0]) {
+            let response = Response::new(data);
+            let Some(matrices) = Matrices::of_kernel(&kernel, &response)? else {
+                return Ok(None);
+            };
+            return matrices.score(&response, data, 1.0);
+        }
+    }
+    let Ok(alone) = LoneSmooth::build(values, model) else {
+        return Ok(None);
+    };
+    smooth_score(&alone, data)
 }
 
 /// The score of a smooth, and the constant beside it, for `data`. The ridge on the smooth's
@@ -313,16 +340,138 @@ pub fn smooth_score(
     alone: &LoneSmooth,
     data: &WorkingData<'_>,
 ) -> Result<Option<SmoothScore>, BasisError> {
-    let Some((model, normalization)) = SpectralModel::new(alone, data)? else {
+    let response = Response::new(data);
+    let Some((matrices, normalization)) = Matrices::of_columns(alone, &response)? else {
         return Ok(None);
     };
-    Ok(model.best_evidence().map(|best| SmoothScore {
-        value: best.value,
-        resolution: model.resolution(),
-        log_strength: best.rho - normalization.ln(),
-        edf: best.free,
-        met: data.is_met_by(best.misfit),
-    }))
+    matrices.score(&response, data, normalization)
+}
+
+/// The response under its weights.
+struct Response {
+    weights: Array1<f64>,
+    total: f64,
+    /// The response from its mean.
+    centered: Array1<f64>,
+    /// That times its weight.
+    weighted: Array1<f64>,
+}
+
+impl Response {
+    fn new(data: &WorkingData<'_>) -> Self {
+        let weights = data.weights.to_owned();
+        let total = weights.sum();
+        let mean = weights.dot(&data.response) / total;
+        let centered = data.response.mapv(|y| y - mean);
+        let weighted = &weights * &centered;
+        Self { weights, total, centered, weighted }
+    }
+}
+
+/// What a score reads of the functions of a smooth and the constant.
+struct Matrices {
+    /// The Cholesky factor of `see·G + bend·S`. The two numbers give each matrix a mean diagonal
+    /// of one, so that neither hides the other.
+    lower: Array2<f64>,
+    /// `bend·S`.
+    bending: Array2<f64>,
+    /// The product of each function with the weighted response.
+    moments: Array1<f64>,
+    /// The number of functions that the penalty leaves free.
+    lines: usize,
+    see: f64,
+    bend: f64,
+}
+
+impl Matrices {
+    /// `None` where the rows and the penalty leave a direction open.
+    fn new(
+        gram: &Array2<f64>,
+        penalty: &Array2<f64>,
+        moments: Array1<f64>,
+        lines: usize,
+    ) -> Option<Self> {
+        let size = gram.nrows() as f64;
+        let [see, bend] = [gram, penalty].map(|matrix| size / matrix.diag().sum());
+        let bending = penalty * bend;
+        let factor = (gram * see + &bending).cholesky(Side::Lower).ok()?;
+        Some(Self { lower: factor.lower_triangular(), bending, moments, lines, see, bend })
+    }
+
+    /// The free polynomials of a kernel have the constant.
+    fn of_kernel(kernel: &KernelSmooth, response: &Response) -> Result<Option<Self>, BasisError> {
+        let (gram, moments) = kernel.sums(response.weights.view(), response.weighted.view())?;
+        let (size, lines) = kernel.size();
+        let mut penalty = Array2::eye(size);
+        penalty.slice_mut(s![..lines, ..lines]).fill(0.0);
+        Ok(Self::new(&gram, &penalty, moments, lines))
+    }
+
+    /// With the normalization of the penalty.
+    fn of_columns(
+        LoneSmooth { smooth, level }: &LoneSmooth,
+        response: &Response,
+    ) -> Result<Option<(Self, f64)>, BasisError> {
+        let ridge = |penalty: &&ActivePenalty| {
+            matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace)
+        };
+        let (ridges, shape): (Vec<_>, Vec<_>) = smooth.active_penalties.iter().partition(ridge);
+        let [penalty] = shape[..] else {
+            return Ok(None);
+        };
+        let design = &smooth.design;
+        let lines = design.ncols() - penalty.info.effective_rank;
+        if ridges.iter().any(|ridge| ridge.info.effective_rank > lines) {
+            return Ok(None);
+        }
+        let gram = design.diag_xtw_x(&response.weights).map_err(BasisError::InvalidInput)?;
+        let moments = design.apply_transpose(&response.weighted);
+        let matrices = Self::new(&gram, &penalty.matrix, moments, lines).map(|matrices| {
+            let matrices = if *level { matrices.beside_level(design, response) } else { matrices };
+            (matrices, penalty.info.normalization_scale)
+        });
+        Ok(matrices)
+    }
+
+    /// With the constant as one more function, unless it is one of the smooth's own lines.
+    fn beside_level(self, design: &DesignMatrix, response: &Response) -> Self {
+        let Self { mut lower, mut bending, mut moments, mut lines, see, bend } = self;
+        // The smooth's best copy of the constant. If it misses nothing, the smooth has the
+        // constant. The bound is the one that a model decides this by.
+        let Response { weights, total, weighted, .. } = response;
+        let row = design.apply_transpose(weights) * see;
+        let row = forward_substitution_lower_vector(&lower, &row);
+        let copy = back_substitution_lower_transpose(&lower, &row);
+        let missed = weights.dot(&design.apply(&copy).mapv(|value| (1.0 - value).powi(2)));
+        if missed > f64::EPSILON * total {
+            let left = see * missed + copy.dot(&bending.dot(&copy));
+            let size = lower.nrows();
+            lower = with_last_row(&lower, &row, left.sqrt());
+            bending = with_last_row(&bending, &Array1::zeros(size), 0.0);
+            moments = moments.iter().copied().chain([weighted.sum()]).collect();
+            lines += 1;
+        }
+        Self { lower, bending, moments, lines, see, bend }
+    }
+
+    /// The best evidence of the smooth, whose penalty was divided by `normalization`.
+    fn score(
+        &self,
+        response: &Response,
+        data: &WorkingData<'_>,
+        normalization: f64,
+    ) -> Result<Option<SmoothScore>, BasisError> {
+        let Some(model) = SpectralModel::new(self, response, data)? else {
+            return Ok(None);
+        };
+        Ok(model.best_evidence().map(|best| SmoothScore {
+            value: best.value,
+            resolution: model.resolution(),
+            log_strength: best.rho - normalization.ln(),
+            edf: best.free,
+            met: data.is_met_by(best.misfit),
+        }))
+    }
 }
 
 /// A direction in which the rows and the penalty are diagonal.
@@ -349,63 +498,21 @@ struct SpectralModel {
 }
 
 impl SpectralModel {
-    /// The model with the normalization of its penalty.
     fn new(
-        LoneSmooth { smooth, level }: &LoneSmooth,
+        matrices: &Matrices,
+        response: &Response,
         data: &WorkingData<'_>,
-    ) -> Result<Option<(Self, f64)>, BasisError> {
-        let ridge = |penalty: &&ActivePenalty| {
-            matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace)
-        };
-        let (ridges, shape): (Vec<_>, Vec<_>) = smooth.active_penalties.iter().partition(ridge);
-        let [penalty] = shape[..] else {
-            return Ok(None);
-        };
-        let design = &smooth.design;
-        let mut size = design.ncols();
-        let mut lines = size - penalty.info.effective_rank;
-        if ridges.iter().any(|ridge| ridge.info.effective_rank > lines) {
-            return Ok(None);
-        }
-        let weights = data.weights.to_owned();
-        let total = weights.sum();
-        let mean = weights.dot(&data.response) / total;
-        let centered = data.response.mapv(|y| y - mean);
-        let weighted = &weights * &centered;
-        let gram = design.diag_xtw_x(&weights).map_err(BasisError::InvalidInput)?;
-        // Each of the two with a mean diagonal of one, so that neither hides the other.
-        let [see, bend] = [&gram, &penalty.matrix].map(|matrix| size as f64 / matrix.diag().sum());
-        let mut bending = &penalty.matrix * bend;
-        let Ok(factor) = (&gram * see + &bending).cholesky(Side::Lower) else {
-            return Ok(None);
-        };
-        let mut lower = factor.lower_triangular();
-        let mut moments = design.apply_transpose(&weighted);
-        if *level {
-            // The smooth's best copy of the constant. If it misses nothing, the constant is one of
-            // the smooth's own lines. The bound is the one that a model decides this by.
-            let row = design.apply_transpose(&weights) * see;
-            let row = forward_substitution_lower_vector(&lower, &row);
-            let copy = back_substitution_lower_transpose(&lower, &row);
-            let missed = weights.dot(&design.apply(&copy).mapv(|value| (1.0 - value).powi(2)));
-            if missed > f64::EPSILON * total {
-                let left = see * missed + copy.dot(&bending.dot(&copy));
-                lower = with_last_row(&lower, &row, left.sqrt());
-                bending = with_last_row(&bending, &Array1::zeros(size), 0.0);
-                moments = moments.iter().copied().chain([weighted.sum()]).collect();
-                size += 1;
-                lines += 1;
-            }
-        }
-        let half = forward_substitution_lower_matrix(&lower, &bending);
-        let whole = forward_substitution_lower_matrix(&lower, half.t());
+    ) -> Result<Option<Self>, BasisError> {
+        let &Matrices { ref lower, ref bending, ref moments, lines, see, bend } = matrices;
+        let half = forward_substitution_lower_matrix(lower, bending);
+        let whole = forward_substitution_lower_matrix(lower, half.t());
         let (shares, axes) = whole
             .eigh(Side::Lower)
             .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
-        let moments = axes.t().dot(&forward_substitution_lower_vector(&lower, &moments));
-        let error = size as f64 * f64::EPSILON;
+        let moments = axes.t().dot(&forward_substitution_lower_vector(lower, moments));
+        let error = lower.nrows() as f64 * f64::EPSILON;
         let free = moments.iter().take(lines).map(|moment| see * moment * moment);
-        let spread = weighted.dot(&centered) - free.sum::<f64>();
+        let spread = response.weighted.dot(&response.centered) - free.sum::<f64>();
         let penalized: Vec<Direction> = shares
             .iter()
             .zip(&moments)
@@ -424,7 +531,7 @@ impl SpectralModel {
             return Ok(None);
         }
         let observations = data.rows();
-        let model = Self {
+        Ok(Some(Self {
             penalized,
             lines,
             spread,
@@ -432,8 +539,7 @@ impl SpectralModel {
             noise: Noise { bounds: data.scale, freedom: observations - lines as f64 },
             range: (least + log_gradient_resolution(), most - log_gradient_resolution()),
             errors: [error / see, error / bend],
-        };
-        Ok(Some((model, penalty.info.normalization_scale)))
+        }))
     }
 }
 
