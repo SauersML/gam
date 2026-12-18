@@ -94,6 +94,16 @@ def test_every_public_name_has_an_entry_in_the_reference():
     assert sorted(missing) == ["gamfit.__version__"]
 
 
+def test_the_table_of_commands_is_complete():
+    source = (ROOT / "crates/gam-cli/src/main/cli_args.rs").read_text(encoding="utf-8")
+    commands = re.search(r"^pub(?:\(crate\))? enum Command \{\n(.*?)^\}", source, re.MULTILINE | re.DOTALL)
+    assert commands, "the command line has no enum Command"
+    names = re.findall(r"^    ([A-Z]\w+)\(", commands[1], re.MULTILINE)
+    page = (DOCS_DIR / "cli.md").read_text(encoding="utf-8")
+    listed = re.findall(r"^\| `gam ([a-z-]+)", page, re.MULTILINE)
+    assert sorted(listed) == sorted(re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower() for name in names)
+
+
 def test_nav_and_index_reach_every_page():
     """A page is either in the site's nav or it does not belong in docs/."""
     nav = _nav_pages()

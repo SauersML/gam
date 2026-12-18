@@ -106,6 +106,11 @@ whether a standard normal is good enough. To decide yourself, set
 | `"global-empirical"` | Estimated once for everyone. |
 | `"conditional-location-scale"` | Estimated, with mean and spread that change with the covariates. |
 
+With the last one the model uses the score less its mean, divided by its spread, both at
+the person's covariates. `model.latent_conditional_residual(new)` returns that number,
+and `None` for a model with another distribution. If its spread in new data is far from
+one, the score behaves differently there.
+
 ## More options
 
 - **Several scores** (survival only): write one term per score in `slope_formula`,
