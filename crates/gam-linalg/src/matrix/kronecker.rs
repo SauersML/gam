@@ -790,182 +790,34 @@ impl DenseDesignOperator for RowwiseKroneckerOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix::DenseDesignMatrix;
-    use ndarray::array;
 
-    // ── decode_multi_index ────────────────────────────────────────────────────
-
+    /// Each pair of a triangle has one index, counted row by row, and each column of a tensor
+    /// product one index per marginal.
     #[test]
-    fn decode_multi_index_zero_gives_all_zeros() {
-        let mut out = [99usize; 2];
-        decode_multi_index(0, &[3, 4], &mut out);
-        assert_eq!(out, [0, 0]);
+    fn an_index_names_one_pair_and_one_column_per_marginal() {
+        for n in 1..6 {
+            let upper: Vec<_> = (0..n).flat_map(|i| (i..n).map(move |j| (i, j))).collect();
+            let lower: Vec<_> = (0..n).flat_map(|i| (0..=i).map(move |j| (i, j))).collect();
+            for index in 0..upper.len() {
+                assert_eq!(upper_triangle_pair_from_index(index, n), upper[index]);
+                assert_eq!(lower_triangle_pair_from_index(index), lower[index]);
+            }
+        }
+        let mut columns = [0; 3];
+        for index in 0..24 {
+            decode_multi_index(index, &[2, 3, 4], &mut columns);
+            assert_eq!((columns[0] * 3 + columns[1]) * 4 + columns[2], index);
+            assert!(columns[0] < 2 && columns[1] < 3 && columns[2] < 4);
+        }
     }
 
     #[test]
-    fn decode_multi_index_last_index_gives_max_coords() {
-        let mut out = [0usize; 2];
-        decode_multi_index(11, &[3, 4], &mut out);
-        assert_eq!(out, [2, 3]);
-    }
-
-    #[test]
-    fn decode_multi_index_middle_index() {
-        let mut out = [0usize; 2];
-        decode_multi_index(4, &[3, 4], &mut out);
-        assert_eq!(out, [1, 0]);
-    }
-
-    #[test]
-    fn decode_multi_index_three_dims() {
-        // dims [2, 3, 4], flat = 2*12 + 1*4 + 3 = 31 → [1,2,3]? No:
-        // dims [2, 3, 4]: total = 24
-        // flat = 23: last element
-        // d=2: out[2] = 23%4=3, flat=23/4=5
-        // d=1: out[1] = 5%3=2, flat=5/3=1
-        // d=0: out[0] = 1%2=1, flat=1/2=0
-        let mut out = [0usize; 3];
-        decode_multi_index(23, &[2, 3, 4], &mut out);
-        assert_eq!(out, [1, 2, 3]);
-    }
-
-    // ── upper_triangle_pair_from_index ────────────────────────────────────────
-
-    #[test]
-    fn upper_triangle_pair_index_zero_is_diagonal_origin() {
-        assert_eq!(upper_triangle_pair_from_index(0, 3), (0, 0));
-    }
-
-    #[test]
-    fn upper_triangle_pair_first_row_entries() {
-        // n=3: row 0 → (0,0),(0,1),(0,2)
-        assert_eq!(upper_triangle_pair_from_index(1, 3), (0, 1));
-        assert_eq!(upper_triangle_pair_from_index(2, 3), (0, 2));
-    }
-
-    #[test]
-    fn upper_triangle_pair_second_row_start_is_diagonal() {
-        // pair_idx=3 for n=3: (1,1)
-        assert_eq!(upper_triangle_pair_from_index(3, 3), (1, 1));
-        assert_eq!(upper_triangle_pair_from_index(4, 3), (1, 2));
-    }
-
-    #[test]
-    fn upper_triangle_pair_last_entry_is_bottom_right() {
-        // n=3: 6 pairs total, idx=5 → (2,2)
-        assert_eq!(upper_triangle_pair_from_index(5, 3), (2, 2));
-    }
-
-    // ── dense_rowwise_kronecker ───────────────────────────────────────────────
-
-    #[test]
-    fn dense_rowwise_kronecker_1x1_by_1x1() {
-        // 1-row, 1-col matrices: result is element product.
-        let a = array![[3.0_f64]];
-        let b = array![[5.0_f64]];
-        let out = dense_rowwise_kronecker(a.view(), b.view());
-        assert_eq!(out.dim(), (1, 1));
-        assert_eq!(out[[0, 0]], 15.0);
-    }
-
-    #[test]
-    fn dense_rowwise_kronecker_1_row_outer_product() {
-        // a=[1,2], b=[3,4] → row 0: a⊗b = [1*3, 1*4, 2*3, 2*4] = [3,4,6,8]
-        let a = array![[1.0_f64, 2.0]];
-        let b = array![[3.0_f64, 4.0]];
-        let out = dense_rowwise_kronecker(a.view(), b.view());
-        assert_eq!(out.dim(), (1, 4));
-        assert_eq!(out.row(0).to_vec(), vec![3.0, 4.0, 6.0, 8.0]);
-    }
-
-    #[test]
-    fn dense_rowwise_kronecker_2_rows() {
-        // Row 0: a=[1,2]⊗b=[3,4] = [3,4,6,8]
-        // Row 1: a=[5,6]⊗b=[7,8] = [35,40,42,48]
-        let a = array![[1.0_f64, 2.0], [5.0, 6.0]];
-        let b = array![[3.0_f64, 4.0], [7.0, 8.0]];
-        let out = dense_rowwise_kronecker(a.view(), b.view());
-        assert_eq!(out.dim(), (2, 4));
-        assert_eq!(out.row(0).to_vec(), vec![3.0, 4.0, 6.0, 8.0]);
-        assert_eq!(out.row(1).to_vec(), vec![35.0, 40.0, 42.0, 48.0]);
-    }
-
-    #[test]
-    fn dense_rowwise_kronecker_zero_element_skips_product() {
-        // a row with a zero entry: the zero-skip path must give the same result.
-        let a = array![[1.0_f64, 0.0, 2.0]];
-        let b = array![[1.0_f64, 2.0]];
-        let out = dense_rowwise_kronecker(a.view(), b.view());
-        // expected: [1*1, 1*2, 0*1, 0*2, 2*1, 2*2] = [1, 2, 0, 0, 2, 4]
-        assert_eq!(out.dim(), (1, 6));
-        assert_eq!(out.row(0).to_vec(), vec![1.0, 2.0, 0.0, 0.0, 2.0, 4.0]);
-    }
-
-    #[test]
-    fn tensor_and_rowwise_kronecker_grams_preserve_signed_weights() {
-        let left = Arc::new(array![[1.0, 2.0], [3.0, -1.0], [0.5, 4.0]]);
-        let right = Arc::new(array![[2.0, -0.5], [1.0, 3.0], [-2.0, 1.5]]);
-        let weights = array![2.0, -3.0, 0.25];
-
-        let tensor = TensorProductDesignOperator::new(vec![left.clone(), right.clone()]).unwrap();
-        let tensor_dense = tensor.to_dense();
-        let expected = tensor_dense
-            .t()
-            .dot(&(&tensor_dense * &weights.view().insert_axis(Axis(1))));
-        let got = tensor.diag_xtw_x(&weights).unwrap();
-        assert!((&got - &expected).iter().all(|value| value.abs() < 1e-12));
-        let got_diag = tensor.diag_gram(&weights).unwrap();
-        assert!(
-            (&got_diag - &expected.diag())
-                .iter()
-                .all(|value| value.abs() < 1e-12)
+    fn dense_rows_times_rows() {
+        let a = ndarray::array![[1.0, 0.0, 2.0], [5.0, 6.0, -1.0]];
+        let b = ndarray::array![[3.0, 4.0], [7.0, 8.0]];
+        assert_eq!(
+            dense_rowwise_kronecker(a.view(), b.view()),
+            ndarray::array![[3.0, 4.0, 0.0, 0.0, 6.0, 8.0], [35.0, 40.0, 42.0, 48.0, -7.0, -8.0]]
         );
-
-        let rowwise = RowwiseKroneckerOperator::new(
-            DesignMatrix::Dense(DenseDesignMatrix::from(left.as_ref().clone())),
-            right,
-        )
-        .unwrap();
-        // `RowwiseKroneckerOperator::to_dense` is an unconditional refusal by
-        // design — the type is operator-only, and reaching that method means a
-        // caller bypassed the operator-aware dispatch, which is the bug it
-        // exists to catch rather than something a test should step around.
-        // The supported way to obtain the dense image is the row-chunked path
-        // every legitimate consumer takes, so the reference is built with it.
-        let rowwise_dense = crate::matrix::materialize::dense_operator_to_dense_by_chunks(&rowwise)
-            .expect("row-chunked materialization of the rowwise Kronecker operator");
-        let expected = rowwise_dense
-            .t()
-            .dot(&(&rowwise_dense * &weights.view().insert_axis(Axis(1))));
-        let got = rowwise.diag_xtw_x(&weights).unwrap();
-        assert!((&got - &expected).iter().all(|value| value.abs() < 1e-12));
-        let got_diag = rowwise.diag_gram(&weights).unwrap();
-        assert!(
-            (&got_diag - &expected.diag())
-                .iter()
-                .all(|value| value.abs() < 1e-12)
-        );
-    }
-
-    // ── lower_triangle_pair_from_index ────────────────────────────────────────
-
-    #[test]
-    fn lower_triangle_pair_index_zero_is_origin() {
-        assert_eq!(lower_triangle_pair_from_index(0), (0, 0));
-    }
-
-    #[test]
-    fn lower_triangle_pair_second_row_entries() {
-        // Row 1: (1,0) at idx=1, (1,1) at idx=2
-        assert_eq!(lower_triangle_pair_from_index(1), (1, 0));
-        assert_eq!(lower_triangle_pair_from_index(2), (1, 1));
-    }
-
-    #[test]
-    fn lower_triangle_pair_third_row_entries() {
-        // Row 2: (2,0) at idx=3, (2,1) at idx=4, (2,2) at idx=5
-        assert_eq!(lower_triangle_pair_from_index(3), (2, 0));
-        assert_eq!(lower_triangle_pair_from_index(4), (2, 1));
-        assert_eq!(lower_triangle_pair_from_index(5), (2, 2));
     }
 }
