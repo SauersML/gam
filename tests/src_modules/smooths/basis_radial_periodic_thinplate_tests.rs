@@ -169,7 +169,6 @@ fn double_penalty_spec(
         },
         double_penalty: true,
         identifiability,
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions,
     }
 }
@@ -222,16 +221,13 @@ fn double_penalty_on_centered_cyclic_basis_ships_the_fundamental_harmonic_ridge(
     let spec = BSplineBasisSpec {
         degree: 3,
         penalty_order: 2,
-        knotspec: BSplineKnotSpec::Generate {
+        knotspec: BSplineKnotSpec::PeriodicUniform {
             data_range: (0.0, 1.0),
-            num_internal_knots: 8,
+            num_basis: 12,
+            adaptive: false,
         },
         double_penalty: true,
         identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-        boundary: OneDimensionalBoundary::Cyclic {
-            start: 0.0,
-            end: 1.0,
-        },
         boundary_conditions: BSplineBoundaryConditions::default(),
     };
     let result = build_bspline_basis_1d(x.view(), &spec)
@@ -288,16 +284,13 @@ fn double_penalty_on_uncentered_cyclic_basis_ships_the_null_function_ridge() {
     let spec = BSplineBasisSpec {
         degree: 3,
         penalty_order: 2,
-        knotspec: BSplineKnotSpec::Generate {
+        knotspec: BSplineKnotSpec::PeriodicUniform {
             data_range: (0.0, 1.0),
-            num_internal_knots: 8,
+            num_basis: 12,
+            adaptive: false,
         },
         double_penalty: true,
         identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Cyclic {
-            start: 0.0,
-            end: 1.0,
-        },
         boundary_conditions: BSplineBoundaryConditions::default(),
     };
     let result = build_bspline_basis_1d(x.view(), &spec)
@@ -365,7 +358,6 @@ fn test_clamped_bspline_curvature_penalty_null_space_is_exactly_linear() {
         },
         double_penalty: false,
         identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions::default(),
     };
     let built = build_bspline_basis_1d(x.view(), &spec).unwrap();
@@ -435,7 +427,6 @@ fn test_bspline_identifiability_weighted_sum_tozero_respects_weights() {
         identifiability: BSplineIdentifiability::WeightedSumToZero {
             weights: Some(weights.clone()),
         },
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions::default(),
     };
 

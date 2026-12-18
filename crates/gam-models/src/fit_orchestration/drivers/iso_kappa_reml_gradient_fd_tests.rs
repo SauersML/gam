@@ -1319,7 +1319,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
                     },
                     double_penalty: true,
                     identifiability: gam_terms::basis::BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: gam_terms::basis::BSplineBoundaryConditions::default(),
                 },
             },

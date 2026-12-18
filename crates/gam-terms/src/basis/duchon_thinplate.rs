@@ -282,7 +282,7 @@ fn build_duchon_basis_uncached(
     // A cyclic boundary is a closed axis. Only its length matters, because the kernel depends on
     // the distance around the circle.
     let periods = match spec.boundary.period() {
-        Some((_, _, period)) => vec![Some(period)],
+        Some(period) => vec![Some(period)],
         None => spec.periodic.clone().unwrap_or_default(),
     };
     if periods.iter().any(Option::is_some) {

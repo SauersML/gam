@@ -405,7 +405,6 @@ fn periodic_splines_wrap_around() {
             double_penalty,
             identifiability,
             boundary_conditions: Default::default(),
-            boundary: OneDimensionalBoundary::Open,
         };
         let basis = build_bspline_basis_1d(x.view(), &spec).expect("a basis");
         let design = basis.design.to_dense();

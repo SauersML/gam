@@ -3,7 +3,7 @@ mod adaptive_bounded_duchon_tests {
     use super::*;
     use gam_terms::basis::{
         BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-        OneDimensionalBoundary, PenaltySource,
+        PenaltySource,
     };
     use ndarray::array;
 
@@ -34,7 +34,6 @@ mod adaptive_bounded_duchon_tests {
                     double_penalty: true,
                     identifiability: BSplineIdentifiability::None,
                     boundary_conditions: BSplineBoundaryConditions::default(),
-                    boundary: OneDimensionalBoundary::Open,
                 },
             },
             shape: ShapeConstraint::None.into(),

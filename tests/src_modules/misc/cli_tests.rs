@@ -1434,7 +1434,6 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
                         },
                         double_penalty: false,
                         identifiability: BSplineIdentifiability::default(),
-                        boundary: OneDimensionalBoundary::Open,
                         boundary_conditions: BSplineBoundaryConditions::default(),
                     },
                 },

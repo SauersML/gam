@@ -14,7 +14,7 @@ use super::{
 };
 use crate::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError,
-    BasisMetadata, CurveFunctions, OneDimensionalBoundary,
+    BasisMetadata, CurveFunctions,
 };
 use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
@@ -274,9 +274,7 @@ fn open_bspline_chart_obstruction(spec: &BSplineBasisSpec) -> Option<&'static st
     // condition where its ends meet, the coefficients of a cubic regression spline are values at
     // the knots, between which it can overshoot, and conditions at the ends change the
     // coefficients.
-    if matches!(&spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-        || !matches!(&spec.boundary, OneDimensionalBoundary::Open)
-    {
+    if matches!(&spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. }) {
         return Some(
             "a periodic spline cannot be monotone without being constant, and its cyclic \
              coefficient chart has no open control polygon",

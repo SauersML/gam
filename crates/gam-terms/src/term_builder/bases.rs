@@ -307,7 +307,6 @@ impl Smooth<'_> {
                     knotspec,
                     double_penalty: self.double_penalty()?,
                     identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: Default::default(),
                 },
                 flavour,
@@ -375,7 +374,6 @@ impl Smooth<'_> {
                 knotspec,
                 double_penalty: self.double_penalty()?,
                 identifiability,
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions,
             },
         })
@@ -494,7 +492,6 @@ impl Smooth<'_> {
                     BSplineIdentifiability::default(),
                     BSplineIdentifiabilityContext { periodic: true, ..Default::default() },
                 )?,
-                boundary: OneDimensionalBoundary::Cyclic { start, end },
                 boundary_conditions: Default::default(),
             },
         })
@@ -602,7 +599,6 @@ impl Smooth<'_> {
                 && degrees[axis].is_none_or(|degree| degree == CR_MARGIN_DEGREE)
                 && penalty_orders[axis].is_none_or(|order| order == CR_MARGIN_PENALTY_ORDER)
                 && k > 2;
-            let mut boundary = OneDimensionalBoundary::Open;
             let knotspec = if let Some(wrap) = wraps[axis] {
                 let (start, length) = if cyclic[axis] {
                     wrap.or_observed(range)
@@ -610,11 +606,9 @@ impl Smooth<'_> {
                     wrap.declared(range.0, &self.vars[axis])
                 }
                 .map_err(in_margin)?;
-                let end = start + length;
-                boundary = OneDimensionalBoundary::Cyclic { start, end };
                 // A margin is never refined on its own.
                 BSplineKnotSpec::PeriodicUniform {
-                    data_range: (start, end),
+                    data_range: (start, start + length),
                     num_basis: k,
                     adaptive: false,
                 }
@@ -640,7 +634,6 @@ impl Smooth<'_> {
                 // The one ridge acts on the null space the margins share.
                 double_penalty: false,
                 identifiability: BSplineIdentifiability::None,
-                boundary,
                 boundary_conditions: BSplineBoundaryConditions::default(),
             });
         }

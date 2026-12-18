@@ -1526,7 +1526,6 @@ mod function_space_null_shrinkage_tests {
             },
             double_penalty: true,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions {
                 left: BSplineEndpointBoundaryCondition::Clamped,
                 right: BSplineEndpointBoundaryCondition::Free,
@@ -1557,7 +1556,6 @@ mod function_space_null_shrinkage_tests {
             },
             double_penalty: true,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions {
                 left: BSplineEndpointBoundaryCondition::Clamped,
                 right: BSplineEndpointBoundaryCondition::Free,

@@ -6,7 +6,7 @@ use super::shape_constraints::shape_constraint_rows;
 use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
     BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
-    MaternIdentifiability, OneDimensionalBoundary,
+    MaternIdentifiability,
     SphericalSplineIdentifiability, coefficients_orthogonal_to, design_constraint_cross,
     positive_spectral_frame_from_gram,
 };
@@ -1551,7 +1551,7 @@ pub(crate) fn factor_by_level_slope_axes(
         SmoothBasisSpec::BSpline1D { feature_col, spec }
             if spec.degree >= 1
                 && spec.penalty_order >= 2
-                && matches!(spec.boundary, OneDimensionalBoundary::Open)
+                && !matches!(spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
                 && spec.boundary_conditions == BSplineBoundaryConditions::default() =>
         {
             vec![*feature_col]
@@ -1984,7 +1984,6 @@ mod sparse_transform_tests {
             },
             double_penalty: false,
             identifiability: crate::basis::BSplineIdentifiability::None,
-            boundary: Default::default(),
             boundary_conditions: Default::default(),
         };
         let spec = crate::smooth::TensorBSplineSpec {

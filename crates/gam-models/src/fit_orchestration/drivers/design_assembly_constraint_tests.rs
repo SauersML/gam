@@ -674,7 +674,6 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
                     },
                     double_penalty: false,
                     identifiability: BSplineIdentifiability::default(),
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: BSplineBoundaryConditions::default(),
                 },
             },
@@ -726,7 +725,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
                 },
                 double_penalty: false,
                 identifiability: BSplineIdentifiability::default(),
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: BSplineBoundaryConditions::default(),
             },
         },
@@ -923,7 +921,6 @@ fn periodic_bspline_margin_wraps_exactly_at_period() {
         double_penalty: false,
         identifiability: BSplineIdentifiability::None,
         boundary_conditions: Default::default(),
-        boundary: OneDimensionalBoundary::Open,
     };
     let built = build_bspline_basis_1d(x.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "periodic bspline", e));
     let dense = built.design.to_dense();
@@ -968,7 +965,6 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
         double_penalty: false,
         identifiability: BSplineIdentifiability::None,
         boundary_conditions: Default::default(),
-        boundary: OneDimensionalBoundary::Open,
     };
     let spec_hour = BSplineBasisSpec {
         degree: 3,
@@ -981,7 +977,6 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
         double_penalty: false,
         identifiability: BSplineIdentifiability::None,
         boundary_conditions: Default::default(),
-        boundary: OneDimensionalBoundary::Open,
     };
     let spec_collection = TermCollectionSpec {
         linear_terms: vec![],
@@ -1267,7 +1262,6 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
                         },
                         double_penalty: false,
                         identifiability: BSplineIdentifiability::None,
-                        boundary: OneDimensionalBoundary::Open,
                         boundary_conditions: BSplineBoundaryConditions::default(),
                     },
                 },

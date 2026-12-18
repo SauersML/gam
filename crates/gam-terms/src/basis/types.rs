@@ -113,24 +113,20 @@ impl MaternNu {
     }
 }
 
-/// Whether a smooth of one covariate ends or goes round.
+/// Whether a Duchon smooth of one covariate ends or goes round.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub enum OneDimensionalBoundary {
     #[default]
     Open,
-    /// The two ends are one point: `x` and `x + (end − start)` give the same row, and B-splines
-    /// agree there up to their derivative `degree − 1`.
+    /// The two ends are one point: `x` and `x + (end − start)` give the same row.
     Cyclic { start: f64, end: f64 },
 }
 
 impl OneDimensionalBoundary {
-    pub(crate) fn period(&self) -> Option<(f64, f64, f64)> {
+    pub(crate) fn period(&self) -> Option<f64> {
         match *self {
-            OneDimensionalBoundary::Open => None,
-            OneDimensionalBoundary::Cyclic { start, end } if end > start => {
-                Some((start, end, end - start))
-            }
-            OneDimensionalBoundary::Cyclic { .. } => None,
+            OneDimensionalBoundary::Cyclic { start, end } if end > start => Some(end - start),
+            OneDimensionalBoundary::Cyclic { .. } | OneDimensionalBoundary::Open => None,
         }
     }
 }
@@ -142,7 +138,8 @@ pub enum BSplineKnotSpec {
         data_range: (f64, f64),
         num_internal_knots: usize,
     },
-    /// Equally spaced around the loop `[data_range.0, data_range.1)`. `num_basis` must be at least
+    /// Equally spaced around the loop `[data_range.0, data_range.1)`, whose ends are one point: the
+    /// splines agree there up to their derivative `degree − 1`. `num_basis` must be at least
     /// `degree + 1`, or a function would meet itself.
     PeriodicUniform {
         data_range: (f64, f64),
@@ -192,7 +189,6 @@ pub struct BSplineBasisSpec {
     pub knotspec: BSplineKnotSpec,
     pub double_penalty: bool,
     pub identifiability: BSplineIdentifiability,
-    pub boundary: OneDimensionalBoundary,
     pub boundary_conditions: BSplineBoundaryConditions,
 }
 

@@ -13,7 +13,7 @@ use gam::families::bms::{
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::survival::lognormal_kernel::FrailtySpec;
 use gam::terms::basis::{
-    BSplineBasisSpec, BSplineBoundaryConditions, BSplineKnotSpec, OneDimensionalBoundary,
+    BSplineBasisSpec, BSplineBoundaryConditions, BSplineKnotSpec,
 };
 use gam::terms::smooth::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, SpatialLengthScaleOptimizationOptions,
@@ -80,7 +80,6 @@ fn build_problem(n: usize, flex: bool) -> (Array2<f64>, BernoulliMarginalSlopeTe
                 },
                 double_penalty: false,
                 identifiability: Default::default(),
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: BSplineBoundaryConditions::default(),
             },
         },

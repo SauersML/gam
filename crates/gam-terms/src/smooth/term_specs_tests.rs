@@ -322,7 +322,7 @@ mod spatial_psi_bound_coordinate_tests {
 mod tensor_function_space_runtime_tests {
     use super::*;
     use crate::basis::{
-        BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, OneDimensionalBoundary,
+        BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     };
     use ndarray::array;
 
@@ -336,7 +336,6 @@ mod tensor_function_space_runtime_tests {
             },
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }
@@ -461,7 +460,6 @@ mod tensor_function_space_runtime_tests {
             },
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }
@@ -796,7 +794,6 @@ mod factor_smooth_null_component_tests {
             knotspec: BSplineKnotSpec::Provided(knots()),
             double_penalty: true,
             identifiability: BSplineIdentifiability::None,
-            boundary: crate::basis::OneDimensionalBoundary::Open,
             boundary_conditions: crate::basis::BSplineBoundaryConditions::default(),
         }
     }
@@ -1050,7 +1047,6 @@ mod factor_smooth_heldout_group_tests {
             ])),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: crate::basis::OneDimensionalBoundary::Open,
             boundary_conditions: crate::basis::BSplineBoundaryConditions::default(),
         }
     }
@@ -1147,7 +1143,6 @@ mod frozen_factor_level_collection_tests {
             ])),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: crate::basis::OneDimensionalBoundary::Open,
             boundary_conditions: crate::basis::BSplineBoundaryConditions::default(),
         }
     }

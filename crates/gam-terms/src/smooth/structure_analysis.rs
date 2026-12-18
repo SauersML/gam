@@ -149,7 +149,7 @@ pub(crate) fn analyze_smooth_ownership(smoothspecs: &[SmoothTermSpec]) -> Smooth
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::basis::{BSplineBasisSpec, BSplineKnotSpec, OneDimensionalBoundary};
+    use crate::basis::{BSplineBasisSpec, BSplineKnotSpec};
     use crate::smooth::{
         ByVariableSpec, FactorSmoothFlavour, FactorSmoothSpec, ShapeConstraint, TensorBSplineSpec,
     };
@@ -166,7 +166,6 @@ mod tests {
                 },
                 double_penalty: false,
                 identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: Default::default(),
             },
         }

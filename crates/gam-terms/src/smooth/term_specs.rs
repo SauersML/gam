@@ -3511,7 +3511,7 @@ pub(crate) fn build_single_local_smooth_term_for(
                 if let Some(declared) = spec
                     .periodic
                     .clone()
-                    .or_else(|| spec.boundary.period().map(|(_, _, period)| vec![Some(period)]))
+                    .or_else(|| spec.boundary.period().map(|period| vec![Some(period)]))
                 {
                     *periodic = Some(declared);
                 }

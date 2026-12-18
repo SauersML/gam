@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
-    BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
+    BSplineKnotSpec, BasisMetadata, CenterStrategy,
     SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
     center_strategy_spectral_basis, center_strategy_with_num_centers, count_unique_coordinate_rows,
     default_num_centers, default_spherical_harmonic_degree,
@@ -287,7 +287,6 @@ fn same_penalty(a: &crate::basis::BSplineBasisSpec, b: &crate::basis::BSplineBas
     a.degree == b.degree
         && a.penalty_order == b.penalty_order
         && a.double_penalty == b.double_penalty
-        && std::mem::discriminant(&a.boundary) == std::mem::discriminant(&b.boundary)
 }
 
 /// Whether the knots of two B-splines of one kind cover the same range.
@@ -443,23 +442,13 @@ pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolut
         ));
     }
     match basis {
-        B::BSpline1D { spec, .. } => match (&spec.knotspec, &spec.boundary) {
-            (
-                BSplineKnotSpec::Automatic {
-                    num_internal_knots: knots,
-                    adaptive: true,
-                    ..
-                },
-                OneDimensionalBoundary::Open,
-            ) => Some(AdaptiveResolution::InternalKnots(*knots)),
-            (
-                BSplineKnotSpec::PeriodicUniform {
-                    num_basis,
-                    adaptive: true,
-                    ..
-                },
-                OneDimensionalBoundary::Cyclic { .. },
-            ) => Some(AdaptiveResolution::PeriodicBasis(*num_basis)),
+        B::BSpline1D { spec, .. } => match &spec.knotspec {
+            BSplineKnotSpec::Automatic { num_internal_knots, adaptive: true, .. } => {
+                Some(AdaptiveResolution::InternalKnots(*num_internal_knots))
+            }
+            BSplineKnotSpec::PeriodicUniform { num_basis, adaptive: true, .. } => {
+                Some(AdaptiveResolution::PeriodicBasis(*num_basis))
+            }
             _ => None,
         },
         B::FactorSmooth { spec } if spec.adaptive => {

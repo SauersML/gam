@@ -70,7 +70,6 @@ mod tests {
             ),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }
@@ -81,10 +80,6 @@ mod tests {
                 data_range: (-0.4 * scale, 1.6 * scale),
                 num_basis: 9,
                 adaptive: false,
-            },
-            boundary: OneDimensionalBoundary::Cyclic {
-                start: -0.4 * scale,
-                end: 1.6 * scale,
             },
             ..open_marginal(scale)
         }
