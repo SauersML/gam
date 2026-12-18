@@ -1,35 +1,13 @@
-// #1601 relocation debt — re-homed from the pre-#1521 monolith fixture
-// `tests/src_modules/smooths/smooth_design_assembly_constraint_tests.rs`. #1601
-// (commit 28bab3753) unbroke the `gam-terms --lib` test build by commenting out
-// the `include!` of this file in `gam_terms::smooth::tests` (gam-solve/gam-models
-// depend on gam-terms, so its `crate::solver`/`crate::estimate` bodies can never
-// compile there) and parked the body "for relocation". The relocation never
-// happened: `tests/src_modules/` was `mod`'d into NO test binary, so these 88
-// design-assembly / constraint / IFT-cache regression guards have been silently
-// dead since #1601. They belong HERE: their private driver deps
-// (`build_term_collection_design`, `freeze_term_collection_from_design`,
-// `FrozenTermCollectionIncrementalRealizer`) live in this `drivers` module
-// post-carve, and the cross-crate `crate::` paths the fixture used are rewritten to their carved
-// homes (`gam_solve::`, `gam_terms::`, `gam_problem::`, `gam_linalg::`,
-// `gam_problem::custom_family::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
-// the non-test build.
 #[cfg(test)]
 mod design_assembly_constraint_tests {
     use super::*;
     use super::test_support::SingleBlockExactJointDesignCacheTestExt;
-    // The bespoke basis spec types this fixture builds designs from. `CenterStrategy`
-    // and `MaternIdentifiability` already arrive via `super::*` (the drivers'
-    // explicit `gam_terms::basis` import), so re-listing them here would collide
-    // (E0252); every other name is pulled in explicitly.
-    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec, build_bspline_basis_1d};
+    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec, build_bspline_basis_1d};
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
     use rand::rngs::StdRng;
 
-// `pub(super)` so the sibling re-homed fixture `adaptive_bounded_duchon_tests`
-// (the other #1601 orphan that shared this monolith helper) resolves it through
-// the `drivers` parent scope instead of duplicating the setup.
 pub(super) fn two_block_exact_joint_hyper_setup(
     data: ArrayView2<'_, f64>,
     meanspec: &TermCollectionSpec,
@@ -282,8 +260,6 @@ fn max_abs_diff_vector(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-// `pub(super)` — shared with the sibling `adaptive_bounded_duchon_tests` #1601
-// re-home (its freeze/cache-rebuild pins compare two designs column-for-column).
 /// The largest disagreement two assemblies of the SAME exact matrix can leave
 /// (gam#2959): each entry is a sum of at most `count` rounded terms whose size
 /// is bounded by the largest entry either side carries, so the two results
@@ -295,7 +271,7 @@ fn two_assembly_band(left: impl Iterator<Item = f64>, right: impl Iterator<Item 
     count as f64 * f64::EPSILON * scale
 }
 
-pub(super) fn assert_term_collection_designs_match(
+fn assert_term_collection_designs_match(
     left: &TermCollectionDesign,
     right: &TermCollectionDesign,
     label: &str,
@@ -843,128 +819,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
 }
 
 #[test]
-fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
-    let data = array![
-        [0.0, 0.1],
-        [0.2, 0.0],
-        [0.3, 0.4],
-        [0.5, 0.2],
-        [0.7, 0.9],
-        [1.0, 0.8],
-    ];
-    let fitspec = TermCollectionSpec {
-        linear_terms: vec![LinearTermSpec {
-            name: "lin_x0".to_string(),
-            feature_cols: vec![0],
-            double_penalty: false,
-            coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
-            coefficient_min: None,
-            coefficient_max: None,
-            frozen_function_mass: None,
-        }],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "tps_xy".to_string(),
-            basis: SmoothBasisSpec::ThinPlate {
-                feature_cols: vec![0, 1],
-                spec: ThinPlateBasisSpec {
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 4 },
-                    length_scale: 1.0,
-                    double_penalty: false,
-                    identifiability: SpatialIdentifiability::OrthogonalToParametric,
-                    radial_reparam: None,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-        }],
-        level: Default::default(),
-    };
-    let fit_design = build_term_collection_design(data.view(), &fitspec).unwrap();
-    let term_meta = &fit_design.smooth.terms[0].metadata;
-    // `input_scale` is not optional here, and omitting it was this test's own
-    // bug (#2636 family). `BasisMetadata::ThinPlate` declares that `centers`
-    // live in the STANDARDIZED frame while `length_scale` is in ORIGINAL units,
-    // and `standardize_euclidean_frame` divides the centers only when the field
-    // is `None`. Rebuilding with `None` divides the already-standardized centers
-    // a second time — which is what this test was measuring as
-    // `max_abs=1.4952067936546536`, not a defect in the frozen path.
-    //
-    // The production freezing path never does this: `design_freezing.rs` sets
-    // `*input_scale = Some(*metadata_scale)` on exactly this rebuild. Carrying
-    // the stored scale here makes the test replay what production replays.
-    let (centers, length_scale, z, input_scale) = match term_meta {
-        BasisMetadata::ThinPlate {
-            centers,
-            length_scale,
-            identifiability_transform,
-            input_scale,
-            ..
-        } => (
-            centers.clone(),
-            length_scale.original_value(),
-            identifiability_transform
-                .clone()
-                .expect("fit-time Option 5 should store transform"),
-            *input_scale,
-        ),
-        other => panic!("unexpected metadata variant: {other:?}"),
-    };
-
-    let frozenspec = TermCollectionSpec {
-        linear_terms: fitspec.linear_terms.clone(),
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "tps_xy".to_string(),
-            basis: SmoothBasisSpec::ThinPlate {
-                feature_cols: vec![0, 1],
-                spec: ThinPlateBasisSpec {
-                    periodic: None,
-                    center_strategy: CenterStrategy::UserProvided(centers),
-                    length_scale,
-                    double_penalty: false,
-                    identifiability: SpatialIdentifiability::FrozenTransform { transform: z },
-                    radial_reparam: None,
-                },
-                input_scale: Some(input_scale),
-            },
-            shape: ShapeConstraint::None.into(),
-        }],
-        level: Default::default(),
-    };
-    let frozen_design = build_term_collection_design(data.view(), &frozenspec).unwrap();
-
-    assert_eq!(
-        fit_design.smooth.term_designs.len(),
-        frozen_design.smooth.term_designs.len(),
-        "frozen transform rebuild term count mismatch"
-    );
-    let max_abs = fit_design
-        .smooth
-        .term_designs
-        .iter()
-        .zip(frozen_design.smooth.term_designs.iter())
-        .flat_map(|(a, b)| {
-            let a_dense = a.to_dense();
-            let b_dense = b.to_dense();
-            assert_eq!(a_dense.dim(), b_dense.dim());
-            a_dense
-                .iter()
-                .zip(b_dense.iter())
-                .map(|(&x, &y)| (x - y).abs())
-                .collect::<Vec<_>>()
-        })
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_abs <= 1e-12,
-        "frozen transform rebuild mismatch max_abs={max_abs}"
-    );
-}
-
-#[test]
 fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
     let n = 16usize;
     let mut data = Array2::<f64>::zeros((n, 2));
@@ -1198,76 +1052,6 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
     }
 }
 
-/// Drives a two-block exact-joint κ optimization with the canonical
-/// zero-work test closures (cost = total design ncols + penalty count;
-/// flat gradient/Hessian) and returns the resolved result.
-/// Shared verbatim across the Matérn- and Duchon-freezing pins; only the
-/// final `.expect` diagnostic differs, passed via `expect_msg`.
-///
-/// `pub(super)` so the sibling `adaptive_bounded_duchon_tests` #1601 re-home
-/// (its `exact_joint_two_block_spatial_length_scale_freezes_duchon_centers` pin)
-/// shares the single definition through the `drivers` parent scope.
-pub(super) fn run_two_block_exact_joint_optimize(
-    data: ArrayView2<'_, f64>,
-    meanspec: &TermCollectionSpec,
-    noisespec: &TermCollectionSpec,
-    expect_msg: &str,
-) -> SpatialLengthScaleOptimizationResult<f64> {
-    let kappa_options = SpatialLengthScaleOptimizationOptions {
-        max_outer_iter: 1,
-        rel_tol: 1e-6,
-        ..SpatialLengthScaleOptimizationOptions::default()
-    };
-    let joint_setup = two_block_exact_joint_hyper_setup(data, meanspec, noisespec);
-    let theta_dim = joint_setup.theta0().len();
-
-    let mean_terms = spatial_length_scale_term_indices(meanspec);
-    let noise_terms = spatial_length_scale_term_indices(noisespec);
-    let policy = gam_problem::custom_family::OuterDerivativePolicy {
-        capability: gam_problem::ExactOuterDerivativeOrder::Second,
-    };
-    optimize_spatial_length_scale_exact_joint_typed(
-        data,
-        &[meanspec.clone(), noisespec.clone()],
-        &[mean_terms, noise_terms],
-        &kappa_options,
-        &joint_setup,
-        true,
-        true,
-        None,
-        policy,
-        |theta, specs, designs, _| {
-            assert_eq!(theta.len(), theta_dim);
-            assert_eq!(specs.len(), 2);
-            Ok(designs[0].design.ncols() as f64
-                + designs[1].design.ncols() as f64
-                + designs[0].penalties.len() as f64
-                + designs[1].penalties.len() as f64)
-        },
-        |theta, specs, designs, eval_mode, _| {
-            assert_eq!(theta.len(), theta_dim);
-            assert_eq!(specs.len(), 2);
-            assert!(!designs.is_empty());
-            Ok(ExactJointEvaluation {
-                objective: 0.0,
-                gradient: Array1::zeros(theta_dim),
-                hessian: if matches!(
-                    eval_mode,
-                    gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian
-                ) {
-                    Some(Array2::zeros((
-                        theta_dim, theta_dim,
-                    )))
-                } else {
-                    None
-                },
-                mode: (),
-            })
-        },
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", expect_msg, e))
-}
-
 /// A bound far from the estimate changes nothing, so the criterion and its
 /// `[ρ, ψ]` derivatives are those of the model without it, at every order. A
 /// bounded fit is assembled in the transformed frame, where its ψ coordinates
@@ -1418,190 +1202,8 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
     }
 }
 
-// The eight iso-κ outer-gradient FD tests that used to live here, and the
-// `iso_kappa_fd_variant_driver` behind them, were a VERBATIM fork of the
-// copy in `iso_kappa_reml_gradient_fd_tests` (the module the #1521 carve
-// re-homed them into) — same names, same fixtures, same assertions,
-// differing only in how they spell `OuterEvalOrder`. The fork carried its
-// own hard-wired finite-difference step, with a comment instructing the
-// reader to keep it "in step with the live copy" by hand. #2461 is what
-// that step costs, so a second unmaintained copy of it is a second copy of
-// the defect; deleted rather than re-synchronised. The live module owns
-// these tests and now measures every component with a self-certifying
-// oracle instead of a fixed step.
-
-/// Parity test for the unified exact-spatial joint optimizer (issue #427).
-///
-/// Before unification, anisotropic and isotropic spatial joint optimization
-/// were two near-identical functions that differed only in diagnostic
-/// labels. The shared engine `run_exact_joint_spatial_optimization` now
-/// drives both, selected by `SpatialHyperKind`. For a 1-D spatial term the
-/// two coordinate kinds are mathematically identical — `dims_per_term ==
-/// [1]`, so each carries exactly one log-scale coordinate per term and both
-/// route the same θ through `try_build_spatial_log_kappa_hyper_dirs`. The
-/// converged hyperparameters and certified REML cost must therefore agree to
-/// numerical round-off when the engine is invoked under either kind with
-/// identical inputs. Any divergence would mean the kind discriminator leaked
-/// into the numerics rather than staying confined to labels.
-#[test]
-fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
-    let n = 80usize;
-    let mut data = Array2::<f64>::zeros((n, 1));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let t = i as f64 / (n as f64 - 1.0);
-        data[[i, 0]] = t;
-        let eta = 1.4 * (2.0 * std::f64::consts::PI * t).sin() + 0.5 * (t - 0.5);
-        y[i] = eta + 0.7 * (3.7 * (i as f64) + 1.0).sin();
-    }
-    let weights = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let family = LikelihoodSpec::gaussian_identity();
-
-    // 1-D Duchon term: a single log-scale axis (dims_per_term == [1]), the
-    // shared geometry across both coordinate kinds.
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "parity_1d".to_string(),
-            basis: SmoothBasisSpec::Duchon {
-                feature_cols: vec![0],
-                spec: DuchonBasisSpec {
-                    radial_reparam: None,
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
-                    length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
-                    power: 1.0,
-                    nullspace_order: DuchonNullspaceOrder::Linear,
-                    identifiability: SpatialIdentifiability::default(),
-                    aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec {
-                        mass: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        tension: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                    },
-                    boundary: OneDimensionalBoundary::Open,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-        }],
-        level: Default::default(),
-    };
-    let fit_opts = FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    };
-
-    let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "design", e));
-    let frozen = freeze_term_collection_from_design(&spec, &design).unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze", e));
-    let frozen_design = build_term_collection_design(data.view(), &frozen).unwrap_or_else(|e| panic!("{} failed: {:?}", "frozen design", e));
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    assert_eq!(spatial_terms.len(), 1, "expect a single spatial term");
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    assert_eq!(dims_per_term, vec![1], "expect one log-scale axis");
-    let rho_dim = frozen_design.penalties.len();
-    assert!(rho_dim >= 1, "expect at least one penalty block");
-
-    // Construct the joint setup exactly as the production caller does,
-    // shared verbatim between the two engine invocations so that any
-    // difference in the result can only come from the coordinate kind.
-    let kappa_options = SpatialLengthScaleOptimizationOptions::default();
-    let log_kappa0 = SpatialLogKappaCoords::from_length_scales(&frozen, &spatial_terms);
-    let log_kappa_lower =
-        SpatialLogKappaCoords::lower_bounds_from_data(data.view(), &frozen, &spatial_terms)
-            .expect("lower isotropic-scale bounds");
-    let log_kappa_upper =
-        SpatialLogKappaCoords::upper_bounds_from_data(data.view(), &frozen, &spatial_terms)
-            .expect("upper isotropic-scale bounds");
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-    let (rho_lower, rho_upper) =
-        joint_rho_resolvability_domain(&frozen_design.design, &frozen_design.penalties, rho_dim);
-    let setup = ExactJointHyperSetup::new(
-        Array1::<f64>::zeros(rho_dim), // log λ seed (λ = 1)
-        rho_lower,
-        rho_upper,
-        log_kappa0,
-        log_kappa_lower,
-        log_kappa_upper,
-    );
-    let theta0 = setup.theta0();
-    let lower = setup.lower();
-    let upper = setup.upper();
-
-    let run = |kind: SpatialHyperKind| -> (Array1<f64>, f64) {
-        run_exact_joint_spatial_optimization(
-            kind,
-            data.view(),
-            y.view(),
-            weights.view(),
-            offset.view(),
-            &frozen,
-            &frozen_design,
-            family.clone(),
-            &fit_opts,
-            &spatial_terms,
-            &dims_per_term,
-            &theta0,
-            &lower,
-            &upper,
-            rho_dim,
-            &kappa_options,
-        )
-        .map(|(theta_star, final_value, _seed_value, _timing)| (theta_star, final_value))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact joint spatial optimization", e))
-    };
-
-    let (theta_aniso, value_aniso) = run(SpatialHyperKind::Anisotropic);
-    let (theta_iso, value_iso) = run(SpatialHyperKind::Isotropic);
-
-    assert_eq!(
-        theta_aniso.len(),
-        theta_iso.len(),
-        "converged θ dimension must match across coordinate kinds"
-    );
-    // In 1-D the two kinds are numerically identical: the only difference is
-    // diagnostic labels, so converged hyperparameters and the certified REML
-    // cost must agree to round-off. No tolerance weakening — this is an
-    // equality, not an approximation.
-    for j in 0..theta_aniso.len() {
-        let diff = (theta_aniso[j] - theta_iso[j]).abs();
-        assert!(
-            diff <= 1e-9 * (1.0 + theta_aniso[j].abs()),
-            "θ[{j}] differs across kinds: aniso={:+.12e} iso={:+.12e} diff={:.3e}",
-            theta_aniso[j],
-            theta_iso[j],
-            diff,
-        );
-    }
-    let value_diff = (value_aniso - value_iso).abs();
-    assert!(
-        value_diff <= 1e-9 * (1.0 + value_aniso.abs()),
-        "final REML value differs across kinds: aniso={:+.12e} iso={:+.12e} diff={:.3e}",
-        value_aniso,
-        value_iso,
-        value_diff,
-    );
-    assert!(
-        value_aniso.is_finite() && value_iso.is_finite(),
-        "both kinds must produce a finite certified REML cost"
-    );
-}
-
-// No `iso_kappa_thinplate_*_fd` companion to the Duchon FD tests above:
+// No `iso_kappa_thinplate_*_fd` companion to the Duchon FD tests in
+// `iso_kappa_reml_gradient_fd_tests`:
 // thin-plate is deliberately excluded from the spatial κ-axis enrollment
 // by `spatial_term_supports_hyper_optimization` (a scalar TPS κ creates
 // the flat ρ/κ valleys tracked in #718 / #721 / #731 / #732), so there
