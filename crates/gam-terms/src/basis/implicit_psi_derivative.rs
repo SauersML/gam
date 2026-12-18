@@ -1093,28 +1093,6 @@ impl ImplicitDesignPsiDerivative {
         }
     }
 
-    /// Batched `unproject` for a (p_out × rank) coefficient matrix.
-    /// Returns (n_knots × rank) via two BLAS3 matmuls — the same algebra as
-    /// `unproject`, but amortized across all rank columns of `u`. Used by
-    /// `forward_mul_matrix` so per-axis trace evaluations can be a single
-    /// chunked GEMM rather than rank-many `forward_mul` calls.
-    pub fn unproject_matrix(&self, u: &ArrayView2<f64>) -> Array2<f64> {
-        assert_eq!(u.nrows(), self.p_out());
-        // Step 1: undo full identifiability transform → (p_after_pad, rank).
-        let after_full = match &self.full_ident_transform {
-            Some(zf) => fast_ab(zf, u),
-            None => u.to_owned(),
-        };
-        // Step 2: drop polynomial padding rows → (p_constrained, rank).
-        let p_constrained = self.p_constrained();
-        let smooth_part = after_full.slice(s![..p_constrained, ..]);
-        // Step 3: undo kernel constraint Z → (n_knots, rank).
-        match &self.ident_transform {
-            Some(z) => fast_ab(z, &smooth_part),
-            None => smooth_part.to_owned(),
-        }
-    }
-
     /// Compute (∂X/∂ψ_d)^T v for a given axis d and vector v of length n.
     ///
     /// Returns a vector of length p_out (total basis dimension after all transforms).
@@ -1864,11 +1842,8 @@ impl ImplicitDesignPsiDerivative {
         Ok(self.project_matrix_rows(raw))
     }
 
-    /// Like `row_chunk_with_kernel` but returns the raw (chunk × n_knots)
-    /// kernel scalars without the identifiability/padding projection. Used
-    /// by `forward_mul_matrix`, which does the projection on the rank side
-    /// instead (`unproject_matrix(F)`) so the (n × p_out) projected
-    /// derivative is never materialized for large-scale row counts.
+    /// `row_chunk_with_kernel` before the projection onto the identified
+    /// columns: (chunk × n_knots).
     pub(crate) fn row_chunk_with_kernel_raw<G>(
         &self,
         rows: std::ops::Range<usize>,
@@ -1927,12 +1902,8 @@ impl ImplicitDesignPsiDerivative {
         Ok(self.project_matrix_rows(raw))
     }
 
-    /// Raw (chunk × n_knots) first-order kernel scalars for axis d, without
-    /// the identifiability/padding projection. Pairs with `unproject_matrix`
-    /// in `forward_mul_matrix`: the kernel scalars stay in raw knot space
-    /// while the rank side (F) is unprojected to knot space, so the per-chunk
-    /// GEMM is (chunk × n_knots) · (n_knots × rank) rather than (chunk × p_out)
-    /// · (p_out × rank). Saves both flops and a (chunk × p_out) intermediate.
+    /// `row_chunk_first` before the projection onto the identified columns:
+    /// (chunk × n_knots).
     pub fn row_chunk_first_raw(
         &self,
         axis: usize,
