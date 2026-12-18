@@ -164,6 +164,24 @@ impl FixedRowSpaceProjector {
         Ok(self.constraint_coordinates.dot(&range_cross.t()))
     }
 
+    /// `D′` and `R′` of the block `D = X − C·R` with `CᵀD = 0`, when `C` moves too. `rest` is `D′`
+    /// without the term `C·R′`, and `owed` is `−CᵀD′`, which `CᵀD = 0` gives from `C′` and `D`:
+    ///
+    /// `D′ = rest − Q(Qᵀrest + Kᵀowed)` and `R′ = K(Qᵀrest + Kᵀowed)` with `C·K = Q`.
+    ///
+    /// A second derivative has the same form with more products in `rest` and `owed`. The rank of
+    /// `C` must not change on the way.
+    pub(crate) fn derivative_of_rest(
+        &self,
+        mut rest: Array2<f64>,
+        owed: &Array2<f64>,
+    ) -> (Array2<f64>, Array2<f64>) {
+        let coordinates =
+            fast_atb(&self.range_basis, &rest) + fast_atb(&self.constraint_coordinates, owed);
+        rest -= &fast_ab(&self.range_basis, &coordinates);
+        (rest, fast_ab(&self.constraint_coordinates, &coordinates))
+    }
+
     /// The rows `rows` of `Q`.
     pub(crate) fn range_rows(&self, rows: std::ops::Range<usize>) -> ArrayView2<'_, f64> {
         self.range_basis.slice(s![rows, ..])

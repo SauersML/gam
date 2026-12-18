@@ -231,7 +231,7 @@ impl ModeLine {
         let joint = point.options().joint_penalties.as_deref();
         let has_a_volume = joint.is_some_and(|joint| joint.volume().is_some());
         let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(
-            criterion_observation_count(point.specs()),
+            point.observations(),
         );
         let Some(resolution) =
             resolution.filter(|_| point.may_have_several_modes() && !has_a_volume)

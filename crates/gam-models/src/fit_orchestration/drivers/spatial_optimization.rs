@@ -1532,6 +1532,9 @@ struct FrozenTermCollectionIncrementalRealizer<'d> {
     /// to skip redundant canonical-penalty rebuilds and cache wipes when
     /// the outer BFGS loop probes the same ψ twice in a row.
     design_revision: u64,
+    /// The smooths rebuilt since the whole design was put together. A trial that is refused at a
+    /// later smooth leaves them here for the next one.
+    moved: Vec<usize>,
 }
 
 impl<'d> std::fmt::Debug for FrozenTermCollectionIncrementalRealizer<'d> {
@@ -1597,6 +1600,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             penalty_ranges,
             spatial_realization_geometry: vec![None; geometry_slots],
             design_revision: 0,
+            moved: Vec::new(),
         })
     }
 
@@ -1612,7 +1616,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         &self.design
     }
 
-    /// Realize a new ψ on every named term.
+    /// Realize a new ψ on every named term, and on the smooths that gave up columns to one of them.
     ///
     /// Typed, not stringly (gam#2760): a trial ψ at which the collection's model
     /// cannot be realized is a DOMAIN WALL the outer search retreats from, while
@@ -1637,17 +1641,41 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             ));
         }
 
-        let mut any_changed = false;
         for (slot, &term_idx) in term_indices.iter().enumerate() {
-            any_changed |= self.apply_log_kappa_to_term(term_idx, log_kappa.term_slice(slot))?;
+            let before = self.spec.smooth_terms.get(term_idx).map(|term| term.basis.clone());
+            let had_geometry =
+                self.spatial_realization_geometry.get(term_idx).is_some_and(Option::is_some);
+            match self.apply_log_kappa_to_term(term_idx, log_kappa.term_slice(slot)) {
+                Ok(true) => self.moved.push(term_idx),
+                Ok(false) => {}
+                Err(error) => {
+                    // The design still has the old scale. If the spec had the new one, the next
+                    // request for this trial would find nothing to do and price the old design.
+                    if let (Some(term), Some(before)) =
+                        (self.spec.smooth_terms.get_mut(term_idx), before)
+                    {
+                        term.basis = before;
+                        if !had_geometry {
+                            self.spatial_realization_geometry[term_idx] = None;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
         }
 
-        if any_changed {
+        if !self.moved.is_empty() {
+            place_followers(&self.spec.smooth_terms, &mut self.design.smooth, &self.moved)
+                .map_err(|e| {
+                    let trial = format!("psi={:?}", log_kappa.as_array());
+                    collection_gauge_placement_error("a smooth beside it", &trial, e)
+                })?;
             self.refresh_full_design_operator()
                 .map_err(EstimationError::InvalidInput)?;
             rebuild_term_collection_auxiliary_state(&self.spec, &mut self.design)
                 .map_err(EstimationError::InvalidInput)?;
             self.design_revision = self.design_revision.wrapping_add(1);
+            self.moved.clear();
         }
         Ok(())
     }
@@ -2356,6 +2384,8 @@ impl<'d> ExactJointDesignCache<'d> {
             return Ok(());
         }
 
+        // A refusal can come after some smooths have moved, so then the design is at no `theta`.
+        self.current_theta = None;
         let t_ensure = std::time::Instant::now();
         let kappa_theta_len = self.rho_dim + self.log_kappa_dim;
         if theta.len() < kappa_theta_len {

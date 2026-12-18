@@ -20,6 +20,10 @@ impl crate::custom_family::JeffreysArming for BinomialLocationScaleWiggleFamily 
 }
 
 impl CustomFamily for BinomialLocationScaleWiggleFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
     // not, but it is armed only when the unarmed fit proves it is needed (#979).
     // Always-on, it stalled the constrained binomial-wiggle + Matérn refit: the

@@ -253,9 +253,10 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         .with_tolerance(options.outer_tol)
         .with_max_iter(options.outer_max_iter)
         .with_initial_rho(rho0.clone())
-        // The criterion is a sum over the observations, and so is the scale its gradient is
-        // judged on (#1053).
-        .with_problem_size(criterion_observation_count(specs), reduced_total.max(1))
+        // Rounding grows with the rows and what the data resolve with the observations (#1053,
+        // #3192).
+        .with_problem_size(specs.first().map_or(0, |spec| spec.design.nrows()), reduced_total.max(1))
+        .with_information_count(family.observation_count(specs))
         .with_bounds(domain.lower, domain.upper)
         // Which bounds are a term's limit model, where the certificate may rail (#2954).
         .with_limit_faces(domain.lower_is_limit, domain.upper_is_limit);

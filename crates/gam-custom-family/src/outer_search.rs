@@ -122,6 +122,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for LabeledPoi
         inner_objective_may_have_several_modes(self.family)
     }
 
+    fn observations(&self) -> f64 {
+        self.family.observation_count(self.criterion.specs)
+    }
+
     fn certified_mode(
         &self,
         options: &BlockwiseFitOptions,

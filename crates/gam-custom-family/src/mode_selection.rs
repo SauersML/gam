@@ -139,6 +139,9 @@ pub(crate) trait SearchPoint {
 
     fn may_have_several_modes(&self) -> bool;
 
+    /// How many observations the criterion sums over ([`CustomFamily::observation_count`]).
+    fn observations(&self) -> f64;
+
     /// The certified mode that `options` solve from `start`, as strictly as the criterion needs it.
     fn certified_mode(
         &self,

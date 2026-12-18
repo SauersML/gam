@@ -232,6 +232,10 @@ impl BinomialMeanWiggleFamily {
 }
 
 impl CustomFamily for BinomialMeanWiggleFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
     }

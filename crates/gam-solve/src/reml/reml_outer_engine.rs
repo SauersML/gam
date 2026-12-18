@@ -50,7 +50,7 @@
 //! # Spectral Consistency Guarantee
 //!
 //! The `HessianFactorization` trait ensures that `logdet()` (used in cost) and
-//! `trace_hinv_product()` (used in gradient) are computed from the same
+//! `trace_logdet_gradient()` (used in gradient) are computed from the same
 //! internal decomposition. This eliminates the class of bugs where cost uses
 //! Cholesky-based logdet while gradient uses eigendecomposition-based traces
 //! with a different numerical threshold.
@@ -62,13 +62,8 @@
 //! exact. When materializing the operator as a dense `p × p` matrix and
 //! summing the diagonal of `H⁻¹ M` is cheap, or when a backend has a
 //! structure-aware exact path (e.g. the Takahashi-selected inverse for sparse
-//! Cholesky), that path is taken: every concrete `HessianFactorization` impl
-//! overrides `trace_hinv_operator` and the logdet cross traces natively.
-//!
-//! The operator-trace defaults of [`HessianFactorization`] densify the drift.
-//! Every backend that holds a factor overrides them with an exact projected
-//! route (dense spectral, the Cholesky backends, the tangent-projected
-//! Hessian).
+//! Cholesky), that path is taken. A backend that holds a factor of its kernel
+//! ([`HessianFactorization::trace_factor`]) projects the drift through it.
 //!
 //! The BMS / survival-marginal-slope row-trace path is exact as well. Its
 //! per-row algebra exploits a rank-r factor projection plus linearity in the

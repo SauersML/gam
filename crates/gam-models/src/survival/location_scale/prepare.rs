@@ -651,11 +651,6 @@ pub(crate) fn finalize_survival_location_scale_fit(
             .convergence_evidence()
             .outer_certificate()
             .cloned(),
-        // A `UnifiedFitResult` can only exist after its checked constructor has
-        // consumed converged inner and outer evidence. Finalization is a pure
-        // coefficient-gauge transformation, so convergence is derived from the
-        // sealed source fit rather than a second status decision.
-        outer_converged: true,
         covariance_conditional,
         covariance_corrected,
         smoothing_correction,

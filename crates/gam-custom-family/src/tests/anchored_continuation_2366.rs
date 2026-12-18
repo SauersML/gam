@@ -290,6 +290,10 @@ impl SearchPoint for Watched<'_> {
         self.point.may_have_several_modes()
     }
 
+    fn observations(&self) -> f64 {
+        self.point.observations()
+    }
+
     fn certified_mode(
         &self,
         options: &BlockwiseFitOptions,
@@ -370,7 +374,7 @@ fn follow_script(
     max_refinements: usize,
 ) -> (Result<ContinuationSeed, AnchoredContinuationRefusal>, Vec<usize>) {
     // The criterion is resolved to `1/(2n) = 1e-6`.
-    let observations = 500_000;
+    let observations = 500_000.0;
     let mut sweeps = Vec::new();
     let seed = settle_on_one_mode(observations, max_refinements, |steps| {
         sweeps.push(steps);

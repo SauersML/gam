@@ -96,12 +96,8 @@ fn scores_sizes_of(spec: &BSplineBasisSpec, internal_knots: usize) -> bool {
 /// ([`WorkingData::is_met_by`]) or whose evidence no other size betters by more
 /// than its criterion resolves.
 ///
-/// Knots in the fullest intervals reach a thin tail last. A curve that bends there as much as
-/// among most of the rows needs very many of them and few even ones, and one that bends where
-/// the rows are needs it the other way round. The prior is the same on both, so their evidences
-/// compare: where the chain of the fullest intervals asks for more than its next size, fewer
-/// even knots are scored as well. A given number of knots that nobody placed has one size, and as
-/// many even ones are its only other choice, if `limit` leaves room for them.
+/// A given number of knots that nobody placed has one size, and as many even ones are its only other
+/// choice, if `limit` leaves room for them. The prior is the same on both, so their evidences compare.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
 /// sized open B-spline of one column under `∫(f″)²`, that times a `by=` variable, or
@@ -237,24 +233,9 @@ pub fn needed_internal_knots(
     let chain = score(&sizes, placement)?;
     // Without a finite evidence the larger sizes are not known to be no better.
     let all_compared = chain.iter().all(Option::is_some);
-    let mut scored: Vec<Scored> = chain.into_iter().map_while(|size| size).collect();
-    let smallest_enough = |scored: &[Scored]| {
-        let bar = scored.iter().map(|size| size.bar).fold(f64::INFINITY, f64::min);
-        scored.iter().position(|size| size.met || size.best.value <= bar)
-    };
-    if placement == BSplineKnotPlacement::Fullest
-        && let Some(needed) = smallest_enough(&scored)
-        && needed > 1
-    {
-        let even = score(&sizes[1..needed], BSplineKnotPlacement::Uniform)?;
-        scored.extend(even.into_iter().map_while(|size| size));
-        // Of two with as many knots the better one comes first.
-        scored.sort_by(|a, b| {
-            let sizes = a.resolution.scalar().cmp(&b.resolution.scalar());
-            sizes.then_with(|| a.best.value.total_cmp(&b.best.value))
-        });
-    }
-    let Some(needed) = smallest_enough(&scored) else {
+    let scored: Vec<Scored> = chain.into_iter().map_while(|size| size).collect();
+    let bar = scored.iter().map(|size| size.bar).fold(f64::INFINITY, f64::min);
+    let Some(needed) = scored.iter().position(|size| size.met || size.best.value <= bar) else {
         let resolution = resolution_at(sizes[0], placement);
         let size = ScoredSize { resolution, log_strength: f64::NAN, loss: 0.0 };
         return Ok(Some(NeededSizes { sizes: vec![size], edf: 0.0, certified: false }));
@@ -1024,7 +1005,8 @@ mod tests {
     }
 
     /// Three waves over the ranks of a skewed covariate need knots where its rows are. Waves of
-    /// one length need them in its thin tail too, where far fewer even ones do.
+    /// one length need them in its thin tail too. A given number of knots stays, and the signal
+    /// chooses their places. A choice that a refit has declined is not offered again.
     #[test]
     fn the_rows_choose_where_the_knots_go() {
         let turn = std::f64::consts::TAU;
@@ -1035,26 +1017,6 @@ mod tests {
             0.3 * (turn * (golden * (i * i) as f64).fract()).sin()
         });
         let weights = Array1::ones(x.len());
-        let mut basis = uniform_basis();
-        if let SmoothBasisSpec::BSpline1D { spec, .. } = &mut basis
-            && let BSplineKnotSpec::Automatic { placement, .. } = &mut spec.knotspec
-        {
-            *placement = BSplineKnotPlacement::Fullest;
-        }
-        let needed = |curve: Array1<f64>| {
-            let response = curve + &noise;
-            let data = once_seen(response.view(), weights.view(), Scale::PROFILED);
-            let values = x.view().insert_axis(Axis(1));
-            let needed = needed_internal_knots(&basis, values, 639, &data).expect("a valid basis");
-            needed.expect("an open B-spline").sizes.pop().expect("a size").resolution
-        };
-        let over_ranks = needed(rank.mapv(|u| (3.0 * turn * u).sin()));
-        assert_eq!(over_ranks, AdaptiveResolution::InternalKnots(19));
-        let in_the_tail = needed(x.mapv(|x| (0.25 * turn * x).sin()));
-        assert_eq!(in_the_tail, AdaptiveResolution::EvenKnots(79));
-
-        // A given number of knots stays, and the same two signals choose their places. A choice that
-        // a refit has declined is not offered again.
         let places = |curve: Array1<f64>, knots: usize, limit: usize| {
             let mut basis = uniform_basis();
             if let SmoothBasisSpec::BSpline1D { spec, .. } = &mut basis {
@@ -1198,7 +1160,7 @@ mod tests {
         for placement in [
             BSplineKnotPlacement::Uniform,
             BSplineKnotPlacement::Quantile,
-            BSplineKnotPlacement::Fullest,
+            BSplineKnotPlacement::Refined { root: Some(9) },
         ] {
             let lay = |size| {
                 automatic_knot_vector(x.view(), size, placement, DEGREE).expect("valid knots")

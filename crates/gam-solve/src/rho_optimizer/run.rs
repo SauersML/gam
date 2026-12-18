@@ -125,21 +125,16 @@ impl OuterProblemSize {
     /// positive.
     pub(crate) fn statistical_resolution(&self) -> Option<f64> {
         match self.information_count {
-            Some(n_eff) => statistical_resolution_over(n_eff),
-            None => self.n_obs.and_then(criterion_statistical_resolution),
+            Some(n_eff) => criterion_statistical_resolution(n_eff),
+            None => self.n_obs.and_then(|rows| criterion_statistical_resolution(rows as f64)),
         }
     }
 }
 
-/// `τ_stat = 1/(2n)` over `n_obs` observations (`OuterProblemSize::statistical_resolution`), for a
-/// caller that examines a certified point again and has to hold it to the certificate's own
-/// resolution: the endpoints of the κ profile (#3245, #3453). `None` at zero.
-pub fn criterion_statistical_resolution(n_obs: usize) -> Option<f64> {
-    statistical_resolution_over(n_obs as f64)
-}
-
-/// The one place the resolution is formed. `None` for a count that is not finite and positive.
-fn statistical_resolution_over(n_eff: f64) -> Option<f64> {
+/// `τ_stat = 1/(2·n_eff)` (`OuterProblemSize::statistical_resolution`), also for a caller that
+/// examines a certified point again and has to hold it to the certificate's own resolution: the
+/// endpoints of the κ profile (#3245, #3453). `None` for a count that is not finite and positive.
+pub fn criterion_statistical_resolution(n_eff: f64) -> Option<f64> {
     (n_eff.is_finite() && n_eff > 0.0).then(|| 0.5 / n_eff)
 }
 

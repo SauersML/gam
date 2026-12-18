@@ -176,19 +176,19 @@ pub enum BSplineKnotPlacement {
     /// with even knots if the covariate is skewed. One with waves of one length needs even knots,
     /// because at quantiles its thin tail has too few.
     QuantileOrUniform,
-    /// The formula default, where nobody chose the number of knots (#3993). Each knot splits the
-    /// interval with the most distinct observed values, the leftmost of equals, at the coarsest
-    /// dyadic point that separates them. So the knots at `K` are among those at `K + 1`.
+    /// The formula default, where nobody chose the number of knots (#3993). Up to `root` of them they
+    /// are evenly spaced. That is the size a fit starts with, `None` before it has one. After that
+    /// every interval with at least two distinct observed values gets one more, at the coarsest dyadic
+    /// point that separates them, and the fullest intervals come first. So the knots at `K` are among
+    /// those at `K + 1`.
     ///
-    /// Where the data cover the range evenly, `2^j − 1` knots are the uniform grid. But one outlier
-    /// makes most of a range empty, and a uniform grid would spend its knots there and leave the
-    /// bulk coarse. An interval that holds one value is never split, because a knot there separates
-    /// nothing. `K` can reach `u − degree − 1` for `u` distinct values: `K + 1` intervals always
-    /// leave one that holds two.
-    ///
-    /// A thin tail gets its knots last. A smooth that bends there changes to [`Self::Uniform`] when
-    /// it grows, if fewer even knots do.
-    Fullest,
+    /// Where the data cover the range evenly, `2K + 1` knots are the uniform grid. But one outlier
+    /// makes most of a range empty, and a uniform grid would never reach the bulk. An interval that
+    /// holds one value is never split, because a knot there separates nothing. `K` can reach
+    /// `u − degree − 1` for `u` distinct values: `K + 1` intervals always leave one that holds two.
+    Refined {
+        root: Option<usize>,
+    },
 }
 
 /// A B-spline smooth of one covariate.
@@ -431,7 +431,7 @@ pub fn starting_num_centers(n: usize, d: usize, nullspace_dim: usize) -> usize {
 /// once.
 ///
 /// The old spline space lies in the new one, so the evidence of the two fits can be compared. Where
-/// the knots go is the matter of [`BSplineKnotPlacement::Fullest`].
+/// the knots go is the matter of [`BSplineKnotPlacement::Refined`].
 pub const fn refined_internal_knots(internal_knots: usize) -> usize {
     internal_knots.saturating_mul(2).saturating_add(1)
 }
@@ -1460,10 +1460,6 @@ impl BasisPsiDerivativeBundle {
 /// mixed one.
 #[derive(Clone)]
 pub struct AnisoBasisPsiDerivatives {
-    /// `∂X/∂ψ_a`, one matrix per axis. Empty where only the operator has it.
-    pub design_first: Vec<Array2<f64>>,
-    /// `∂²X/∂ψ_a²`, one matrix per axis. Empty where only the operator has it.
-    pub design_second_diag: Vec<Array2<f64>>,
     /// `∂S_m/∂ψ_a` for each axis and penalty.
     pub penalties_first: Vec<Vec<PenaltyPsiDerivative>>,
     /// `∂²S_m/∂ψ_a²` for each axis and penalty.

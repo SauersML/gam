@@ -371,6 +371,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for JointPoint
         inner_objective_may_have_several_modes(self.family)
     }
 
+    fn observations(&self) -> f64 {
+        self.family.observation_count(self.specs)
+    }
+
     fn certified_mode(
         &self,
         options: &BlockwiseFitOptions,

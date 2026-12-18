@@ -579,6 +579,13 @@ impl BoundedLinearFamily {
 }
 
 impl CustomFamily for BoundedLinearFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        if self.log_dispersion.is_some() {
+            return gam_solve::model_types::weighted_row_count(self.weights.view()) as f64;
+        }
+        self.weights.sum()
+    }
+
     // The interval map bends every bounded column, whatever the likelihood.
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
@@ -1289,7 +1296,6 @@ fn fit_bounded_term_collection_with_design(
         penalized_objective: criterion,
         outer_iterations: fit.outer_iterations,
         // `fit_custom_family` returns only a fit whose searches both ended with a certificate.
-        outer_converged: true,
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         outer_gradient_norm: fit.outer_gradient_norm,
         standard_deviation,
@@ -1327,7 +1333,6 @@ fn fit_bounded_term_collection_with_design(
             }),
         }),
         block_states: Vec::new(),
-        constraint_kkt: None,
         artifacts: gam_solve::estimate::FitArtifacts {
             pirls: None,
             criterion_certificate: fit.artifacts.criterion_certificate.clone(),

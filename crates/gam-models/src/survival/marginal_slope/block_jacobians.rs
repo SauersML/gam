@@ -671,6 +671,74 @@ mod tests {
         }
     }
 
+    /// The slope block's Jacobian of one person's `(η₀, η₁, η′₁)` at the location indices
+    /// `(q₀, q₁, q̇₁)` = (0.4, 1.1, 0.7), the score −0.6 and the frailty scale 0.8.
+    fn shared_slope_jacobian(layout: SlopeLayout, beta: &Array1<f64>) -> Array2<f64> {
+        let covariance = MarginalSlopeCovariance::diagonal(array![1.7]).unwrap();
+        let slope = layout.row_channels_from_beta(0, beta.view()).unwrap().exit;
+        let scalars = SurvivalMarginalSlopeFamilyScalars::new(
+            vec![0.4],
+            vec![1.1],
+            vec![0.7],
+            array![[slope]],
+            None,
+            0.8,
+            &covariance.clone().into(),
+        )
+        .unwrap();
+        let callback =
+            SlopeBlockJacobian::new(layout, Arc::new(array![[-0.6]]), covariance.into()).unwrap();
+        let state = crate::custom_family::FamilyLinearizationState {
+            beta: beta.as_slice().unwrap(),
+            family_scalars: Some(Arc::new(scalars)),
+            probit_frailty_scale: 0.8,
+        };
+        let callback: &dyn crate::custom_family::BlockEffectiveJacobian = &callback;
+        callback.effective_jacobian_rows(&state, 0..1).unwrap()
+    }
+
+    #[test]
+    fn a_slope_along_follow_up_moves_the_indices_as_their_formula_says() {
+        let [entry, exit, rate] =
+            [array![[0.5, -0.3]], array![[0.7, 0.4]], array![[0.2, 0.6]]];
+        let layout = || {
+            SlopeLayout::from(DesignMatrix::from(exit.clone()))
+                .with_follow_up(DesignMatrix::from(entry.clone()), DesignMatrix::from(rate.clone()))
+                .unwrap()
+        };
+        // `η = q c(g) + s z g` with `c(g) = √(1 + s² Σ g²)`, at entry and at exit, and its rate.
+        let indices = |beta: &Array1<f64>| {
+            let [g0, g1, rate] = [&entry, &exit, &rate].map(|design| design.row(0).dot(beta));
+            let (s, z) = (0.8, -0.6);
+            let c = |g: f64| (1.0 + s * s * 1.7 * g * g).sqrt();
+            let index = |q: f64, g: f64| q * c(g) + s * z * g;
+            let slope = 1.1 * s * s * 1.7 * g1 / c(g1) + s * z;
+            array![index(0.4, g0), index(1.1, g1), 0.7 * c(g1) + slope * rate]
+        };
+        let beta = array![0.9, -0.5];
+        let jacobian = shared_slope_jacobian(layout(), &beta);
+        crate::test_support::assert_derivatives(
+            "a slope along follow-up",
+            &[("indices", 1e-8)],
+            beta.len(),
+            |axis| vec![jacobian.column(axis).to_owned()],
+            |axis, step| vec![indices(&crate::test_support::moved(&beta, axis, step))],
+        );
+    }
+
+    #[test]
+    fn a_slope_that_stays_along_follow_up_moves_the_indices_like_a_constant_one() {
+        let design = || DesignMatrix::from(array![[0.7, 0.4]]);
+        let still = DesignMatrix::from(array![[0.0, 0.0]]);
+        let along = SlopeLayout::from(design()).with_follow_up(design(), still).unwrap();
+        let beta = array![0.9, -0.5];
+        let [along, constant] = [along, SlopeLayout::from(design())]
+            .map(|layout| shared_slope_jacobian(layout, &beta));
+        for (along, constant) in along.iter().zip(&constant) {
+            assert!((along - constant).abs() <= 4.0 * f64::EPSILON, "{along:e}, {constant:e}");
+        }
+    }
+
     #[test]
     fn timewiggle_current_audit_uses_family_q_gradient_rows_932() {
         let n = 2;
