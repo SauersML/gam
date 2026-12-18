@@ -993,7 +993,6 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
                 feature_cols: vec![0, 1],
                 spec: TensorBSplineSpec {
                     marginalspecs: vec![spec_day, spec_hour],
-                    periods: Vec::new(),
                     double_penalty: false,
                     identifiability: TensorBSplineIdentifiability::None,
                     penalty_decomposition: Default::default(),

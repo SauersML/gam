@@ -354,7 +354,6 @@ pub enum FactorSmoothFlavour {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorBSplineSpec {
     pub marginalspecs: Vec<BSplineBasisSpec>,
-    pub periods: Vec<Option<f64>>,
     pub double_penalty: bool,
     pub identifiability: TensorBSplineIdentifiability,
     pub penalty_decomposition: TensorBSplinePenaltyDecomposition,
@@ -371,7 +370,6 @@ impl Default for TensorBSplineSpec {
     fn default() -> Self {
         Self {
             marginalspecs: Vec::new(),
-            periods: Vec::new(),
             double_penalty: default_tensor_double_penalty(),
             identifiability: TensorBSplineIdentifiability::default(),
             penalty_decomposition: TensorBSplinePenaltyDecomposition::default(),

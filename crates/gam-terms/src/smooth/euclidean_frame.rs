@@ -306,7 +306,6 @@ mod tests {
                 &[0, 1],
                 &TensorBSplineSpec {
                     marginalspecs: vec![open_marginal(x_scale), open_marginal(y_scale)],
-                    periods: vec![None, None],
                     double_penalty: false,
                     identifiability: TensorBSplineIdentifiability::None,
                     penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,

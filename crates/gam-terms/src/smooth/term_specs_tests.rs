@@ -370,7 +370,6 @@ mod tensor_function_space_runtime_tests {
         ];
         let mut spec = TensorBSplineSpec {
             marginalspecs: vec![marginal(), marginal()],
-            periods: Vec::new(),
             double_penalty: true,
             identifiability: TensorBSplineIdentifiability::None,
             penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,
@@ -512,7 +511,6 @@ mod tensor_function_space_runtime_tests {
             let label = format!("{identifiability:?}");
             let spec = TensorBSplineSpec {
                 marginalspecs: vec![cubic_marginal(), cubic_marginal()],
-                periods: Vec::new(),
                 double_penalty: true,
                 identifiability,
                 penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,
@@ -573,7 +571,6 @@ mod tensor_function_space_runtime_tests {
         ];
         let mut spec = TensorBSplineSpec {
             marginalspecs: vec![cubic_marginal(), cubic_marginal()],
-            periods: Vec::new(),
             double_penalty: true,
             identifiability: TensorBSplineIdentifiability::SumToZero,
             penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,
@@ -632,7 +629,6 @@ mod tensor_function_space_runtime_tests {
             BSplineEndpointBoundaryCondition::Anchored { value: 1.25 };
         let spec = TensorBSplineSpec {
             marginalspecs: vec![anchored, marginal()],
-            periods: Vec::new(),
             double_penalty: false,
             identifiability: TensorBSplineIdentifiability::None,
             penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,

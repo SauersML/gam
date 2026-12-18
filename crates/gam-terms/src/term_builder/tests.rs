@@ -2961,7 +2961,11 @@ fn a_scalar_cyclic_basis_wraps_every_tensor_margin() {
         else {
             panic!("te() builds a tensor product");
         };
-        assert_eq!(spec.periods, vec![Some(6.0), Some(1.0)], "{bs}");
+        let lengths = spec.marginalspecs.iter().map(|margin| match margin.boundary.period() {
+            Some((_, _, length)) => length,
+            None => panic!("{bs}: an open margin"),
+        });
+        assert_eq!(lengths.collect::<Vec<_>>(), [6.0, 1.0], "{bs}");
     }
 }
 

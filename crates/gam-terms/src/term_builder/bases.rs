@@ -556,7 +556,6 @@ impl Smooth<'_> {
         let mut order: Vec<usize> = (0..dim).collect();
         order.sort_by_key(|&axis| self.cols[axis]);
         let mut marginalspecs = Vec::with_capacity(dim);
-        let mut periods = Vec::with_capacity(dim);
         for &axis in &order {
             let in_margin = |error: String| format!("tensor margin {axis}: {error}");
             let x = self.column(self.cols[axis]);
@@ -604,7 +603,6 @@ impl Smooth<'_> {
                 && penalty_orders[axis].is_none_or(|order| order == CR_MARGIN_PENALTY_ORDER)
                 && k > 2;
             let mut boundary = OneDimensionalBoundary::Open;
-            let mut period = None;
             let knotspec = if let Some(wrap) = wraps[axis] {
                 let (start, length) = if cyclic[axis] {
                     wrap.or_observed(range)
@@ -614,7 +612,6 @@ impl Smooth<'_> {
                 .map_err(in_margin)?;
                 let end = start + length;
                 boundary = OneDimensionalBoundary::Cyclic { start, end };
-                period = Some(length);
                 // A margin is never refined on its own.
                 BSplineKnotSpec::PeriodicUniform {
                     data_range: (start, end),
@@ -646,10 +643,6 @@ impl Smooth<'_> {
                 boundary,
                 boundary_conditions: BSplineBoundaryConditions::default(),
             });
-            periods.push(period);
-        }
-        if periods.iter().all(Option::is_none) {
-            periods.clear();
         }
         let identifiability = parse_choice(
             options,
@@ -664,7 +657,6 @@ impl Smooth<'_> {
             feature_cols: order.iter().map(|&axis| self.cols[axis]).collect(),
             spec: TensorBSplineSpec {
                 marginalspecs,
-                periods,
                 double_penalty: self.double_penalty()?,
                 // Centring every margin leaves the main effects out.
                 identifiability: identifiability.unwrap_or(match self.kind {

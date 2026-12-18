@@ -1989,7 +1989,6 @@ mod sparse_transform_tests {
         };
         let spec = crate::smooth::TensorBSplineSpec {
             marginalspecs: vec![marginal(6), marginal(5)],
-            periods: vec![None, None],
             double_penalty: false,
             identifiability: crate::smooth::TensorBSplineIdentifiability::None,
             penalty_decomposition: Default::default(),

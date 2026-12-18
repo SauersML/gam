@@ -395,12 +395,6 @@ fn validate_tensor_shape_request(
             }
             continue;
         }
-        if spec.periods.get(j).copied().flatten().is_some() {
-            return Err(format!(
-                "margin {j} is periodic, and a periodic spline cannot be monotone without being \
-                 constant"
-            ));
-        }
         if let Some(why) = open_bspline_chart_obstruction(marginal) {
             return Err(format!("margin {j}: {why}"));
         }

@@ -357,7 +357,6 @@ pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) ->
             },
         ) => {
             cols_a == cols_b
-                && a.periods == b.periods
                 && a.double_penalty == b.double_penalty
                 && std::mem::discriminant(&a.identifiability)
                     == std::mem::discriminant(&b.identifiability)
