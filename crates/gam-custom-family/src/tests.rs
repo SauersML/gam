@@ -1725,7 +1725,6 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
     };
     let value = at(array![0.7, -0.4])
         .expect("a feasible point has a Jeffreys value")
-        .expect("the family states its information")
         .value();
     assert!(value.phi.is_finite() && value.phi != 0.0, "phi={}", value.phi);
     assert!(value.roundoff > 0.0, "roundoff={}", value.roundoff);

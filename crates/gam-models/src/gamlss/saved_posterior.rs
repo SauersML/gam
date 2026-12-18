@@ -290,13 +290,9 @@ mod tests {
                 };
                 let weight = f64::from(1 + i % 2);
                 [y, x, weight, unit * mean_offset, noise_offset]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec()
-                    .into()
             });
-            let headers = ["y", "x", "w", "o", "on"].map(str::to_string).to_vec();
-            let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
-                .expect("encoded rows");
+            let headers = ["y", "x", "w", "o", "on"];
+            let data = gam_data::EncodedDataset::from_rows(headers, rows);
             let config = FitConfig {
                 family: Some(family.to_string()),
                 link: link.map(str::to_string),

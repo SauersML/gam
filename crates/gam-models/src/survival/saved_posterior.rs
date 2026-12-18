@@ -271,16 +271,9 @@ mod tests {
                 let event = if exit == window { 0 } else { 1 + i32::from(second < first) };
                 let [event, weight] = [event, 1 + i % 2].map(f64::from);
                 [entry, exit, event, x, weight, offset]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec()
-                    .into()
             });
             let headers = ["entry", "exit", "event", "x", "w", "o"];
-            let data = gam_data::encode_recordswith_inferred_schema(
-                headers.map(str::to_string).to_vec(),
-                rows.collect(),
-            )
-            .expect("encoded rows");
+            let data = gam_data::EncodedDataset::from_rows(headers, rows);
             let config = FitConfig {
                 survival_likelihood: Some(likelihood.to_string()),
                 weight_column: Some("w".to_string()),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::gamlss::likelihood_rows::{
-    PointDerivatives, jeffreys_information_forms, jeffreys_information_hooks,
+    PointDerivatives, jeffreys_information_hook,
 };
 use gam_linalg::pairwise_reduce::pairwise_sum;
 use gam_problem::{CoefficientCoordinate, ConstraintSet};
@@ -515,36 +515,12 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         self.jeffreys_armed
     }
 
-    jeffreys_information_hooks!();
+    jeffreys_information_hook!();
 
-    /// `∇²_β tr(W · I(β))` for the unscaled observed information, in one walk over the rows.
-    /// Without it the exact Jeffreys completion assembles `p(p+1)/2` full-data `I''[e_a, e_b]`
-    /// passes on every armed inner-Newton endgame cycle, and the outer mode response never
-    /// receives the completion at all (#2668, #2106). The rows with a wiggle keep the
-    /// pairwise route.
-    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if self.has_wiggle() {
-            return Ok(None);
-        }
-        self.jeffreys_information(block_states, specs, 2)?.trace_curvature(weight).map(Some)
-    }
-
-    /// The fifth likelihood derivative lowers through `sls_row_program`'s
-    /// three-seed directional surface. The rows with a wiggle end at the fourth
-    /// order.
-    fn jeffreys_third_information_derivative(
-        &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        if !self.has_wiggle() {
-            Some(self)
-        } else {
-            None
-        }
+    /// The rows with a wiggle end at the fourth derivative of the likelihood, the others at the
+    /// fifth.
+    fn jeffreys_information_order(&self) -> usize {
+        if self.has_wiggle() { 2 } else { 3 }
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
@@ -899,8 +875,6 @@ impl ExactNewtonJointPsiWorkspace for OwnedAxes {
         Ok(drift.map(DriftDerivResult::Dense))
     }
 }
-
-jeffreys_information_forms!(SurvivalLocationScaleFamily, third);
 
 /// The joint Hessian and its derivatives along many directions at one β, from rows that are
 /// evaluated once.

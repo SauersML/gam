@@ -243,17 +243,14 @@ impl<F: CustomFamily + Sync> Case<'_, F> {
             ))
         };
         let information = |states: &[ParameterBlockState]| {
-            served(family.joint_jeffreys_information_with_specs(states, &specs))
+            served(family.joint_jeffreys_information(states, &specs).matrix(&[]).map(Some))
         };
         let information_along = |states: &[ParameterBlockState]| {
-            served(family.joint_jeffreys_information_directional_derivative_with_specs(
-                states, &specs, &u,
-            ))
+            served(family.joint_jeffreys_information(states, &specs).matrix(&[&u]).map(Some))
         };
         let information_along_both = |states: &[ParameterBlockState]| {
-            served(family.joint_jeffreys_information_second_directional_derivative_with_specs(
-                states, &specs, &u, &v,
-            ))
+            let information = family.joint_jeffreys_information(states, &specs);
+            served(information.matrix(&[&u, &v]).map(Some))
         };
 
         let slope = |f: &dyn Fn(&[ParameterBlockState]) -> Array2<f64>, along: &Array1<f64>| {
@@ -292,22 +289,20 @@ impl<F: CustomFamily + Sync> Case<'_, F> {
         if family.joint_jeffreys_information_matches_observed_hessian() {
             assert_close(&information(&here), &hessian(&here), 1e-13, "information");
         }
-        if let Some(third) = family.jeffreys_third_information_derivative() {
-            let every_axis = served(third.third_directional_all_axes(&here, &specs, &u, &v));
-            assert_eq!(every_axis.len(), width);
-            for (j, got) in every_axis.iter().enumerate() {
+        if family.jeffreys_information_order() >= 3 {
+            let information = family.joint_jeffreys_information(&here, &specs);
+            for j in 0..width {
+                let got = served(information.matrix(&[&u, &v, &axis(j)]).map(Some));
                 assert_close(
-                    got,
+                    &got,
                     &slope(&information_along_both, &axis(j)),
                     1e-6,
                     &format!("information along u, v and coefficient {j}"),
                 );
-                assert_eq!(*got, got.t(), "the derivative along coefficient {j} is symmetric");
+                assert_eq!(got, got.t(), "the derivative along coefficient {j} is symmetric");
             }
         }
-        if family.jeffreys_rotated_first_derivative().is_some() {
-            assert_jeffreys_walks(&family, &here, &specs, &u);
-        }
+        assert_jeffreys_walks(&family, &here, &specs, &u);
 
         // A design that must never be formed gives what its matrix gives.
         let operators: Vec<ParameterBlockSpec> = specs
@@ -643,7 +638,7 @@ fn the_binomial_information_is_the_mean_hessian_1020() {
         };
         let mean = hessian(1.0, probability.clone()) + hessian(0.0, 1.0 - &probability);
         assert_close(
-            &served(family.joint_jeffreys_information_with_specs(&states, &specs)),
+            &served(family.joint_jeffreys_information(&states, &specs).matrix(&[]).map(Some)),
             &mean,
             1e-10,
             &format!("information with {link:?}"),

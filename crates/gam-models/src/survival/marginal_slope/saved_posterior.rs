@@ -130,16 +130,9 @@ mod tests {
             let event = f64::from(u8::from(failure <= window && !(g && without_events)));
             let [g, weight] = [f64::from(u8::from(g)), f64::from(1 + i % 2)];
             [entry, exit, event, x, z, z2, weight, offset, slope_offset, g]
-                .map(|value| format!("{value:.17e}"))
-                .to_vec()
-                .into()
         });
         let headers = ["entry", "exit", "event", "x", "z", "z2", "w", "o", "os", "g"];
-        let data = gam_data::encode_recordswith_inferred_schema(
-            headers.map(str::to_string).to_vec(),
-            rows.collect(),
-        )
-        .expect("encoded rows");
+        let data = gam_data::EncodedDataset::from_rows(headers, rows);
         let config = FitConfig {
             survival_likelihood: Some("marginal-slope".to_string()),
             z_column: Some("z".to_string()),

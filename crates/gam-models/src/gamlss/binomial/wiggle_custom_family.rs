@@ -1,8 +1,6 @@
 use super::*;
 use gam_linalg::matrix::LinearOperator;
 
-jeffreys_information_forms!(BinomialLocationScaleWiggleFamily);
-
 impl crate::custom_family::JeffreysArming for BinomialLocationScaleWiggleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -117,7 +115,7 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
 
     joint_hessian_hooks!(stored: threshold_design, log_sigma_design);
 
-    jeffreys_information_hooks!();
+    jeffreys_information_hook!();
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
         // The prior reads the expected information, see `jeffreys_information` (gam#1020).

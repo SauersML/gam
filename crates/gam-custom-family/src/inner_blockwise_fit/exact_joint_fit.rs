@@ -780,11 +780,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         if let Some(basis) = self.jeffreys_basis.as_ref() {
             let (family, states, specs) = (self.family, &at.states, self.specs);
             let information = if self.shares_hessian {
-                Some(JeffreysInformation::of(hessian.clone(), family, states, specs, basis)?)
+                JeffreysInformation::of(hessian.clone(), family, states, specs, basis)?
             } else {
                 JeffreysInformation::at(family, states, specs, basis)?
             };
-            at.information = information.filter(JeffreysInformation::is_active);
+            at.information = Some(information).filter(JeffreysInformation::is_active);
             at.objective =
                 self.objective(at.log_likelihood, &at.penalty, at.information.as_ref());
         }
@@ -936,7 +936,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             && let Some(basis) = self.jeffreys_basis.as_ref()
         {
             match JeffreysInformation::at(self.family, &states, self.specs, basis) {
-                Ok(found) => information = found,
+                Ok(found) => information = Some(found),
                 Err(error) => return Ok(Err(Refusal::no_likelihood(error))),
             }
         }

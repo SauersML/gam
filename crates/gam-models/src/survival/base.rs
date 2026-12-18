@@ -202,18 +202,11 @@ impl PenaltyBlocks {
     }
 }
 
-/// Entry ages at or below this value are treated as left-truncation at the time
-/// origin, i.e. "no delayed-entry interval" — the cumulative-hazard term
-/// `exp(η_entry)` is dropped because `H(0) = 0`. The Royston-Parmar baseline is
-/// `η(t) = log H(t)` with `H(t) → 0` as `t → 0`, so `log H` diverges at the
-/// origin; this small positive floor lets a row that genuinely enters at time
-/// zero skip the entry contribution instead of evaluating `log H` at a
-/// degenerate point. Shared so every entry-detection site stays in lockstep.
+/// An entry age at or below this value is an entry at the time origin: the row has no delayed-entry
+/// interval. There `H(0) = 0`, so the term `exp(η_entry)` drops, and `η = log H` itself diverges.
 ///
-/// Public so the fit-orchestration layer can classify a dataset as genuinely
-/// left-truncated (`entry > threshold`) with the SAME origin convention the
-/// likelihood engines use, and pick the left-truncation-robust time anchor
-/// accordingly (issue #1790).
+/// Every place that detects delayed entry reads this constant. It is public so that the fit
+/// orchestration picks its time anchor for left-truncated data by the same rule (#1790).
 pub const ENTRY_AT_ORIGIN_THRESHOLD: f64 = 1e-8;
 
 /// Relative projected-KKT accuracy required before evaluating survival LAML.
@@ -473,18 +466,11 @@ fn absolute_dot(row: ArrayView1<'_, f64>, beta: ArrayView1<'_, f64>) -> f64 {
     lanes.iter().sum::<f64>() + tail
 }
 
-/// Per-observation gradients of the unpenalized survival NLL with respect
-/// to each additive offset channel, at a given β. See
-/// [`WorkingModelSurvival::offset_channel_residuals`] for the algebra.
+/// Per-observation gradients of the unpenalized survival NLL in each additive offset channel, at a
+/// given β; [`WorkingModelSurvival::offset_channel_residuals`] has the algebra.
 ///
-/// Contract: all four arrays have length `n` = number of observations.
-/// Rows with non-positive sampleweight are 0 in every channel. The
-/// `derivative` channel is 0 in all non-event rows. The `right` channel is
-/// the interval upper-bound (`R`) η-offset sensitivity and is exactly 0 for
-/// every NON-interval-censored model and every non-interval row of the latent
-/// interval model (only the dedicated `SurvInterval(L, R, event)` latent fit
-/// populates it); the baseline-θ chain rule contracts it against the
-/// `age_right`-evaluated η-partial.
+/// Every array has one entry per observation, 0 in rows whose sample weight is not positive. The
+/// baseline-θ chain rule contracts `right` against the η-partial at `age_right`.
 #[derive(Clone, Debug)]
 pub struct OffsetChannelResiduals {
     /// ∂NLL/∂o_X: w·(exp(η_exit) − δ) per row.
@@ -611,22 +597,15 @@ impl WorkingModelSurvival {
         Ok((nll, magnitude, eta_exit, rows))
     }
 
-    /// The structural derivative `dη/dt` against its own rounding band, for a
-    /// row whose band is `band` (see [`Self::derivative_bands`]): `None`
-    /// outside structural monotonicity or for a derivative that is negative
-    /// beyond rounding; otherwise `(value, slope)`.
+    /// The structural derivative `dη/dt` of a row whose rounding band is `band` (see
+    /// [`Self::predictor_bands`]), as `(value, slope)`. `None` outside structural monotonicity, or
+    /// for a derivative that is negative beyond rounding.
     ///
-    /// The structural derivative is `Σ_j γ_j·M_j(t)` with `γ_j ≥ 0` and an
-    /// M-spline basis `M_j ≥ 0`, so in exact arithmetic it is non-negative and
-    /// a negative value is rounding. A derivative inside the band is a flat
-    /// baseline at that time: the value is reported as the band (the smallest
-    /// derivative the arithmetic distinguishes from zero) with `slope = 0`,
-    /// because the clamp is locally constant in β there — every consumer that
-    /// differentiates through the structural derivative scales its
-    /// derivative-channel terms by `slope`, so `ln(value)` and `1/value` carry
-    /// no gradient or curvature on that branch. Until #2469 the floor was the
-    /// constant `1e-12` and the tolerated negativity `1e-7`, neither of which
-    /// was the arithmetic's.
+    /// The derivative is `Σ_j γ_j·M_j(t)` with `γ_j ≥ 0` and M-splines `M_j ≥ 0`, so a negative value
+    /// is rounding. Inside the band the baseline is flat: the value is the band, the smallest
+    /// derivative the arithmetic tells from zero (#2469), and `slope` is 0, because the clamp is
+    /// locally constant in β. Whatever differentiates through the derivative scales its terms by
+    /// `slope`, so `ln(value)` and `1/value` carry no gradient or curvature there.
     fn stabilized_structural_derivative(&self, deriv: f64, band: f64) -> Option<(f64, f64)> {
         if !self.structurally_monotonic {
             return None;
@@ -714,26 +693,12 @@ impl WorkingModelSurvival {
         if time_columns == 0 {
             return None;
         }
-        // Constrain EVERY time-block coefficient `γ_j ≥ 0`, not only the columns
-        // whose derivative basis is active at a training row. Each I-spline time
-        // column is monotone non-decreasing across the whole log-time axis (its
-        // derivative basis is a non-negative M-spline, verified element-wise in
-        // `set_structural_monotonicity`), so the cumulative hazard is monotone at
-        // EVERY evaluation time — including prediction horizons beyond the training
-        // exit times — iff every time coefficient is non-negative. This whole-block
-        // constraint is therefore the exact domain-wide structural-monotonicity
-        // certificate.
-        //
-        // An earlier version restricted the constraint to columns with
-        // `derivative_row[j] > tol` at some training row. Tail I-spline columns —
-        // whose M-spline support sits beyond the largest training exit time — are
-        // ≈0 at every training row and were left UNCONSTRAINED. The penalized fit
-        // could then drive those `γ_j < 0`: monotonicity still held at every
-        // training row (their basis is ≈0 there) but broke at prediction times in
-        // the tail column's support, yielding a negative log-cumulative-hazard
-        // derivative `d(logΛ)/dt` that the Royston-Parmar predictor correctly
-        // refuses. Constraining the full block closes that tail blind spot at the
-        // fit rather than clamping the derivative at predict time.
+        // Every time coefficient is constrained to `γ_j ≥ 0`, also one whose derivative basis is
+        // zero at every training row. The derivative basis is a non-negative M-spline
+        // (`set_structural_monotonicity` checks each element), so `γ ≥ 0` makes the cumulative hazard
+        // monotone at every time, beyond the last training exit too. A tail column left free can
+        // turn negative without any training row noticing, and the hazard then decreases at
+        // prediction times, which the predictor refuses.
         let mut a = Array2::<f64>::zeros((time_columns, p));
         let b = Array1::<f64>::zeros(time_columns);
         for j in 0..time_columns {
@@ -772,12 +737,8 @@ impl WorkingModelSurvival {
         {
             return Err(SurvivalError::NonFiniteInput);
         }
-        // The single-hazard engine's `event_target` contract is binary {0, 1}.
-        // A code > 1 is a *valid finite multi-cause label* that simply must be
-        // projected first (any-event for the pooled baseline, cause-specific for
-        // each block); it is NOT a non-finite input. Report it as such so the
-        // failure is actionable and never surfaces as the misleading "inputs
-        // contain non-finite values".
+        // A code above 1 is a valid multi-cause label that must be projected first, so it gets its
+        // own error and not the one for non-finite inputs.
         if let Some(&label) = event_target.iter().find(|&&v| v > 1) {
             return Err(SurvivalError::EventCodeInvalid {
                 reason: format!(
@@ -785,19 +746,9 @@ impl WorkingModelSurvival {
                 ),
             });
         }
-        // The "must have at least one target event" requirement is a
-        // *fittability* check, not a structural one: with all rows censored the
-        // likelihood has no event score, so any subsequent fit cannot identify
-        // the hazard and the optimizer spins on a flat landscape.  But the
-        // structural integrity of the engine — its derivative-guard rejection
-        // of decreasing cumulative hazards, its monotonicity-collocation
-        // bookkeeping, its update_state numerics — is well-defined on
-        // all-censored inputs, and unit tests legitimately exercise those
-        // structural paths on censored fixtures.  Move the fittability check
-        // out of construction; production fit dispatchers (e.g.
-        // `solver::fit_orchestration::materialize_survival`) enforce it on the
-        // single chokepoint that actually starts an optimization, where
-        // the failure mode it guards against is reachable.
+        // Whether there is a target event at all is not checked here. All-censored data have no
+        // event score, so no fit can identify the hazard, but the model's guards and its state are
+        // well defined on them. The fit orchestration refuses such data before it optimizes.
         if age_entry
             .iter()
             .zip(age_exit.iter())
@@ -920,14 +871,9 @@ impl WorkingModelSurvival {
         Ok(())
     }
 
-    /// Overwrite the per-block smoothing parameters `λ_k` in place.
-    ///
-    /// Used by the REML smoothing-parameter selection for transformation
-    /// survival fits (issue #563): the outer optimizer proposes a `ρ = log λ`
-    /// vector, sets the smoothing blocks' `λ_k` here, and re-runs the inner
-    /// constrained PIRLS, so the monotone I-spline baseline can adapt its
-    /// wiggliness instead of being pinned at a fixed seed. `lambdas` must have
-    /// one entry per penalty block.
+    /// Sets the smoothing parameters `λ_k`, one per penalty block. The REML selection of a
+    /// transformation survival fit proposes `ρ = log λ`, sets it here and runs the inner constrained
+    /// PIRLS again (#563).
     pub fn set_penalty_lambdas(&mut self, lambdas: &[f64]) -> Result<(), EstimationError> {
         if lambdas.len() != self.penalties.blocks.len() {
             crate::bail_invalid_estim!(
@@ -1256,20 +1202,14 @@ impl WorkingModelSurvival {
             let (deriv, deriv_slope) = self
                 .stabilized_structural_derivative(derivative_raw[i], bands.derivative[i])
                 .unwrap_or((derivative_raw[i], 1.0));
-            // Monotonicity of η(t) = log H(t) is a structural property of the
-            // whole Royston-Parmar spline. If d_eta/dt is *strictly negative*
-            // at any observed exit time, the cumulative hazard H(t) decreases
-            // there and S(t) is not a valid survival function — both event
-            // and censored rows have to refuse that case. Event rows further
-            // need a derivative the arithmetic resolves as positive because
-            // their NLL contains `deriv.ln()` and `1.0 / deriv`; censored rows
-            // do not, so a value that is zero to within rounding is feasible
-            // there. The floors are the row's own rounding band (#2469).
+            // A negative dη/dt at an exit time is a decreasing cumulative hazard, and `S(t)` is then
+            // no survival function: event and censored rows both refuse it. An event row also takes
+            // `ln(deriv)` and `1/deriv`, so it needs a derivative the arithmetic resolves as
+            // positive; in a censored row zero to within rounding is feasible. The floors are the
+            // row's own rounding band (#2469).
             let mono_floor = Self::derivative_floor(d > 0.0, bands.derivative[i]);
-            // An event row takes `ln(deriv)` and `1/deriv`, so a derivative that
-            // is not strictly positive (a zero band with a zero derivative clears a
-            // zero floor) is an event of likelihood `−∞`, refused here rather than
-            // turned into `ln 0` and `0/0` below.
+            // With a zero band a zero derivative clears the floor. In an event row that is a
+            // likelihood of `−∞`, refused here rather than turned into `ln 0` and `0/0` below.
             if !deriv.is_finite() || deriv < mono_floor || (d > 0.0 && !(deriv > 0.0)) {
                 return Err(EstimationError::ParameterConstraintViolation(format!(
                     "survival monotonicity violated at row {}: d_eta/dt={:.3e} <= tolerance={:.3e} \
@@ -1468,31 +1408,15 @@ impl WorkingModelSurvival {
     pub fn update_state(&self, beta: &Array1<f64>) -> Result<WorkingState, EstimationError> {
         let p = self.coefficient_dim();
 
-        // Royston-Parmar contract used throughout the engine:
-        //   eta(t) = log(H(t)), where H(t) is cumulative hazard.
-        //
-        // With row-vectors (per subject i):
-        //   a1_i^T := x_exit_i^T,  a0_i^T := x_entry_i^T,  d_i^T := x_derivative_i^T
-        // and scalars:
-        //   eta1_i = a1_i^T beta,  eta0_i = a0_i^T beta,  s_i = d_i^T beta.
-        //
-        // The per-subject negative log-likelihood used below is
-        //   NLL_i(beta) = exp(eta1_i) - exp(eta0_i) - delta_i * (eta1_i + log(s_i)),
-        // with delta_i = event_target_i.
-        //
-        // This is exactly the form whose derivatives are:
-        //   grad_i = exp(eta1_i) a1_i - exp(eta0_i) a0_i - delta_i * (a1_i + d_i / s_i)
-        //   Hess_i = exp(eta1_i) a1_i a1_i^T - exp(eta0_i) a0_i a0_i^T
-        //            + delta_i * (d_i d_i^T) / s_i^2.
-        //
-        // Monotonicity is enforced through linear inequality constraints on the
-        // derivative design. This keeps the baseline smoothing penalty on the
-        // actual spline coefficients and preserves zero-deviation as beta=0.
-        //
-        // The loop below computes exact beta-space derivatives and then adds penalties.
-        // Total predictor = target offset + learned deviation.
-        // This is the same architecture used for flexible binary links:
-        // principled default, plus penalized wiggle/deviation.
+        // `η(t) = log H(t)`. With the rows `a1`, `a0` and `d` of the exit, entry and derivative
+        // designs, `η1 = a1ᵀβ`, `η0 = a0ᵀβ` and `s = dᵀβ`, each plus its offset, and the event `δ`,
+        // a row of weight 1 has
+        //   NLL  = exp(η1) − exp(η0) − δ·(η1 + log s)
+        //   grad = exp(η1)·a1 − exp(η0)·a0 − δ·(a1 + d/s)
+        //   Hess = exp(η1)·a1·a1ᵀ − exp(η0)·a0·a0ᵀ + δ·d·dᵀ/s²
+        // and the penalties are added after the rows. Monotonicity comes from linear constraints on
+        // the derivative design, so the penalty stays on the spline's own coefficients and `β = 0` is
+        // no deviation from the offset.
         let (nll, nll_magnitude, eta_exit, rows) = self.rows_at(beta)?;
 
         // At large smoothing penalties the event-Jacobian score nearly cancels
@@ -1593,38 +1517,21 @@ impl WorkingModelSurvival {
         Ok(drift.to_dense())
     }
 
-    /// Per-observation gradients of the unpenalized survival NLL with respect
-    /// to each additive offset channel, at the given β.
+    /// Per-observation gradients of the unpenalized survival NLL in each additive offset channel, at
+    /// the given β. With `η = log H(t)`, `η1 = a1ᵀβ + o_X`, `η0 = a0ᵀβ + o_E` and `s = dᵀβ + o_D`,
     ///
-    /// Contract (Royston-Parmar, eta = log H(t)):
+    /// ```text
+    ///   NLL       = w·[exp(η1) − 1{has_entry}·exp(η0) − δ·(η1 + log s)]
+    ///   ∂NLL/∂o_X = w·(exp(η1) − δ)
+    ///   ∂NLL/∂o_E = −w·exp(η0)·1{has_entry}
+    ///   ∂NLL/∂o_D = −w·δ/s
+    /// ```
     ///
-    ///   NLL_i(β; o_E, o_X, o_D) = w_i · [
-    ///       exp(η1_i) − 1{has_entry}·exp(η0_i)
-    ///       − δ_i · (η1_i + log s_i)
-    ///   ]
+    /// At the converged β* these chain to a baseline's θ without a back-solve: β* is stationary for
+    /// the penalized objective and the penalty does not depend on θ, so
+    /// `d[½·(deviance + β*ᵀS_λβ*)]/dθ = Σ_i Σ_c r_c·∂o_c/∂θ` (see `baseline_offset_theta_partials`).
     ///
-    /// with η1_i = a1_iᵀβ + o_X\[i\], η0_i = a0_iᵀβ + o_E\[i\],
-    ///      s_i  = d_iᵀβ + o_D\[i\].
-    ///
-    /// The additive offsets enter each of the three η channels linearly, so
-    ///   ∂NLL_i/∂o_X\[i\] = w_i · (exp(η1_i) − δ_i)
-    ///   ∂NLL_i/∂o_E\[i\] = −w_i · exp(η0_i) · 1{has_entry_interval}
-    ///   ∂NLL_i/∂o_D\[i\] = −w_i · δ_i / s_i         (event-row only)
-    ///
-    /// These three arrays are the sampleweight-scaled residuals used to chain
-    /// `∂NLL/∂offset` into `∂NLL/∂θ` via any closed-form `∂offset/∂θ` map
-    /// (see `baseline_offset_theta_partials` for parametric baselines). At
-    /// converged β*, the envelope theorem on the penalized objective gives
-    ///
-    ///   d[0.5·(deviance + β*ᵀS_λβ*)] / dθ
-    ///     = Σᵢ r_X_i·∂o_X_i/∂θ + r_E_i·∂o_E_i/∂θ + r_D_i·∂o_D_i/∂θ
-    ///
-    /// exactly (no IFT back-solve required), because β* is a stationary point
-    /// of the penalized objective wrt β and the penalty has no θ dependence.
-    ///
-    /// Rows with `sampleweight[i] ≤ 0`, and non-event rows for `r_D`, are zero, so
-    /// the output can be dot-producted against a per-obs baseline-partials array
-    /// without a mask.
+    /// Rows without a positive weight are zero, and so is `∂NLL/∂o_D` in rows without an event.
     pub fn offset_channel_residuals(
         &self,
         beta: &Array1<f64>,
@@ -2240,14 +2147,11 @@ pub struct CompetingRisksCifResult {
     pub overall_survival: Array2<f64>,
 }
 
-/// Subject-count threshold below which competing-risks CIF assembly stays on the
-/// serial path. The per-row work (a `n_times`-long prefix-sum recurrence with a
-/// handful of `exp`/`exp_m1` per element) is cheap, so small panels avoid rayon
-/// fan-out overhead; large panels (the #1082 quality-test sizes) amortize it.
+/// Below this many subjects the competing-risks CIF is assembled serially: a row is little work, so
+/// a small panel would pay more for the fan-out than it gains (#1082).
 ///
-/// Work bound (#2469): result-invariant. Both sides run `assemble_row` for every
-/// subject and collect the rows in index order, so the assembled CIF is identical.
-/// When several subjects fail, which one's error comes back can differ.
+/// Work bound (#2469): result-invariant. Both sides run `assemble_row` for every subject and collect
+/// the rows in index order. When several subjects fail, which one's error comes back can differ.
 const COMPETING_RISKS_CIF_PARALLEL_ROW_MIN: usize = 256;
 
 /// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards.
@@ -2295,15 +2199,9 @@ pub fn assemble_competing_risks_cif_from_endpoints(
         .collect();
     let mut overall_survival = Array2::<f64>::zeros((n_rows, n_times));
 
-    // Per-row CIF assembly. The TIME axis is a sequential prefix-sum recurrence
-    // (`previous_*` carry forward across `time_idx`) and MUST stay ordered, so it
-    // is left as the inner serial loop. The ROW (subject) axis is fully
-    // independent: every `previous_*`/`increments` buffer is allocated fresh per
-    // row, no state crosses rows, and each row writes only its own disjoint
-    // output slices. The per-row result is byte-identical regardless of which
-    // thread runs it, so we fan the outer row loop out over rayon and write the
-    // owned per-row buffers back serially in row order (deterministic, bit-exact
-    // vs. the serial implementation).
+    // A row's CIF is a prefix sum along time, so the time loop stays serial and in order. The rows
+    // share no state: they may run in parallel, are written back in row order, and the result is the
+    // same bit for bit.
     //
     // `cif_flat` is endpoint-major: `cif_flat[endpoint * n_times + time_idx]`.
     let assemble_row = |row: usize| -> Result<(Vec<f64>, Vec<f64>), SurvivalError> {
@@ -2386,21 +2284,16 @@ impl PirlsWorkingModel for WorkingModelSurvival {
         true
     }
 
-    /// `Observed` is the exact Hessian of the penalized negative log-likelihood,
-    /// the matrix the LAML criterion's `log|H|` is taken of, and it is the
-    /// inner loop's Newton system at every iterate, definite or not (#3962).
-    /// The loop's Newton solves take their direction on the descent curvature
-    /// of the block they factorise (`newton_solve::descent_curvature` — the
-    /// exact block where it is positive definite, its Gill–Murray modification
-    /// otherwise), which is what turned the heterogeneous-entry Weibull cohort
-    /// that crawled at `|g| ≈ 1.3` on saddle steps into a converging fit. The
-    /// model must not pre-modify the full matrix: doing so was measured to
-    /// pollute the free block of the active-set step once the concave direction
-    /// was blocked by a structural bound — the full-space floor mixed `+10³` of
-    /// curvature into a face whose true curvature was `≈ 0`, and the projected
-    /// Newton step crawled at `10⁻⁵`. At the certified mode the loop's export
-    /// certifies the inertia of this matrix, and an indefinite answer there is
-    /// exported as `InvalidObservedCurvature`, never relabelled.
+    /// `Observed` is the exact Hessian of the penalized negative log-likelihood, the matrix the LAML
+    /// criterion takes `log|H|` of. It is the inner loop's Newton system at every iterate, definite
+    /// or not (#3962): the loop takes its direction on the descent curvature of the block it
+    /// factorises (`newton_solve::descent_curvature`: the block itself where it is positive definite,
+    /// its Gill–Murray modification otherwise).
+    ///
+    /// The model must not make the full matrix definite itself. A floor on the full space puts
+    /// curvature into a face of the active-set step whose true curvature is about zero, and the
+    /// projected Newton step then crawls. At the certified mode the loop's export certifies the
+    /// inertia of this matrix, and an indefinite one is exported as `InvalidObservedCurvature`.
     fn update(
         &mut self,
         beta: &Coefficients,
