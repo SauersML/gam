@@ -1175,7 +1175,8 @@ fn an_average_is_the_same_on_any_number_of_threads() {
         let average = || {
             let setting = observed_a_thousand_times(double_well, 2.0);
             let [shallow, deep] = [2.0, -2.0].map(start_at);
-            let point = setting.criterion().at(&setting.family, &array![0.5]).expect("a point");
+            let (criterion, rho) = (setting.criterion(), array![0.5]);
+            let point = criterion.at(&setting.family, &rho).expect("a point");
             let (line, first) =
                 ModeLine::through_two_solutions(&point, &[Some(&shallow), Some(&deep)])
                     .expect("both wells solve")
