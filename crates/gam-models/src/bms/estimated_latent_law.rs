@@ -219,7 +219,7 @@ pub(crate) fn conditional_law_evidence(
 /// ```
 ///
 /// the cross-stage channel of the stacked first-stage bread
-/// ([`stacked_first_stage_inverse_bread`]). The estimated `ḡ` and the weighted
+/// ([`LatentZConditionalCalibration::theta1_cov`]). The estimated `ḡ` and the weighted
 /// centring of `ã` need no term: `Σ_i w_i ã_i = 0` and
 /// `Σ_i w_i (g(û_i) − ḡ) = 0` exactly. `moment` holds `g(û_i) − ḡ` and
 /// `moment_slope` holds `g'(û_i)`.
