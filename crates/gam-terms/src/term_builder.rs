@@ -51,17 +51,8 @@ pub(crate) const DEFAULT_MATERN_NU: MaternNu = MaternNu::FiveHalves;
 #[derive(Clone, Debug)]
 pub enum TermBuilderError {
     /// The dataset has no kind for a column it maps: an internal error. A formula that
-    /// names an unknown column gets [`Self::ColumnNotFound`].
+    /// names an unknown column gets [`DataError::ColumnNotFound`].
     MissingColumn { reason: String },
-    /// A formula names a column that is not in the data, as
-    /// [`DataError::ColumnNotFound`].
-    ColumnNotFound {
-        name: String,
-        role: Option<String>,
-        available: Vec<String>,
-        similar: Vec<String>,
-        tsv_hint: bool,
-    },
     /// User-specified configuration is internally inconsistent (e.g. too few
     /// variables for a smooth type, conflicting size options, requested basis
     /// dimension below the polynomial nullspace).
@@ -93,8 +84,8 @@ pub enum TermBuilderError {
         /// column is the common way this happens by accident.
         first_non_numeric: Option<NonNumericCell>,
     },
-    /// A data-layer failure met while resolving the terms' columns, carried
-    /// whole so its category and text reach the front end unchanged.
+    /// A column of the formula that the data do not have, or a cell of one that is missing,
+    /// carried whole so its fields, category and text reach the front end unchanged.
     Data(DataError),
 }
 
@@ -149,22 +140,6 @@ impl std::fmt::Display for TermBuilderError {
                 }
                 Ok(())
             }
-            TermBuilderError::ColumnNotFound {
-                name,
-                role,
-                available,
-                similar,
-                tsv_hint,
-            } => {
-                let canonical = DataError::ColumnNotFound {
-                    name: name.clone(),
-                    role: role.clone(),
-                    available: available.clone(),
-                    similar: similar.clone(),
-                    tsv_hint: *tsv_hint,
-                };
-                std::fmt::Display::fmt(&canonical, f)
-            }
         }
     }
 }
@@ -184,30 +159,7 @@ impl From<String> for TermBuilderError {
 
 impl From<DataError> for TermBuilderError {
     fn from(err: DataError) -> Self {
-        match err {
-            DataError::ColumnNotFound {
-                name,
-                role,
-                available,
-                similar,
-                tsv_hint,
-            } => Self::ColumnNotFound {
-                name,
-                role,
-                available,
-                similar,
-                tsv_hint,
-            },
-            other @ (DataError::SchemaMismatch { .. }
-            | DataError::ParseError { .. }
-            | DataError::EncodingFailure { .. }
-            | DataError::EmptyInput { .. }
-            | DataError::InvalidValue { .. }
-            | DataError::InvalidCell { .. }) => Self::Data(other),
-            DataError::DegenerateColumn { column, problem } => Self::DegenerateData {
-                reason: format!("column '{column}' {problem}"),
-            },
-        }
+        Self::Data(err)
     }
 }
 
@@ -216,8 +168,7 @@ impl TermBuilderError {
     #[must_use]
     pub fn error_category(&self) -> ErrorCategory {
         match self {
-            Self::ColumnNotFound { .. }
-            | Self::IncompatibleConfig { .. }
+            Self::IncompatibleConfig { .. }
             | Self::InvalidOption { .. }
             | Self::UnsupportedFeature { .. }
             | Self::CategoricalCoordinate { .. } => ErrorCategory::Formula,
@@ -234,7 +185,6 @@ impl TermBuilderError {
     pub fn variant_name(&self) -> &'static str {
         match self {
             Self::MissingColumn { .. } => "TermBuilderError::MissingColumn",
-            Self::ColumnNotFound { .. } => "TermBuilderError::ColumnNotFound",
             Self::IncompatibleConfig { .. } => "TermBuilderError::IncompatibleConfig",
             Self::InvalidOption { .. } => "TermBuilderError::InvalidOption",
             Self::UnsupportedFeature { .. } => "TermBuilderError::UnsupportedFeature",
@@ -485,16 +435,17 @@ fn refuse_missing_cells(
     terms: &[ParsedTerm],
     ds: &Dataset,
     col_map: &HashMap<String, usize>,
-) -> Result<(), TermBuilderError> {
+) -> Result<(), DataError> {
     let mut names = BTreeSet::new();
     parsed_term_column_names(terms, &mut names);
     for name in names {
-        let column = ds.values.column(resolve_col(col_map, &name)?);
-        if let Some(row) = column.iter().position(|value| !value.is_finite()) {
-            return Err(TermBuilderError::degenerate_data(format!(
-                "model term column '{name}' contains a non-finite value at row {}",
-                row + 1
-            )));
+        let col = resolve_col(col_map, &name)?;
+        if let Some(row) = ds.values.column(col).iter().position(|value| !value.is_finite()) {
+            let missing = match ds.column_kinds.get(col) {
+                Some(ColumnKindTag::Categorical) => DataError::missing_level_cell,
+                _ => DataError::non_finite_cell,
+            };
+            return Err(missing(&name, row + 1));
         }
     }
     Ok(())

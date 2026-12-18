@@ -156,7 +156,7 @@ fn term_completeness_is_scoped_to_formula_columns() {
     assert!(
         error
             .to_string()
-            .contains("model term column 'x' contains a non-finite value at row 5")
+            .contains("non-finite value at row 5, column 'x'")
     );
 }
 
