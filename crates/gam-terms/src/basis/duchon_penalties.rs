@@ -23,42 +23,6 @@ use super::*;
 /// while the slopes remain structurally (non-zero) penalized.
 pub(crate) const DUCHON_AFFINE_NATIVE_RIDGE_REL: f64 = 1.490_116_119_384_765_6e-8;
 
-/// N-D periodic-cyclic-B-spline input-location derivative jet `∂ʳΦ̃/∂tʳ` per
-/// row.
-///
-/// One-dimensional periodic B-spline basis (one latent axis). `t` is the
-/// `(n_rows, 1)` latent matrix; each row evaluates a length-`num_basis`
-/// derivative stencil w.r.t. the scalar latent coordinate. The result is
-/// `(n_rows, num_basis, 1)`: the `order`-th derivative of the design returned by
-/// [`build_periodic_bspline_basis_1d`], for `1 <= order <= degree`.
-pub fn periodic_bspline_derivative_nd(
-    t: ArrayView2<'_, f64>,
-    data_range: (f64, f64),
-    degree: usize,
-    num_basis: usize,
-    order: usize,
-) -> Result<Array3<f64>, BasisError> {
-    if t.ncols() != 1 {
-        crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd: t must have exactly 1 column; got {}",
-            t.ncols()
-        );
-    }
-    if order == 0 || order > degree {
-        crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd requires 1 <= order <= degree (got order={order}, degree={degree})"
-        );
-    }
-    let (start, end) = data_range;
-    if let Some((row, xi)) = t.column(0).iter().enumerate().find(|(_, xi)| !xi.is_finite()) {
-        crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd: non-finite latent {xi} at row {row}"
-        );
-    }
-    let rows = PeriodicBsplineRows::new(start, end - start, degree, num_basis, order)?;
-    Ok(rows.dense(t.column(0)).insert_axis(Axis(2)))
-}
-
 /// The magic *request-layer* default `(nullspace_order, power)` for a
 /// non-periodic Euclidean Duchon basis of dimension `d`: the cubic polyharmonic
 /// kernel in every dimension.
