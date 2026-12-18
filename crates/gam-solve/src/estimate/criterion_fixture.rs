@@ -3,11 +3,14 @@
 
 use super::*;
 use crate::rho_optimizer::OuterEvalOrder;
+use faer::sparse::{SparseColMat, Triplet};
 use gam_problem::EvalMode;
 
 #[derive(Clone)]
 pub(crate) struct CriterionFixture {
     pub x: Array2<f64>,
+    /// Whether the solver gets the design as a sparse matrix.
+    pub sparse: bool,
     pub y: Array1<f64>,
     pub weights: Array1<f64>,
     pub offset: Array1<f64>,
@@ -33,6 +36,7 @@ impl CriterionFixture {
         let likelihood = GlmLikelihoodSpec::canonical(likelihood);
         Self {
             x,
+            sparse: false,
             y,
             weights: Array1::ones(n),
             offset: Array1::zeros(n),
@@ -49,11 +53,22 @@ impl CriterionFixture {
             .0
     }
 
+    fn design(&self) -> DesignMatrix {
+        if !self.sparse {
+            return self.x.clone().into();
+        }
+        let filled = self.x.indexed_iter().filter(|&(_, &value)| value != 0.0);
+        let filled: Vec<_> = filled.map(|((i, j), &value)| Triplet::new(i, j, value)).collect();
+        SparseColMat::try_new_from_triplets(self.x.nrows(), self.x.ncols(), &filled)
+            .expect("a sparse matrix")
+            .into()
+    }
+
     /// The criterion, which has solved nothing yet.
     pub fn state(&self) -> RemlState<'_> {
         let mut state = RemlState::newwith_offset(
             self.y.view(),
-            self.x.clone(),
+            self.design(),
             self.weights.view(),
             self.offset.view(),
             self.canonical_penalties(),

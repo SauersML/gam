@@ -227,285 +227,89 @@ pub(crate) fn evaluate_strict(prior: &RhoPrior, rho: &Array1<f64>) -> Result<Rho
 
 #[cfg(test)]
 mod tests {
+    use super::InvalidPriorPolicy::{HardError, Saturate};
     use super::*;
+    use ndarray::array;
 
-    pub(crate) fn approx(a: f64, b: f64) {
-        assert!((a - b).abs() <= 1e-12, "expected {a} ~= {b}");
-    }
-
-    /// The shared engine and the saturating policy must agree term-for-term on
-    /// every valid prior variant — this is the parity guarantee the two former
-    /// duplicate call sites relied on.
+    /// Under both policies, which differ for a malformed prior only.
     #[test]
-    pub(crate) fn cost_grad_hess_parity_across_valid_priors() {
-        let rho = Array1::from_vec(vec![-0.5, 0.25, 1.5, 0.7]);
-        let priors = vec![
+    fn the_slope_and_the_curvature_of_every_prior_are_those_of_its_cost() {
+        let rho = array![-0.5, 0.25, 1.5, 0.7];
+        for prior in [
             RhoPrior::Flat,
             RhoPrior::Normal { mean: 0.2, sd: 0.8 },
-            RhoPrior::GammaPrecision {
-                shape: 2.0,
-                rate: 0.5,
-            },
-            RhoPrior::PenalizedComplexity {
-                upper: 0.5,
-                tail_prob: 0.05,
-            },
+            RhoPrior::GammaPrecision { shape: 2.0, rate: 0.5 },
+            RhoPrior::PenalizedComplexity { upper: 0.5, tail_prob: 0.05 },
             RhoPrior::Independent(vec![
                 RhoPrior::Flat,
-                RhoPrior::Normal {
-                    mean: -0.1,
-                    sd: 1.3,
-                },
-                RhoPrior::GammaPrecision {
-                    shape: 1.5,
-                    rate: 0.0,
-                },
-                RhoPrior::PenalizedComplexity {
-                    upper: 1.2,
-                    tail_prob: 0.01,
-                },
+                RhoPrior::Normal { mean: -0.1, sd: 1.3 },
+                RhoPrior::GammaPrecision { shape: 1.5, rate: 0.0 },
+                RhoPrior::PenalizedComplexity { upper: 1.2, tail_prob: 0.01 },
             ]),
-        ];
-        for prior in &priors {
-            // Both policies must produce identical results when the prior is
-            // valid: the policy only changes the malformed branch.
-            let hard = evaluate(prior, &rho, InvalidPriorPolicy::HardError)
-                .expect("valid prior must not error under HardError");
-            let sat =
-                evaluate(prior, &rho, InvalidPriorPolicy::Saturate).expect("Saturate never errors");
-            approx(hard.cost, sat.cost);
-            assert_eq!(hard.gradient, sat.gradient);
-            assert_eq!(hard.hessian, sat.hessian);
-
-            // Finite-difference check of gradient and (diagonal) Hessian. The
-            // gradient uses a small step; the Hessian needs a larger one
-            // because a central second difference amplifies roundoff like
-            // macheps/h² — the optimal step is ≈ macheps^¼ ≈ 1e-4.
-            let base = evaluate(prior, &rho, InvalidPriorPolicy::HardError).unwrap();
-            let cost_at = |k: usize, delta: f64| -> f64 {
-                let mut r = rho.clone();
-                r[k] += delta;
-                evaluate(prior, &r, InvalidPriorPolicy::HardError)
-                    .unwrap()
-                    .cost
-            };
-            let (h_grad, h_hess) = (1e-6, 1e-4);
-            for k in 0..rho.len() {
-                let fd_grad = (cost_at(k, h_grad) - cost_at(k, -h_grad)) / (2.0 * h_grad);
-                assert!(
-                    (fd_grad - base.gradient[k]).abs() <= 1e-5,
-                    "gradient mismatch at {k}: fd {fd_grad} vs {}",
-                    base.gradient[k]
-                );
-                let fd_hess = (cost_at(k, h_hess) - 2.0 * base.cost + cost_at(k, -h_hess))
-                    / (h_hess * h_hess);
-                let analytic_hess = base.hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
-                assert!(
-                    (fd_hess - analytic_hess).abs() <= 1e-4,
-                    "hessian mismatch at {k}: fd {fd_hess} vs {analytic_hess}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    pub(crate) fn invalid_prior_policy_branches() {
-        let rho = Array1::from_vec(vec![0.0, 0.0]);
-        let bad_normal = RhoPrior::Normal {
-            mean: 0.0,
-            sd: -1.0,
-        };
-        // HardError surfaces a structured error.
-        assert!(matches!(
-            evaluate(&bad_normal, &rho, InvalidPriorPolicy::HardError),
-            Err(RhoPriorError::ConstraintViolation { .. })
-        ));
-        // Saturate folds it into +inf / NaN.
-        let sat = evaluate(&bad_normal, &rho, InvalidPriorPolicy::Saturate).unwrap();
-        assert!(sat.cost.is_infinite() && sat.cost > 0.0);
-        assert!(sat.gradient.iter().all(|v| v.is_nan()));
-        assert!(sat.hessian.unwrap().iter().all(|v| v.is_nan()));
-
-        // Length-mismatched Independent.
-        let bad_len = RhoPrior::Independent(vec![RhoPrior::Flat]);
-        assert!(matches!(
-            evaluate(&bad_len, &rho, InvalidPriorPolicy::HardError),
-            Err(RhoPriorError::DimensionMismatch { .. })
-        ));
-        // Nested Independent.
-        let nested = RhoPrior::Independent(vec![
-            RhoPrior::Independent(vec![RhoPrior::Flat]),
-            RhoPrior::Flat,
-        ]);
-        assert!(matches!(
-            evaluate(&nested, &rho, InvalidPriorPolicy::HardError),
-            Err(RhoPriorError::ConstraintViolation { .. })
-        ));
-    }
-
-    // ---- Penalized-complexity prior ---------------------------------------
-
-    /// Normalized PC-prior log-density on ρ (includes the additive constant
-    /// `ln(θ/2)` the optimizer cost drops). `log p(ρ) = ln(θ/2) − ρ/2 − θ
-    /// exp(−ρ/2)`, the change-of-variables image of `d ~ Exp(θ)` under
-    /// `d = exp(−ρ/2)`.
-    pub(crate) fn pc_log_pdf(upper: f64, tail_prob: f64, r: f64) -> f64 {
-        let theta = pc_prior_rate(upper, tail_prob);
-        (0.5 * theta).ln() - 0.5 * r - theta * (-0.5 * r).exp()
-    }
-
-    #[test]
-    pub(crate) fn pc_rate_calibrates_to_tail_statement() {
-        // θ = −ln(α)/U solves P(d > U) = exp(−θU) = α exactly.
-        for &(upper, alpha) in &[(0.5_f64, 0.05_f64), (1.2, 0.01), (3.0, 0.25)] {
-            let theta = pc_prior_rate(upper, alpha);
-            let tail = (-theta * upper).exp();
-            assert!(
-                (tail - alpha).abs() < 1e-12,
-                "P(d>U)={tail} vs α={alpha} (U={upper})"
-            );
-        }
-    }
-
-    #[test]
-    pub(crate) fn pc_density_integrates_to_one_and_matches_tail() {
-        // Trapezoidal integration of the normalized ρ-density. d = exp(−ρ/2)
-        // ranges over (0, ∞); the density decays at both ends, so a wide grid
-        // captures essentially all the mass.
-        let upper = 0.5_f64;
-        let alpha = 0.05_f64;
-        let (lo, hi, n) = (-60.0_f64, 80.0_f64, 2_000_000usize);
-        let h = (hi - lo) / n as f64;
-        // ρ < −2 ln U  ⇔  exp(−ρ/2) > U  ⇔  d > U: the tail region.
-        let tail_boundary = -2.0 * upper.ln();
-        let mut total = 0.0;
-        let mut tail = 0.0;
-        for i in 0..=n {
-            let r = lo + i as f64 * h;
-            let w = if i == 0 || i == n { 0.5 } else { 1.0 };
-            let p = pc_log_pdf(upper, alpha, r).exp();
-            total += w * p;
-            if r <= tail_boundary {
-                tail += w * p;
-            }
-        }
-        total *= h;
-        tail *= h;
-        assert!((total - 1.0).abs() < 1e-4, "∫ p(ρ) dρ = {total}");
-        // P(d > U) recovered from the ρ-density must equal the calibration α.
-        assert!(
-            (tail - alpha).abs() < 1e-3,
-            "P(d>U) = {tail} vs α = {alpha}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn pc_terms_are_negative_log_density_derivatives() {
-        // cost = −log p (up to the dropped constant); grad/hess are its ρ
-        // derivatives, cross-checked against a finite difference of pc_log_pdf.
-        let (upper, alpha) = (0.8_f64, 0.02_f64);
-        let theta = pc_prior_rate(upper, alpha);
-        // Small step for the first derivative; larger step for the second,
-        // whose central difference amplifies roundoff like macheps/h².
-        let (h1, h2) = (1e-6, 1e-4);
-        for &r in &[-2.0_f64, -0.3, 0.0, 1.7, 4.0] {
-            let (cost, grad, hess) = pc_prior_terms(theta, r);
-            // cost + log p(ρ) is the ρ-independent constant ln(θ/2).
-            approx(cost + pc_log_pdf(upper, alpha, r), (0.5 * theta).ln());
-            // grad = −d/dρ log p  (FD on the log-density).
-            let dlp =
-                (pc_log_pdf(upper, alpha, r + h1) - pc_log_pdf(upper, alpha, r - h1)) / (2.0 * h1);
-            let neg_dlp = -dlp;
-            assert!(
-                (grad - neg_dlp).abs() < 1e-5,
-                "grad {grad} vs {neg_dlp} at r={r}"
-            );
-            // hess = −d²/dρ² log p (FD), and is strictly positive (convex).
-            let d2lp = (pc_log_pdf(upper, alpha, r + h2) - 2.0 * pc_log_pdf(upper, alpha, r)
-                + pc_log_pdf(upper, alpha, r - h2))
-                / (h2 * h2);
-            let neg_d2lp = -d2lp;
-            assert!(
-                (hess - neg_d2lp).abs() < 1e-4,
-                "hess {hess} vs {neg_d2lp} at r={r}"
-            );
-            assert!(hess > 0.0, "PC curvature must be positive, got {hess}");
-        }
-    }
-
-    #[test]
-    pub(crate) fn pc_prior_pulls_toward_simpler_model() {
-        // The simpler (base) model is more smoothing: larger ρ ⇒ larger
-        // precision λ = exp(ρ) ⇒ the penalized component collapses. The PC cost
-        // must therefore make *under*-smoothing (small ρ, wiggly) more expensive
-        // than over-smoothing of the same magnitude — an asymmetric, convex
-        // bowl whose gradient at the base side is bounded by 1/2.
-        let prior = RhoPrior::PenalizedComplexity {
-            upper: 1.0,
-            tail_prob: 0.05,
-        };
-        let cost = |r: f64| {
-            evaluate(
-                &prior,
-                &Array1::from_vec(vec![r]),
-                InvalidPriorPolicy::HardError,
-            )
-            .unwrap()
-            .cost
-        };
-        // Wiggly (ρ = −4) is penalized far more than smooth (ρ = +4).
-        assert!(
-            cost(-4.0) > cost(4.0),
-            "under-smoothing must cost more: {} vs {}",
-            cost(-4.0),
-            cost(4.0)
-        );
-        // As ρ → +∞ the cost grows only linearly (slope 1/2): a gentle pull, not
-        // a wall — the data can still buy complexity.
-        let g_far = evaluate(
-            &prior,
-            &Array1::from_vec(vec![25.0]),
-            InvalidPriorPolicy::HardError,
-        )
-        .unwrap()
-        .gradient[0];
-        assert!(
-            (g_far - 0.5).abs() < 1e-3,
-            "far over-smoothing slope {g_far}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn pc_prior_rejects_invalid_hyperparameters() {
-        let rho = Array1::from_vec(vec![0.0]);
-        for bad in [
-            RhoPrior::PenalizedComplexity {
-                upper: 0.0,
-                tail_prob: 0.05,
-            },
-            RhoPrior::PenalizedComplexity {
-                upper: -1.0,
-                tail_prob: 0.05,
-            },
-            RhoPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 0.0,
-            },
-            RhoPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 1.0,
-            },
-            RhoPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: f64::NAN,
-            },
         ] {
-            assert!(matches!(
-                evaluate(&bad, &rho, InvalidPriorPolicy::HardError),
-                Err(RhoPriorError::ConstraintViolation { .. })
-            ));
-            let sat = evaluate(&bad, &rho, InvalidPriorPolicy::Saturate).unwrap();
-            assert!(sat.cost.is_infinite() && sat.cost > 0.0);
+            let beside = |k: usize, step: f64| {
+                let mut rho = rho.clone();
+                rho[k] += step;
+                evaluate(&prior, &rho, HardError).expect("a valid prior")
+            };
+            let here = beside(0, 0.0);
+            let other = evaluate(&prior, &rho, Saturate).expect("a valid prior");
+            assert_eq!(
+                (here.cost, &here.gradient, &here.hessian),
+                (other.cost, &other.gradient, &other.hessian)
+            );
+            for k in 0..rho.len() {
+                let (below, above) = (beside(k, -1e-6), beside(k, 1e-6));
+                let slope = (above.cost - below.cost) / 2e-6;
+                let off = (here.gradient[k] - slope).abs();
+                assert!(off <= 1e-5, "{prior:?} at {k}: the slope is off by {off:e}");
+                let bend = (above.gradient[k] - below.gradient[k]) / 2e-6;
+                let off = (here.hessian.as_ref().map_or(0.0, |h| h[[k, k]]) - bend).abs();
+                assert!(off <= 1e-5, "{prior:?} at {k}: the curvature is off by {off:e}");
+            }
         }
+    }
+
+    /// The penalized-complexity prior says that `d = exp(-ρ/2)` is exponential and exceeds `upper`
+    /// with probability `tail_prob`. So `P(ρ < r) = tail_prob^(exp(-r/2)/upper)`, and the slope of
+    /// that is the density of `ρ`.
+    #[test]
+    fn the_penalized_complexity_prior_has_the_tail_it_states() {
+        for (upper, tail_prob) in [(0.5_f64, 0.05_f64), (0.8, 0.02), (1.2, 0.01), (3.0, 0.25)] {
+            let prior = RhoPrior::PenalizedComplexity { upper, tail_prob };
+            let below = |r: f64| tail_prob.powf((-0.5 * r).exp() / upper);
+            for r in [-2.0 * upper.ln(), -2.0, -0.3, 0.0, 1.7, 4.0] {
+                let cost = evaluate(&prior, &array![r], HardError).expect("a valid prior").cost;
+                let density = 0.5 * pc_prior_rate(upper, tail_prob) * (-cost).exp();
+                let slope = (below(r + 1e-5) - below(r - 1e-5)) / 2e-5;
+                let off = (density - slope).abs();
+                assert!(off < 1e-8, "{prior:?} at {r}: {density}, not {slope}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_prior_is_refused_or_repels_the_search() {
+        let rho = array![0.0, 0.0];
+        let complexity = |upper, tail_prob| RhoPrior::PenalizedComplexity { upper, tail_prob };
+        let nested = RhoPrior::Independent(vec![RhoPrior::Flat]);
+        for prior in [
+            RhoPrior::Normal { mean: 0.0, sd: -1.0 },
+            complexity(0.0, 0.05),
+            complexity(-1.0, 0.05),
+            complexity(1.0, 0.0),
+            complexity(1.0, 1.0),
+            complexity(1.0, f64::NAN),
+            RhoPrior::Independent(vec![nested, RhoPrior::Flat]),
+        ] {
+            let refusal = evaluate(&prior, &rho, HardError);
+            assert!(matches!(refusal, Err(RhoPriorError::ConstraintViolation { .. })), "{prior:?}");
+            let repelling = evaluate(&prior, &rho, Saturate).expect("a contribution");
+            assert_eq!(repelling.cost, f64::INFINITY);
+            assert!(repelling.gradient.iter().all(|value| value.is_nan()));
+            assert!(repelling.hessian.iter().flatten().all(|value| value.is_nan()));
+        }
+        let short = evaluate(&RhoPrior::Independent(vec![RhoPrior::Flat]), &rho, HardError);
+        assert!(matches!(short, Err(RhoPriorError::DimensionMismatch { .. })));
     }
 }

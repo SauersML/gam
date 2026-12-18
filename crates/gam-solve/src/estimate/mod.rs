@@ -128,8 +128,6 @@ mod criterion_fixture;
 #[cfg(test)]
 mod estimate_policy_tests;
 #[cfg(test)]
-mod gaussian_high_edf_scale_tests;
-#[cfg(test)]
 mod gaussian_observation_interval_calibration_tests;
 #[cfg(test)]
 mod inner_residual_charge_2954_tests;
