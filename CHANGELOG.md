@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Event histories with a latent factor are right just after an event.** When events of one person follow each
+  other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
+  that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
+  by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
+  error is now 0.002 at the same grid and 0.000007 at the next finer one.
 - **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
   with several predictors, the rounding of a penalty near the top of its range covered the information in the
   data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in

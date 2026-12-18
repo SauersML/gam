@@ -7,12 +7,15 @@
 use super::dispersion_family::DispersionGlmLocationScaleFamily;
 use super::test_support::assert_jeffreys_walks;
 use super::*;
-use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedPsiDerivatives};
-use crate::test_support::design_derivative;
-use gam_problem::{EvalMode, PenaltyMatrix};
+use crate::custom_family::{
+    CustomFamilyHyperLayout, CustomFamilyJointHyperResult, EmbeddedPsiDerivatives,
+};
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalLocationScaleFamily, residual_distribution_inverse_link,
 };
+use crate::test_support::design_derivative;
+use gam_problem::test_support::spec_from_dense;
+use gam_problem::{EvalMode, PenaltyMatrix};
 use gam_terms::basis::{
     ImplicitDesignPsiDerivative, PsiDerivative, initializewiggle_knots_from_seed,
 };
@@ -473,21 +476,16 @@ fn drift(workspace: &dyn ExactNewtonJointPsiWorkspace, a: usize, u: &Array1<f64>
     }
 }
 
-fn dense(design: Array2<f64>) -> DesignMatrix {
+pub(super) fn dense(design: Array2<f64>) -> DesignMatrix {
     DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design))
 }
 
 /// The solver's spec has the first copy of a stacked design.
 fn spec(design: &Array2<f64>) -> ParameterBlockSpec {
-    ParameterBlockSpec {
-        name: "block".to_string(),
-        design: dense(design.slice(s![..N, ..]).to_owned()),
-        offset: Array1::zeros(N),
-        ..ParameterBlockSpec::defaults()
-    }
+    spec_from_dense("block", design.slice(s![..N, ..]).to_owned())
 }
 
-fn block(design: &Array2<f64>, beta: ArrayView1<'_, f64>) -> ParameterBlockState {
+pub(super) fn block(design: &Array2<f64>, beta: ArrayView1<'_, f64>) -> ParameterBlockState {
     ParameterBlockState {
         beta: beta.to_owned(),
         eta: design.dot(&beta),
@@ -545,6 +543,17 @@ fn binomial(link: StandardLink, weights: Array1<f64>) -> BinomialLocationScaleFa
     }
 }
 
+fn gaussian(weights: Array1<f64>) -> GaussianLocationScaleFamily {
+    GaussianLocationScaleFamily {
+        y: real_response(),
+        weights,
+        mu_design: None,
+        log_sigma_design: None,
+        sigma_floor: SIGMA_FLOOR,
+        cached_row_scalars: std::sync::RwLock::new(None),
+    }
+}
+
 /// Each link has its own closed form of the information, up to the third derivative (#2677).
 #[test]
 fn binomial_derivatives_match_differences_932() {
@@ -560,17 +569,60 @@ fn binomial_derivatives_match_differences_932() {
     }
 }
 
-/// The information of the Jeffreys term is the mean of the Hessian over the outcomes. The Hessian
-/// at the observed ones grows with every confident miss, and the term would reward it (#1020).
-#[test]
-fn the_binomial_information_is_the_mean_hessian_1020() {
+/// The states and specs of a location-scale fit at [`location_scale_beta`], on designs that no ψ
+/// moves.
+fn still_blocks() -> ([ParameterBlockState; 2], [ParameterBlockSpec; 2]) {
     let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];
     let beta = location_scale_beta();
     let states = [
         block(&designs[0], beta.slice(s![..PT])),
         block(&designs[1], beta.slice(s![PT..])),
     ];
-    let specs = [spec(&designs[0]), spec(&designs[1])];
+    (states, designs.each_ref().map(spec))
+}
+
+/// The identifiability audit can hand the family specs with fewer columns than the designs it was
+/// built with. The solve then has the coefficients of the specs, and all that it reads from the
+/// family must be in them: the joint score and Hessian, and the working sets of the blocks once
+/// they meet the designs of the specs (#3015).
+#[test]
+fn the_binomial_family_computes_on_the_specs_it_is_handed_3015() {
+    let (states, specs) = still_blocks();
+    let built_wide = BinomialLocationScaleFamily {
+        threshold_design: Some(dense(design(N, PT + 1, 0.4))),
+        log_sigma_design: Some(dense(design(N, PLS + 1, 1.9))),
+        ..binomial(StandardLink::Probit, case_weights())
+    };
+    let built_without = binomial(StandardLink::Probit, case_weights());
+    let [(score, hessian), (want_score, want_hessian)] =
+        [&built_wide, &built_without].map(|family| {
+            let score = served(family.exact_newton_joint_gradient_evaluation(&states, &specs));
+            let hessian = served(family.exact_newton_joint_hessian_with_specs(&states, &specs));
+            (column(&score.gradient), hessian)
+        });
+    assert_close(&score, &want_score, 1e-14, "score");
+    assert_close(&hessian, &want_hessian, 1e-14, "Hessian");
+    let sets = built_wide.evaluate(&states).expect("evaluation").blockworking_sets;
+    for ((set, spec), range) in sets.iter().zip(&specs).zip([0..PT, PT..PT + PLS]) {
+        let BlockWorkingSet::NaturalDiagonal { score: per_row, observed_curvature } = set else {
+            panic!("the block has the exact score and curvature of its predictor");
+        };
+        let x = spec.design.to_dense();
+        let weighted = &x * &observed_curvature.view().insert_axis(Axis(1));
+        let want = score.slice(s![range.clone(), ..]).to_owned();
+        assert_close(&column(&x.t().dot(per_row)), &want, 1e-12, "score of a block");
+        let want = hessian.slice(s![range.clone(), range]).to_owned();
+        assert_close(&x.t().dot(&weighted), &want, 1e-12, "Hessian of a block");
+    }
+}
+
+/// The information of the Jeffreys term is the mean of the Hessian over the outcomes. The Hessian
+/// at the observed ones grows with every confident miss, and the term would reward it (#1020). The
+/// motion of that Hessian along a ψ is not the information's either, and as the family has none
+/// for the information, the ψ derivatives of the term are refused (#2922).
+#[test]
+fn the_binomial_information_is_the_mean_hessian_1020() {
+    let (states, specs) = still_blocks();
     for link in LINKS {
         let family = binomial(link, case_weights());
         assert!(!family.joint_jeffreys_information_matches_observed_hessian());
@@ -592,6 +644,34 @@ fn the_binomial_information_is_the_mean_hessian_1020() {
             1e-10,
             &format!("information with {link:?}"),
         );
+        let derivatives = vec![MovingBlock::new(PT, 1, 0.4).derivatives(&[0.0]), Vec::new()];
+        let layout = CustomFamilyHyperLayout::new(derivatives, Vec::new(), Array1::zeros(1));
+        assert!(matches!(
+            family.jeffreys_information_motion(&states, &specs, &layout.expect("layout")),
+            Err(CustomFamilyError::UnsupportedConfiguration { .. })
+        ));
+    }
+}
+
+/// A probit row 250 standard deviations out has a finite likelihood and finite derivatives.
+#[test]
+fn binomial_derivatives_stay_finite_in_the_far_tail() {
+    let ones = Array2::from_elem((N, 1), 1.0);
+    let states = [250.0, 0.0].map(|beta| block(&ones, Array1::from_elem(1, beta).view()));
+    let specs = [spec(&ones), spec(&ones)];
+    let family = binomial(StandardLink::Probit, case_weights());
+    let u = Array1::from_vec(vec![0.1, -0.2]);
+    for matrix in [
+        scalar(family.log_likelihood_only(&states).expect("log-likelihood")),
+        served(family.exact_newton_joint_hessian_with_specs(&states, &specs)),
+        served(family.exact_newton_joint_hessian_directional_derivative_with_specs(
+            &states, &specs, &u,
+        )),
+        served(family.exact_newton_joint_hessian_second_directional_derivative_with_specs(
+            &states, &specs, &u, &u,
+        )),
+    ] {
+        assert!(matrix.iter().all(|entry| entry.is_finite()), "{matrix}");
     }
 }
 
@@ -628,14 +708,7 @@ fn dispersion_derivatives_match_differences_1561() {
 #[test]
 fn gaussian_derivatives_match_differences_932() {
     Case {
-        build: &|weights, _| GaussianLocationScaleFamily {
-            y: real_response(),
-            weights,
-            mu_design: None,
-            log_sigma_design: None,
-            sigma_floor: SIGMA_FLOOR,
-            cached_row_scalars: std::sync::RwLock::new(None),
-        },
+        build: &|weights, _| gaussian(weights),
         predictors: location_scale_predictors(),
         warp: None,
         beta: location_scale_beta(),
@@ -726,77 +799,102 @@ fn mean_wiggle_derivatives_match_differences_932() {
     }
 }
 
-/// The criterion of a fit whose length scales move the mean design, in two
-/// smoothing parameters and two ψ (#3201). Its determinant leaves out the
-/// bending of the warped index, which the response of the mode keeps (#2748).
-/// The looser warp lies on the bound that keeps the link from falling.
-#[test]
-fn the_outer_derivatives_match_differences_3201() {
-    let mean = MovingBlock::new(PT, 2, 0.4);
-    let basis = warp_basis(&mean.base);
-    let family = mean_wiggle(StandardLink::Probit, case_weights());
+/// The criterion in one smoothing parameter for each block and the ψ of the `predictors`, with a
+/// ridge on every block. `warp` is the wiggle's basis.
+fn criterion<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    predictors: &[MovingBlock],
+    warp: Option<&Array2<f64>>,
+) -> impl Fn(&Array1<f64>, EvalMode) -> CustomFamilyJointHyperResult {
     let options = BlockwiseFitOptions {
         inner_tol: 1e-11,
         ..BlockwiseFitOptions::default()
     };
-    let ridge = |name: &str, design: &Array2<f64>| ParameterBlockSpec {
-        name: name.to_string(),
+    let ridge = |name: String, design: &Array2<f64>| ParameterBlockSpec {
+        name,
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(design.ncols()))],
         nullspace_dims: vec![0],
         initial_log_lambdas: Array1::zeros(1),
         ..spec(design)
     };
-    let evaluate = |theta: &Array1<f64>, mode: EvalMode| {
-        let (rho, psi) = theta.view().split_at(Axis(0), 2);
-        let layout = CustomFamilyHyperLayout::new(
-            vec![mean.derivatives(&psi.to_vec()), Vec::new()],
-            Vec::new(),
-            psi.to_owned(),
-        )
-        .expect("layout");
-        let specs = [ridge("eta", &mean.at(&psi.to_vec())), ridge("wiggle", &basis)];
-        let point = evaluate_custom_family_joint_hyper(
-            &family,
-            &specs,
-            &options,
-            &rho.to_owned(),
-            &layout,
-            None,
-            mode,
-        )
-        .expect("outer criterion");
+    move |theta: &Array1<f64>, mode: EvalMode| {
+        let blocks = predictors.len() + usize::from(warp.is_some());
+        let (rho, psi) = theta.view().split_at(Axis(0), blocks);
+        let (mut specs, mut derivatives, mut start) = (Vec::new(), Vec::new(), 0);
+        for (index, block) in predictors.iter().enumerate() {
+            let own = psi.slice(s![start..start + block.first.len()]).to_vec();
+            start += own.len();
+            specs.push(ridge(format!("predictor {index}"), &block.at(&own)));
+            derivatives.push(block.derivatives(&own));
+        }
+        if let Some(basis) = warp {
+            specs.push(ridge("wiggle".to_string(), basis));
+            derivatives.push(Vec::new());
+        }
+        let layout = CustomFamilyHyperLayout::new(derivatives, Vec::new(), psi.to_owned())
+            .expect("layout");
+        let rho = rho.to_owned();
+        let point =
+            evaluate_custom_family_joint_hyper(family, &specs, &options, &rho, &layout, None, mode)
+                .expect("outer criterion");
         assert!(point.inner_converged, "the inner mode did not converge at {theta}");
         point
+    }
+}
+
+/// The gradient and the Hessian of a [`criterion`] at `theta`.
+fn check_criterion(
+    evaluate: &dyn Fn(&Array1<f64>, EvalMode) -> CustomFamilyJointHyperResult,
+    theta: &Array1<f64>,
+) -> CustomFamilyJointHyperResult {
+    let point = evaluate(theta, EvalMode::ValueGradientHessian);
+    let hessian = point.outer_hessian.as_ref().expect("the criterion has an exact Hessian");
+    let along = |k: usize, h: f64, mode: EvalMode| {
+        let mut moved = theta.clone();
+        moved[k] += h;
+        evaluate(&moved, mode)
     };
+    let mut slopes = Array2::<f64>::zeros((theta.len(), 1));
+    let mut curvatures = Array2::<f64>::zeros(hessian.dim());
+    for k in 0..theta.len() {
+        let slope = richardson(|h| scalar(along(k, h, EvalMode::ValueOnly).objective));
+        slopes[[k, 0]] = slope[[0, 0]];
+        let curvature = richardson(|h| column(&along(k, h, EvalMode::ValueAndGradient).gradient));
+        curvatures.column_mut(k).assign(&curvature.column(0));
+    }
+    eprintln!("outer Hessian\n{hessian:.8}\ndifferences of the gradient\n{curvatures:.8}");
+    assert_close(&column(&point.gradient), &slopes, 1e-6, "outer gradient");
+    assert_close(hessian, &curvatures, 1e-6, "outer Hessian");
+    point
+}
+
+/// Length scales move the mean design (#3201). The determinant leaves out the
+/// bending of the warped index, which the response of the mode keeps (#2748).
+/// The looser warp lies on the bound that keeps the link from falling.
+#[test]
+fn the_outer_derivatives_match_differences_3201() {
+    let predictors = [MovingBlock::new(PT, 2, 0.4)];
+    let basis = warp_basis(&predictors[0].base);
+    let family = mean_wiggle(StandardLink::Probit, case_weights());
+    let evaluate = criterion(&family, &predictors, Some(&basis));
     let bound = family.warp.never_falling();
     for (warp_strength, on_the_bound) in [(5.0, false), (-1.2, true)] {
         let theta = Array1::from_vec(vec![-0.7, warp_strength, 0.0, 0.0]);
-        let point = evaluate(&theta, EvalMode::ValueGradientHessian);
+        let point = check_criterion(&evaluate, &theta);
         let warp = point.warm_start.block_beta_view(1).expect("the warp's coefficients");
-        let room = (bound.a.dot(&warp) - &bound.b).fold(f64::INFINITY, |least, &room| least.min(room));
-        eprintln!("warp strength {warp_strength}: least room {room:.3e}");
+        let rooms = bound.a.dot(&warp) - &bound.b;
+        let room = rooms.fold(f64::INFINITY, |least, &room| least.min(room));
         assert_eq!(room < 1e-6, on_the_bound, "least room {room:.3e} at {theta}");
-        let hessian = point
-            .outer_hessian
-            .expect("the criterion has an exact Hessian");
-        let along = |k: usize, h: f64, mode: EvalMode| {
-            let mut moved = theta.clone();
-            moved[k] += h;
-            evaluate(&moved, mode)
-        };
-        let mut slopes = Array2::<f64>::zeros((theta.len(), 1));
-        let mut curvatures = Array2::<f64>::zeros(hessian.dim());
-        for k in 0..theta.len() {
-            let slope = richardson(|h| scalar(along(k, h, EvalMode::ValueOnly).objective));
-            slopes[[k, 0]] = slope[[0, 0]];
-            let curvature =
-                richardson(|h| column(&along(k, h, EvalMode::ValueAndGradient).gradient));
-            curvatures.column_mut(k).assign(&curvature.column(0));
-        }
-        eprintln!("outer Hessian\n{hessian:.8}\ndifferences of the gradient\n{curvatures:.8}");
-        assert_close(&column(&point.gradient), &slopes, 1e-6, "outer gradient");
-        assert_close(&hessian, &curvatures, 1e-6, "outer Hessian");
     }
+}
+
+#[test]
+fn the_outer_derivatives_of_a_location_scale_fit_match_differences() {
+    let theta = Array1::from_vec(vec![0.05, -0.15, 0.0, 0.0, 0.0]);
+    let predictors = location_scale_predictors();
+    let family = binomial(StandardLink::Probit, case_weights());
+    check_criterion(&criterion(&family, &predictors, None), &theta);
+    check_criterion(&criterion(&gaussian(case_weights()), &predictors, None), &theta);
 }
 
 /// Two ψ move the location design and one moves the log-σ design. Blocks that
@@ -910,13 +1008,7 @@ fn a_radial_design_moves_like_its_stored_matrices_932() {
         ..stored.clone()
     };
     let family = binomial(StandardLink::Logit, case_weights());
-    let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];
-    let beta = location_scale_beta();
-    let states = [
-        block(&designs[0], beta.slice(s![..PT])),
-        block(&designs[1], beta.slice(s![PT..])),
-    ];
-    let specs = [spec(&designs[0]), spec(&designs[1])];
+    let (states, specs) = still_blocks();
     let direction = Array1::from_shape_fn(PT + PLS, |j| 0.4 - 0.1 * j as f64);
     let [(first, second, moved), (first_dense, second_dense, moved_dense)] =
         [radial, stored].map(|derivative| {
