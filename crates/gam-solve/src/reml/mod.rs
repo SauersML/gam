@@ -964,22 +964,78 @@ impl SparseRemlDecision {
     }
 }
 
-/// The inner solves of a fit by their ρ, compacted, for a line search that comes back and for a
-/// gradient after a value.
+/// What was computed at the last points of a search, by the bits of their ρ (±0 as one), compared
+/// in full: a line search comes back to a point, and a gradient follows a value.
 ///
-/// Its bound is in bytes: the oldest entries go until the rest fits. The newest one always stays,
-/// also where it alone exceeds the bound, since the evaluation that made it held it anyway.
-pub(crate) struct PirlsLruCache {
-    // Stored tuple: (compacted result, last-touched clock, estimated bytes).
-    pub(crate) map: HashMap<Vec<u64>, (Arc<PirlsResult>, u64, usize)>,
-    /// The entries of `map` that were solved without a warm start or a first Gram matrix and
-    /// reached a certified minimum, each with the problem it solved (#4595). Such a solve depends
-    /// on its key and that problem alone, so it may stay when an outer restart forgets its path
-    /// ([`Self::retain_seed_independent`]).
-    pub(crate) seed_independent: HashMap<Vec<u64>, InnerProblemIdentity>,
-    pub(crate) byte_budget: usize,
-    pub(crate) current_bytes: usize,
-    pub(crate) clock: u64,
+/// Whatever else an entry depends on is fixed for the life of the state, or clears this when it
+/// changes: design, penalties, link, likelihood parameters.
+pub(crate) struct RecentPoints<V> {
+    /// The one used last is at the back.
+    pub(crate) entries: std::collections::VecDeque<RecentPoint<V>>,
+    /// The bound on the sum of the entries' sizes. Those used longest ago go until the rest fits.
+    /// The newest one always stays, also where it alone exceeds the bound, since the evaluation
+    /// that made it held it anyway.
+    room: usize,
+}
+
+pub(crate) struct RecentPoint<V> {
+    key: Vec<u64>,
+    value: V,
+    size: usize,
+    /// Of an inner solve without a warm start or a first Gram matrix that reached a certified
+    /// minimum, and of an evaluation built on one, the problem it solved (#4595). Such a solve
+    /// depends on its key and that problem alone, so it may stay when an outer restart forgets its
+    /// path ([`RecentPoints::retain_seed_independent`]).
+    seed_independent: Option<InnerProblemIdentity>,
+}
+
+impl<V: Clone> RecentPoints<V> {
+    fn new(room: usize) -> Self {
+        Self { entries: std::collections::VecDeque::new(), room }
+    }
+
+    /// The value at `key`, which counts as used last from now on.
+    pub(crate) fn get(&mut self, key: &[u64]) -> Option<V> {
+        let place = self.entries.iter().position(|entry| entry.key == key)?;
+        let entry = self.entries.remove(place)?;
+        let value = entry.value.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: Vec<u64>,
+        value: V,
+        size: usize,
+        seed_independent: Option<InnerProblemIdentity>,
+    ) {
+        self.entries.retain(|entry| entry.key != key);
+        let mut used: usize = self.entries.iter().map(|entry| entry.size).sum();
+        while used + size > self.room
+            && let Some(oldest) = self.entries.pop_front()
+        {
+            used -= oldest.size;
+        }
+        self.entries.push_back(RecentPoint { key, value, size, seed_independent });
+    }
+
+    /// Whether the entry at `key` is a seed-independent solve of `problem`.
+    pub(crate) fn is_seed_independent_solve_of(
+        &self,
+        key: &[u64],
+        problem: &InnerProblemIdentity,
+    ) -> bool {
+        let solves = |entry: &RecentPoint<V>| entry.seed_independent.as_ref() == Some(problem);
+        self.entries.iter().any(|entry| entry.key == key && solves(entry))
+    }
+
+    /// Drop every entry but the seed-independent solves of `problem` (#4595). A restart must not
+    /// depend on where an earlier search walked, as a warm-started entry does. A seed-independent
+    /// one is what the restart would compute again.
+    fn retain_seed_independent(&mut self, problem: &InnerProblemIdentity) {
+        self.entries.retain(|entry| entry.seed_independent.as_ref() == Some(problem));
+    }
 }
 
 /// What an inner solve and the evaluation built on it read besides ρ and what can change while a
@@ -987,7 +1043,7 @@ pub(crate) struct PirlsLruCache {
 /// `reset_surface` clears every cache itself when it replaces the penalties; their list is held by
 /// identity all the same, so no entry outlives it. All of it is compared exactly and never by a
 /// hash.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct InnerProblemIdentity {
     /// [`RemlState::frozen_scale`], as bits.
     pub(crate) frozen_scale: u64,
@@ -997,129 +1053,22 @@ pub(crate) struct InnerProblemIdentity {
     pub(crate) rho_prior: gam_problem::RhoPrior,
     /// Which directions the criterion integrates (#784).
     pub(crate) skewed_directions: outer_eval::SkewedDirections,
-    pub(crate) penalties: PenaltySurfaceIdentity,
+    pub(crate) penalties: PenaltySurface,
 }
 
-/// An `Arc` compared by allocation, and held so the allocation cannot be reused
+/// A penalty list compared by allocation, and held so the allocation cannot be reused
 /// while the comparison is still possible.
 #[derive(Clone)]
-pub(crate) struct ArcIdentity<T>(pub(crate) Arc<T>);
+pub(crate) struct PenaltySurface(pub(crate) Arc<Vec<gam_terms::construction::CanonicalPenalty>>);
 
-impl<T> std::fmt::Debug for ArcIdentity<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ArcIdentity({:p})", Arc::as_ptr(&self.0))
-    }
-}
-
-impl<T> PartialEq for ArcIdentity<T> {
+impl PartialEq for PenaltySurface {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-pub(crate) type PenaltySurfaceIdentity =
-    ArcIdentity<Vec<gam_terms::construction::CanonicalPenalty>>;
-
-impl PirlsLruCache {
-    pub(crate) fn new(byte_budget: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            seed_independent: HashMap::new(),
-            byte_budget: byte_budget.max(1),
-            current_bytes: 0,
-            clock: 0,
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &Vec<u64>) -> Option<Arc<PirlsResult>> {
-        if let Some(entry) = self.map.get_mut(key) {
-            self.clock += 1;
-            entry.1 = self.clock;
-            Some(entry.0.clone())
-        } else {
-            None
-        }
-    }
-
-    /// Insert a solve at `key`, recording it as a seed-independent solve of
-    /// `seed_independent_problem` when it is one.
-    pub(crate) fn insert_with_provenance(
-        &mut self,
-        key: Vec<u64>,
-        value: Arc<PirlsResult>,
-        seed_independent_problem: Option<InnerProblemIdentity>,
-    ) {
-        self.clock += 1;
-        let bytes = pirls_result_cache_bytes(&value);
-        if let Some((_, _, prev_bytes)) = self.map.remove(&key) {
-            self.current_bytes = self.current_bytes.saturating_sub(prev_bytes);
-        }
-        self.seed_independent.remove(&key);
-        while !self.map.is_empty() && self.current_bytes + bytes > self.byte_budget {
-            let evict_key = self
-                .map
-                .iter()
-                .min_by_key(|(_, (_, ts, _))| *ts)
-                .map(|(k, _)| k.clone());
-            match evict_key {
-                Some(k) => {
-                    if let Some((_, _, evict_bytes)) = self.map.remove(&k) {
-                        self.current_bytes = self.current_bytes.saturating_sub(evict_bytes);
-                    }
-                    self.seed_independent.remove(&k);
-                }
-                None => break,
-            }
-        }
-        self.current_bytes += bytes;
-        if let Some(problem) = seed_independent_problem {
-            self.seed_independent.insert(key.clone(), problem);
-        }
-        self.map.insert(key, (value, self.clock, bytes));
-    }
-
-    /// Whether the entry at `key` is a seed-independent solve of `problem`.
-    pub(crate) fn is_seed_independent_solve_of(
-        &self,
-        key: &[u64],
-        problem: &InnerProblemIdentity,
-    ) -> bool {
-        self.map.contains_key(key)
-            && self
-                .seed_independent
-                .get(key)
-                .is_some_and(|solved| solved == problem)
-    }
-
-    /// Drop every entry but the seed-independent solves of `problem` (#4595). A restart must not
-    /// depend on where an earlier search walked, as a warm-started entry does. A seed-independent
-    /// one is what the restart would compute again.
-    pub(crate) fn retain_seed_independent(&mut self, problem: &InnerProblemIdentity) {
-        let seed_independent = &self.seed_independent;
-        let mut freed = 0usize;
-        self.map.retain(|key, (_, _, bytes)| {
-            let keep = seed_independent
-                .get(key)
-                .is_some_and(|solved| solved == problem);
-            if !keep {
-                freed += *bytes;
-            }
-            keep
-        });
-        self.current_bytes = self.current_bytes.saturating_sub(freed);
-        let map = &self.map;
-        self.seed_independent.retain(|key, _| map.contains_key(key));
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
-        self.seed_independent.clear();
-        self.current_bytes = 0;
-    }
-}
-
 /// The bound of a fit's cache of inner solves, in bytes: the size of its dense design, or the
-/// newest solve where that is larger ([`PirlsLruCache::insert_with_provenance`]). A hit saves a
+/// newest solve where that is larger ([`RecentPoints::insert`]). A hit saves a
 /// solve, which costs passes over the design. A fixed bound of 128 MiB held 133 MB beside a design
 /// of 8.8 MB.
 ///
@@ -1195,109 +1144,19 @@ pub(crate) fn symmetric_matrix_cache_bytes(m: &gam_linalg::matrix::SymmetricMatr
 
 /// How many outer evaluations are kept: the seeds around a start and a few trials of a line search.
 /// One is small, a value, a gradient and at most a hint and a Hessian over ρ.
-pub(crate) const OUTER_EVAL_LRU_CAPACITY: usize = 8;
-
-/// The last outer evaluations, by the bits of their ρ (±0 as one), compared in full. Whatever else
-/// an evaluation depends on is fixed for the life of the state, or clears this when it changes:
-/// design, penalties, link, likelihood parameters.
-pub(crate) struct OuterEvalLru {
-    capacity: usize,
-    /// Front = least-recently-used, back = most-recently-used. Each entry
-    /// carries the certificate evidence its evaluation published, when the
-    /// capture was armed while it ran (#3331).
-    entries: std::collections::VecDeque<(
-        Vec<u64>,
-        OuterEval,
-        Option<crate::estimate::outer_eval_capture::CertificateEvidence>,
-    )>,
-    /// The entries whose evaluation was built on a seed-independent inner solve,
-    /// with the problem it priced (#4595); see
-    /// [`PirlsLruCache::retain_seed_independent`].
-    seed_independent: Vec<(Vec<u64>, InnerProblemIdentity)>,
-}
-
-impl OuterEvalLru {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            entries: std::collections::VecDeque::new(),
-            seed_independent: Vec::new(),
-        }
-    }
-
-    /// The evaluation stored under `key` with its certificate's evidence, which is `None` if none
-    /// was recorded, and marks it as used last.
-    pub(crate) fn get_with_evidence(
-        &mut self,
-        key: &[u64],
-    ) -> Option<(
-        OuterEval,
-        Option<crate::estimate::outer_eval_capture::CertificateEvidence>,
-    )> {
-        let pos = self.entries.iter().position(|(k, _, _)| k.as_slice() == key)?;
-        let entry = self.entries.remove(pos)?;
-        let hit = (entry.1.clone(), entry.2.clone());
-        self.entries.push_back(entry);
-        Some(hit)
-    }
-
-    /// Stores an evaluation as used last, with the evidence it published and, if it was built on
-    /// one, its seed-independent problem. The entry used longest ago goes when there are too many.
-    pub(crate) fn insert_with_provenance(
-        &mut self,
-        key: Vec<u64>,
-        eval: OuterEval,
-        evidence: Option<crate::estimate::outer_eval_capture::CertificateEvidence>,
-        seed_independent_problem: Option<InnerProblemIdentity>,
-    ) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|(k, _, _)| k.as_slice() == key.as_slice())
-        {
-            self.entries.remove(pos);
-        }
-        self.seed_independent
-            .retain(|(solved, _)| solved.as_slice() != key.as_slice());
-        if let Some(problem) = seed_independent_problem {
-            self.seed_independent.push((key.clone(), problem));
-        }
-        self.entries.push_back((key, eval, evidence));
-        while self.entries.len() > self.capacity {
-            self.entries.pop_front();
-        }
-        let entries = &self.entries;
-        self.seed_independent
-            .retain(|(solved, _)| entries.iter().any(|(k, _, _)| k == solved));
-    }
-
-    /// Drop every entry but those built on a seed-independent solve of
-    /// `problem` (#4595); see [`PirlsLruCache::retain_seed_independent`].
-    pub(crate) fn retain_seed_independent(&mut self, problem: &InnerProblemIdentity) {
-        let seed_independent = &self.seed_independent;
-        self.entries.retain(|(key, _, _)| {
-            seed_independent
-                .iter()
-                .any(|(solved, identity)| solved == key && identity == problem)
-        });
-        let entries = &self.entries;
-        self.seed_independent
-            .retain(|(solved, _)| entries.iter().any(|(k, _, _)| k == solved));
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.seed_independent.clear();
-    }
-}
+const OUTER_EVALUATIONS_KEPT: usize = 8;
 
 /// All that is kept between evaluations: keys, shared bundles, and what makes them invalid.
 pub(crate) struct EvalCacheManager {
-    pub(crate) pirls_cache: RwLock<PirlsLruCache>,
+    /// The inner solves, compacted ([`pirls_result_cache_bytes`]).
+    pub(crate) pirls_cache: RwLock<RecentPoints<Arc<PirlsResult>>>,
     pub(crate) current_eval_bundle: RwLock<Option<Arc<EvalShared>>>,
     /// The last outer evaluations by their ρ (#1575). Line searches and certificates come back to
-    /// earlier points, and a value and a gradient at one point share their mode (#3536).
-    pub(crate) outer_eval_lru: RwLock<OuterEvalLru>,
+    /// earlier points, and a value and a gradient at one point share their mode (#3536). Each has
+    /// the evidence it published for a certificate, if the capture was armed while it ran (#3331).
+    outer_eval_lru: RwLock<
+        RecentPoints<(OuterEval, Option<crate::estimate::outer_eval_capture::CertificateEvidence>)>,
+    >,
 }
 
 impl EvalCacheManager {
@@ -1305,9 +1164,9 @@ impl EvalCacheManager {
     /// derived once per fit by [`pirls_cache_byte_budget`].
     pub(crate) fn new(pirls_cache_byte_budget: usize) -> Self {
         Self {
-            pirls_cache: RwLock::new(PirlsLruCache::new(pirls_cache_byte_budget)),
+            pirls_cache: RwLock::new(RecentPoints::new(pirls_cache_byte_budget)),
             current_eval_bundle: RwLock::new(None),
-            outer_eval_lru: RwLock::new(OuterEvalLru::new(OUTER_EVAL_LRU_CAPACITY)),
+            outer_eval_lru: RwLock::new(RecentPoints::new(OUTER_EVALUATIONS_KEPT)),
         }
     }
 
@@ -1337,7 +1196,7 @@ impl EvalCacheManager {
             .outer_eval_lru
             .write()
             .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-            .get_with_evidence(key)?;
+            .get(key)?;
         // What a certificate armed now would have recorded is published again. Without it the
         // certificate read nothing at the last point of a search and fell back to the solver's band
         // (#3331). An entry without evidence is evaluated again instead.
@@ -1348,32 +1207,26 @@ impl EvalCacheManager {
         Some(eval)
     }
 
-    /// Store an outer evaluation at `key`, priced on `problem` when the caller
-    /// knows it: the entry is marked seed-independent when the inner solve it was
-    /// built on, the PIRLS entry at the same key, is a seed-independent solve of
-    /// that same problem (#4595).
-    pub(crate) fn store_outer_eval_with_provenance(
+    /// Store an outer evaluation at `key`, priced on `problem`. It is seed-independent when the
+    /// inner solve it was built on, the PIRLS entry at the same key, is a seed-independent solve of
+    /// that problem (#4595).
+    pub(crate) fn store_outer_eval(
         &self,
         key: &Option<Vec<u64>>,
         eval: &OuterEval,
-        problem: Option<&InnerProblemIdentity>,
+        problem: InnerProblemIdentity,
     ) {
         if let Some(key) = key.clone() {
-            let seed_independent = problem
-                .filter(|problem| {
-                    self.pirls_cache
-                        .read()
-                        .expect("PIRLS result cache lock poisoned")
-                        .is_seed_independent_solve_of(&key, problem)
-                })
-                .cloned();
-            // The evidence this evaluation published, if the capture was armed
-            // while it ran, travels with it (#3331).
+            let seed_independent = self
+                .pirls_cache
+                .read()
+                .expect("PIRLS result cache lock poisoned")
+                .is_seed_independent_solve_of(&key, &problem);
             let evidence = crate::estimate::outer_eval_capture::peek_certificate_evidence();
             self.outer_eval_lru
                 .write()
                 .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-                .insert_with_provenance(key, eval.clone(), evidence, seed_independent);
+                .insert(key, (eval.clone(), evidence), 1, seed_independent.then_some(problem));
         }
     }
 
@@ -1416,6 +1269,7 @@ impl EvalCacheManager {
         self.outer_eval_lru
             .write()
             .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
+            .entries
             .clear();
     }
 
@@ -1425,6 +1279,7 @@ impl EvalCacheManager {
         self.pirls_cache
             .write()
             .expect("PIRLS result cache lock poisoned")
+            .entries
             .clear();
     }
 }
