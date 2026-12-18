@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **`frozen_score` is gone; `latent_measure` says the same.** Write
+  `config={"latent_measure": "gaussian"}` instead of `config={"frozen_score": True}`. A score made by a first
+  stage (`ctn_stage1`) is still taken as Gaussian, and another `latent_measure` beside it is refused.
 - **The level of an expectile fit has one place.** Instead of `family="expectile(0.9)"` write
   `family="expectile", expectile_tau=0.9`, and `expectile_tau=[0.1, 0.9]` for several levels. The old line is
   refused, with the new one in the message. The name that a fitted model prints stays as it was.

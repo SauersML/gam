@@ -81,7 +81,7 @@ fn flexible_blocks_predict_the_training_log_likelihood() {
             survival_likelihood: Some("marginal-slope".to_string()),
             z_column: Some("z".to_string()),
             slope_formula: Some(slope.to_string()),
-            frozen_score: true,
+            latent_measure: Some("gaussian".to_string()),
             time_num_internal_knots: 3,
             ..FitConfig::default()
         };

@@ -142,15 +142,10 @@ impl FitConfig {
     pub(crate) fn marginal_slope_latent_measure(&self) -> crate::bms::LatentMeasureSpec {
         // Validated by `resolve`; an unresolved config keeps the gate rather
         // than failing on a spelling, and `"auto"` names the gate itself.
-        let named = self
-            .latent_measure
+        self.latent_measure
             .as_deref()
-            .and_then(|name| parse_latent_measure_spec(name).ok().flatten());
-        match named {
-            Some(measure) => measure,
-            None if self.frozen_score => crate::bms::LatentMeasureSpec::StandardNormal,
-            None => crate::bms::LatentMeasureSpec::default(),
-        }
+            .and_then(|name| parse_latent_measure_spec(name).ok().flatten())
+            .unwrap_or_default()
     }
 
     /// Normalize and validate the canonical configuration contract.
@@ -208,13 +203,6 @@ impl FitConfig {
         {
             return Err("transformation_normal_config requires a transformation-normal fit".to_string());
         }
-        if self.frozen_score
-            && (self.z_column.is_none()
-                || self.ctn_stage1.is_some()
-                || !self.requests_marginal_slope())
-        {
-            return Err("frozen_score requires a marginal-slope fit with an explicit z_column and no integrated CTN recipe".to_string());
-        }
         self.latent_measure = self
             .latent_measure
             .map(|value| value.trim().to_ascii_lowercase())
@@ -230,26 +218,19 @@ impl FitConfig {
                         .to_string(),
                 );
             }
-            if self.frozen_score || self.latent_measure.is_some() {
+            if self.latent_measure.is_some() {
                 return Err(
                     "declared_latent_law already fixes the latent measure; do not combine it with \
-                     frozen_score or latent_measure"
+                     latent_measure"
                         .to_string(),
                 );
             }
             self.declared_latent_law_grid()?;
         }
         if let Some(measure) = self.latent_measure.as_deref() {
-            let spec = parse_latent_measure_spec(measure)?;
+            parse_latent_measure_spec(measure)?;
             if !self.requests_marginal_slope() {
                 return Err("latent_measure applies to marginal-slope fits only".to_string());
-            }
-            // Compared by the law it names, so every spelling of the Gaussian
-            // declaration agrees with frozen_score.
-            if self.frozen_score && spec != Some(crate::bms::LatentMeasureSpec::StandardNormal) {
-                return Err(format!(
-                    "frozen_score declares the Gaussian latent law; it cannot be combined with latent_measure = '{measure}'"
-                ));
             }
         }
         if let Some(levels) = self.outer_start_levels.as_deref() {
@@ -509,13 +490,6 @@ mod tests {
             .resolve()
             .expect("a z_column-selected marginal-slope fit accepts latent_measure");
         assert_eq!(resolved.latent_measure.as_deref(), Some("global-empirical"));
-        FitConfig {
-            z_column: Some("z".to_string()),
-            frozen_score: true,
-            ..FitConfig::default()
-        }
-        .resolve()
-        .expect("a z_column-selected marginal-slope fit accepts frozen_score");
 
         // A request that is not a marginal-slope fit is still refused, by name.
         let refused = FitConfig {
@@ -526,16 +500,6 @@ mod tests {
         .resolve()
         .expect_err("latent_measure outside a marginal-slope fit");
         assert_eq!(refused, "latent_measure applies to marginal-slope fits only");
-        let refused_frozen = FitConfig {
-            frozen_score: true,
-            ..FitConfig::default()
-        }
-        .resolve()
-        .expect_err("frozen_score outside a marginal-slope fit");
-        assert!(
-            refused_frozen.starts_with("frozen_score requires a marginal-slope fit"),
-            "{refused_frozen}"
-        );
     }
 
     #[test]

@@ -159,7 +159,7 @@ pub enum LatentLawConsumed {
         calibrated: bool,
         evidence: ConditionalLawEvidence,
     },
-    /// `latent_measure = "gaussian"`, `frozen_score`, or the CTN chain: the closed form, because the
+    /// `latent_measure = "gaussian"` or the CTN chain: the closed form, because the
     /// score's conditional moments don't move on the span. A pooled score that fails the adequacy
     /// screen is warned about, with the failing statistics in `adequacy` and the declaration's excess
     /// loss at the converged fit in `residual`. Only a loss beyond its sampling noise refuses the
@@ -303,8 +303,8 @@ impl std::fmt::Display for LatentLawRefusal {
         match self {
             Self::GaussianConditionalMomentsMove { context, evidence } => write!(
                 f,
-                "{context}: the Gaussian latent law was declared (latent_measure=\"gaussian\", \
-                 frozen_score, or the CTN chain), but the score's conditional mean or variance \
+                "{context}: the Gaussian latent law was declared (latent_measure=\"gaussian\" \
+                 or the CTN chain), but the score's conditional mean or variance \
                  moves on the marginal-index span ({}), so z | a is not N(0, 1) and the \
                  closed-form lowering would put b(a)·E[z|a] into the marginal index. Refused. \
                  Drop the declaration to anchor on the estimated conditional law (the default), \
@@ -354,8 +354,8 @@ impl std::fmt::Display for LatentLawRefusal {
                 adequacy,
             } => write!(
                 f,
-                "{context}: the Gaussian latent law was declared (latent_measure=\"gaussian\", \
-                 frozen_score, or the CTN chain) on a score that fails the standard-normal \
+                "{context}: the Gaussian latent law was declared (latent_measure=\"gaussian\" \
+                 or the CTN chain) on a score that fails the standard-normal \
                  adequacy screen (ledger, x = statistic / bound, x<=1 passed: {adequacy}), and at \
                  the converged declared fit the closed form's estimated excess anchoring loss \
                  is beyond its sampling noise: D-hat = {:.4e}, {} ({}). The declared anchor \

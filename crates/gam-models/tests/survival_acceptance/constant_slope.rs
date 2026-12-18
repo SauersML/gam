@@ -48,7 +48,7 @@ fn config(baseline: &str) -> FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         slope_formula: Some("1".to_string()),
         z_column: Some("z".to_string()),
-        frozen_score: true,
+        latent_measure: Some("gaussian".to_string()),
         baseline_target: baseline.to_string(),
         time_num_internal_knots: 3,
         ..FitConfig::default()
