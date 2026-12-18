@@ -1312,7 +1312,6 @@ dependencies = [
  "faer",
  "gam-linalg",
  "gam-math",
- "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
  "log",
