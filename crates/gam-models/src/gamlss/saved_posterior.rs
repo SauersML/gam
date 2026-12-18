@@ -101,6 +101,13 @@ impl LocationScalePosterior {
                     &metadata.derivative_orders,
                     metadata.double_penalty,
                 )?;
+                if penalties.metadata != *metadata {
+                    return Err(format!(
+                        "the saved link wiggle has the penalties {:?}, but its knots and orders \
+                         give {:?}; refit the model",
+                        metadata.blocks, penalties.metadata.blocks
+                    ));
+                }
                 let width = warp.beta.len();
                 let penalties = penalties
                     .matrices
@@ -303,11 +310,20 @@ mod tests {
     use super::*;
     use crate::fit_orchestration::{FitConfig, fit_formula_to_payload};
 
-    /// At its own coefficients the posterior of a fit is flat, and its curvature is the saved
-    /// penalized Hessian. A penalty, an offset, a weight or a scale in other units breaks this.
+    /// At the mode of a fit its posterior has the saved penalized Hessian `H` as curvature and
+    /// points to the saved centre `c` with the slope `H (c - mode)`, which is zero where no
+    /// constraint holds the mode. A penalty, an offset, a weight or a scale in other units breaks
+    /// this.
     #[test]
-    fn saved_location_scale_posterior_peaks_at_the_fit_with_its_curvature() {
-        for (family, link, unit) in [("gaussian", None, 500.0), ("binomial", Some("probit"), 1.0)] {
+    fn saved_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
+        let gaussian = ("gaussian", None, 500.0);
+        let binomial = ("binomial", Some("probit"), 1.0);
+        for ((family, link, unit), formula) in [
+            (gaussian, "y ~ s(x)"),
+            (binomial, "y ~ s(x)"),
+            (gaussian, "y ~ s(x) + linkwiggle(internal_knots=4)"),
+            (binomial, "y ~ s(x) + linkwiggle(internal_knots=4)"),
+        ] {
             let rows = (0..400).map(|i| {
                 let x = -2.0 + i as f64 / 100.0;
                 let noise = standard_normal_quantile((0.5 + 0.618_033_988_75 * i as f64).fract())
@@ -337,7 +353,7 @@ mod tests {
                 noise_offset_column: Some("on".to_string()),
                 ..FitConfig::default()
             };
-            let payload = fit_formula_to_payload("y ~ s(x)".to_string(), &data, &config)
+            let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
                 .expect("a location-scale fit");
             let model = FittedModel::from_payload(payload);
             let columns = data.column_map();
@@ -357,27 +373,43 @@ mod tests {
             .expect("its posterior");
 
             let fit = model.unified().expect("a saved fit");
-            let hessian = fit.penalized_hessian().expect("a saved Hessian");
-            let spread = hessian.diag().mapv(|curvature| curvature.sqrt().recip());
-            let slopes = |beta: &Array1<f64>| {
-                let mut gradient = Array1::zeros(beta.len());
-                posterior.log_density(beta, &mut gradient).expect("a density near the fit");
-                gradient
+            let geometry = fit.geometry.as_ref().expect("a saved geometry");
+            let gauge = &geometry.coefficient_gauge;
+            let hessian = &geometry.penalized_hessian.0;
+            let (mode, center) = match &geometry.constrained_posterior {
+                None => {
+                    assert!(gauge.is_identity(), "{family}, {formula}: the fit dropped a column");
+                    (&fit.beta, &fit.beta)
+                }
+                Some(law) => {
+                    assert!(law.added_curvature.is_none(), "{family}, {formula}: a raised law");
+                    (&law.mode, law.unconstrained_center().expect("a centre"))
+                }
             };
-            let at_fit = slopes(&fit.beta) * &spread;
+            let spread = hessian.diag().mapv(|curvature| curvature.sqrt().recip());
+            let slopes = |active: &Array1<f64>| {
+                let beta = gauge.t_full.dot(active) + &gauge.affine_shift;
+                let mut gradient = Array1::zeros(beta.len());
+                posterior.log_density(&beta, &mut gradient).expect("a density near the mode");
+                gauge.t_full.t().dot(&gradient)
+            };
+            let slope_error = (slopes(mode) - hessian.dot(&(center - mode))) * &spread;
             assert!(
-                at_fit.iter().all(|slope| slope.abs() < 1e-3),
-                "{family}: slopes at the fit {at_fit:.2e}"
+                slope_error.iter().all(|error| error.abs() < 1e-3),
+                "{family}, {formula}: the slopes at the mode are off by {slope_error:.2e}"
             );
-            for j in 0..fit.beta.len() {
+            for j in 0..mode.len() {
                 let step = 1e-3 * spread[j];
-                let [mut ahead, mut behind] = [fit.beta.clone(), fit.beta.clone()];
+                let [mut ahead, mut behind] = [mode.clone(), mode.clone()];
                 ahead[j] += step;
                 behind[j] -= step;
                 let column = (slopes(&behind) - slopes(&ahead)) / (2.0 * step);
-                for i in 0..fit.beta.len() {
+                for i in 0..mode.len() {
                     let error = (column[i] - hessian[[i, j]]) * spread[i] * spread[j];
-                    assert!(error.abs() < 1e-3, "{family}: curvature [{i}, {j}] is off by {error:.2e}");
+                    assert!(
+                        error.abs() < 1e-3,
+                        "{family}, {formula}: curvature [{i}, {j}] is off by {error:.2e}"
+                    );
                 }
             }
         }
