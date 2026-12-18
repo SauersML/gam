@@ -87,6 +87,7 @@ pub use crate::model_types::{
     saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,
     validate_dense_hessian_export, validate_explicit_dense_hessian_for_whitening,
 };
+pub use active_face::penalty_root_on_face;
 pub use edf_accounting::{
     EdfBundle, EdfRankBound, EdfRankCertificate, numerical_rank_bound,
     penalized_edf_bundle_within_bands, sparse_numerical_rank_bound,

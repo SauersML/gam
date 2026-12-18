@@ -460,6 +460,14 @@ pub(crate) fn joint_outer_evaluate_efs(
 fn criterion_face_tangent(
     inner: &BlockwiseInnerResult,
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
+    Ok(free_directions(inner)?.filter(|free| free.ncols() > 0))
+}
+
+/// An orthonormal basis, in its columns, of the directions that the bounds active at the inner mode
+/// leave free. It has no column where they leave none, and is `None` where no bound is active.
+pub(crate) fn free_directions(
+    inner: &BlockwiseInnerResult,
+) -> Result<Option<Array2<f64>>, CustomFamilyError> {
     let Some(active) = inner.active_constraints.as_deref() else {
         return Ok(None);
     };
@@ -468,7 +476,9 @@ fn criterion_face_tangent(
     }
     Ok(match active_constraint_tangent_geometry(&active.a)? {
         ActiveConstraintTangentGeometry::Tangent(z) => Some(z),
-        ActiveConstraintTangentGeometry::FullyPinned => None,
+        ActiveConstraintTangentGeometry::FullyPinned => {
+            Some(Array2::zeros((active.a.ncols(), 0)))
+        }
     })
 }
 

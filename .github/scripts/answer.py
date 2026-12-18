@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Answers questions about commits of this repository, one after another, on a runner that keeps its build.
+
+A question is the ref refs/ask/questions/NAME, which only somebody who may push here can write: a commit with the
+files `question.sh`, `sha` (the commit it asks about), `minutes` (its time limit) and `order` (0: a release waits
+for it, 1: main is broken, 2: the rest; the oldest first among equals). Its answer is the ref refs/ask/answers/NAME: `state.json`, `log`, and what the
+question left in $OUT. While a question is being answered, its answer says "started", so a second runner takes
+another one. Refs outside refs/heads and refs/tags start no workflow and no clone fetches them. Whoever asked
+deletes the answer once it is read; what nobody fetched goes after two days.
+
+Each question finds exactly its commit's files, and compiles only what differs from the last one's. It runs
+without the token, which comes in on standard input and goes only to the git that talks to refs/ask. In a question, `tests ARGS` is
+`cargo test --locked ARGS` with the tests' own lines in the log and everything in $OUT; it fails if no test ran.
+The runner is given back after 20 minutes without a question, before five hours are over, or when its disk is nearly full.
+"""
+import json, os, re, shutil, signal, subprocess, sys, time
+
+IDLE, LONGEST, ROOM = 20 * 60, 4.6 * 3600, 6e9
+START, RUN = time.time(), os.environ.get("GITHUB_RUN_ID", "0")
+ORIGIN = os.environ.get("ORIGIN") or f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+TEMP = os.environ["RUNNER_TEMP"]
+MAIL = TEMP + "/mail.git"  # questions and answers have a repository of their own here
+TOKEN = sys.stdin.readline().strip()
+AS_BOT = {"GIT_AUTHOR_NAME": "answers", "GIT_AUTHOR_EMAIL": "answers@users.noreply.github.com"}
+AS_BOT |= {k.replace("AUTHOR", "COMMITTER"): v for k, v in AS_BOT.items()}
+if TOKEN:
+    AS_BOT |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.https://x-access-token:%s@github.com/.insteadOf" % TOKEN,
+               "GIT_CONFIG_VALUE_0": "https://github.com/"}
+PRELUDE = r"""tests() {
+  local all code; all=$(mktemp "$OUT/tests-XXXXXX")
+  cargo test --locked "$@" 2>&1 | tee "$all" |
+    grep --line-buffered -E '^error|Finished|^running [1-9]|^test |^test result: [A-Z.a-z]+ [1-9]' | cut -c1-300
+  code=${PIPESTATUS[0]}
+  if grep -qE '^running ' "$all"; then grep -A4 'panicked at' "$all" | cut -c1-900 | head -n 80
+  else tail -n 40 "$all" | cut -c1-600; fi
+  grep -qE '^test result: [A-Za-z]+\. ([1-9]|0 passed; [1-9])' "$all" || { echo "no test ran"; [ "$code" != 0 ] || code=9; }
+  return "$code"
+}
+"""
+
+
+def mail(*args, **more):
+    p = subprocess.run(["git", "-C", MAIL, *args], capture_output=True, text=True, env=os.environ | AS_BOT, **more)
+    if p.returncode and TOKEN: p.stderr = p.stderr.replace(TOKEN, "TOKEN")
+    return p
+
+
+def commit(folder, before=""):
+    """The folder's files as a commit that follows what the answer's ref held before."""
+    index = {"GIT_INDEX_FILE": TEMP + "/mail.index", "GIT_WORK_TREE": folder}
+    if os.path.exists(index["GIT_INDEX_FILE"]): os.unlink(index["GIT_INDEX_FILE"])
+    for args in (["add", "-A", "-f", "."], ["write-tree"]):
+        p = subprocess.run(["git", "--git-dir", MAIL, *args], cwd=folder, env=os.environ | AS_BOT | index, capture_output=True, text=True, check=True)
+    return mail("commit-tree", p.stdout.strip(), "-m", "answer", *(["-p", before] if before else [])).stdout.strip()
+
+
+def state(name, **facts):
+    """A new, empty folder for the answer, holding only what is known by now."""
+    folder = f"{TEMP}/answer"; shutil.rmtree(folder, ignore_errors=True); os.makedirs(folder)
+    with open(folder + "/state.json", "w") as f: json.dump({"name": name, "run": RUN, "time": int(time.time()), **facts}, f)
+    return folder
+
+
+def look():
+    """The questions nobody is answering, oldest first: (name, its commit, the answer to replace)."""
+    p = mail("fetch", "-q", "--prune", "--no-tags", ORIGIN, "+refs/ask/questions/*:refs/ask/questions/*")
+    if p.returncode: print("fetch:", p.stderr.strip(), flush=True); return []
+    taken = dict(reversed(l.split("\t")) for l in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines())
+    found = []
+    for line in mail("for-each-ref", "--sort=creatordate", "--format=%(objectname) %(refname)", "refs/ask/questions").stdout.splitlines():
+        oid, ref = line.split(); name = ref[len("refs/ask/questions/"):]; old = taken.get("refs/ask/answers/" + name, "")
+        if old:  # someone is at it, unless that runner has died
+            mail("fetch", "-q", "--no-tags", ORIGIN, old)
+            try: s = json.loads(mail("show", old + ":state.json").stdout); alive = s["state"] == "started" and time.time() < s["time"] + 60 * s["minutes"] + 600
+            except (ValueError, KeyError): alive = False
+            if alive: continue
+        found.append((name, oid, old))
+    return sorted(found, key=lambda x: mail("show", x[1] + ":order").stdout.strip() or "2")
+
+
+def sweep():
+    """Answers nobody fetched for two days."""
+    for line in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines():
+        oid, ref = line.split("\t"); mail("fetch", "-q", "--no-tags", "--filter=blob:none", ORIGIN, oid)
+        when = mail("show", "-s", "--format=%ct", oid).stdout.strip()
+        if when.isdigit() and time.time() - int(when) > 2 * 86400: mail("push", "-q", f"--force-with-lease={ref}:{oid}", ORIGIN, ":" + ref)
+
+
+def checkout(sha):
+    here = lambda *args: subprocess.run(["git", *args], capture_output=True, text=True)
+    if here("cat-file", "-e", sha + "^{commit}").returncode:
+        p = here("fetch", "-q", "--depth=1", ORIGIN, sha)
+        if p.returncode: return p.stderr
+    p = here("checkout", "-q", "--force", "--detach", sha)
+    return p.stderr if p.returncode else here("clean", "-ffdxq", "-e", "/target").stderr
+
+
+def answer(name, oid, old):
+    part = lambda f: mail("show", f"{oid}:{f}").stdout
+    sha, minutes, asked = part("sha").strip(), min(int(part("minutes") or 15), 15), int(mail("show", "-s", "--format=%ct", oid).stdout)
+    facts = {"sha": sha, "minutes": minutes, "waited": int(time.time()) - asked}
+    claim = commit(state(name, state="started", **facts), old)
+    if mail("push", "-q", f"--force-with-lease=refs/ask/answers/{name}:{old}", ORIGIN, f"{claim}:refs/ask/answers/{name}").returncode: return  # another runner was faster
+    began = time.time(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
+    folder = state(name, state="answered", **facts); out = TEMP + "/out"; tmp = TEMP + "/tmp"
+    for d in (out, tmp): shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    trouble = checkout(sha) if re.fullmatch("[0-9a-f]{40}", sha) else "not a full commit number"
+    with open(folder + "/log", "w") as log:
+        if trouble: log.write(f"the commit can't be checked out: {trouble}"); code = 128
+        else:
+            with open(TEMP + "/question.sh", "w") as f: f.write(part("question.sh"))
+            with open(TEMP + "/prelude.sh", "w") as f: f.write(PRELUDE)
+            env = os.environ | {"OUT": out, "TMPDIR": tmp, "ASK": name, "BASH_ENV": TEMP + "/prelude.sh"}
+            p = subprocess.Popen(["bash", TEMP + "/question.sh"], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+            try: code = p.wait(60 * minutes)
+            except subprocess.TimeoutExpired: code = "cut off"
+            for s, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 0)):  # also what it left running
+                try: os.killpg(p.pid, s)
+                except ProcessLookupError: break
+                try: p.wait(wait)
+                except subprocess.TimeoutExpired: pass
+                time.sleep(min(wait, 1))
+            p.wait()
+    text = open(folder + "/log", errors="replace").read()
+    if len(text) > 4e6: text = text[:1_000_000] + "\n[... cut ...]\n" + text[-3_000_000:]; open(folder + "/log", "w").write(text)
+    size = sum(os.path.getsize(os.path.join(d, x)) for d, _, names in os.walk(out) for x in names)
+    if size < 50e6: shutil.copytree(out, folder + "/out", symlinks=True)
+    s = json.load(open(folder + "/state.json"))
+    first = lambda *args: subprocess.run(args, capture_output=True, text=True).stdout.strip()
+    s |= {"compiler": first("rustc", "--version"), "machine": f"{os.cpu_count()} x " + first("sed", "-n", "s/^model name.*: //p;T;q", "/proc/cpuinfo"), "exit": code, "seconds": round(time.time() - began), "built": re.findall(r"Finished .* in ([\dmhs. ]+)", text), "out": size, "free": shutil.disk_usage(".").free}
+    with open(folder + "/state.json", "w") as f: json.dump(s, f)
+    print(text[-20000:]); print(f"== {name}: {code}, {s['seconds']} s, built in {s['built']}, {s['free'] / 1e9:.1f} GB free", flush=True)
+    for wait in (5, 20, 60, 0):
+        p = mail("push", "-q", "--atomic", f"--force-with-lease=refs/ask/answers/{name}:{claim}", f"--force-with-lease=refs/ask/questions/{name}:{oid}",
+                 ORIGIN, f"{commit(folder, claim)}:refs/ask/answers/{name}", f":refs/ask/questions/{name}")
+        if p.returncode == 0: return
+        print("push:", p.stderr.strip(), flush=True)
+        if name not in [x[len("refs/ask/questions/"):] for x in re.findall(r"refs/ask/questions/\S+", mail("ls-remote", ORIGIN, "refs/ask/questions/*").stdout)]:
+            mail("push", "-q", ORIGIN, f":refs/ask/answers/{name}"); return  # it was withdrawn
+        time.sleep(wait)
+
+
+subprocess.run(["git", "init", "-q", "--bare", MAIL], check=True)
+sweep(); last = time.time()
+while time.time() - last < IDLE and time.time() - START < LONGEST and shutil.disk_usage(".").free > ROOM:
+    waiting = look()
+    if waiting: answer(*waiting[0]); last = time.time()
+    else: time.sleep(15)
+print(f"ends after {(time.time() - START) / 60:.0f} min, {shutil.disk_usage('.').free / 1e9:.1f} GB free")

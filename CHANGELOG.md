@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Degrees of freedom of a joint fit no longer count what a bound holds.** A learned link has to rise,
+  and where the data press against that bound the curvature across it can be small or negative. The
+  total of a model with a learned link, a `noise_formula` or two flexible blocks still read that
+  curvature. For a link much steeper than the probit it was -26, and `summary()` refused it. The total
+  is now that of the directions the bounds leave free, as in every other fit with bounds.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two
