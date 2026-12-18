@@ -114,13 +114,16 @@ impl LinkLog {
                     gam_math::probability::normal_logcdf_derivatives_through_fifth(-eta);
                 Ok([value, -d1, d2, -d3, d4, -d5])
             }
+            // ln(1 − η). The fit continues the uniform law below its support, where the link's
+            // own probability is clamped to one.
+            Self::Survival if matches!(link, InverseLink::Standard(StandardLink::Identity)) => {
+                let survival = 1.0 - eta;
+                let hazard = survival.recip();
+                let power = |k: i32| hazard.powi(k);
+                Ok([survival.ln(), -hazard, -power(2), -2.0 * power(3), -6.0 * power(4), -24.0 * power(5)])
+            }
             Self::Survival => {
-                let value = match link {
-                    // The fit continues the uniform law beyond its support, where a
-                    // predicted survival probability is clamped.
-                    InverseLink::Standard(StandardLink::Identity) => (1.0 - eta).ln(),
-                    _ => inverse_link_log_survival_checked(link, eta)?,
-                };
+                let value = inverse_link_log_survival_checked(link, eta)?;
                 let [d1, d2, d3, d4, d5, _] =
                     bernoulli_log_jet6_for_inverse_link(link, eta, BernoulliSide::Failure)
                         .map_err(failed)?;
