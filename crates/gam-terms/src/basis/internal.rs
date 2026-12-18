@@ -52,10 +52,8 @@ pub fn generate_full_knot_vector(
 /// The support quantile interior knots are placed on: the distinct values of
 /// `sorted` (ascending) that lie strictly between its first and last entries.
 ///
-/// `generate_full_knot_vector_quantile` interpolates its knots on this set, so
-/// its knots increase strictly whenever the set is non-empty. A caller that
-/// sizes a quantile knot vector reads the set from here and never places more
-/// interior knots than it has values.
+/// `generate_full_knot_vector_quantile` interpolates its knots on this set and never places more
+/// of them than it has values.
 pub fn quantile_knot_support(sorted: &[f64]) -> Vec<f64> {
     let (Some(&minval), Some(&maxval)) = (sorted.first(), sorted.last()) else {
         return Vec::new();
@@ -85,85 +83,30 @@ pub fn quantile_knots(support: &[f64], count: usize) -> impl Iterator<Item = f64
     })
 }
 
-/// Generates a clamped full knot vector with internal knots placed at empirical quantiles.
-pub(super) fn generate_full_knot_vector_quantile(
+/// The clamped knot vector of [`BSplineKnotPlacement::Quantile`] on the range of `data`: as many
+/// internal knots as asked for, but at most one for each distinct value between the extremes.
+pub fn generate_full_knot_vector_quantile(
     data: ArrayView1<'_, f64>,
     num_internal_knots: usize,
     degree: usize,
 ) -> Result<Array1<f64>, BasisError> {
-    if data.is_empty() {
-        crate::bail_invalid_basis!("cannot generate quantile knots from empty data");
-    }
-    if data.iter().any(|x| !x.is_finite()) {
-        crate::bail_invalid_basis!("quantile knot placement requires finite data");
-    }
-
-    // Up-front minimum-n check (issue #340): auto-knot quantile placement
-    // requires enough evaluation points to span both clamped boundaries and
-    // every requested interior knot.  The interior support is everything
-    // strictly between min(t) and max(t), which is `len(t) - 2` points in
-    // the best case (one minimum, one maximum, the rest interior).  With
-    // `num_internal_knots` knots we need at least `num_internal_knots`
-    // distinct interior values; we also need `len(t) >= degree + 1` so the
-    // clamped knot vector defines a non-degenerate basis.  When either
-    // bound is violated, emit a user-correctable diagnostic rather than
-    // the cryptic "non-interior knot" / "distinct interior support"
-    // messages from deeper in the algorithm.
-    let min_required_for_interior = num_internal_knots.saturating_add(2);
-    let min_required_for_degree = degree.saturating_add(1);
-    let min_required = min_required_for_interior.max(min_required_for_degree);
-    if data.len() < min_required {
-        crate::bail_invalid_basis!(
-            "auto-knot placement requires at least {min} evaluation point(s) for \
-             degree={deg} with {ki} interior knot(s) (got n={n}). Either provide \
-             more points, reduce the requested interior-knot count, or supply an \
-             explicit clamped knot vector.",
-            min = min_required,
-            deg = degree,
-            ki = num_internal_knots,
-            n = data.len(),
-        );
-    }
-
-    let mut sorted: Vec<f64> = data.iter().copied().collect();
-    sorted.sort_by(f64::total_cmp);
-    let minval = sorted[0];
-    let maxval = *sorted.last().unwrap_or(&minval);
+    let (minval, maxval) = finite_data_range(data)?;
     if minval == maxval {
         return Err(BasisError::DegenerateRange(num_internal_knots));
     }
-    let total_knots = num_internal_knots + 2 * (degree + 1);
-    let mut knots = Vec::with_capacity(total_knots);
-    for _ in 0..=degree {
-        knots.push(minval);
-    }
-
-    if num_internal_knots > 0 {
-        let support = quantile_knot_support(&sorted);
-        if support.is_empty() {
-            crate::bail_invalid_basis!(
-                "quantile knot placement requires distinct interior support between {:.6e} and {:.6e}",
-                minval,
-                maxval
-            );
-        }
-        let mut prev_q = minval;
-        for (j, q) in quantile_knots(&support, num_internal_knots).enumerate() {
-            let q = q.clamp(minval, maxval);
-            if q <= prev_q || q >= maxval {
-                crate::bail_invalid_basis!(
-                    "quantile knot placement produced a non-interior knot at index {j}: {q:.6e}"
-                );
-            }
-            knots.push(q);
-            prev_q = q;
+    let mut sorted = data.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let support = quantile_knot_support(&sorted);
+    let mut knots = vec![minval; degree + 1];
+    let mut last = minval;
+    for knot in quantile_knots(&support, num_internal_knots.min(support.len())) {
+        // Between values that differ by rounding, two knots can fall on one number.
+        if knot > last && knot < maxval {
+            knots.push(knot);
+            last = knot;
         }
     }
-
-    for _ in 0..=degree {
-        knots.push(maxval);
-    }
-
+    knots.resize(knots.len() + degree + 1, maxval);
     Ok(Array::from_vec(knots))
 }
 
@@ -361,6 +304,21 @@ mod quantile_knot_support_tests {
                 "{num_internal_knots} interior knots must increase strictly, got {interior:?}"
             );
             assert!(interior.iter().all(|&k| k > 0.0 && k < 5.0));
+        }
+    }
+
+    /// A request beyond the support ends at one knot per value of it, whatever the number of
+    /// rows: two values, or three rows, are no reason to refuse it (#340).
+    #[test]
+    fn quantile_knots_end_at_one_per_interior_value() {
+        for (data, interior) in [
+            (array![0.0, 5.0, 5.0, 0.0], vec![]),
+            (array![0.0, 1.0, 5.0], vec![1.0]),
+            (array![0.0, 1.0, 4.0, 4.0, 5.0], vec![2.0, 3.0]),
+        ] {
+            let knots = generate_full_knot_vector_quantile(data.view(), 9, 3).expect("knots");
+            let expected = [vec![0.0; 4], interior, vec![5.0; 4]].concat();
+            assert_eq!(knots.to_vec(), expected, "{data}");
         }
     }
 

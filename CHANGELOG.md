@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
+  was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
+  The penalty decides what the data can't, as for every other model with more functions than rows. Two
+  requests are still cut, and now say so: `knot_placement=quantile` has at most one knot for each
+  distinct value inside the range, where it was refused on two or three values, and a margin of `te()`
+  has at most one function for each.
+- **`s(x, bs='cr')` stays a cubic regression spline on a covariate with two values.** It was built from
+  B-splines there, with a warning. On two values the spline is a straight line, and the default fit is
+  the same as before. With `double_penalty=false` nothing holds that line back now. `k=2` gives it for
+  any covariate, where it was raised to 3 without a word.
 - **A marginal-slope model with a score warp or link deviation predicts every row.** Under a normal
   latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
   its uncertainty was refused. Such rows are now computed like all others.

@@ -5,7 +5,7 @@
 //! `f''(x*_1) = f''(x*_k) = 0`. Outside the knots it continues linearly. Those are
 //! the cubic B-spline smooths on the same knots that have no curvature at the
 //! ends, so the basis is a coefficient chart of the B-splines and every design,
-//! penalty and Gram comes from theirs.
+//! penalty and Gram comes from theirs. On two knots they are the straight lines.
 
 use super::*;
 use gam_linalg::faer_ndarray::FaerLu;
@@ -49,13 +49,13 @@ impl CubicRegressionBasis {
 
 /// The clamped cubic B-spline knots of the natural splines on `knots`, and the
 /// `(k + 2) × k` map from a spline's values at the knots to its B-spline
-/// coefficients. The knots must be strictly increasing, at least three.
+/// coefficients. The knots must be strictly increasing, at least two.
 pub(crate) fn natural_cubic_chart(
     knots: &Array1<f64>,
 ) -> Result<(Array1<f64>, Array2<f64>), BasisError> {
     let k = knots.len();
-    if k < 3 {
-        crate::bail_invalid_basis!("cubic regression spline requires at least 3 knots, got {k}");
+    if k < 2 {
+        crate::bail_invalid_basis!("cubic regression spline requires at least 2 knots, got {k}");
     }
     for i in 1..k {
         if !(knots[i] > knots[i - 1]) {
@@ -108,8 +108,8 @@ pub(crate) fn natural_cubic_chart(
 /// quantiles of the *unique* observed values. Returns a strictly increasing
 /// length-`k` knot vector.
 pub(crate) fn select_cr_knots(data: ArrayView1<'_, f64>, k: usize) -> Result<Array1<f64>, BasisError> {
-    if k < 3 {
-        crate::bail_invalid_basis!("cubic regression spline requires k >= 3, got {k}");
+    if k < 2 {
+        crate::bail_invalid_basis!("cubic regression spline requires k >= 2, got {k}");
     }
     if data.is_empty() {
         crate::bail_invalid_basis!("cannot place cr knots on empty data");
@@ -212,6 +212,18 @@ mod tests {
         let line = derivative(&knots, 0, xs.view()).dot(&knots.mapv(|x| 2.0 + 3.0 * x));
         for (got, x) in line.iter().zip(&xs) {
             assert!((got - (2.0 + 3.0 * x)).abs() < 1e-8, "{got} at {x}");
+        }
+    }
+
+    /// On two knots the spline is the line through its two values, inside and outside them.
+    #[test]
+    fn cr_on_two_knots_is_the_line_through_its_values() {
+        let knots = select_cr_knots(array![7.0, 5.0, 5.0, 7.0].view(), 2).unwrap();
+        assert_eq!(knots, array![5.0, 7.0]);
+        let xs = array![1.0, 5.0, 5.5, 7.0, 10.0];
+        let line = derivative(&knots, 0, xs.view()).dot(&array![-1.0, 3.0]);
+        for (got, want) in line.iter().zip([-9.0, -1.0, 0.0, 3.0, 9.0]) {
+            assert!((got - want).abs() < 1e-13, "{got} against {want}");
         }
     }
 
