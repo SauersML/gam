@@ -280,7 +280,7 @@ impl<'a> SurvivalFitSearch<'a> {
             self.kappa_options,
             setup,
             outer_hessian_available,
-            Some(walk_signals.clone()),
+            walk_signals.clone(),
             |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
                 let (mut blocks, family) = self
                     .blocks_and_family(theta, [&designs[0], &designs[1]], armed)

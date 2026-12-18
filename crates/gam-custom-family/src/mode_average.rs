@@ -17,10 +17,11 @@
 //! # Which fits
 //! Every search over an objective that may have several minima ends with one question: does the
 //! posterior at its last point have a second solution that counts
-//! ([`OuterCriterion::line_through_two_solutions`])? It is asked whether the search certified that
-//! point or not. With a second solution the search goes on from there with the integral, and the
-//! fit publishes the average's mean and covariance ([`average_of_held_modes`]). Without one,
-//! Laplace's rule has priced the whole posterior.
+//! ([`ModeLine::through_two_solutions`])? It is asked whether the search certified that point or
+//! not. With a second solution the search goes on from there with the integral, and the fit
+//! publishes the average's mean and covariance ([`average_of_held_modes`]). Without one, Laplace's
+//! rule has priced the whole posterior. A fit with a volume along one direction is averaged along
+//! that direction in the end, and is not asked.
 //!
 //! Of three or more solutions the line passes the two with the most mass. The others count as far
 //! as the held fits meet them.
@@ -32,12 +33,12 @@ use gam_solve::estimate::outer_eval_capture::{
     peek_certificate_evidence, republish_certificate_evidence,
 };
 use gam_solve::line_average::{
-    HOLD_OVER_DATA, Line, LineAverage, LineError, LineNode, LinePoint, average_over_line,
+    HOLD_OVER_DATA, Line, LineError, LinePoint, average_over_line,
 };
 
 /// The line through two minima of one objective.
 #[derive(Clone, Debug)]
-pub(crate) struct ModeLine {
+pub struct ModeLine {
     /// `d`, from the first minimum to the second.
     way: Array1<f64>,
     /// `v`, with `vᵀd = 1`.
@@ -49,10 +50,35 @@ pub(crate) struct ModeLine {
     resolution: f64,
 }
 
-/// The fit held at one place, with what it told a listening certificate.
-struct Place {
+/// The fit held at one place, with its share of the average and what it told a listening
+/// certificate.
+struct HeldFit {
+    share: f64,
+    /// The options that hold it there.
+    options: BlockwiseFitOptions,
     evaluation: OuterObjectiveEvalResult,
     evidence: Option<CertificateEvidence>,
+}
+
+impl HeldFit {
+    fn at(
+        options: BlockwiseFitOptions,
+        fit: impl FnOnce(&BlockwiseFitOptions) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
+    ) -> Result<Self, CustomFamilyError> {
+        if certificate_parts_capture_enabled() {
+            republish_certificate_evidence(&CertificateEvidence::default());
+        }
+        let mut evaluation = fit(&options)?;
+        evaluation.inner.joint_workspace = None;
+        evaluation.inner.cone_normalizer = None;
+        Ok(Self { share: 0.0, options, evaluation, evidence: peek_certificate_evidence() })
+    }
+}
+
+/// The fits held at the places of a line, and the criterion `cost` of their average.
+pub(crate) struct HeldFits {
+    cost: f64,
+    fits: Vec<HeldFit>,
 }
 
 impl ModeLine {
@@ -96,46 +122,196 @@ impl ModeLine {
         }
     }
 
-    /// The fits held at the places of the line, with their shares. `fit` solves and prices one from
-    /// a start; the first starts from `start` and every other from its neighbour.
-    fn places(
+    /// The criterion at `point` in `eval_mode` as the average along the line. The first fit starts
+    /// from `start` and every other from its neighbour's mode.
+    pub(crate) fn average<P: SearchPoint>(
         &self,
-        rho: &Array1<f64>,
+        point: &P,
         start: Option<&ConstrainedWarmStart>,
-        fit: impl Fn(
-            HeldDirection,
-            Option<&ConstrainedWarmStart>,
-        ) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
-    ) -> Result<LineAverage<Place>, CustomFamilyError> {
-        let listened = certificate_parts_capture_enabled();
+        eval_mode: EvalMode,
+    ) -> Result<HeldFits, CustomFamilyError> {
         let own_share = 0.5 * (self.strength / std::f64::consts::TAU).ln();
-        average_over_line(self.line, self.resolution, |place, next: Option<&LinePoint<Place>>| {
-            let neighbour = next
-                .map(|next| constrained_warm_start_from_inner(rho, &next.carried.evaluation.inner));
-            if listened {
-                republish_certificate_evidence(&CertificateEvidence::default());
-            }
-            let hold = HeldDirection {
-                direction: self.direction.clone(),
-                strength: self.strength,
-                place,
-            };
-            let mut evaluation = fit(hold, neighbour.as_ref().or(start))?;
-            evaluation.inner.joint_workspace = None;
-            evaluation.inner.cone_normalizer = None;
-            Ok(LinePoint {
-                cost: evaluation.objective - own_share,
-                mean: Array1::zeros(0),
-                variance: Array1::zeros(0),
-                carried: Place { evaluation, evidence: peek_certificate_evidence() },
-            })
-        })
+        let average = average_over_line(
+            self.line,
+            self.resolution,
+            |place, next: Option<&LinePoint<HeldFit>>| {
+                let neighbour = next.map(|next| {
+                    constrained_warm_start_from_inner(point.rho(), &next.carried.evaluation.inner)
+                });
+                let start = neighbour.as_ref().or(start);
+                let fit = HeldFit::at(self.holding(point, place)?, |options| {
+                    point.price(options, point.certified_mode(options, start)?, eval_mode)
+                })?;
+                Ok(LinePoint {
+                    cost: fit.evaluation.objective - own_share,
+                    mean: Array1::zeros(0),
+                    variance: Array1::zeros(0),
+                    carried: fit,
+                })
+            },
+        )
         .map_err(|error| match error {
             LineError::Point(error) => error,
             error => CustomFamilyError::trial_point(format!(
                 "the average over two solutions of the coefficients: {error}"
             )),
-        })
+        })?;
+        log::debug!(
+            "[mode average] rho={:.6e}: criterion {:.6e} over {} places",
+            point.rho(),
+            average.cost,
+            average.nodes.len(),
+        );
+        let fits = average
+            .nodes
+            .into_iter()
+            .map(|node| HeldFit { share: node.weight, ..node.point.carried })
+            .collect();
+        Ok(HeldFits { cost: average.cost, fits })
+    }
+
+    /// The options of `point` with the direction held at `place` beside its joint penalties.
+    fn holding<P: SearchPoint>(
+        &self,
+        point: &P,
+        place: f64,
+    ) -> Result<BlockwiseFitOptions, CustomFamilyError> {
+        let options = point.options();
+        let bundle = match options.joint_penalties.as_deref() {
+            Some(bundle) => Ok(bundle.clone()),
+            None => JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), self.way.len()),
+        };
+        let hold = HeldDirection {
+            direction: self.direction.clone(),
+            strength: self.strength,
+            place,
+        };
+        let bundle = bundle
+            .and_then(|bundle| bundle.holding(hold))
+            .map_err(CustomFamilyError::trial_point)?;
+        Ok(BlockwiseFitOptions { joint_penalties: Some(Arc::new(bundle)), ..options.clone() })
+    }
+
+    /// The line with a hold that is stiff against the objective at every place that counts, and not
+    /// only at the two solutions: next to a fold the objective hardly bends at them.
+    fn settled<P: SearchPoint>(
+        mut self,
+        point: &P,
+        start: &ConstrainedWarmStart,
+    ) -> Result<Self, CustomFamilyError> {
+        let joint = point.options().joint_penalties.as_deref();
+        loop {
+            let average = self.average(point, Some(start), EvalMode::ValueOnly)?;
+            let mut steepest = 0.0_f64;
+            for fit in average.fits.iter().filter(|fit| fit.share > self.resolution) {
+                let pull =
+                    curvature_along(point.specs(), joint, &fit.evaluation.inner, &self.way)?;
+                steepest = steepest.max(self.way.dot(&pull));
+            }
+            // Half as stiff as asked for is stiff enough, so this ends.
+            if HOLD_OVER_DATA * steepest <= 2.0 * self.strength {
+                return Ok(self);
+            }
+            self.hold_against(steepest);
+        }
+    }
+
+    /// The line through the solution with the most mass at `point` and the second one, with that
+    /// first solution. `None` where no second one is found, or where it doesn't count: its mass
+    /// changes the criterion by less than the data resolve, and its objective is not the lower one.
+    /// With the lower objective it is what [`evaluate_lowest_mode`] prices once it finds it.
+    ///
+    /// The solutions are those that `starts` lead to, and one more past the saddle next to the
+    /// first ([`InnerModeFold::saddle_crossing_displacement`]), where the density at that saddle
+    /// still counts. A start that leads to no solution names none.
+    pub(crate) fn through_two_solutions<P: SearchPoint>(
+        point: &P,
+        starts: &[Option<&ConstrainedWarmStart>],
+    ) -> Result<Option<(Self, ConstrainedWarmStart)>, CustomFamilyError> {
+        let joint = point.options().joint_penalties.as_deref();
+        let has_a_volume = joint.is_some_and(|joint| joint.volume().is_some());
+        let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(
+            point.observations(),
+        );
+        let Some(resolution) =
+            resolution.filter(|_| point.may_have_several_modes() && !has_a_volume)
+        else {
+            return Ok(None);
+        };
+        let line = |first: &OuterObjectiveEvalResult, second: &BlockwiseInnerResult| {
+            Self::through(point.specs(), joint, [&first.inner, second], resolution)
+        };
+        let mut solutions: Vec<OuterObjectiveEvalResult> = Vec::new();
+        let solve = |start: Option<&ConstrainedWarmStart>,
+                     solutions: &mut Vec<OuterObjectiveEvalResult>|
+         -> Result<(), CustomFamilyError> {
+            let Ok(inner) = point.certified_mode(point.options(), start) else {
+                return Ok(());
+            };
+            for known in solutions.iter() {
+                if line(known, &inner)?.is_none() {
+                    return Ok(());
+                }
+            }
+            solutions.extend(point.price(point.options(), inner, EvalMode::ValueOnly));
+            solutions.sort_by(|left, right| left.objective.total_cmp(&right.objective));
+            Ok(())
+        };
+        let mut identities = Vec::with_capacity(starts.len());
+        for &start in starts {
+            let identity = SeedIdentity::of(start);
+            if !identities.contains(&identity) {
+                identities.push(identity);
+                solve(start, &mut solutions)?;
+            }
+        }
+        // The barrier `5/(36·share)` is the cubic model's.
+        let past_the_saddle = solutions.first().and_then(|first| {
+            let share = first.inner_mode_fold.as_ref()?.cubic_correction?;
+            ((-5.0 / (36.0 * share)).exp() > resolution)
+                .then(|| start_past_the_saddle(point.rho(), first))
+                .flatten()
+        });
+        if let Some(start) = &past_the_saddle {
+            solve(Some(start), &mut solutions)?;
+        }
+        let [first, second, ..] = &solutions[..] else {
+            return Ok(None);
+        };
+        log::debug!(
+            "[mode average] rho={:.6e}: {} solutions, the first two at {:.6e} and {:.6e}",
+            point.rho(),
+            solutions.len(),
+            first.objective,
+            second.objective,
+        );
+        let has_mass = (first.objective - second.objective).exp() > resolution;
+        if !has_mass && !second.inner.objective.resolvably_below(&first.inner.objective) {
+            return Ok(None);
+        }
+        let Some(line) = line(first, &second.inner)? else {
+            return Ok(None);
+        };
+        log::info!(
+            "[OUTER] custom family: the coefficients have two solutions that count at rho={:.4}; \
+             the criterion goes on as the average over both",
+            point.rho(),
+        );
+        let start = constrained_warm_start_from_inner(point.rho(), &first.inner);
+        Ok(Some((line.settled(point, &start)?, start)))
+    }
+}
+
+/// Where a search ended, certified or not. `None` where it priced no point.
+pub fn end_of_the_search(
+    outcome: &Result<gam_solve::rho_optimizer::CertifiedOuterResult, EstimationError>,
+) -> Option<Array1<f64>> {
+    match outcome {
+        Ok(certified) => Some(certified.rho().clone()),
+        Err(EstimationError::RemlDidNotConverge { rho_checkpoint, .. }) => {
+            Some(Array1::from_vec(rho_checkpoint.clone()))
+        }
+        Err(_) => None,
     }
 }
 
@@ -162,10 +338,10 @@ fn curvature_along(
 /// What an average with the value `cost` tells a listening certificate. Its gradient is the sum of
 /// the places' own times their shares, and so are the terms that gradient was summed from and the
 /// error that the coefficient solves leave. `None` where a place told nothing.
-fn evidence_of(nodes: &[LineNode<Place>], cost: f64) -> Option<CertificateEvidence> {
-    let places = nodes
+fn evidence_of(fits: &[HeldFit], cost: f64) -> Option<CertificateEvidence> {
+    let places = fits
         .iter()
-        .map(|node| Some((node.weight, node.point.carried.evidence.as_ref()?)))
+        .map(|fit| Some((fit.share, fit.evidence.as_ref()?)))
         .collect::<Option<Vec<_>>>()?;
     let (_, first) = *places.first()?;
     let mean = |term: &dyn Fn(&CertificateEvidence) -> Option<f64>| -> Option<f64> {
@@ -195,6 +371,7 @@ fn evidence_of(nodes: &[LineNode<Place>], cost: f64) -> Option<CertificateEviden
             logdet_h: term(|value| value.logdet_h)?,
             logdet_s: term(|value| value.logdet_s)?,
             kkt: term(|value| value.kkt)?,
+            inner_residual_energy: mean(&|one| one.criterion?.inner_residual_energy),
         })
     });
     let inner_factor = places.iter().map(|(_, one)| one.inner_factor).reduce(|most, own| {
@@ -226,145 +403,88 @@ fn evidence_of(nodes: &[LineNode<Place>], cost: f64) -> Option<CertificateEviden
     })
 }
 
-/// The average as one evaluation. Its mode is that of the heaviest place, where a later evaluation
-/// starts.
-fn averaged(average: LineAverage<Place>) -> OuterObjectiveEvalResult {
-    let LineAverage { cost, nodes, .. } = average;
-    let width = nodes[0].point.carried.evaluation.gradient.len();
-    let mut gradient = Array1::<f64>::zeros(width);
-    let mut components = [0.0; 4];
-    for node in &nodes {
-        let evaluation = &node.point.carried.evaluation;
-        gradient.scaled_add(node.weight, &evaluation.gradient);
-        for (sum, part) in components.iter_mut().zip(evaluation.criterion_components) {
-            *sum += node.weight * part;
+impl HeldFits {
+    /// The same average of value `cost` with every fit priced anew by `fit`, which is given the
+    /// options that hold it. The shares stay.
+    pub(crate) fn again(
+        cost: f64,
+        held: Vec<HeldMode>,
+        fit: impl Fn(
+            &BlockwiseFitOptions,
+            CustomFamilyJointHyperOwnedResult,
+        ) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
+    ) -> Result<Self, CustomFamilyError> {
+        let fits = held
+            .into_iter()
+            .map(|HeldMode { share, options, solved }| {
+                let fit = HeldFit::at(options, |options| fit(options, solved))?;
+                Ok(HeldFit { share, ..fit })
+            })
+            .collect::<Result<_, CustomFamilyError>>()?;
+        Ok(Self { cost, fits })
+    }
+
+    /// The average as one evaluation. Its mode is that of the heaviest place, where a later
+    /// evaluation starts.
+    pub(crate) fn evaluation(&self) -> OuterObjectiveEvalResult {
+        let Self { cost, ref fits } = *self;
+        let heaviest = fits
+            .iter()
+            .max_by(|left, right| left.share.total_cmp(&right.share))
+            .expect("an average has places");
+        let width = heaviest.evaluation.gradient.len();
+        let mut gradient = Array1::<f64>::zeros(width);
+        let mut components = [0.0; 4];
+        for HeldFit { share, evaluation, .. } in fits {
+            gradient.scaled_add(*share, &evaluation.gradient);
+            for (sum, part) in components.iter_mut().zip(evaluation.criterion_components) {
+                *sum += share * part;
+            }
+        }
+        // What the integral over the places adds is a volume, as `½log|H|` is.
+        components[1] += cost - components.iter().sum::<f64>();
+        let mut outer_hessian = Some(Array2::<f64>::zeros((width, width)));
+        for HeldFit { share, evaluation, .. } in fits {
+            let own = evaluation.outer_hessian.as_ref();
+            outer_hessian = outer_hessian.zip(own).map(|(mut sum, own)| {
+                sum.scaled_add(*share, own);
+                let away = &evaluation.gradient - &gradient;
+                for (mut row, &part) in sum.rows_mut().into_iter().zip(&away) {
+                    row.scaled_add(-share * part, &away);
+                }
+                sum
+            });
+        }
+        if certificate_parts_capture_enabled() {
+            republish_certificate_evidence(&evidence_of(fits, cost).unwrap_or_default());
+        }
+        OuterObjectiveEvalResult {
+            objective: cost,
+            criterion_components: components,
+            gradient,
+            outer_hessian,
+            ext_mode_response_cols: None,
+            psi_scores: None,
+            incumbent_mode_excess: None,
+            ..heaviest.evaluation.clone()
         }
     }
-    // What the integral over the places adds is a volume, as `½log|H|` is.
-    components[1] += cost - components.iter().sum::<f64>();
-    let mut outer_hessian = Some(Array2::<f64>::zeros((width, width)));
-    for node in &nodes {
-        let evaluation = &node.point.carried.evaluation;
-        outer_hessian = outer_hessian.zip(evaluation.outer_hessian.as_ref()).map(|(mut sum, own)| {
-            sum.scaled_add(node.weight, own);
-            let away = &evaluation.gradient - &gradient;
-            for (mut row, &part) in sum.rows_mut().into_iter().zip(&away) {
-                row.scaled_add(-node.weight * part, &away);
-            }
-            sum
-        });
-    }
-    if certificate_parts_capture_enabled() {
-        republish_certificate_evidence(&evidence_of(&nodes, cost).unwrap_or_default());
-    }
-    let heaviest = nodes
-        .into_iter()
-        .max_by(|left, right| left.weight.total_cmp(&right.weight))
-        .expect("an average has places");
-    OuterObjectiveEvalResult {
-        objective: cost,
-        criterion_components: components,
-        gradient,
-        outer_hessian,
-        ext_mode_response_cols: None,
-        psi_scores: None,
-        incumbent_mode_excess: None,
-        ..heaviest.point.carried.evaluation
-    }
-}
 
-/// `options` with a direction held beside their joint penalties over `width` coefficients.
-fn holding(
-    options: &BlockwiseFitOptions,
-    width: usize,
-    hold: HeldDirection,
-) -> Result<BlockwiseFitOptions, CustomFamilyError> {
-    let bundle = match options.joint_penalties.as_deref() {
-        Some(bundle) => Ok(bundle.clone()),
-        None => JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), width),
-    };
-    let bundle = bundle
-        .and_then(|bundle| bundle.holding(hold))
-        .map_err(CustomFamilyError::trial_point)?;
-    Ok(BlockwiseFitOptions { joint_penalties: Some(Arc::new(bundle)), ..options.clone() })
+    pub(crate) fn into_modes(self) -> Vec<HeldMode> {
+        self.fits
+            .into_iter()
+            .map(|HeldFit { share, options, evaluation, .. }| HeldMode {
+                share,
+                options,
+                solved: outer_eval_result_into_joint_hyper_owned_result(evaluation),
+            })
+            .collect()
+    }
 }
 
 impl OuterCriterion<'_> {
-    fn width(&self) -> usize {
-        self.specs.iter().map(|spec| spec.design.ncols()).sum()
-    }
-
-    /// The criterion at `rho` averaged over the places of `line`.
-    pub(crate) fn along<F: CustomFamily + Clone + Send + Sync + 'static>(
-        &self,
-        family: &F,
-        line: &ModeLine,
-        rho: &Array1<f64>,
-        start: Option<&ConstrainedWarmStart>,
-        eval_mode: EvalMode,
-    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-        let average = self.held_along(family, line, rho, start, eval_mode)?;
-        log::debug!(
-            "[mode average] rho={rho:.6e}: criterion {:.6e} over {} places",
-            average.cost,
-            average.nodes.len(),
-        );
-        Ok(averaged(average))
-    }
-
-    /// `line` with a hold that is stiff against the objective at every place that counts, and not
-    /// only at the two solutions: next to a fold the objective hardly bends at them.
-    fn settled<F: CustomFamily + Clone + Send + Sync + 'static>(
-        &self,
-        family: &F,
-        mut line: ModeLine,
-        joint: Option<&JointPenaltyBundle>,
-        rho: &Array1<f64>,
-        start: &ConstrainedWarmStart,
-    ) -> Result<ModeLine, CustomFamilyError> {
-        loop {
-            let average = self.held_along(family, &line, rho, Some(start), EvalMode::ValueOnly)?;
-            let mut steepest = 0.0_f64;
-            for node in average.nodes.iter().filter(|node| node.weight > line.resolution) {
-                let mode = &node.point.carried.evaluation.inner;
-                let pull = curvature_along(self.specs, joint, mode, &line.way)?;
-                steepest = steepest.max(line.way.dot(&pull));
-            }
-            // Half as stiff as asked for is stiff enough, so this ends.
-            if HOLD_OVER_DATA * steepest <= 2.0 * line.strength {
-                return Ok(line);
-            }
-            line.hold_against(steepest);
-        }
-    }
-
-    fn held_along<F: CustomFamily + Clone + Send + Sync + 'static>(
-        &self,
-        family: &F,
-        line: &ModeLine,
-        rho: &Array1<f64>,
-        start: Option<&ConstrainedWarmStart>,
-        eval_mode: EvalMode,
-    ) -> Result<LineAverage<Place>, CustomFamilyError> {
-        line.places(rho, start, |hold, start| {
-            let options = holding(self.options, self.width(), hold)?;
-            let inner =
-                certified_labeled_mode(family, self.specs, &options, self.layout, rho, start)?;
-            outerobjective_from_coefficient_mode_labeled(
-                family,
-                self.specs,
-                &options,
-                self.layout,
-                rho,
-                self.rho_prior,
-                inner,
-                eval_mode,
-            )
-        })
-    }
-
-    /// The posterior at `rho` averaged over the places of `line`, as the mean and the covariance a
-    /// fit is assembled from. `objective` is the criterion that the fit reports.
+    /// The posterior at `rho` averaged along `line`, as the mean and the covariance a fit is
+    /// assembled from. `objective` is the criterion that the fit reports.
     pub(crate) fn posterior_along<F: CustomFamily + Clone + Send + Sync + 'static>(
         &self,
         family: &F,
@@ -373,7 +493,7 @@ impl OuterCriterion<'_> {
         start: &BlockwiseInnerResult,
         objective: f64,
     ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
-        let here = self.layout.family_at(family, rho)?;
+        let family = self.layout.family_at(family, rho)?;
         let strengths = expand_labeled_log_lambdas(rho, self.layout)?;
         let mut specs = self.specs.to_vec();
         let own_strengths = split_log_lambdas(&strengths, &self.layout.penalty_counts)?;
@@ -385,128 +505,11 @@ impl OuterCriterion<'_> {
         // The scores of the family's own parameters come with a gradient.
         let mode =
             if parameters.is_empty() { EvalMode::ValueOnly } else { EvalMode::ValueAndGradient };
-        let start = constrained_warm_start_from_inner(rho, start);
-        let average = line.places(rho, Some(&start), |hold, start| {
-            let held = holding(self.options, self.width(), hold.clone())?;
-            let inner = certified_labeled_mode(family, self.specs, &held, self.layout, rho, start)?;
-            evaluate_custom_family_hyper_from_coefficient_mode(
-                &*here,
-                &specs,
-                &holding(&options, self.width(), hold)?,
-                &self.layout.penalty_counts,
-                &strengths,
-                parameters.clone(),
-                inner,
-                mode,
-            )
-        })?;
-        let places = average
-            .nodes
-            .into_iter()
-            .map(|node| {
-                let hold = HeldDirection {
-                    direction: line.direction.clone(),
-                    strength: line.strength,
-                    place: node.place,
-                };
-                Ok(HeldMode {
-                    share: node.weight,
-                    options: holding(&options, self.width(), hold)?,
-                    solved: outer_eval_result_into_joint_hyper_owned_result(
-                        node.point.carried.evaluation,
-                    ),
-                })
-            })
-            .collect::<Result<Vec<_>, CustomFamilyError>>()?;
-        average_of_held_modes(&*here, &specs, options.joint_penalties.as_deref(), places, objective)
-    }
-
-    /// The line through the solution with the most mass at `rho` and the second one, with that
-    /// first solution. `None` where no second one is found, or where it doesn't count: its mass
-    /// changes the criterion by less than the data resolve, and its objective is not the lower one.
-    /// With the lower objective it is what [`evaluate_lowest_mode`] prices once it finds it.
-    ///
-    /// The solutions are those that `starts` lead to, and one more past the saddle next to the
-    /// first ([`InnerModeFold::saddle_crossing_displacement`]), where the density at that saddle
-    /// still counts. A start that leads to no solution names none.
-    pub(crate) fn line_through_two_solutions<F: CustomFamily + Clone + Send + Sync + 'static>(
-        &self,
-        family: &F,
-        rho: &Array1<f64>,
-        starts: &[Option<&ConstrainedWarmStart>],
-    ) -> Result<Option<(ModeLine, ConstrainedWarmStart)>, CustomFamilyError> {
-        let Some(resolution) = gam_solve::rho_optimizer::criterion_statistical_resolution(
-            family.observation_count(self.specs),
-        ) else {
-            return Ok(None);
-        };
-        let options = labeled_options_for_rho(self.options, self.specs, self.layout, rho)?;
-        let line = |first: &OuterObjectiveEvalResult, second: &BlockwiseInnerResult| {
-            let joint = options.joint_penalties.as_deref();
-            ModeLine::through(self.specs, joint, [&first.inner, second], resolution)
-        };
-        let mut solutions: Vec<OuterObjectiveEvalResult> = Vec::new();
-        let solve = |start: Option<&ConstrainedWarmStart>,
-                         solutions: &mut Vec<OuterObjectiveEvalResult>|
-         -> Result<(), CustomFamilyError> {
-            let inner =
-                certified_labeled_mode(family, self.specs, self.options, self.layout, rho, start);
-            let Ok(inner) = inner else { return Ok(()) };
-            for known in solutions.iter() {
-                if line(known, &inner)?.is_none() {
-                    return Ok(());
-                }
-            }
-            let priced = outerobjective_from_coefficient_mode_labeled(
-                family,
-                self.specs,
-                self.options,
-                self.layout,
-                rho,
-                self.rho_prior,
-                inner,
-                EvalMode::ValueOnly,
-            );
-            solutions.extend(priced);
-            solutions.sort_by(|left, right| left.objective.total_cmp(&right.objective));
-            Ok(())
-        };
-        let mut identities = Vec::with_capacity(starts.len());
-        for &start in starts {
-            let identity = SeedIdentity::of(start);
-            if !identities.contains(&identity) {
-                identities.push(identity);
-                solve(start, &mut solutions)?;
-            }
-        }
-        // The barrier `5/(36·share)` is the cubic model's.
-        let past_the_saddle = solutions.first().and_then(|first| {
-            let share = first.inner_mode_fold.as_ref()?.cubic_correction?;
-            ((-5.0 / (36.0 * share)).exp() > resolution)
-                .then(|| start_past_the_saddle(rho, first))
-                .flatten()
-        });
-        if let Some(start) = &past_the_saddle {
-            solve(Some(start), &mut solutions)?;
-        }
-        let [first, second, ..] = &solutions[..] else {
-            return Ok(None);
-        };
-        log::debug!(
-            "[mode average] rho={rho:.6e}: {} solutions, the first two at {:.6e} and {:.6e}",
-            solutions.len(),
-            first.objective,
-            second.objective,
-        );
-        let has_mass = (first.objective - second.objective).exp() > resolution;
-        if !has_mass && !second.inner.objective.resolvably_below(&first.inner.objective) {
-            return Ok(None);
-        }
-        let Some(line) = line(first, &second.inner)? else {
-            return Ok(None);
-        };
-        let start = constrained_warm_start_from_inner(rho, &first.inner);
+        let parameters = CustomFamilyHyperLayout::of_the_family(specs.len(), parameters)?;
+        let point = JointPoint::new(&*family, &specs, &options, &strengths, Arc::new(parameters))?;
+        let start = constrained_warm_start_from_inner(&strengths, start);
+        let places = line.average(&point, Some(&start), mode)?.into_modes();
         let joint = options.joint_penalties.as_deref();
-        Ok(Some((self.settled(family, line, joint, rho, &start)?, start)))
+        average_of_held_modes(&*family, &specs, joint, places, objective)
     }
 }

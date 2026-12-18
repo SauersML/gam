@@ -433,7 +433,7 @@ pub(crate) fn fit_transformation_normal(
         // three-coordinate problem onto BFGS, whose Strong-Wolfe probes each
         // repeat a full CTN inner solve and caused every large-scale lane to
         // exhaust the 2400-second command budget before marginal-slope began.
-        Some(walk_signals),
+        walk_signals,
         // fit_fn
         |theta,
          specs: &[TermCollectionSpec],

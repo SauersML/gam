@@ -54,6 +54,12 @@ pub struct CustomFamilyHyperLayout {
 }
 
 impl CustomFamilyHyperLayout {
+    /// The layout of a fit whose only hyperparameters are the family's own, at `values`. They move
+    /// none of the designs of its `blocks`.
+    pub fn of_the_family(blocks: usize, values: Array1<f64>) -> Result<Self, String> {
+        Self::new(vec![Vec::new(); blocks], (0..values.len()).collect(), values)
+    }
+
     /// `family_axes` must be exactly `0..family_axes.len()`. The caller writes the list out, so
     /// that a new family parameter must be added at every call site and cannot be missing, doubled
     /// or out of order.

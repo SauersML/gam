@@ -352,27 +352,16 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
 
     // Whether that search ended with a certificate or not, its criterion was the whole posterior's
     // only where the coefficients have one solution.
-    let ended_at = match &outer_result {
-        Ok(certified) => Some(certified.rho().clone()),
-        Err(EstimationError::RemlDidNotConverge { rho_checkpoint, .. }) => {
-            Some(Array1::from_vec(rho_checkpoint.clone()))
-        }
-        Err(_) => None,
-    };
-    if inner_objective_may_have_several_modes(family)
-        && let Some(rho) = ended_at
-    {
+    if let Some(rho) = end_of_the_search(&outer_result) {
         let last = outer_state.published.as_ref().map(PublishedAt::mode);
         let mut starts = vec![outer_state.seed_for(&rho)];
         starts.extend(fixed_starts.iter().map(Option::as_ref));
         starts.extend(last.map(Some));
-        if let Some((line, first)) =
-            criterion.line_through_two_solutions(family, &rho, &starts).map_err(&in_raw_frame)?
-        {
-            log::info!(
-                "[OUTER] custom family: the coefficients have two solutions that count at \
-                 rho={rho:.4}; the criterion goes on as the average over both"
-            );
+        let second = criterion
+            .at(family, &rho)
+            .and_then(|point| ModeLine::through_two_solutions(&point, &starts))
+            .map_err(&in_raw_frame)?;
+        if let Some((line, first)) = second {
             let problem = problem_along_a_line.with_initial_rho(rho);
             (outer_result, outer_state) = run_search(family, problem, &Some(first), Some(line));
         }
@@ -710,7 +699,8 @@ pub fn fit_custom_family_user_fixed_log_lambdas_from_mode_selection<
     options: &BlockwiseFitOptions,
     selection: CustomFamilyJointHyperModeSelection,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    fit_from_owned_mode(family, specs, options, selection.mode, None)
+    let mode = selection.into_posterior(family, specs, options)?;
+    fit_from_owned_mode(family, specs, options, mode, None)
 }
 
 /// Assemble the coefficient mode that belongs bit-for-bit to a certified
@@ -742,7 +732,8 @@ pub fn fit_custom_family_fixed_log_lambdas_from_mode_selection<
             ),
         });
     }
-    fit_from_owned_mode(family, specs, options, selection.mode, Some((selected_theta, outer)))
+    let mode = selection.into_posterior(family, specs, options)?;
+    fit_from_owned_mode(family, specs, options, mode, Some((selected_theta, outer)))
 }
 
 /// Assemble the exact coefficient mode installed by the outer optimizer's

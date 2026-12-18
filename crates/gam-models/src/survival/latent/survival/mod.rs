@@ -981,7 +981,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         // on the gradient alone stopped short of its tolerance on a loaded against an unloaded
         // fit (#3321, #2714).
         true,
-        Some(walk_signals),
+        walk_signals,
         // The final fit: the solver's error is carried whole (#2937). The family
         // and blocks are realized at a theta the driver produced on the chart
         // built above, so failing to realize them is an engine defect.
