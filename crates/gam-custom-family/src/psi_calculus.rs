@@ -36,7 +36,6 @@ pub struct PsiCalculus<F> {
     logdet_s: Vec<(PenaltyPseudologdet, Vec<CanonicalPenalty>)>,
     penalties: Vec<Option<AxisPenalty>>,
     workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
-    jeffreys_rows: JeffreysPsiWorkspace,
     /// The active Jeffreys term.
     jeffreys: Option<Arc<JeffreysCalculus<F>>>,
     /// Whether the criterion's curvature carries the Jeffreys completion.
@@ -77,7 +76,7 @@ pub(crate) fn dense_drift(drift: &DriftDerivResult) -> Array2<f64> {
 /// Every axis's exact first-order likelihood terms: from the workspace, and from the family's
 /// hook for an axis no workspace serves. Only an axis that moves the penalty alone may go
 /// unserved.
-pub(crate) fn first_order_terms<F: CustomFamily + ?Sized>(
+fn first_order_terms<F: CustomFamily + ?Sized>(
     family: &F,
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
@@ -171,14 +170,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         } else {
             None
         };
-        let jeffreys_rows = JeffreysPsiWorkspace::for_evaluation(
-            family,
-            states,
-            specs,
-            layout,
-            options,
-            workspace.as_ref(),
-        )?;
         Self::with_workspace(
             family,
             states,
@@ -186,14 +177,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             layout,
             roots,
             workspace,
-            jeffreys_rows,
             jeffreys,
             completion_priced,
             second_order,
         )
     }
 
-    /// [`Self::coordinates`] on the row measures it was given.
+    /// [`Self::coordinates`] on the ψ workspace it was given.
     pub(crate) fn with_workspace(
         family: &F,
         states: &[ParameterBlockState],
@@ -201,7 +191,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         layout: &SharedCustomFamilyHyperLayout,
         roots: &BlockPenaltyRoots,
         workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
-        jeffreys_rows: JeffreysPsiWorkspace,
         jeffreys: Option<&Arc<JeffreysCalculus<F>>>,
         completion_priced: bool,
         second_order: bool,
@@ -233,7 +222,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             logdet_s,
             penalties,
             workspace,
-            jeffreys_rows,
             jeffreys: jeffreys.cloned(),
             completion_priced,
             missing: gam_solve::estimate::outer_eval_capture::missing_curvature_record(),
@@ -306,7 +294,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         let mut jeffreys = match self.jeffreys.as_ref() {
             Some(jeffreys) => jeffreys.psi_motion(
                 &self.layout,
-                &self.jeffreys_rows,
                 self.workspace.as_ref(),
                 &terms,
                 self.completion_priced,
@@ -367,12 +354,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                 }
             })
             .collect())
-    }
-
-    /// Whether the information's second ψ motion is the likelihood's own pair curvature.
-    fn information_is_likelihood(&self) -> bool {
-        matches!(self.jeffreys_rows, JeffreysPsiWorkspace::Likelihood)
-            && self.family.joint_jeffreys_information_matches_observed_hessian()
     }
 
     /// Add the penalty's and the Jeffreys term's share of `ψ_i` paired with `Σ_j α_j ψ_j`, where
@@ -515,7 +496,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             Some(jeffreys) => Some((jeffreys.as_ref(), jeffreys.psi_direction(&alpha)?)),
             None => None,
         };
-        let mixed = match self.jeffreys.as_ref().filter(|_| !self.information_is_likelihood()) {
+        let observed = self.family.joint_jeffreys_information_matches_observed_hessian();
+        let mixed = match self.jeffreys.as_ref().filter(|_| !observed) {
             Some(jeffreys) => Some(jeffreys.psi_psi_information(i, j)?),
             None => None,
         };
@@ -549,20 +531,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             return Ok(false);
         };
         let every = vec![1.0; self.layout.len()];
-        if self.jeffreys.is_some() {
-            if self.completion_priced
-                || !self.family.joint_jeffreys_information_matches_observed_hessian()
-            {
-                return Ok(false);
-            }
-            if let JeffreysPsiWorkspace::FullData(rows) = &self.jeffreys_rows
-                && match rows {
-                    Some(rows) => rows.second_order_terms_contracted(&every)?.is_none(),
-                    None => true,
-                }
-            {
-                return Ok(false);
-            }
+        if self.jeffreys.is_some()
+            && (self.completion_priced
+                || !self.family.joint_jeffreys_information_matches_observed_hessian())
+        {
+            return Ok(false);
         }
         match workspace.second_order_terms_contracted(&every)? {
             Some(terms) => self.contracted_shape(&terms).map(|()| true),
@@ -614,19 +587,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             Some(jeffreys) => Some((jeffreys.as_ref(), jeffreys.psi_direction(alpha)?)),
             None => None,
         };
-        let information = match (&self.jeffreys_rows, along.as_ref()) {
-            (JeffreysPsiWorkspace::FullData(Some(rows)), Some(_)) => {
-                let terms = rows.second_order_terms_contracted(alpha)?.ok_or_else(|| {
-                    CustomFamilyError::trial_point(
-                        "contracted ψψ hook: the full-data Jeffreys workspace declined a combined \
-                         psi direction its likelihood workspace serves",
-                    )
-                })?;
-                self.contracted_shape(&terms)?;
-                Some(terms.hessian)
-            }
-            _ => None,
-        };
         let mut block = ContractedPsiSecondOrder {
             objective: terms.objective,
             score: terms.score,
@@ -645,7 +605,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                 i,
                 alpha,
                 along.as_ref().map(|(jeffreys, along)| (*jeffreys, along)),
-                information.as_ref().map(|rows| dense_drift(&rows[i])),
+                None,
             )?;
             block.objective[i] = row.objective;
             block.score.row_mut(i).assign(&row.score);

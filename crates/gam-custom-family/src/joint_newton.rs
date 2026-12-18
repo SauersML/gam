@@ -813,8 +813,6 @@ pub(crate) fn coefficient_line_search_options(
     early_exit_threshold: f64,
 ) -> BlockwiseFitOptions {
     let mut line_search_options = options.clone();
-    // The trial keeps the model's rows, or the trust-region ratio compares two objectives.
-    line_search_options.auto_outer_subsample = false;
     line_search_options.early_exit_threshold = Some(early_exit_threshold);
     line_search_options
 }
