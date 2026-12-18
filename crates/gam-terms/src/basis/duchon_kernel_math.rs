@@ -309,6 +309,64 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
     })
 }
 
+pub(crate) fn duchon_kernel_radial_triplet(
+    r: f64,
+    length_scale: Option<f64>,
+    p_order: usize,
+    s_order: f64,
+    k_dim: usize,
+    coeffs: Option<&DuchonPartialFractionCoeffs>,
+) -> Result<(f64, f64, f64), BasisError> {
+    // Public Duchon (φ, φ_r, φ_rr) triplet.
+    //
+    // The Duchon spectral kernel is F(ρ) = 1 / [ρ^(2p)·(κ²+ρ²)^s]. The pure
+    // case (κ=0) is the κ→0 limit and collapses to a single polyharmonic of
+    // order m = p+s — value and both radial derivatives all come from one
+    // normalization in `PolyharmonicBlockCoeff`. The hybrid case (κ>0) is the
+    // partial-fraction sum; we route it through `duchon_radial_jets` so the
+    // public triplet shares the same Taylor / collision tiering used by the
+    // operator scalars (q, lap, t) in the penalty code.
+    let triplet = match length_scale {
+        None => {
+            // Keep the block order in `f64`: fractional `s_order` rides
+            // through `pure_duchon_block_order` → `polyharmonic_kernel_triplet`
+            // → `PolyharmonicBlockCoeff` end-to-end. Truncating to
+            // `usize` here was the bug — for `s=1.5, p=2, d=4` it
+            // collapsed `m=3.5` to `m=3` and tripped the integer-only
+            // log-case branch at `m=d/2`, producing NaN at `r=0`.
+            let m = pure_duchon_block_order(p_order, s_order);
+            polyharmonic_kernel_triplet(r, m, k_dim)?
+        }
+        Some(length_scale) => {
+            let kappa = duchon_inverse_length_scale(length_scale, "Duchon kernel radial triplet")?;
+            let coeffs_local;
+            let coeffs_ref = match coeffs {
+                Some(c) => c,
+                None => {
+                    coeffs_local = duchon_partial_fraction_coeffs(p_order, s_order as usize, kappa);
+                    &coeffs_local
+                }
+            };
+            let jets = duchon_radial_jets(
+                r,
+                length_scale,
+                p_order,
+                s_order as usize,
+                k_dim,
+                coeffs_ref,
+            )?;
+            (jets.phi, jets.phi_r, jets.phi_rr)
+        }
+    };
+
+    if !triplet.0.is_finite() || !triplet.1.is_finite() || !triplet.2.is_finite() {
+        crate::bail_invalid_basis!(
+            "non-finite Duchon radial triplet at r={r}, length_scale={length_scale:?}, p={p_order}, s={s_order}, dim={k_dim}"
+        );
+    }
+    Ok(triplet)
+}
+
 pub(crate) fn polynomial_derivative_block(
     points: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
