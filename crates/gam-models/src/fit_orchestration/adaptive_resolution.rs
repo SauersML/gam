@@ -140,6 +140,7 @@ fn complete_fit(
                 evidence_only: false,
                 start_log_strengths: standard.log_strengths(),
                 start_lengths: standard.learned_lengths(),
+                start_likelihood: standard.fit.likelihood_family.clone(),
                 ..config.clone()
             };
             fit_once(formula, data, &complete)
@@ -205,6 +206,7 @@ fn certified_refinement(
                 // The strengths belong to these lengths.
                 start_log_strengths: refit_start(current_standard, &attempt),
                 start_lengths: current_standard.learned_lengths(),
+                start_likelihood: current_standard.fit.likelihood_family.clone(),
                 ..config_with_refinements(config, term_count, &attempt)
             };
             // A refit that does not converge certifies nothing, which is the
@@ -1333,6 +1335,35 @@ mod adaptive_spatial_resolution_tests {
             assert!(posterior(complete) && complete.fit.beta_covariance().is_some());
             let again = complete.fit.reml_score().expect("the complete fit states its evidence");
             assert!((again - evidence).abs() < 1e-3, "{evidence} and then {again}");
+        }
+    }
+
+    /// The complete fit at the size that was chosen goes on where the trial of that size ended. It
+    /// used to look for the shape of the link and for `θ` from the beginning.
+    #[test]
+    fn a_complete_fit_goes_on_from_the_shape_of_its_trial() {
+        let counts: Drawn = ("negative-binomial", SCATTERED_COUNTS.1);
+        // The power of a logistic curve is the beta-logistic link with the shapes 0.4 and 1.
+        let yes_or_no: Drawn = ("binomial", |eta, turn| {
+            let mean = (1.0 + (-3.0 * eta - 1.0).exp()).recip().powf(0.4);
+            if turn < mean { 1.0 } else { 0.0 }
+        });
+        let models =
+            [("y ~ s(x)", counts), ("y ~ s(x) + link(type=beta-logistic)", yes_or_no)];
+        for (formula, drawn) in models {
+            let rows = drawn_rows(drawn, 1.0, 0.0).map(|[y, x, z]| [y, x, z, 1.0]);
+            let (data, trial) = fit_rows(formula, drawn.0, rows, Some(9));
+            let config = FitConfig {
+                family: Some(drawn.0.to_string()),
+                weight_column: Some("weight".to_string()),
+                adaptive_resolution: Some(vec![Some(AdaptiveResolution::InternalKnots(9))]),
+                evidence_only: true,
+                ..FitConfig::default()
+            };
+            let first = standard_result(&trial).expect("a standard fit").fit.outer_iterations;
+            let complete = complete_fit(formula, &data, &config, trial).expect("the size completes");
+            let again = standard_result(&complete).expect("a standard fit").fit.outer_iterations;
+            assert!(again < first && again <= 2, "{}: {first} steps and then {again}", drawn.0);
         }
     }
 
