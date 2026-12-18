@@ -42,19 +42,14 @@ fn a_frailty_is_identified_by_a_fixed_slope_outside_the_span_3059() {
 /// it.
 fn audit(slope: &Array2<f64>, z: &Array1<f64>, row_metric: &Array1<f64>) -> ReducedSlopeOutcome {
     let zero = Array1::zeros(z.len());
-    let marginal = Array2::ones((z.len(), 1));
-    reduced_slope_transform_effective(
-        marginal.view(),
-        slope.view(),
-        z,
-        row_metric,
-        &zero,
-        &zero,
-        0.0,
-        0.0,
-        1.0,
-    )
-    .expect("a decision")
+    let surfaces = BmsSurfaces {
+        marginal: Arc::new(Array2::ones((z.len(), 1))),
+        slope: Arc::new(slope.clone()),
+        marginal_offset: zero.clone(),
+        slope_offset: zero,
+        z: Arc::new(z.clone()),
+    };
+    reduced_slope_transform_effective(&surfaces, row_metric, 1.0).expect("a decision")
 }
 
 /// No column of this slope design is constant, but `z` times the first one is. The audit drops that
@@ -151,14 +146,14 @@ fn a_marginal_fit_has_separated_by_its_predictor_alone() {
         let columns = Array2::<f64>::ones((4, beta.len()));
         let sex = parametric.then(|| ("sex".to_string(), 0..1));
         let design = TermCollectionDesign {
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(columns)),
+            design: DesignMatrix::Dense(DenseDesignMatrix::from(columns)),
             intercept_range: 0..0,
             linear_ranges: sex.into_iter().collect(),
             ..build_term_collection_design(Array2::zeros((4, 1)).view(), &intercept)
                 .expect("an intercept")
         };
         let spec = if parametric { &unpenalized } else { &intercept };
-        bernoulli_marginal_slope_runaway_error_from_beta(
+        bernoulli_marginal_slope_runaway_error(
             beta.view(),
             &design,
             spec,
