@@ -81,7 +81,8 @@ fn draws_respect_coefficient_bounds() {
 
 /// The slope is near its upper limit. The draws were once those of a normal law, with many of
 /// them above the limit (#1508), and they spread without regard to the noise (#1514). With a
-/// flat prior the law is a normal one between the limits, by default it is normal in the logit.
+/// flat prior the law is a normal one between the limits. By default it is skewed in the logit
+/// too, and a grid gives its mean and spread.
 #[test]
 fn draws_of_a_bounded_coefficient_follow_its_posterior() {
     let flat = "y ~ bounded(x, min=0, max=1, prior=uniform)";
@@ -103,10 +104,32 @@ fn draws_of_a_bounded_coefficient_follow_its_posterior() {
         if formula == default {
             // 0.031 is the error of the slope without limits.
             assert!((error / 0.031 - 1.0).abs() < 0.3, "`{formula}`: the error is {error}");
-            let logit = |p: f64| (p / (1.0 - p)).ln();
-            error /= slope * (1.0 - slope);
-            slope = logit(slope);
-            draws.mapv_inplace(logit);
+            let terms = model.resolved_termspec.as_ref().expect("saved terms");
+            let design = build_term_collection_design(data.values.view(), terms).expect("a design");
+            let ridge = fit.lambdas[0] * design.penalties[0].local[[0, 0]];
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let (level, center) = (mean(&y), mean(&x));
+            // The level is integrated out, which leaves the residuals about both means.
+            let weighted: Vec<[f64; 2]> = (-4000..=4000)
+                .map(|step| 0.01 * f64::from(step))
+                .map(|logit| {
+                    let slope = logistic(logit);
+                    let misfit = |(y, x): (&f64, &f64)| y - level - slope * (x - center);
+                    let squares: f64 = y.iter().zip(&x).map(|row| misfit(row).powi(2)).sum();
+                    let doubled = squares + ridge * logit.powi(2);
+                    [logit, doubled / (2.0 * fit.standard_deviation.powi(2))]
+                })
+                .collect();
+            let least = weighted.iter().fold(f64::INFINITY, |least, [_, at]| least.min(*at));
+            let moment = |power: i32, about: f64| -> f64 {
+                weighted.iter().map(|[t, at]| (t - about).powi(power) * (least - at).exp()).sum()
+            };
+            slope = moment(1, 0.0) / moment(0, 0.0);
+            // The draws spread wider by the uncertainty of the ridge.
+            let variance = |v: Option<&Array2<f64>>| v.expect("a covariance")[[1, 1]];
+            let wider = variance(fit.beta_covariance_corrected()) / variance(fit.beta_covariance());
+            error = (moment(2, slope) / moment(0, 0.0) * wider).sqrt();
+            draws.mapv_inplace(|p| (p / (1.0 - p)).ln());
         }
         let off = (draws.mean().expect("draws") - slope) / error;
         let spread = draws.std(1.0) / error;
