@@ -76,6 +76,9 @@ pub(crate) struct ClosedForm<F> {
     rank: Option<fn(&Array1<f64>) -> CriterionRank>,
     pub(crate) asked: Vec<(OuterEvalOrder, Array1<f64>)>,
     pub(crate) installed: Vec<Array1<f64>>,
+    /// The inner coefficients in place now, and those at the first request.
+    pub(crate) mode: Option<Array1<f64>>,
+    pub(crate) began_from: Option<Array1<f64>>,
 }
 
 impl OuterProblem {
@@ -90,6 +93,8 @@ impl OuterProblem {
             rank: None,
             asked: Vec::new(),
             installed: Vec::new(),
+            mode: None,
+            began_from: None,
         }
     }
 }
@@ -149,6 +154,9 @@ where
         rho: &Array1<f64>,
         order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
+        if self.asked.is_empty() {
+            self.began_from = self.mode.clone();
+        }
         self.asked.push((order, rho.clone()));
         let told = (self.formula)(rho)?;
         if order != OuterEvalOrder::Value {
@@ -179,10 +187,13 @@ where
         self.rank.map(|rank| rank(latest))
     }
 
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.mode = None;
+    }
 
-    fn seed_inner_state(&mut self, _: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
-        Ok(SeedOutcome::NoSlot)
+    fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
+        self.mode = Some(beta.clone());
+        Ok(SeedOutcome::Installed)
     }
 }
 

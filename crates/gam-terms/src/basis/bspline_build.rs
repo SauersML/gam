@@ -1762,30 +1762,85 @@ pub(crate) fn rebuild_metric_consistent_ridge(
 /// as it stands. Where the curvature leaves nothing free the ridge becomes zero, which
 /// [`filter_penalty_candidates`] drops.
 pub(crate) fn rebuild_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result<(), BasisError> {
-    let is_ridge = |candidate: &PenaltyCandidate| {
-        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
-    };
-    if !candidates.iter().any(is_ridge) {
+    let Some((curvature, _)) = curvature_and_null_ridges(candidates)? else {
         return Ok(());
-    }
-    let physical = |candidate: &PenaltyCandidate| {
-        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
     };
-    let curvature = candidates
-        .iter()
-        .filter(|candidate| candidate.source.is_curvature())
-        .map(physical)
-        .collect::<Result<Vec<_>, _>>()?;
-    if curvature.is_empty() {
-        return Ok(());
-    }
-    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
-    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
-        let ridge = rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?
+    for candidate in candidates.iter_mut().filter(|candidate| is_null_ridge(&candidate.source)) {
+        let ridge = rebuild_metric_consistent_ridge(&curvature, &in_own_units(candidate)?)?
             .unwrap_or_else(|| ConstructiveQuadratic::zero(curvature.nrows()));
         *candidate = normalize_constructive_penalty_candidate(ridge, candidate.source.clone())?;
     }
     Ok(())
+}
+
+/// Give the null-space ridges of a `bs="sz"` smooth the functions that its place leaves free.
+///
+/// [`rebuild_null_ridges`] charges the part of a coefficient vector along the free functions `N`
+/// that is orthogonal to the rest in the coefficients. Here their lengths depend on which level is
+/// the last one, so other names of the levels gave another fit. These ridges charge the mass of the
+/// curves along the constant and along the line, and their sum `AᵀA` is the `L²` product with every
+/// null function. So `Π = N(AN)⁺A` is the `L²` projection of the curves on the free functions, and
+/// each ridge `R` becomes `ΠᵀRΠ`. That is `R` itself where the place took no function away, and
+/// zero where it left none free.
+pub(crate) fn project_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result<(), BasisError> {
+    let Some((curvature, ridges)) = curvature_and_null_ridges(candidates)? else {
+        return Ok(());
+    };
+    let free = free_functions(&curvature)?;
+    let projection = free.map(|free| projection_on(&free, ridges.factor())).transpose()?;
+    for candidate in candidates.iter_mut().filter(|candidate| is_null_ridge(&candidate.source)) {
+        let ridge = match &projection {
+            None => ConstructiveQuadratic::zero(curvature.nrows()),
+            Some(projection) => ConstructiveQuadratic::from_energy_factor(
+                fast_ab(in_own_units(candidate)?.factor(), projection),
+                "ridge of the free functions",
+            )?,
+        };
+        *candidate = normalize_constructive_penalty_candidate(ridge, candidate.source.clone())?;
+    }
+    Ok(())
+}
+
+/// `N(AN)⁺A`, which takes each coefficient vector to the one in the span of `N` whose image
+/// under `A` is nearest.
+fn projection_on(n: &Array2<f64>, a: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
+    let image = fast_ab(a, n);
+    let (Some(left), singular, Some(right)) =
+        image.svd(true, true).map_err(BasisError::LinalgError)?
+    else {
+        crate::bail_invalid_basis!("a projection needs both sets of singular vectors");
+    };
+    let largest = singular.iter().copied().fold(0.0_f64, f64::max);
+    let band = gam_linalg::roundoff::factor_singular_band(image.nrows(), image.ncols(), largest);
+    let mut coordinates = fast_atb(&left, a);
+    for (mut row, &value) in coordinates.rows_mut().into_iter().zip(&singular) {
+        row *= if value > band { value.recip() } else { 0.0 };
+    }
+    Ok(fast_ab(n, &fast_atb(&right, &coordinates)))
+}
+
+fn is_null_ridge(source: &PenaltySource) -> bool {
+    matches!(source, PenaltySource::DoublePenaltyNullspace)
+}
+
+fn in_own_units(candidate: &PenaltyCandidate) -> Result<ConstructiveQuadratic, BasisError> {
+    candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
+}
+
+/// The sum of a smooth's curvature penalties and that of its null-space ridges, each in its own
+/// units, or `None` where it lacks one of the two.
+fn curvature_and_null_ridges(
+    candidates: &[PenaltyCandidate],
+) -> Result<Option<(ConstructiveQuadratic, ConstructiveQuadratic)>, BasisError> {
+    let sum = |wanted: fn(&PenaltySource) -> bool| {
+        let chosen = candidates.iter().filter(|candidate| wanted(&candidate.source));
+        let chosen = chosen.map(in_own_units).collect::<Result<Vec<_>, BasisError>>()?;
+        if chosen.is_empty() {
+            return Ok(None);
+        }
+        ConstructiveQuadratic::sum(&chosen, "sum of a smooth's penalties").map(Some)
+    };
+    Ok(sum(PenaltySource::is_curvature)?.zip(sum(is_null_ridge)?))
 }
 
 /// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on

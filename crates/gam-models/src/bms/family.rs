@@ -26,12 +26,6 @@ pub(super) struct BernoulliMarginalSlopeFamily {
     pub(super) slope_design: DesignMatrix,
     pub(super) score_warp: Option<DeviationRuntime>,
     pub(super) link_dev: Option<DeviationRuntime>,
-    /// Resource policy controlling materialization decisions for psi design
-    /// resolution and other size-sensitive helpers invoked during exact-Newton
-    /// joint psi calculus. Threaded from the fit entry point so large-scale
-    /// runs pick up the caller's analytic-operator preference instead of an
-    /// inline default.
-    pub(super) policy: gam_runtime::resource::ResourcePolicy,
     /// Per-row warm-start cache for the scalar intercept root-finder
     /// (`solve_row_intercept_base`). The intercept `a` is solved per row at
     /// every inner PIRLS iteration; without a warm start, each call burns

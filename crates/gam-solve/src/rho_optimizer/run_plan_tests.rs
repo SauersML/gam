@@ -904,17 +904,11 @@ mod run_plan_dominated_plateau_2953_tests;
 #[path = "run_plan_ladder_continuation_2980_tests.rs"]
 mod run_plan_ladder_continuation_2980_tests;
 
-#[path = "run_plan_warm_start_tests.rs"]
-mod run_plan_warm_start_tests;
-
 #[path = "run_plan_saddle_escape_tests.rs"]
 mod run_plan_saddle_escape_tests;
 
 #[path = "stratum_boundary_2939_tests.rs"]
 mod stratum_boundary_2939_tests;
-
-#[path = "run_plan_stopped_run_2953_tests.rs"]
-mod run_plan_stopped_run_2953_tests;
 
 #[path = "run_plan_certificate_face_tests.rs"]
 mod run_plan_certificate_face_tests;
@@ -931,17 +925,11 @@ mod newton_decrement_certificate_2954_tests;
 #[path = "arc_curvature_stationary_2817_tests.rs"]
 mod arc_curvature_stationary_2817_tests;
 
-#[path = "typed_objective_failure_propagation_1561_tests.rs"]
-mod typed_objective_failure_propagation_1561_tests;
-
 #[path = "arc_rejected_trials_3017_tests.rs"]
 mod arc_rejected_trials_3017_tests;
 
 #[path = "cost_stall_objective_band_3018_tests.rs"]
 mod cost_stall_objective_band_3018_tests;
 
-#[path = "arc_uphill_trial_claim_3279_tests.rs"]
-mod arc_uphill_trial_claim_3279_tests;
-
-#[path = "probe_refusal_derived_bound_3219_tests.rs"]
-mod probe_refusal_derived_bound_3219_tests;
+#[path = "run_plan_refusal_tests.rs"]
+mod run_plan_refusal_tests;

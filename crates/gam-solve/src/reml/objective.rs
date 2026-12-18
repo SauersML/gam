@@ -1020,12 +1020,6 @@ impl<'a> RemlState<'a> {
         )?;
 
         let root = self.penalized_root(rho, bundle)?;
-        if let Some(penalty) = root.lost_penalty() {
-            crate::bail_invalid_estim!(
-                "penalty {penalty} acts on a direction that nothing else sees, and at its strength \
-                 that direction is below the rounding of the other rows: log|H| cannot count it"
-            );
-        }
         // The Jeffreys remainder reads single directions, so with it the criterion takes the
         // eigenpairs of that factorization.
         let spectral = match bundle.firth_dense_operator {

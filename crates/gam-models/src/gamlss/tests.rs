@@ -16,6 +16,7 @@ use super::dispersion_family::dispersion_row_kernel;
 use super::test_support::dispersion_tweedie_nll_generic;
 use crate::custom_family::CustomFamilyHyperLayout;
 use crate::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+use crate::test_support::design_derivative;
 
 /// Dense `Tower4<2>` Tweedie row NLL oracle: the #932 all-channels instantiation
 /// of the single-source [`dispersion_tweedie_nll_generic`] that production runs
@@ -1081,20 +1082,11 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
     ];
     let derivative_blocks = vec![
         Vec::new(),
-        vec![CustomFamilyBlockPsiDerivative {
-            penalty_index: None,
-            x_psi: x_ls_psi.clone().insert_axis(Axis(1)),
-            s_psi: Array2::zeros((1, 1)),
-            s_psi_components: None,
-            s_psi_penalty_components: None,
-            x_psi_psi: Some(vec![x_ls_psi_psi.clone().insert_axis(Axis(1))]),
-            s_psi_psi: Some(vec![Array2::zeros((1, 1))]),
-            s_psi_psi_components: None,
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }],
+        vec![design_derivative(
+            0,
+            x_ls_psi.clone().insert_axis(Axis(1)),
+            vec![x_ls_psi_psi.clone().insert_axis(Axis(1))],
+        )],
     ];
 
     let psi2_terms = family

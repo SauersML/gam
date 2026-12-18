@@ -25,6 +25,7 @@ use crate::custom_family::{
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::FitFailure;
+use crate::gamlss::likelihood_rows::PointDerivatives;
 use crate::model_types::UnifiedFitResult;
 use crate::probability::{
     exact_binary64_sum_sign, log1mexp_positive, positive_log_sum_exp, signed_log_sum_exp,
@@ -49,7 +50,7 @@ use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, LinearOperator, Symmet
 use gam_math::jet_scalar::{JetField, JetScalar, Order2};
 use gam_solve::inference::alo::AloRowGeometry;
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec, build_term_collection_design};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -174,97 +175,6 @@ impl<'a> ValidatedLikelihoodWeights<'a> {
     }
 }
 
-/// Multiply one already-finite row quantity by a validated positive weight.
-/// Overflow and non-zero underflow are explicit errors rather than silently
-/// changing the row's contribution. Exact zero row quantities remain zero.
-fn checked_weighted_row_value(
-    weight: f64,
-    value: f64,
-    row: usize,
-    quantity: &str,
-) -> Result<f64, String> {
-    assert!(weight.is_finite() && weight > 0.0);
-    if !value.is_finite() {
-        return Err(format!(
-            "latent likelihood row {} has non-finite unweighted {quantity}: {value:?}",
-            row + 1
-        ));
-    }
-    let weighted = weight * value;
-    if !weighted.is_finite() {
-        return Err(format!(
-            "latent likelihood row {} weighted {quantity} is not representable: {weight:?} * {value:?}",
-            row + 1
-        ));
-    }
-    if value != 0.0 && weighted == 0.0 {
-        return Err(format!(
-            "latent likelihood row {} weighted {quantity} underflowed and is not representable: {weight:?} * {value:?}",
-            row + 1
-        ));
-    }
-    Ok(weighted)
-}
-
-fn checked_weighted_row_matrix(
-    weight: f64,
-    values: &Array2<f64>,
-    row: usize,
-    quantity: &str,
-) -> Result<Array2<f64>, String> {
-    let mut weighted = Array2::<f64>::zeros(values.dim());
-    for ((left, right), &value) in values.indexed_iter() {
-        if !value.is_finite() {
-            return Err(format!(
-                "latent likelihood row {} has non-finite unweighted {quantity}[{left},{right}]: {value:?}",
-                row + 1
-            ));
-        }
-        let product = weight * value;
-        if !product.is_finite() || (value != 0.0 && product == 0.0) {
-            return Err(format!(
-                "latent likelihood row {} weighted {quantity}[{left},{right}] is not representable: {weight:?} * {value:?}",
-                row + 1
-            ));
-        }
-        weighted[[left, right]] = product;
-    }
-    Ok(weighted)
-}
-
-fn require_finite_likelihood_scalar(value: f64, quantity: &str) -> Result<f64, String> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(format!(
-            "latent likelihood accumulated {quantity} is not representable: {value:?}"
-        ))
-    }
-}
-
-fn require_finite_likelihood_vector(values: &Array1<f64>, quantity: &str) -> Result<(), String> {
-    if let Some((index, &value)) = values
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite())
-    {
-        return Err(format!(
-            "latent likelihood accumulated {quantity}[{index}] is not representable: {value:?}"
-        ));
-    }
-    Ok(())
-}
-
-fn require_finite_likelihood_matrix(values: &Array2<f64>, quantity: &str) -> Result<(), String> {
-    if let Some(((row, col), &value)) = values.indexed_iter().find(|(_, value)| !value.is_finite())
-    {
-        return Err(format!(
-            "latent likelihood accumulated {quantity}[{row},{col}] is not representable: {value:?}"
-        ));
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 pub struct LatentSurvivalTermSpec {
     pub age_entry: Array1<f64>,
@@ -338,14 +248,13 @@ pub struct LatentBinaryTermFitResult {
 
 #[derive(Clone)]
 struct PreparedLatentTimeBlock {
-    design_entry: Array2<f64>,
-    design_exit: Array2<f64>,
-    design_derivative_exit: Array2<f64>,
-    /// Dense time-basis design at the interval upper bound `R`. Falls back to a
-    /// clone of `design_exit` when the spec supplies no interval design, so the
-    /// `q_right` channel is always well-defined (and unused for non-interval
-    /// rows).
-    design_right: Array2<f64>,
+    design_entry: Arc<Array2<f64>>,
+    design_exit: Arc<Array2<f64>>,
+    design_derivative_exit: Arc<Array2<f64>>,
+    /// Dense time-basis design at the interval upper bound `R`. It is `design_exit`
+    /// itself when the spec supplies no interval design, so the `q_right` channel is
+    /// always well-defined (and unused for non-interval rows).
+    design_right: Arc<Array2<f64>>,
     /// [`guarded_by_time`] of the time designs.
     guard_design: DesignMatrix,
     derivative_guard_rows: Option<TimeDerivativeGuardRows>,
@@ -365,15 +274,15 @@ pub struct LatentSurvivalFamily {
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub unloaded_hazard_exit: Array1<f64>,
-    pub x_time_entry: Array2<f64>,
-    pub x_time_exit: Array2<f64>,
-    pub x_time_derivative_exit: Array2<f64>,
+    pub x_time_entry: Arc<Array2<f64>>,
+    pub x_time_exit: Arc<Array2<f64>>,
+    pub x_time_derivative_exit: Arc<Array2<f64>>,
     /// Time-basis design evaluated at the interval upper bound `R` (so
     /// `q_right = x_time_right · β_time + time_offset_right`). For non-interval
     /// rows this row equals `x_time_exit`'s row (`q_right` is then unused by the
     /// likelihood), so the matrix always has `n` rows and the same column count
     /// as the other time designs.
-    pub x_time_right: Array2<f64>,
+    pub x_time_right: Arc<Array2<f64>>,
     /// Time-block offset at the interval upper bound `R` (length `n`).
     pub time_offset_right: Array1<f64>,
     /// Unloaded (background) cumulative mass at the interval upper bound `R`
@@ -404,8 +313,8 @@ pub(crate) struct LatentBinaryFamily {
     pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
-    pub x_time_entry: Array2<f64>,
-    pub x_time_exit: Array2<f64>,
+    pub x_time_entry: Arc<Array2<f64>>,
+    pub x_time_exit: Arc<Array2<f64>>,
     pub x_mean: DesignMatrix,
     pub time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     pub(crate) kernels: Arc<KernelStore>,
@@ -1430,13 +1339,16 @@ fn prepare_latent_time_block(
 ) -> Result<PreparedLatentTimeBlock, LatentSurvivalError> {
     let design_entry = input
         .design_entry
-        .try_to_dense_by_chunks("latent survival entry time design")?;
+        .try_to_dense_by_chunks("latent survival entry time design")
+        .map(Arc::new)?;
     let design_exit = input
         .design_exit
-        .try_to_dense_by_chunks("latent survival exit time design")?;
+        .try_to_dense_by_chunks("latent survival exit time design")
+        .map(Arc::new)?;
     let design_derivative_exit = input
         .design_derivative_exit
-        .try_to_dense_by_chunks("latent survival derivative time design")?;
+        .try_to_dense_by_chunks("latent survival derivative time design")
+        .map(Arc::new)?;
     // The interval upper-bound design shares the time-block coefficients with
     // the exit design; when the data has no interval rows we reuse the exit
     // design so `q_right` stays well-defined (its likelihood contribution is
@@ -1456,7 +1368,7 @@ fn prepare_latent_time_block(
                     ),
                 });
             }
-            dense
+            Arc::new(dense)
         }
         None => design_exit.clone(),
     };
@@ -1537,9 +1449,7 @@ fn build_time_blockspec(
     ]);
     ParameterBlockSpec {
         name: "time_transform".to_string(),
-        design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(
-            prepared.design_exit.clone(),
-        ))),
+        design: DesignMatrix::from(prepared.design_exit.clone()),
         offset: input.offset_exit.clone(),
         penalties: prepared
             .penalties
@@ -1981,7 +1891,6 @@ pub fn latent_window_log_survival(
             reason: error.to_string(),
         })?;
     LatentRowPoint {
-        row_idx: 0,
         kernels: RowKernels::once(quadctx),
         row,
         point: LatentSurvivalPrimaryPoint {
@@ -2019,8 +1928,7 @@ pub fn latent_survival_row_frailty_score(
         ),
         LatentSurvivalEventType::IntervalCensored => (row.mass_left, row.mass_right, 1.0),
     };
-    let (value, gradient, information) = LatentRowPoint {
-        row_idx: 0,
+    let (value, gradient, hessian) = LatentRowPoint {
         kernels: RowKernels::once(quadctx),
         row: *row,
         point: LatentSurvivalPrimaryPoint {
@@ -2034,9 +1942,10 @@ pub fn latent_survival_row_frailty_score(
         estimates_sigma: true,
         outcome: LatentOutcome::Survival,
     }
-    .along(&[])?;
+    .along(&[])?
+    .into_channels();
     let s = LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    Ok([value, gradient[s], information[[s, s]]])
+    Ok([value, gradient[s], -hessian[s][s]])
 }
 
 #[cfg(test)]
@@ -2158,74 +2067,6 @@ struct LatentSurvivalJointSlices {
     time: std::ops::Range<usize>,
     mean: std::ops::Range<usize>,
     log_sigma: Option<std::ops::Range<usize>>,
-    total: usize,
-}
-
-#[derive(Clone, Copy, Default)]
-struct CompensatedRowSum {
-    sum: f64,
-    correction: f64,
-}
-
-impl CompensatedRowSum {
-    #[inline]
-    fn add(&mut self, value: f64) {
-        let next = self.sum + value;
-        if self.sum.abs() >= value.abs() {
-            self.correction += (self.sum - next) + value;
-        } else {
-            self.correction += (value - next) + self.sum;
-        }
-        self.sum = next;
-    }
-
-    #[inline]
-    fn value(self) -> f64 {
-        self.sum + self.correction
-    }
-}
-
-/// Process latent-survival rows in fixed contiguous chunks, using one
-/// accumulator per rayon task and reducing those accumulators in chunk-index
-/// order so gradient/Hessian assembly stays deterministic across runs.
-fn deterministic_latent_survival_row_reduction<Acc, Init, Process, Combine>(
-    n_rows: usize,
-    init: Init,
-    process_row: Process,
-    mut combine: Combine,
-) -> Result<Acc, String>
-where
-    Acc: Send,
-    Init: Fn() -> Acc + Sync,
-    Process: Fn(usize, &mut Acc) -> Result<(), String> + Sync,
-    Combine: FnMut(&mut Acc, Acc),
-{
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    const TARGET_CHUNK_COUNT: usize = 32;
-    if n_rows == 0 {
-        return Ok(init());
-    }
-    let chunk_size = n_rows.div_ceil(TARGET_CHUNK_COUNT).max(1);
-    let n_chunks = n_rows.div_ceil(chunk_size);
-    let chunk_accumulators: Vec<Acc> = (0..n_chunks)
-        .into_par_iter()
-        .map(|chunk_idx| -> Result<Acc, String> {
-            let start = chunk_idx * chunk_size;
-            let end = (start + chunk_size).min(n_rows);
-            let mut acc = init();
-            for row_idx in start..end {
-                process_row(row_idx, &mut acc)?;
-            }
-            Ok(acc)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let mut total = init();
-    for acc in chunk_accumulators {
-        combine(&mut total, acc);
-    }
-    Ok(total)
 }
 
 impl LatentSurvivalFamily {
@@ -2264,54 +2105,6 @@ impl LatentSurvivalFamily {
     ) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String>
     {
         latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
-    }
-}
-
-fn dense_outer_accumulate<S>(
-    target: &mut ndarray::ArrayBase<S, ndarray::Ix2>,
-    weight: f64,
-    x: ArrayView1<'_, f64>,
-) where
-    S: ndarray::DataMut<Elem = f64>,
-{
-    for a in 0..x.len() {
-        let xa = x[a];
-        if xa == 0.0 {
-            continue;
-        }
-        for b in 0..x.len() {
-            let xb = x[b];
-            if xb == 0.0 {
-                continue;
-            }
-            target[[a, b]] += weight * xa * xb;
-        }
-    }
-}
-
-fn dense_symmetric_cross_accumulate<S>(
-    target: &mut ndarray::ArrayBase<S, ndarray::Ix2>,
-    weight: f64,
-    x: ArrayView1<'_, f64>,
-    y: ArrayView1<'_, f64>,
-) where
-    S: ndarray::DataMut<Elem = f64>,
-{
-    for a in 0..x.len() {
-        let xa = x[a];
-        let ya = y[a];
-        if xa == 0.0 && ya == 0.0 {
-            continue;
-        }
-        for b in 0..x.len() {
-            let xb = x[b];
-            let yb = y[b];
-            let contribution = xa * yb + ya * xb;
-            if contribution == 0.0 {
-                continue;
-            }
-            target[[a, b]] += weight * contribution;
-        }
     }
 }
 
@@ -2625,8 +2418,7 @@ pub fn latent_survival_alo_row_geometry(
         input.unloaded_hazard_exit,
     )
     .map_err(String::from)?;
-    let (_, log_likelihood_score, negative_log_likelihood_hessian) = LatentRowPoint {
-        row_idx: 0,
+    let (_, gradient, hessian) = LatentRowPoint {
         kernels: RowKernels::once(input.quadrature),
         row,
         point: LatentSurvivalPrimaryPoint {
@@ -2640,17 +2432,16 @@ pub fn latent_survival_alo_row_geometry(
         estimates_sigma: include_log_sigma,
         outcome: LatentOutcome::Survival,
     }
-    .along(&[])?;
+    .along(&[])?
+    .into_channels();
     let nll_score = checked_saved_alo_scale_vector(
-        log_likelihood_score.slice(s![0..dimension]).to_owned(),
+        Array1::from_shape_fn(dimension, |a| gradient[a]),
         -input.prior_weight,
         "latent-survival ALO NLL score",
     )?;
     let observed_hessian = checked_saved_alo_scale_matrix(
-        negative_log_likelihood_hessian
-            .slice(s![0..dimension, 0..dimension])
-            .to_owned(),
-        input.prior_weight,
+        Array2::from_shape_fn((dimension, dimension), |(a, b)| hessian[a][b]),
+        -input.prior_weight,
         "latent-survival ALO observed Hessian",
     )?;
     Ok(AloRowGeometry {
@@ -2701,8 +2492,7 @@ pub fn latent_binary_alo_row_geometry(
         0.0,
     )
     .map_err(String::from)?;
-    let (_, score, information) = LatentRowPoint {
-        row_idx: 0,
+    let (_, gradient, hessian) = LatentRowPoint {
         kernels: RowKernels::once(input.quadrature),
         row,
         point: LatentSurvivalPrimaryPoint {
@@ -2716,20 +2506,23 @@ pub fn latent_binary_alo_row_geometry(
         estimates_sigma: false,
         outcome,
     }
-    .along(&[])?;
-    let coordinates = [
+    .along(&[])?
+    .into_channels();
+    let coordinates: [usize; DIMENSION] = [
         LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
         LATENT_SURVIVAL_PRIMARY_Q_EXIT,
         LATENT_SURVIVAL_PRIMARY_MU,
     ];
     let nll_score = checked_saved_alo_scale_vector(
-        score.select(Axis(0), &coordinates),
+        Array1::from_iter(coordinates.map(|a| gradient[a])),
         -input.prior_weight,
         "latent-binary ALO NLL score",
     )?;
     let observed_hessian = checked_saved_alo_scale_matrix(
-        information.select(Axis(0), &coordinates).select(Axis(1), &coordinates),
-        input.prior_weight,
+        Array2::from_shape_fn((DIMENSION, DIMENSION), |(a, b)| {
+            hessian[coordinates[a]][coordinates[b]]
+        }),
+        -input.prior_weight,
         "latent-binary ALO observed Hessian",
     )?;
     Ok(AloRowGeometry {
@@ -2890,13 +2683,8 @@ where
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .exact_newton_joint_hessian_directional_derivative_dense(&self.block_states, d_beta_flat)
-            .map(Some)
-    }
-
-    fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.family
-            .exact_newton_joint_hessian_directional_derivative_all_axes_dense(&self.block_states)
+            .negative_log_likelihood(&self.block_states)?
+            .hessian_along(d_beta_flat)
             .map(Some)
     }
 
@@ -2906,25 +2694,20 @@ where
         d_beta_v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .exact_newton_joint_hessian_second_directional_derivative_dense(
-                &self.block_states,
-                d_beta_u,
-                d_beta_v,
-            )
+            .negative_log_likelihood(&self.block_states)?
+            .hessian_along_both(d_beta_u, d_beta_v)
             .map(Some)
     }
 }
 
 mod baseline_chart_pairs;
 mod custom_family;
-mod jeffreys_rotated;
 mod row_likelihood;
 mod row_passes;
 
 use baseline_chart_pairs::LatentChartPasses;
-use jeffreys_rotated::LatentRotatedRows;
 use row_likelihood::{LatentOutcome, LatentRowPoint, LatentSeed};
-use row_passes::{LatentChannels, LatentRowFamily, RowResult};
+use row_passes::{LatentRowFamily, LatentTerms, RowResult};
 
 #[cfg(test)]
 mod tests_moving_guard;

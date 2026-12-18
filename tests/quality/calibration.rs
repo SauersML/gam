@@ -91,6 +91,7 @@ fn reported() -> Vec<(&'static str, Tests)> {
         standard_error: MEAN,
         lower: MEAN,
         upper: MEAN,
+        complement: NO_CLAIM,
     }));
     fields.extend(measured!(ObservationBand {
         lower: OBSERVATION,

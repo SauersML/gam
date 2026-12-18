@@ -7,12 +7,15 @@
 
 use super::test_support::assert_jeffreys_walks;
 use super::*;
-use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
+use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedPsiDerivatives};
+use crate::test_support::design_derivative;
 use gam_problem::EvalMode;
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalLocationScaleFamily, residual_distribution_inverse_link,
 };
-use gam_terms::basis::{ImplicitDesignPsiDerivative, initializewiggle_knots_from_seed};
+use gam_terms::basis::{
+    ImplicitDesignPsiDerivative, PsiDerivative, initializewiggle_knots_from_seed,
+};
 
 const N: usize = 12;
 const PT: usize = 3;
@@ -68,26 +71,8 @@ impl MovingBlock {
 
     fn derivatives(&self, psi: &[f64]) -> Vec<CustomFamilyBlockPsiDerivative> {
         (0..self.first.len())
-            .map(|a| axis(self.first_at(a, psi), self.second[a].clone()))
+            .map(|a| design_derivative(a, self.first_at(a, psi), self.second[a].clone()))
             .collect()
-    }
-}
-
-fn axis(x_psi: Array2<f64>, x_psi_psi: Vec<Array2<f64>>) -> CustomFamilyBlockPsiDerivative {
-    let p = x_psi.ncols();
-    CustomFamilyBlockPsiDerivative {
-        penalty_index: None,
-        x_psi,
-        s_psi: Array2::zeros((p, p)),
-        s_psi_components: None,
-        s_psi_penalty_components: None,
-        s_psi_psi: Some(vec![Array2::zeros((p, p)); x_psi_psi.len()]),
-        x_psi_psi: Some(x_psi_psi),
-        s_psi_psi_components: None,
-        s_psi_psi_penalty_components: None,
-        implicit_operator: None,
-        implicit_axis: 0,
-        implicit_group_id: None,
     }
 }
 
@@ -110,6 +95,11 @@ fn assert_close(got: &Array2<f64>, want: &Array2<f64>, tolerance: f64, label: &s
         worst <= tolerance * scale,
         "{label}: differs by {worst:.3e} on a scale of {scale:.3e}"
     );
+}
+
+/// `H_a` as a matrix.
+fn hessian(terms: &gam_problem::ExactNewtonJointPsiTerms) -> Array2<f64> {
+    terms.hessian_psi_operator.as_ref().expect("the Hessian's motion is an operator").to_dense()
 }
 
 fn scalar(value: f64) -> Array2<f64> {
@@ -261,7 +251,7 @@ impl<F: CustomFamily> Case<'_, F> {
                     &format!("score {j} along {a}"),
                 );
                 assert_close(
-                    &terms.hessian_psi.column(j).to_owned().insert_axis(Axis(1)),
+                    &hessian(&terms).column(j).to_owned().insert_axis(Axis(1)),
                     &richardson(|h| column(&moved(h).score_psi)),
                     1e-7,
                     &format!("Hessian column {j} along {a}"),
@@ -269,7 +259,7 @@ impl<F: CustomFamily> Case<'_, F> {
             }
             assert_close(
                 &drift(&*workspace, a, &direction),
-                &richardson(|h| first(a, &origin, &(beta + &(&direction * h))).hessian_psi),
+                &richardson(|h| hessian(&first(a, &origin, &(beta + &(&direction * h))))),
                 1e-6,
                 &format!("Hessian drift along {a}"),
             );
@@ -289,7 +279,7 @@ impl<F: CustomFamily> Case<'_, F> {
                 );
                 assert_close(
                     &second.hessian_psi_psi,
-                    &richardson(|h| first(a, &along(b, h), beta).hessian_psi),
+                    &richardson(|h| hessian(&first(a, &along(b, h), beta))),
                     1e-6,
                     &format!("second Hessian along {a}, {b}"),
                 );
@@ -696,7 +686,7 @@ fn survival_wiggle_design_motion_matches_differences_3201() {
 }
 
 #[test]
-fn an_implicit_design_moves_like_its_dense_matrix_932() {
+fn a_radial_design_moves_like_its_stored_matrices_932() {
     let radial = |phase: f64| Array1::from_shape_fn(N * PT, |k| 0.4 * (phase + 0.61 * k as f64).cos());
     let base = Arc::new(ImplicitDesignPsiDerivative::new(
         radial(0.2),
@@ -710,14 +700,17 @@ fn an_implicit_design_moves_like_its_dense_matrix_932() {
         0,
         1,
     ));
-    let dense = axis(
-        base.materialize_first(0).expect("first derivative"),
-        vec![base.materialize_second_diag(0).expect("second derivative")],
+    let stored = design_derivative(
+        0,
+        base.matrix(PsiDerivative::First(0)).expect("first derivative"),
+        vec![base.matrix(PsiDerivative::Second(0, 0)).expect("second derivative")],
     );
-    let mut implicit = axis(Array2::zeros((0, 0)), vec![Array2::zeros((0, 0))]);
-    implicit.implicit_operator = Some(Arc::new(
-        EmbeddedImplicitPsiDerivativeOperator::new(base, 0..PT, PT).expect("operator"),
-    ));
+    let radial = CustomFamilyBlockPsiDerivative {
+        implicit_operator: Some(Arc::new(
+            EmbeddedPsiDerivatives::new(base, 0..PT, PT).expect("operator"),
+        )),
+        ..stored.clone()
+    };
     let family = binomial(StandardLink::Logit, case_weights());
     let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];
     let beta = location_scale_beta();
@@ -728,7 +721,7 @@ fn an_implicit_design_moves_like_its_dense_matrix_932() {
     let specs = [spec(&designs[0]), spec(&designs[1])];
     let direction = Array1::from_shape_fn(PT + PLS, |j| 0.4 - 0.1 * j as f64);
     let [(first, second, moved), (first_dense, second_dense, moved_dense)] =
-        [implicit, dense].map(|derivative| {
+        [radial, stored].map(|derivative| {
             let layout = CustomFamilyHyperLayout::new(
                 vec![vec![derivative], Vec::new()],
                 Vec::new(),
@@ -748,13 +741,10 @@ fn an_implicit_design_moves_like_its_dense_matrix_932() {
                 drift(&*workspace, 0, &direction),
             )
         });
-    let operator = first
-        .hessian_psi_operator
-        .expect("an implicit design keeps its Hessian motion as an operator");
     let tolerance = 1e-13;
     assert_close(
-        &operator.to_dense(),
-        &first_dense.hessian_psi,
+        &hessian(&first),
+        &hessian(&first_dense),
         tolerance,
         "first Hessian",
     );

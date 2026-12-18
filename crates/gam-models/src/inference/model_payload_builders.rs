@@ -15,7 +15,6 @@ use crate::gamlss::{
 };
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    SavedLatentZNormalization,
     SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
@@ -614,10 +613,7 @@ pub(crate) fn payload_for_bernoulli_marginal_slope(
     let mut payload = new_payload(formula, family, label, result.fit, dataset, fit_config);
     payload.slope_formula = Some(slope_formula);
     payload.z_columns = vec![z_column];
-    payload.latent_z_normalization = Some(SavedLatentZNormalization {
-        mean: result.z_normalization.mean,
-        sd: result.z_normalization.sd,
-    });
+    payload.latent_z_normalization = Some(result.z_normalization);
     payload.latent_measure = Some(result.latent_measure);
     payload.latent_law_consumed = Some(result.latent_law_consumed);
     payload.latent_z_conditional_calibration = result.latent_z_conditional_calibration;
@@ -841,10 +837,7 @@ pub(crate) fn payload_for_survival_marginal_slope(
     }
     payload.slope_time_basis = result.slope_time_basis;
     payload.slope_formula = Some(slope_formula);
-    payload.latent_z_normalization = Some(SavedLatentZNormalization {
-        mean: result.z_normalization.mean,
-        sd: result.z_normalization.sd,
-    });
+    payload.latent_z_normalization = Some(result.z_normalization);
     // The law the rows were integrated against (gam#2923): the standard normal of the closed form,
     // or the declared finite law, with the atoms it was compressed from (gam#2928). The two maps of
     // the score are applied before either.

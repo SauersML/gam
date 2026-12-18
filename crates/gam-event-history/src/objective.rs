@@ -113,8 +113,9 @@ impl EventHistoryFamily {
         Ok(pairwise_sum(&results?, &beta[0].constant_like(0.0)))
     }
 
-    /// The log-likelihood and its Louis Hessian over the coefficients
-    /// (row-major), every entry carrying the directions `beta` is seeded with.
+    /// The log-likelihood and its Hessian over the coefficients (row-major), every
+    /// entry carrying the directions `beta` is seeded with: Louis' identity, and
+    /// [`Self::slope_change`] for the free rates.
     ///
     /// One sweep per subject gives both. A reference population's `log M` is a
     /// function of every coefficient, so its slopes at the subject's nodes are
@@ -178,8 +179,35 @@ impl EventHistoryFamily {
         for output in &subjects {
             hessian.iter_mut().zip(&output.hessian).for_each(|(sum, entry)| *sum = sum.add(entry));
         }
+        for q in self.free_rate_slots().into_iter().flatten().map(|slot| self.block_offsets()[marks] + slot) {
+            for (r, entry) in self.slope_change(states, beta, q)?.into_iter().enumerate() {
+                hessian[r * total + q] = entry.clone();
+                hessian[q * total + r] = entry;
+            }
+        }
         let values: Vec<S> = subjects.into_iter().map(|output| output.loglik).collect();
         Ok((pairwise_sum(&values, &zero), hessian))
+    }
+
+    /// How the computed log-likelihood's slope changes along coefficient `q`: one row of
+    /// its Hessian.
+    ///
+    /// Louis' identity reads a rate from how far the state moves across each gap, divided
+    /// by the gap, and the error of the quadrature is divided with it. For a slow atom
+    /// that error is larger than the curvature. At the low end of the rate band Louis'
+    /// curvature was 6 and 17 times the slope's own change in two fits, and Newton's steps
+    /// were too short by as much.
+    fn slope_change<S: Jet + Send + Sync>(
+        &self, states: &[ParameterBlockState], beta: &[S], q: usize,
+    ) -> Result<Vec<S>, EventHistoryError> {
+        let starts: Vec<usize> = (0..beta.len()).step_by(TANGENT_WIDTH).collect();
+        let sweeps: Vec<Rows<Rows<S, 1>, TANGENT_WIDTH>> = starts.par_iter().map(|&start| {
+            let seeded: Vec<_> = beta.iter().enumerate()
+                .map(|(r, coefficient)| Rows::seed(Rows::seed(coefficient.clone(), unit_tangents(q, r)), unit_tangents(start, r)))
+                .collect();
+            self.path_value(states, &seeded)
+        }).collect::<Result<_, EventHistoryError>>()?;
+        Ok(sweeps.iter().flat_map(|sweep| &sweep.rows).map(|slope| slope.rows[0].clone()).take(beta.len()).collect())
     }
 
     /// `log M` on the reference grid with its slopes in the coefficients,

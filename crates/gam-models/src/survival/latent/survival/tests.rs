@@ -19,10 +19,10 @@
             unloaded_mass_entry: array![0.02, 0.03],
             unloaded_mass_exit: array![0.05, 0.08],
             unloaded_hazard_exit: array![0.04, 0.0],
-            x_time_entry: array![[1.0, -0.2], [0.4, 0.7]],
-            x_time_exit: array![[1.3, 0.1], [0.9, 1.0]],
-            x_time_derivative_exit: array![[0.8, 0.4], [0.6, 0.5]],
-            x_time_right: array![[1.3, 0.1], [0.9, 1.0]],
+            x_time_entry: Arc::new(array![[1.0, -0.2], [0.4, 0.7]]),
+            x_time_exit: Arc::new(array![[1.3, 0.1], [0.9, 1.0]]),
+            x_time_derivative_exit: Arc::new(array![[0.8, 0.4], [0.6, 0.5]]),
+            x_time_right: Arc::new(array![[1.3, 0.1], [0.9, 1.0]]),
             time_offset_right: Array1::zeros(2),
             unloaded_mass_right: Array1::zeros(2),
             x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9]])),
@@ -214,13 +214,21 @@
         estimates_sigma: bool,
     ) -> LatentRowPoint<'a> {
         LatentRowPoint {
-            row_idx: 0,
             kernels,
             row: *row,
             point,
             estimates_sigma,
             outcome: LatentOutcome::Survival,
         }
+    }
+
+    /// A row's value, gradient and information, each differentiated along `seeds`.
+    fn channels(
+        at: &LatentRowPoint<'_>,
+        seeds: &[LatentSeed],
+    ) -> RowResult<(f64, Array1<f64>, Array2<f64>)> {
+        let (value, gradient, hessian) = at.along(seeds)?.into_channels();
+        Ok((value, Array1::from_iter(gradient), -ndarray::arr2(&hessian)))
     }
 
     fn seed(direction: &Array1<f64>) -> LatentSeed {
@@ -272,8 +280,8 @@
             hazard_loading: HazardLoading::LoadedVsUnloaded,
             unloaded_mass_entry: array![0.02, 0.03],
             unloaded_mass_exit: array![0.05, 0.08],
-            x_time_entry: array![[1.0, -0.2], [0.4, 0.7]],
-            x_time_exit: array![[1.3, 0.1], [0.9, 1.0]],
+            x_time_entry: Arc::new(array![[1.0, -0.2], [0.4, 0.7]]),
+            x_time_exit: Arc::new(array![[1.3, 0.1], [0.9, 1.0]]),
             x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9]])),
             time_derivative_guard_rows: None,
             kernels: Arc::new(KernelStore::new(64)),
@@ -355,7 +363,6 @@
         survival.unloaded_mass_right[1] = -1.0;
         survival.unloaded_hazard_exit[1] = f64::NAN;
         survival.time_offset_right[1] = f64::NAN;
-        survival.x_time_right.row_mut(1).fill(f64::NAN);
         let mut dormant_states = states.clone();
         let n = survival.event_target.len();
         dormant_states[LatentSurvivalFamily::BLOCK_TIME].eta[1] = f64::NAN;
@@ -944,8 +951,7 @@
             mu: primary[LATENT_SURVIVAL_PRIMARY_MU],
             sigma,
         };
-        let (_, gradient, neg_hessian) = row_at(kernels, &row, point, true)
-            .along(&[])
+        let (_, gradient, neg_hessian) = channels(&row_at(kernels, &row, point, true), &[])
             .expect("analytic interval row primary gradient/hessian");
 
         // The interval contribution must be a positive survival-mass difference
@@ -1055,13 +1061,12 @@
             (value, gradient, hessian, third, fourth)
         } else {
             let at = row_at(kernels, row, point, include_log_sigma);
-            let (value, gradient, hessian) = at.along(&[]).expect("value, gradient and Hessian");
-            let third = at
-                .information_along(&[seed(&direction_u)])
-                .expect("contracted third");
-            let fourth = at
-                .information_along(&[seed(&direction_u), seed(&direction_v)])
-                .expect("contracted fourth");
+            let (value, gradient, hessian) =
+                channels(&at, &[]).expect("value, gradient and Hessian");
+            let third = channels(&at, &[seed(&direction_u)]).expect("contracted third").2;
+            let fourth = channels(&at, &[seed(&direction_u), seed(&direction_v)])
+                .expect("contracted fourth")
+                .2;
             (value, gradient, hessian, third, fourth)
         }
     }
@@ -1271,7 +1276,7 @@
                 || {
                     std::hint::black_box(
                         std::hint::black_box(&at)
-                            .information_along(&[seed(std::hint::black_box(&direction_u))])
+                            .along(&[seed(std::hint::black_box(&direction_u))])
                             .expect("one-pass third benchmark"),
                     );
                 },
@@ -1295,7 +1300,7 @@
                 || {
                     std::hint::black_box(
                         std::hint::black_box(&at)
-                            .information_along(&[
+                            .along(&[
                                 seed(std::hint::black_box(&direction_u)),
                                 seed(std::hint::black_box(&direction_v)),
                             ])
@@ -1608,10 +1613,11 @@
                             mu: -0.15,
                             sigma: (log_sigma + offset).exp(),
                         };
-                        let (_, gradient, negative_hessian) = row_at(kernels, &row, point, true)
+                        let (_, gradient, hessian) = row_at(kernels, &row, point, true)
                             .along(&[])
-                            .expect("row derivatives");
-                        (gradient[s], negative_hessian[[s, s]])
+                            .expect("row derivatives")
+                            .into_channels();
+                        (gradient[s], -hessian[s][s])
                     };
                     let h = 1e-2;
                     let score = |offset: f64| at(offset).0;
@@ -1705,7 +1711,7 @@
         ];
         for (event, row) in &rows {
             for (name, point) in refused {
-                let outcome = row_at(kernels, row, point, true).along(&[]);
+                let outcome = channels(&row_at(kernels, row, point, true), &[]);
                 match outcome {
                     Err(_) => {}
                     Ok((value, gradient, hessian)) => panic!(
@@ -1724,7 +1730,7 @@
             // and must produce finite channels, not a refusal.
             let zero_scale = LatentSurvivalPrimaryPoint { sigma: 0.0, ..healthy };
             let (value, gradient, hessian) =
-                row_at(kernels, row, zero_scale, true).along(&[])
+                channels(&row_at(kernels, row, zero_scale, true), &[])
                     .unwrap_or_else(|error| {
                         panic!("event={event}: fixed zero frailty must be admissible: {error}")
                     });
@@ -1764,7 +1770,7 @@
         for (label, log_mass, mu, log_sigma) in cases {
             let point = point_at(log_mass, mu, log_sigma);
             let (value, gradient, hessian) =
-                row_at(kernels, &row, point, true).along(&[])
+                channels(&row_at(kernels, &row, point, true), &[])
                     .unwrap_or_else(|error| panic!("{label} must remain representable: {error}"));
             assert!(
                 value.is_finite()
@@ -1780,15 +1786,13 @@
         let point = point_at(-6.0, 20.0, -1.0);
         let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
         direction[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA] = 1.0;
-        let third =
-            row_at(kernels, &row, point, true)
-                .information_along(&[seed(&direction)])
-                .expect("small absolute interval mass must have finite contracted third order");
-        let fourth = row_at(kernels, &row, point, true)
-            .information_along(&[seed(&direction), seed(&direction)])
-            .expect("small absolute interval mass must have finite contracted fourth order");
-        assert!(third.iter().all(|entry| entry.is_finite()));
-        assert!(fourth.iter().all(|entry| entry.is_finite()));
+        let at = row_at(kernels, &row, point, true);
+        for seeds in [&[seed(&direction)][..], &[seed(&direction); 2][..]] {
+            let (_, _, information) = channels(&at, seeds).unwrap_or_else(|error| {
+                panic!("a small interval mass must have {} more derivatives: {error}", seeds.len())
+            });
+            assert!(information.iter().all(|entry| entry.is_finite()));
+        }
     }
 
     /// A narrow interval keeps `ℓ = const + log Δ` (#2277): the row takes the
@@ -1839,16 +1843,16 @@
             let early_rows = truncated.rows_at(&before_any_mass).expect("rows of an early entry");
             let ones = LatentSeed::Primaries([1.0; LATENT_SURVIVAL_PRIMARY_DIM]);
             for row in 0..2 {
-                let channels = |at: &LatentRowPoint<'_>| {
-                    let (value, gradient, information) = at.along(&[]).expect("order two");
-                    let third = at.information_along(&[ones]).expect("third");
-                    let fourth = at.information_along(&[ones, ones]).expect("fourth");
+                let orders = |at: &LatentRowPoint<'_>| {
+                    let (value, gradient, information) = channels(at, &[]).expect("order two");
+                    let (_, _, third) = channels(at, &[ones]).expect("third");
+                    let (_, _, fourth) = channels(at, &[ones, ones]).expect("fourth");
                     let mut all = vec![value];
                     all.extend(gradient.iter().chain(&information).chain(&third).chain(&fourth));
                     all
                 };
                 let (at, early) = (rows(row).expect("row"), early_rows(row).expect("early row"));
-                let (found, expected) = (channels(&at), channels(&early));
+                let (found, expected) = (orders(&at), orders(&early));
                 for (channel, (found, expected)) in found.iter().zip(&expected).enumerate() {
                     assert!(
                         (found - expected).abs() <= 1e-13 * expected.abs().max(1.0),
@@ -2013,17 +2017,17 @@
             // refuses a non-monotone cumulative mass, so a fixture that only
             // happened to be monotone at the one β I picked would be measuring
             // that refusal instead of the likelihood.
-            x_time_entry: array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],
-            x_time_exit: array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]],
+            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
+            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
             // `q̇_exit = β₁ > 0`, which the exact-event rows also require — the
             // same choice buys both.
-            x_time_derivative_exit: array![
+            x_time_derivative_exit: Arc::new(array![
                 [0.0, 1.00],
                 [0.0, 1.00],
                 [0.0, 1.00],
                 [0.0, 1.00]
-            ],
-            x_time_right: array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]],
+            ]),
+            x_time_right: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
             time_offset_right: Array1::zeros(n),
             unloaded_mass_right: Array1::zeros(n),
             x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
@@ -2055,17 +2059,17 @@
             unloaded_mass_entry: Array1::zeros(n),
             unloaded_mass_exit: Array1::zeros(n),
             unloaded_hazard_exit: Array1::zeros(n),
-            x_time_entry: array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],
-            x_time_exit: array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]],
-            x_time_derivative_exit: array![
+            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
+            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
+            x_time_derivative_exit: Arc::new(array![
                 [0.0, 1.00],
                 [0.0, 1.00],
                 [0.0, 1.00],
                 [0.0, 1.00]
-            ],
+            ]),
             // The interval row's upper bound lies past its exit, so `q_right > q_exit`
             // at every β the sweep visits.
-            x_time_right: array![[1.0, 0.35], [1.0, 0.90], [1.0, 2.20], [1.0, 2.60]],
+            x_time_right: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 2.20], [1.0, 2.60]]),
             time_offset_right: Array1::zeros(n),
             unloaded_mass_right: Array1::zeros(n),
             x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
@@ -2190,11 +2194,11 @@
             );
 
             let central_score = (family_minus
-                .evaluate_exact_newton_joint_gradient_dense(states_minus)
+                .evaluate_exact_newton_joint_dense(states_minus)
                 .expect("joint gradient")
                 .1
                 - family_plus
-                    .evaluate_exact_newton_joint_gradient_dense(states_plus)
+                    .evaluate_exact_newton_joint_dense(states_plus)
                     .expect("joint gradient")
                     .1)
                 / (2.0 * h);
@@ -2225,13 +2229,12 @@
             }
 
             let central_mixed = (family_plus
-                .exact_newton_joint_hessian_directional_derivative_dense(states_plus, &direction)
+                .negative_log_likelihood(states_plus)
+                .and_then(|loss| loss.hessian_along(&direction))
                 .expect("joint Hessian directional derivative")
                 - family_minus
-                    .exact_newton_joint_hessian_directional_derivative_dense(
-                        states_minus,
-                        &direction,
-                    )
+                    .negative_log_likelihood(states_minus)
+                    .and_then(|loss| loss.hessian_along(&direction))
                     .expect("joint Hessian directional derivative"))
                 / (2.0 * h);
             for ((a, b), &analytic) in mixed.indexed_iter() {
@@ -2423,8 +2426,8 @@
             hazard_loading: HazardLoading::LoadedVsUnloaded,
             unloaded_mass_entry: Array1::zeros(n),
             unloaded_mass_exit: Array1::zeros(n),
-            x_time_entry: array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],
-            x_time_exit: array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]],
+            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
+            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
             x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
                 [1.0, -0.40],
                 [1.0, 0.15],
@@ -2525,17 +2528,13 @@
             }
             let central_mixed = (realized_plus
                 .1
-                .exact_newton_joint_hessian_directional_derivative_dense(
-                    &realized_plus.2,
-                    &direction,
-                )
+                .negative_log_likelihood(&realized_plus.2)
+                .and_then(|loss| loss.hessian_along(&direction))
                 .expect("binary joint Hessian directional derivative")
                 - realized_minus
                     .1
-                    .exact_newton_joint_hessian_directional_derivative_dense(
-                        &realized_minus.2,
-                        &direction,
-                    )
+                    .negative_log_likelihood(&realized_minus.2)
+                    .and_then(|loss| loss.hessian_along(&direction))
                     .expect("binary joint Hessian directional derivative"))
                 / (2.0 * h);
             for ((a, b), &analytic) in mixed.indexed_iter() {
@@ -2563,8 +2562,8 @@
             hazard_loading: HazardLoading::LoadedVsUnloaded,
             unloaded_mass_entry: Array1::zeros(n),
             unloaded_mass_exit: Array1::zeros(n),
-            x_time_entry: array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],
-            x_time_exit: array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]],
+            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
+            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
             x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
                 [1.0, -0.40],
                 [1.0, 0.15],

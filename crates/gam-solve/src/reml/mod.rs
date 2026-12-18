@@ -2,8 +2,7 @@ use self::inner_strategy::GeometryBackendKind;
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
-use gam_problem::OuterEval;
-use gam_problem::BetaLogisticState;
+use gam_problem::{BetaLogisticState, OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -2470,29 +2469,17 @@ macro_rules! storage_dispatch {
     };
 }
 
-/// Which derivative level the implicit operator should compute.
-#[derive(Clone, Copy, Debug)]
-pub enum ImplicitDerivLevel {
-    /// ∂X/∂ψ_d
-    First(usize),
-    /// ∂²X/∂ψ_d²
-    SecondDiag(usize),
-    /// ∂²X/∂ψ_d∂ψ_e
-    SecondCross(usize, usize),
-}
-
 /// Lazy implicit operator storage: delegates matvecs to the
 /// `ImplicitDesignPsiDerivative` and materializes dense form only on demand.
 #[derive(Clone)]
 pub(crate) struct ImplicitDerivativeOp {
     pub(crate) operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-    pub(crate) level: ImplicitDerivLevel,
+    pub(crate) derivative: PsiDerivative,
     pub(crate) global_range: Range<usize>,
     pub(crate) total_dim: usize,
     /// Cached dense materialization (lazy, populated on first call to ops that need the full matrix).
     ///
-    /// Rayon-safe: `materialize_local` calls `materialize_first` / `_second_diag`
-    /// / `_second_cross` on the implicit basis-derivative operator, which for
+    /// Rayon-safe: `materialize_local` asks the implicit basis-derivative operator, which for
     /// streaming bases dispatches `(0..nc).into_par_iter().for_each(...)`. A plain
     /// `std::sync::OnceLock` here would deadlock if `materialize_dense` were first
     /// called concurrently from inside another rayon par_iter — racing workers
@@ -2503,21 +2490,9 @@ pub(crate) struct ImplicitDerivativeOp {
 
 impl ImplicitDerivativeOp {
     pub(crate) fn materialize_local(&self) -> Array2<f64> {
-        match self.level {
-            ImplicitDerivLevel::First(axis) => self.operator.materialize_first(axis).expect(
-                "radial scalar evaluation failed during implicit derivative materialization",
-            ),
-            ImplicitDerivLevel::SecondDiag(axis) => {
-                self.operator.materialize_second_diag(axis).expect(
-                    "radial scalar evaluation failed during implicit derivative materialization",
-                )
-            }
-            ImplicitDerivLevel::SecondCross(d, e) => {
-                self.operator.materialize_second_cross(d, e).expect(
-                    "radial scalar evaluation failed during implicit derivative materialization",
-                )
-            }
-        }
+        self.operator
+            .matrix(self.derivative)
+            .expect("radial scalar evaluation failed during implicit derivative materialization")
     }
 
     pub(crate) fn materialize_dense(&self) -> &Array2<f64> {
@@ -2539,41 +2514,19 @@ impl ImplicitDerivativeOp {
     }
 
     pub(crate) fn transpose_mul(&self, v: &Array1<f64>) -> Array1<f64> {
-        let local = match self.level {
-            ImplicitDerivLevel::First(axis) => self
-                .operator
-                .transpose_mul(axis, &v.view())
-                .expect("radial scalar evaluation failed during implicit derivative transpose_mul"),
-            ImplicitDerivLevel::SecondDiag(axis) => self
-                .operator
-                .transpose_mul_second_diag(axis, &v.view())
-                .expect("radial scalar evaluation failed during implicit derivative transpose_mul"),
-            ImplicitDerivLevel::SecondCross(d, e) => self
-                .operator
-                .transpose_mul_second_cross(d, e, &v.view())
-                .expect("radial scalar evaluation failed during implicit derivative transpose_mul"),
-        };
+        let local = self
+            .operator
+            .transpose(self.derivative, &v.view())
+            .expect("radial scalar evaluation failed during implicit derivative transpose_mul");
         let mut out = Array1::<f64>::zeros(self.total_dim);
         out.slice_mut(s![self.global_range.clone()]).assign(&local);
         out
     }
 
     pub(crate) fn forward_mul(&self, u: &Array1<f64>) -> Array1<f64> {
-        let u_local = u.slice(s![self.global_range.clone()]).to_owned();
-        match self.level {
-            ImplicitDerivLevel::First(axis) => self
-                .operator
-                .forward_mul(axis, &u_local.view())
-                .expect("radial scalar evaluation failed during implicit derivative forward_mul"),
-            ImplicitDerivLevel::SecondDiag(axis) => self
-                .operator
-                .forward_mul_second_diag(axis, &u_local.view())
-                .expect("radial scalar evaluation failed during implicit derivative forward_mul"),
-            ImplicitDerivLevel::SecondCross(d, e) => self
-                .operator
-                .forward_mul_second_cross(d, e, &u_local.view())
-                .expect("radial scalar evaluation failed during implicit derivative forward_mul"),
-        }
+        self.operator
+            .forward(self.derivative, &u.slice(s![self.global_range.clone()]))
+            .expect("radial scalar evaluation failed during implicit derivative forward_mul")
     }
 }
 
@@ -2757,13 +2710,13 @@ impl HyperDesignDerivative {
 
     pub fn from_implicit(
         operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        level: ImplicitDerivLevel,
+        derivative: PsiDerivative,
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
         Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
             operator,
-            level,
+            derivative,
             global_range,
             total_dim: total_cols,
             cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
@@ -2804,16 +2757,10 @@ impl HyperDesignDerivative {
                 &factor.slice(s![backend.global_range.clone(), ..]),
             ),
             DerivativeMatrixStorage::Implicit(backend) => {
-                let local = match backend.level {
-                    ImplicitDerivLevel::First(axis) => backend.operator.row_chunk_first(axis, rows),
-                    ImplicitDerivLevel::SecondDiag(axis) => {
-                        backend.operator.row_chunk_second_diag(axis, rows)
-                    }
-                    ImplicitDerivLevel::SecondCross(d, e) => {
-                        backend.operator.row_chunk_second_cross(d, e, rows)
-                    }
-                }
-                .expect("radial scalar evaluation failed during implicit derivative row chunk");
+                let local = backend
+                    .operator
+                    .row_chunk(backend.derivative, rows)
+                    .expect("radial scalar evaluation failed during implicit derivative row chunk");
                 gam_linalg::faer_ndarray::fast_ab(
                     &local,
                     &factor.slice(s![backend.global_range.clone(), ..]),
