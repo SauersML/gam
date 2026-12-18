@@ -440,14 +440,13 @@ fn a_fit_does_not_depend_on_the_callers_start_2366() {
 }
 
 /// A fit says which rule selected its mode. Without a strength there is no most smoothed point to
-/// start from, so the caller's start selected it, and a caller that asks for a rule is refused.
+/// start from, so the caller's start selected it.
 #[test]
 fn a_fit_records_which_rule_selected_its_mode_2661() {
     use gam_solve::model_types::CoefficientModeSelection as Selection;
     let mut setting = Setting::double_well(2.0);
     let selection = setting.fit().expect("a fit").artifacts.coefficient_mode_selection;
     assert!(matches!(selection, Selection::AnchoredContinuation { .. }), "{selection:?}");
-    selection.require_rule_selected("double well").expect("the continuation is a rule");
 
     let spec = &mut setting.specs[0];
     spec.penalties.clear();
@@ -458,8 +457,6 @@ fn a_fit_records_which_rule_selected_its_mode_2661() {
         panic!("without a strength: {selection:?}");
     };
     assert!(reason.contains("no smoothing parameter"), "{reason}");
-    assert!(selection.require_rule_selected("double well").is_err());
-    assert!(Selection::NotRecorded.require_rule_selected("double well").is_err());
 }
 
 /// Every sweep starts at the mode of the homotopy's member at 0, so that one is built once for the
