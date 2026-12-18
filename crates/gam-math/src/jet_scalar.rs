@@ -43,7 +43,7 @@
 //!
 //! As in [`crate::jet_tower`], humans own primitive stability and the algebra
 //! owns combinatorics: tail-critical special functions enter ONLY as
-//! hand-certified `[f64; 5]` derivative stacks through [`crate::nested_dual::JetField::compose_unary`]
+//! hand-certified `[f64; 5]` derivative stacks through [`JetField::compose_unary`]
 //! (each scalar consumes the leading entries its order needs), never by
 //! differentiating an unstable primal.
 //!
@@ -61,6 +61,97 @@
 //! The [`crate::jet_tower::Tower4`] all-channels `JetScalar` impl is test-only: it
 //! is the oracle that pins the contracted scalars against the dense
 //! value/grad/Hessian/`t3`/`t4` truth, so it lives in the `#[cfg(test)]` module.
+
+/// The highest derivative order any [`JetField`] carries exactly:
+/// [`JetField::compose_unary`] passes `f` and its first `JET_ORDER_CAP`
+/// derivatives, so a channel of higher order through a unary function is not
+/// formed.
+pub const JET_ORDER_CAP: usize = 4;
+
+/// The scalar-field algebra every jet shares: plain numbers, the [`JetScalar`]s here, and jets
+/// nested over any of them. The field operations and the single Faà di Bruno composition are
+/// declared once, so a program written against `JetField` means the same on each. It has no
+/// constructor: [`Self::constant_like`] makes a constant from an existing element.
+pub trait JetField: Clone {
+    /// The real value channel (recurses through any nesting to the `f64` leaf).
+    fn value(&self) -> f64;
+    fn add(&self, o: &Self) -> Self;
+    fn sub(&self, o: &Self) -> Self;
+    fn mul(&self, o: &Self) -> Self;
+    fn neg(&self) -> Self;
+    /// Multiply every channel by a plain `f64`.
+    fn scale(&self, s: f64) -> Self;
+    /// Faà di Bruno composition `f ∘ self` given the OUTER real function's
+    /// derivative stack `d = [f(u), f′(u), f″(u), f‴(u), f⁗(u)]` evaluated at
+    /// `u = self.value()` — the identical `[f64; 5]` stack shape
+    /// [`crate::jet_tower::Tower4::compose_unary`] consumes.
+    fn compose_unary(&self, d: [f64; JET_ORDER_CAP + 1]) -> Self;
+
+    /// A constant carrying THIS element's shape: real value `v`, every
+    /// derivative channel zero.
+    ///
+    /// The default routes through [`Self::compose_unary`] with a zero-derivative
+    /// stack, which is correct for every implementor but walks the whole Faà di
+    /// Bruno partition sum to write a constant. Implementors on a hot path
+    /// override it with the direct construction. (#932)
+    fn constant_like(&self, v: f64) -> Self {
+        self.compose_unary([v, 0.0, 0.0, 0.0, 0.0])
+    }
+
+    /// `self` with its real value channel replaced by `v`, every derivative
+    /// channel untouched.
+    ///
+    /// This is the explicit form of the "anchor the value, keep the
+    /// derivatives" idiom that a row program uses to hold a previously computed
+    /// f64 result bitwise while lifting it into a jet. Expressing it as a
+    /// primitive (rather than as subtract-a-constant-then-add-a-constant) makes
+    /// the bitwise contract exact by construction instead of emergent from
+    /// floating-point cancellation. (#932)
+    fn with_value(&self, v: f64) -> Self {
+        self.sub(&self.constant_like(self.value()))
+            .add(&self.constant_like(v))
+    }
+}
+
+impl JetField for f64 {
+    #[inline]
+    fn value(&self) -> f64 {
+        *self
+    }
+    #[inline]
+    fn add(&self, o: &Self) -> Self {
+        *self + *o
+    }
+    #[inline]
+    fn sub(&self, o: &Self) -> Self {
+        *self - *o
+    }
+    #[inline]
+    fn mul(&self, o: &Self) -> Self {
+        *self * *o
+    }
+    #[inline]
+    fn neg(&self) -> Self {
+        -*self
+    }
+    #[inline]
+    fn scale(&self, s: f64) -> Self {
+        *self * s
+    }
+    #[inline]
+    fn compose_unary(&self, d: [f64; 5]) -> Self {
+        // The stack is already evaluated at `u = *self`; `f(u)` is `d[0]`.
+        d[0]
+    }
+    #[inline]
+    fn constant_like(&self, v: f64) -> Self {
+        v
+    }
+    #[inline]
+    fn with_value(&self, v: f64) -> Self {
+        v
+    }
+}
 
 /// Symmetric coefficient operator used by the universal quadratic-form jet
 /// primitive.
@@ -110,7 +201,7 @@ pub trait SymmetricQuadraticCoefficients {
 /// channel set differs. A row loss written once against this interface yields a
 /// different channel set per instantiation, all exact for the channel they serve
 /// (doc §A.0).
-pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
+pub trait JetScalar<const K: usize>: JetField + Copy {
     /// A constant: value `c`, every derivative channel zero.
     fn constant(c: f64) -> Self;
 
@@ -167,7 +258,7 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
 
     // The scalar-field algebra — `value`, `add`, `sub`, `mul`, `neg`, `scale`,
     // and the single Faà di Bruno `compose_unary([f64; 5])` — is declared ONCE on
-    // the shared [`crate::nested_dual::JetField`] supertrait, so it is not
+    // the shared [`JetField`] supertrait, so it is not
     // re-declared here. The value/composition convention is identical
     // (`u = self.value()`, the `[f64; 5]` stack shape
     // [`crate::jet_tower::Tower4`] consumes). The helpers below build on it.
@@ -221,40 +312,13 @@ pub trait JetScalar<const K: usize>: crate::nested_dual::JetField + Copy {
     }
 }
 
-/// Lift a fixed-width primary jet through an independent second-order
-/// direction. Primary variables live in the inner scalar; constructing one
-/// must not seed the outer direction, which is reserved for a family or
-/// hyperparameter derivative selected by the caller.
-impl<S, const K: usize> JetScalar<K> for crate::nested_dual::Dual2<S>
-where
-    S: JetScalar<K>,
-{
-    #[inline]
-    fn constant(c: f64) -> Self {
-        Self {
-            v: S::constant(c),
-            g: S::constant(0.0),
-            h: S::constant(0.0),
-        }
-    }
-
-    #[inline]
-    fn variable(x: f64, axis: usize) -> Self {
-        Self {
-            v: S::variable(x, axis),
-            g: S::constant(0.0),
-            h: S::constant(0.0),
-        }
-    }
-}
-
 // ── Order2<K> ergonomic operator overloads (doc §A.1) ───────────────────
 //
 // The dispersion-family row NLLs are written with `+`/`-`/`*` operators over
 // the primaries (mirroring how they read as `Tower4` expressions). These
 // delegate channel-for-channel to the inner `Tower2` arithmetic (which has
 // `Add`/`Mul`; `Sub`/`Neg` are expressed as `+ (-1)·rhs` exactly as the
-// `crate::nested_dual::JetField::sub` / `crate::nested_dual::JetField::neg` impls do), so an `Order2` expression is
+// `JetField::sub` / `JetField::neg` impls do), so an `Order2` expression is
 // bit-identical to the same `Tower4` expression's order-≤2 channels.
 
 impl<const K: usize> std::ops::Add for Order2<K> {
@@ -409,7 +473,7 @@ impl<const K: usize> JetScalar<K> for Order2<K> {
     }
 }
 
-impl<const K: usize> crate::nested_dual::JetField for Order2<K> {
+impl<const K: usize> JetField for Order2<K> {
     fn value(&self) -> f64 {
         self.0.v
     }
@@ -638,7 +702,7 @@ fn mirror_upper_hessian<const K: usize>(tower: &mut crate::jet_tower::Tower2<K>)
     }
 }
 
-impl<const K: usize> crate::nested_dual::JetField for OneSeed<K> {
+impl<const K: usize> JetField for OneSeed<K> {
     fn value(&self) -> f64 {
         self.base.value()
     }
@@ -927,7 +991,7 @@ fn two_seed_add_product_upper<const K: usize>(
     tower2_add_product_upper(eps_del, lx, rb);
 }
 
-impl<const K: usize> crate::nested_dual::JetField for TwoSeed<K> {
+impl<const K: usize> JetField for TwoSeed<K> {
     fn value(&self) -> f64 {
         self.base.value()
     }
@@ -1026,7 +1090,7 @@ impl<const K: usize> JetScalar<K> for crate::jet_tower::Tower3<K> {
     }
 }
 
-impl<const K: usize> crate::nested_dual::JetField for crate::jet_tower::Tower3<K> {
+impl<const K: usize> JetField for crate::jet_tower::Tower3<K> {
     fn value(&self) -> f64 {
         self.v
     }
@@ -1073,7 +1137,7 @@ impl<const K: usize> JetScalar<K> for crate::jet_tower::Tower4<K> {
     }
 }
 
-impl<const K: usize> crate::nested_dual::JetField for crate::jet_tower::Tower4<K> {
+impl<const K: usize> JetField for crate::jet_tower::Tower4<K> {
     fn value(&self) -> f64 {
         self.v
     }
@@ -1176,7 +1240,6 @@ mod extreme_unary_tests {
 mod tests {
     use super::*;
     use crate::jet_tower::{RowProgram, Tower4, program_full_tower};
-    use crate::nested_dual::JetField;
 
     /// A small polynomial-plus-unary row expression written ONCE, generically
     /// over `S: JetScalar<2>`, so it can be evaluated against every scalar:
@@ -1399,117 +1462,7 @@ mod tests {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{JetScalar, OneSeed, Order2};
-    use crate::nested_dual::{Dual2, JetField};
-
-    // A deliberately mixed beta/family program. Its family derivatives below
-    // are analytic scalar programs, so these checks have no finite-difference
-    // truncation or step-size oracle.
-    fn family_program<const K: usize, S: JetScalar<K>>(x: &S, y: &S, theta: &S) -> S {
-        let xy = x.mul(y);
-        let exponential = theta.mul(&xy).exp();
-        let theta_squared_x_squared = theta.mul(theta).mul(&x.mul(x)).scale(0.375);
-        let theta_y_cubed = theta.mul(&y.mul(y).mul(y)).scale(-0.2);
-        exponential
-            .add(&theta_squared_x_squared)
-            .add(&theta_y_cubed)
-    }
-
-    fn analytic_family_first<const K: usize, S: JetScalar<K>>(x: &S, y: &S, theta: &S) -> S {
-        let xy = x.mul(y);
-        let exponential = theta.mul(&xy).exp();
-        xy.mul(&exponential)
-            .add(&theta.mul(&x.mul(x)).scale(0.75))
-            .add(&y.mul(y).mul(y).scale(-0.2))
-    }
-
-    fn analytic_family_second<const K: usize, S: JetScalar<K>>(x: &S, y: &S, theta: &S) -> S {
-        let xy = x.mul(y);
-        let exponential = theta.mul(&xy).exp();
-        xy.mul(&xy).mul(&exponential).add(&x.mul(x).scale(0.75))
-    }
-
-    fn assert_channel_close(actual: f64, expected: f64, channel: &str) {
-        let tolerance = 256.0 * f64::EPSILON * (1.0 + actual.abs().max(expected.abs()));
-        assert!(
-            (actual - expected).abs() <= tolerance,
-            "{channel}: actual={actual:.17e}, expected={expected:.17e}, tolerance={tolerance:.3e}"
-        );
-    }
-
-    fn assert_order2_channels<const K: usize>(
-        actual: &Order2<K>,
-        expected: &Order2<K>,
-        prefix: &str,
-    ) {
-        assert_channel_close(actual.value(), expected.value(), &format!("{prefix}.value"));
-        for a in 0..K {
-            assert_channel_close(actual.g()[a], expected.g()[a], &format!("{prefix}.g[{a}]"));
-            for b in 0..K {
-                assert_channel_close(
-                    actual.h()[a][b],
-                    expected.h()[a][b],
-                    &format!("{prefix}.h[{a}][{b}]"),
-                );
-            }
-        }
-    }
-
-    /// The outer first/second channels carry the family derivative while each
-    /// inner `Order2` independently carries beta value/gradient/Hessian.
-    #[test]
-    fn dual2_order2_extracts_exact_family_value_gradient_hessian_channels() {
-        const K: usize = 2;
-        let x0 = 0.7;
-        let y0 = -0.45;
-        let theta0 = 0.6;
-        let x = <Dual2<Order2<K>> as JetScalar<K>>::variable(x0, 0);
-        let y = <Dual2<Order2<K>> as JetScalar<K>>::variable(y0, 1);
-        let theta = Dual2 {
-            v: Order2::constant(theta0),
-            g: Order2::constant(1.0),
-            h: Order2::constant(0.0),
-        };
-
-        let actual = family_program(&x, &y, &theta);
-        let reference_x = Order2::variable(x0, 0);
-        let reference_y = Order2::variable(y0, 1);
-        let reference_theta = Order2::constant(theta0);
-        let expected_first = analytic_family_first(&reference_x, &reference_y, &reference_theta);
-        let expected_second = analytic_family_second(&reference_x, &reference_y, &reference_theta);
-
-        assert_order2_channels(&actual.g, &expected_first, "family_first");
-        assert_order2_channels(&actual.h, &expected_second, "family_second");
-    }
-
-    /// `g.eps.h[a][b]` is the directional beta drift of the family-Hessian
-    /// channel, obtained by exact nested AD rather than differencing Hessians.
-    #[test]
-    fn dual2_oneseed_extracts_exact_family_hessian_drift() {
-        const K: usize = 2;
-        let x0 = 0.7;
-        let y0 = -0.45;
-        let theta0 = 0.6;
-        let direction = [0.3, -0.8];
-
-        let mut x = <Dual2<OneSeed<K>> as JetScalar<K>>::variable(x0, 0);
-        let mut y = <Dual2<OneSeed<K>> as JetScalar<K>>::variable(y0, 1);
-        x.v.eps = Order2::constant(direction[0]);
-        y.v.eps = Order2::constant(direction[1]);
-        let theta = Dual2 {
-            v: OneSeed::constant(theta0),
-            g: OneSeed::constant(1.0),
-            h: OneSeed::constant(0.0),
-        };
-
-        let actual = family_program(&x, &y, &theta);
-        let reference_x = OneSeed::seed_direction(x0, 0, direction[0]);
-        let reference_y = OneSeed::seed_direction(y0, 1, direction[1]);
-        let reference_theta = OneSeed::constant(theta0);
-        let expected = analytic_family_first(&reference_x, &reference_y, &reference_theta);
-
-        assert_order2_channels(&actual.g.eps, &expected.eps, "family_first_drift");
-    }
+    use super::{JetField, JetScalar, Order2};
 
     // ── Order2 direct property tests ─────────────────────────────────────────
 
@@ -1547,10 +1500,10 @@ mod unit_tests {
     fn order2_add_sub_roundtrip() {
         let p = Order2::<2>::variable(3.0, 0);
         let q = Order2::<2>::variable(2.0, 1);
-        let pq = crate::nested_dual::JetField::add(&p, &q);
+        let pq = JetField::add(&p, &q);
         // value = 3 + 2 = 5
         assert_eq!(pq.value(), 5.0, "add value");
-        let back = crate::nested_dual::JetField::sub(&pq, &q);
+        let back = JetField::sub(&pq, &q);
         // (p + q) - q gradient should equal p's gradient exactly
         for a in 0..2 {
             assert_eq!(back.g()[a], p.g()[a], "grad[{a}] roundtrip");
@@ -1565,7 +1518,7 @@ mod unit_tests {
         let qv = -2.0_f64;
         let p = Order2::<2>::variable(pv, 0);
         let q = Order2::<2>::variable(qv, 1);
-        let pq = crate::nested_dual::JetField::mul(&p, &q);
+        let pq = JetField::mul(&p, &q);
         assert_eq!(pq.value(), pv * qv, "value = p·q");
         assert_eq!(pq.g()[0], qv, "∂(p·q)/∂p = q");
         assert_eq!(pq.g()[1], pv, "∂(p·q)/∂q = p");
@@ -1580,7 +1533,7 @@ mod unit_tests {
     fn order2_scale_multiplies_all_channels() {
         let p = Order2::<2>::variable(4.0, 0);
         let s = 2.5_f64;
-        let ps = crate::nested_dual::JetField::scale(&p, s);
+        let ps = JetField::scale(&p, s);
         assert_eq!(ps.value(), 4.0 * s);
         assert_eq!(ps.g()[0], 1.0 * s);
         assert_eq!(ps.g()[1], 0.0);
@@ -1633,8 +1586,7 @@ mod one_seed_fused_932_tests {
     //! agree to rounding. The operands are compositions of dense mixtures, so
     //! every ε Hessian channel is live and an override that drops a chain-rule
     //! term fails here instead of passing on a zero channel.
-    use super::{JetScalar, OneSeed, Order2};
-    use crate::nested_dual::JetField;
+    use super::{JetField, JetScalar, OneSeed, Order2};
 
     const K: usize = 5;
     const TERMS: usize = 4;
@@ -1741,8 +1693,7 @@ mod two_seed_fused_932_tests {
     //! along two directions, so all four parts carry live Hessian channels, and
     //! an override that drops a term fails here instead of passing on a zero
     //! channel.
-    use super::{JetScalar, Order2, TwoSeed};
-    use crate::nested_dual::JetField;
+    use super::{JetField, JetScalar, Order2, TwoSeed};
 
     const K: usize = 5;
     const TERMS: usize = 4;

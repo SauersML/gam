@@ -46,8 +46,7 @@ use crate::survival::lognormal_kernel::{
     KERNEL_MAX_RUNG, KernelStore, LogLognormalKernelBundle, RowKernels,
 };
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, LinearOperator, SymmetricMatrix};
-use gam_math::jet_scalar::{JetScalar, Order2};
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::{JetField, JetScalar, Order2};
 use gam_solve::inference::alo::AloRowGeometry;
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};

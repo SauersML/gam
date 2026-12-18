@@ -27,7 +27,7 @@ use gam_problem::custom_family::{
 };
 use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_problem::CoefficientCoordinate;
 use gam_solve::model_types::UnifiedFitResult;
 use gam_terms::FitNotes;

@@ -26,7 +26,7 @@ use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_nor
 use gam_runtime::test_support::install_diagnostic_logger;
 use gam_problem::custom_family::BlockwiseFitOptions;
 use gam_problem::ParameterBlockState;
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_terms::FitNotes;
 use gam_terms::smooth::{
     LinearCoefficientGeometry, LinearTermSpec, TermCollectionSpec, build_term_collection_design,
