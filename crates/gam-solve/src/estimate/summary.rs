@@ -176,10 +176,16 @@ impl PValueUnavailable {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContinuousSmoothnessOrderStatus {
+    /// `R ≥ 4`: the penalties are those of a Matérn field.
     Ok,
+    /// `R < 4`: the spectral polynomial has no real factors. Above 2, `ν` and `κ²` are given all
+    /// the same.
     NonMaternRegime,
+    /// No stiffness: `ν = 1` and `κ² = λ₀/λ₁`.
     FirstOrderLimit,
+    /// No mass: `ν = 1` and `κ² = 0`.
     IntrinsicLimit,
+    /// The strengths or their scales define no order.
     UndefinedZeroLambda,
 }
 
@@ -194,271 +200,70 @@ pub struct ContinuousSmoothnessOrder {
     pub status: ContinuousSmoothnessOrderStatus,
 }
 
-/// Convert optimizer-scale lambdas into physical lambdas for raw operator penalties.
+/// The smoothness order that the strengths of a term's three operator penalties stand for: the mass
+/// `∫f²`, the tension `∫|∇f|²` and the stiffness `∫(Δf)²`, in this order.
 ///
-/// Derivation:
-///   We optimize with normalized penalties
-///     sum_k lambda_tilde_k * S_tilde_k
-///   where
-///     S_tilde_k = (1 / c_k) * S_k.
+/// The fit searches strengths `λ̃_k` of the normalized penalties `S_k/c_k`, so the `S_k` themselves
+/// have `λ_k = λ̃_k/c_k`. They are read as proportional to the first three terms
+/// `a_m = C(ν, m)·κ^{2(ν−m)}` of `(κ² + |ω|²)^ν`, whose ratios give
 ///
-///   Define physical lambdas by requiring operator equality:
-///     sum_k lambda_k * S_k  ==  sum_k lambda_tilde_k * S_tilde_k
-///                           ==  sum_k lambda_tilde_k * (1/c_k) * S_k
-///                           ==  sum_k (lambda_tilde_k / c_k) * S_k.
+/// ```text
+/// R = λ₁²/(λ₀λ₂) = 2ν/(ν−1),   ν = R/(R−2),   κ² = (ν−1)/2 · λ₁/λ₂ = λ₁/((R−2)·λ₂)
+/// ```
 ///
-///   Therefore, coefficient matching gives:
-///     lambda_k = lambda_tilde_k / c_k.
-///
-/// This helper performs exactly that mapping and validates positivity/finite values.
-fn unscale_to_physical_lambdas(
-    lambda_tilde: [f64; 3],
-    normalization_scale: [f64; 3],
-) -> Option<[f64; 3]> {
-    let mut out = [f64::NAN; 3];
-    for k in 0..3 {
-        let c = normalization_scale[k];
-        if !(c.is_finite() && c > 0.0) {
-            return None;
-        }
-        out[k] = lambda_tilde[k] / c;
-    }
-    Some(out)
-}
-
-// Continuous smoothness/order diagnostic from three operator penalties.
-//
-// Full derivation and implementation contract
-// We assume one smooth term has exactly three operator penalties in term-local order:
-//   S0 = mass, S1 = tension (|grad f|^2), S2 = stiffness ((Delta f)^2).
-//
-// 1) Unscaling (physical lambda from optimizer lambda)
-// If penalties were normalized before optimization:
-//   S_tilde_k = S_k / c_k
-// and the optimizer fits lambda_tilde_k, then
-//   lambda_tilde_k * (beta-mu)' S_tilde_k (beta-mu)
-// = lambda_tilde_k * (beta-mu)' (S_k / c_k) (beta-mu)
-// = (lambda_tilde_k / c_k) * (beta-mu)' S_k (beta-mu).
-//
-// Therefore physical lambdas are:
-//   lambda_k = lambda_tilde_k / c_k,  k in {0,1,2}.
-//
-// 2) SPDE/binomial coefficient mapping
-// If the fitted (lambda0,lambda1,lambda2) are interpreted as proportional to
-//   a_m(kappa,nu) = C(nu,m) * kappa^(2*(nu-m)),  m=0,1,2,
-// then
-//   a0 = kappa^(2*nu)
-//   a1 = nu * kappa^(2*nu-2)
-//   a2 = nu*(nu-1)/2 * kappa^(2*nu-4)
-//
-// Ratios:
-//   lambda0/lambda2 = a0/a2 = 2*kappa^4 / (nu*(nu-1))
-//   lambda1/lambda2 = a1/a2 = 2*kappa^2 / (nu-1)
-//
-// Define:
-//   R = lambda1^2 / (lambda0*lambda2).
-// Then
-//   R = a1^2/(a0*a2) = 2*nu/(nu-1).
-// Solve for nu:
-//   nu = R/(R-2), requiring R>2 for finite nu>1.
-//
-// And from lambda1/lambda2:
-//   kappa^2 = ((nu-1)/2) * (lambda1/lambda2)
-//           = lambda1 / ((R-2)*lambda2).
-//
-// 3) Boundary/discriminant interpretation
-// Spectral polynomial in x=|omega|^2:
-//   Q(x) = lambda0 + lambda1*x + lambda2*x^2.
-//
-// Perfect-square Matérn(2) form is:
-//   Q(x) proportional to (kappa^2 + x)^2
-// which implies:
-//   lambda1^2 = 4*lambda0*lambda2  <=>  R = 4.
-//
-// Discriminant:
-//   D = lambda1^2 - 4*lambda0*lambda2 = lambda0*lambda2*(R-4).
-// Hence:
-//   R < 4  => D < 0 => no real factorization into two real range terms
-//            => flagged as NonMaternRegime.
-//   R = 4  => exact boundary (perfect square) => treated as Matérn-compatible.
-//
-// 4) Degenerate limits and guards
-// - If lambda0 or lambda2 is zero (or negative), the 3-term inversion would
-//   divide by it: report the limit below when the remaining lambdas define one,
-//   and UndefinedZeroLambda otherwise, without dividing by those terms.
-// - Intrinsic limit (lambda0 = 0, with positive lambda1/lambda2):
-//     R = lambda1^2/(lambda0*lambda2) -> +inf
-//     nu = R/(R-2) -> 1+
-//     kappa^2 = lambda1/((R-2)lambda2) -> 0+.
-//   We expose this explicitly as IntrinsicLimit with nu=1 and kappa^2=0. A small
-//   positive lambda0 is not a special case: the closed forms below approach the
-//   same limit continuously.
-// - If R - 2 lies inside R's own rounding band (R <= 2 included), nu = R/(R-2)
-//   is undefined or has no correct digit; keep nu/kappa2 unset.
-//
-// Status policy in this implementation:
-// - Ok:                R >= 4 and valid finite nu/kappa2.
-// - NonMaternRegime:   R < 4; if additionally R > 2, we still report effective
-//                      nu/kappa2 as diagnostics, but mark non-Matérn status.
-// - IntrinsicLimit:    lambda0 is zero; report nu=1, kappa^2=0.
-// - UndefinedZeroLambda: invalid scaling/lambda inputs or unstable inversion.
+/// with a finite `ν > 1` where `R > 2`. The discriminant of `λ₀ + λ₁x + λ₂x²` is `λ₀λ₂(R − 4)`: a
+/// perfect square `(κ² + x)²` at `R = 4`, and no real factors below it. A small positive mass or
+/// stiffness is no special case, because these forms reach the limits without them continuously.
 pub(crate) fn compute_continuous_smoothness_order(
     lambda_tilde: [f64; 3],
     normalization_scale: [f64; 3],
 ) -> ContinuousSmoothnessOrder {
-    let Some(lambda) = unscale_to_physical_lambdas(lambda_tilde, normalization_scale) else {
-        return ContinuousSmoothnessOrder {
-            lambda0: f64::NAN,
-            lambda1: f64::NAN,
-            lambda2: f64::NAN,
-            r_ratio: None,
-            nu: None,
-            kappa2: None,
-            status: ContinuousSmoothnessOrderStatus::UndefinedZeroLambda,
-        };
-    };
+    use ContinuousSmoothnessOrderStatus as Status;
+    let lambda: [f64; 3] = std::array::from_fn(|k| lambda_tilde[k] / normalization_scale[k]);
     let [lambda0, lambda1, lambda2] = lambda;
-    if !lambda0.is_finite() || !lambda1.is_finite() || !lambda2.is_finite() {
-        return ContinuousSmoothnessOrder {
+    let order = |r_ratio: Option<f64>, matern: Option<[f64; 2]>, status: Status| {
+        ContinuousSmoothnessOrder {
             lambda0,
             lambda1,
             lambda2,
-            r_ratio: None,
-            nu: None,
-            kappa2: None,
-            status: ContinuousSmoothnessOrderStatus::UndefinedZeroLambda,
-        };
-    }
-
-    // Intrinsic limit: mass term vanishes (kappa^2 = 0).
-    if lambda0 <= 0.0 {
-        if lambda1 > 0.0 && lambda2 > 0.0 {
-            return ContinuousSmoothnessOrder {
-                lambda0,
-                lambda1,
-                lambda2,
-                r_ratio: None,
-                nu: Some(1.0),
-                kappa2: Some(0.0),
-                status: ContinuousSmoothnessOrderStatus::IntrinsicLimit,
-            };
+            r_ratio,
+            nu: matern.map(|[nu, _]| nu),
+            kappa2: matern.map(|[_, kappa2]| kappa2),
+            status,
         }
-        return ContinuousSmoothnessOrder {
-            lambda0,
-            lambda1,
-            lambda2,
-            r_ratio: None,
-            nu: None,
-            kappa2: None,
-            status: ContinuousSmoothnessOrderStatus::UndefinedZeroLambda,
-        };
+    };
+    if !lambda.iter().all(|value| value.is_finite()) {
+        return order(None, None, Status::UndefinedZeroLambda);
     }
-    // First-order limit when stiffness vanishes:
-    //   lambda2 = 0 => use lambda0/lambda1 = kappa^2 with nu = 1.
-    if lambda2 <= 0.0 {
-        if lambda1 > 0.0 {
-            return ContinuousSmoothnessOrder {
-                lambda0,
-                lambda1,
-                lambda2,
-                r_ratio: None,
-                nu: Some(1.0),
-                kappa2: Some(lambda0 / lambda1),
-                status: ContinuousSmoothnessOrderStatus::FirstOrderLimit,
-            };
+    match lambda.map(|value| value > 0.0) {
+        [true, _, true] => {}
+        [false, true, true] => return order(None, Some([1.0, 0.0]), Status::IntrinsicLimit),
+        [true, true, false] => {
+            return order(None, Some([1.0, lambda0 / lambda1]), Status::FirstOrderLimit);
         }
-        return ContinuousSmoothnessOrder {
-            lambda0,
-            lambda1,
-            lambda2,
-            r_ratio: None,
-            nu: None,
-            kappa2: None,
-            status: ContinuousSmoothnessOrderStatus::UndefinedZeroLambda,
-        };
+        _ => return order(None, None, Status::UndefinedZeroLambda),
     }
-
     let r_ratio = (lambda1 * lambda1) / (lambda0 * lambda2);
     if !r_ratio.is_finite() {
-        return ContinuousSmoothnessOrder {
-            lambda0,
-            lambda1,
-            lambda2,
-            r_ratio: None,
-            nu: None,
-            kappa2: None,
-            status: ContinuousSmoothnessOrderStatus::UndefinedZeroLambda,
-        };
+        return order(None, None, Status::UndefinedZeroLambda);
     }
-
-    // From a_m = binom(nu,m) * kappa^{2(nu-m)} with m=0,1,2:
-    //   R = lambda1^2 / (lambda0*lambda2) = 2*nu/(nu-1)
-    //   nu = R/(R-2), and kappa^2 = lambda1 / ((R-2)*lambda2).
-    //
-    // Discriminant of spectral quadratic P(t)=lambda0+lambda1*t+lambda2*t^2:
-    //   Delta_P = lambda1^2 - 4*lambda0*lambda2 = lambda0*lambda2*(R-4).
-    // Non-Matérn regime is flagged by Delta_P < 0 (equiv. R < 4),
-    // but nu/kappa2 are still reported when R > 2 as effective diagnostics.
-    //
-    // Delta_P is two rounded products and a subtraction: a value inside that
-    // inner product's rounding band gamma_2*(lambda1^2 + 4*lambda0*lambda2) is the
-    // perfect-square boundary R = 4 to the resolution the arithmetic has.
+    // The discriminant is two rounded products and a subtraction. Inside their rounding band it is
+    // zero to the resolution the arithmetic has, which is the perfect square.
     let discriminant = lambda1 * lambda1 - 4.0 * lambda0 * lambda2;
     let discriminant_band =
         gam_linalg::roundoff::accumulation_band(2, lambda1 * lambda1 + 4.0 * lambda0 * lambda2);
-    let status = if discriminant < -discriminant_band {
-        ContinuousSmoothnessOrderStatus::NonMaternRegime
-    } else {
-        // Includes exact boundary R=4 (perfect-square case) and numerically
-        // indistinguishable near-boundary points.
-        ContinuousSmoothnessOrderStatus::Ok
-    };
-    // R is two rounded products and a quotient; when R - 2 sits inside R's own
-    // rounding band gamma_3*R, nu = R/(R-2) has no correct digit.
+    let status =
+        if discriminant < -discriminant_band { Status::NonMaternRegime } else { Status::Ok };
+    // `R` is two rounded products and a quotient; where `R − 2` lies inside its rounding band,
+    // `ν` has no correct digit.
     if r_ratio - 2.0 <= gam_linalg::roundoff::accumulation_growth(3) * r_ratio {
-        return ContinuousSmoothnessOrder {
-            lambda0,
-            lambda1,
-            lambda2,
-            r_ratio: Some(r_ratio),
-            nu: None,
-            kappa2: None,
-            status,
-        };
+        return order(Some(r_ratio), None, status);
     }
-    let nu = r_ratio / (r_ratio - 2.0);
-    // Closed-form extraction required by the continuous-order benchmark:
-    //
-    //   R = lambda1^2 / (lambda0*lambda2) = 2*nu/(nu-1)
-    //   => nu = R/(R-2).
-    //
-    //   lambda1/lambda2 = 2*kappa^2/(nu-1)
-    //   => kappa^2 = ((nu-1)/2)*(lambda1/lambda2)
-    //             = lambda1 / ((R-2)*lambda2).
-    //
-    // We use this exact closed form as the reported kappa^2.
-    let kappa2 = lambda1 / ((r_ratio - 2.0) * lambda2);
-    if !nu.is_finite() || !kappa2.is_finite() {
-        return ContinuousSmoothnessOrder {
-            lambda0,
-            lambda1,
-            lambda2,
-            r_ratio: Some(r_ratio),
-            nu: None,
-            kappa2: None,
-            status: ContinuousSmoothnessOrderStatus::UndefinedZeroLambda,
-        };
+    let matern = [r_ratio / (r_ratio - 2.0), lambda1 / ((r_ratio - 2.0) * lambda2)];
+    if !matern.iter().all(|value| value.is_finite()) {
+        return order(Some(r_ratio), None, Status::UndefinedZeroLambda);
     }
-
-    ContinuousSmoothnessOrder {
-        lambda0,
-        lambda1,
-        lambda2,
-        r_ratio: Some(r_ratio),
-        nu: Some(nu),
-        kappa2: Some(kappa2),
-        status,
-    }
+    order(Some(r_ratio), Some(matern), status)
 }
 
 #[cfg(test)]
