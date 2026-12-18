@@ -16,9 +16,10 @@ use rayon::prelude::*;
 /// that the working model of the current fit needs ([`needed_sizes`]), but for what all
 /// smooths may give up together ([`LOSS_PER_DEGREE_OF_FREEDOM`]). A smooth without a
 /// score proposes the next one
-/// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth and one with
-/// centers do so only where the residuals follow the columns it adds
-/// ([`residuals_follow`]): a refit takes longer than the fit in hand. The
+/// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth
+/// proposes a split only where the residuals follow the columns it adds, and a smooth with
+/// centers proposes anything only where they follow finer ones ([`REFIT_LEVEL`]): scores and
+/// refits take longer than the fit in hand. The
 /// refit's REML/LAML evidence decides whether to keep a size, and only through
 /// a comparison that is valid:
 ///
@@ -267,26 +268,9 @@ fn certified_refinement(
 /// The refit's evidence decides about the size, and this test only spares refits that would seldom
 /// be kept. So it is far above the level at which a note tells the user that a basis is too small:
 /// at that level, 0.001, 54 of 82 simulated surfaces with 400 rows that a larger tensor fits better
-/// stayed at their first one. Matérn smooths of six simulated surfaces were as accurate with the
-/// test as without it, and planes and bowls had a quarter of the refits.
+/// stayed at their first one. Matérn smooths of six simulated surfaces were as accurate with such
+/// a test as without it, and planes and bowls had a quarter of the refits.
 const REFIT_LEVEL: f64 = 0.3;
-
-/// Whether the residuals of the converged `result` follow the columns that `larger`, one of its
-/// smooths at a larger size, adds to it and to `given`. Residuals that leave no test count as a
-/// reason for more columns: the refit then decides.
-fn residuals_follow(
-    result: &StandardFitResult,
-    given: Option<&DesignMatrix>,
-    larger: &DesignMatrix,
-) -> bool {
-    let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
-        &result.design.design,
-        given,
-        larger,
-        &result.fit,
-    );
-    p_value.is_none_or(|p_value| p_value < REFIT_LEVEL)
-}
 
 /// The design of the level and of smooth `term` with this `basis` at `size`, without the model's
 /// other terms. Its kernel has the length that `result` learned for it. `None` where the data do
@@ -323,8 +307,8 @@ fn smooth_alone(
 /// Every split margin multiplies the coefficients by two, and a surface is often rough along one
 /// covariate only. So a margin is split only if the residuals also follow what its split adds to
 /// the splits of the others. Where that holds for no margin the residuals cannot tell them apart,
-/// and all are split. A design that cannot be built counts as a reason to split: the refit then
-/// decides.
+/// and all are split. A design that cannot be built and residuals that leave no test count as a
+/// reason to split: the refit then decides.
 fn margins_asked_for(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
@@ -340,7 +324,15 @@ fn margins_asked_for(
     let Some(finest) = design(all) else {
         return Some(all.to_vec());
     };
-    let asked = |given: Option<&DesignMatrix>| residuals_follow(result, given, &finest.design);
+    let asked = |given: Option<&DesignMatrix>| {
+        let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+            &result.design.design,
+            given,
+            &finest.design,
+            &result.fit,
+        );
+        p_value.is_none_or(|p_value| p_value < REFIT_LEVEL)
+    };
     if !asked(None) {
         return None;
     }
@@ -446,8 +438,9 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
     }
 }
 
-/// How many sizes in a row may be no better before a smooth's scores end. A wave can need a
-/// basis two steps up while the one between carries none of it.
+/// How many sizes may be no better than a smooth's first one before its scores end. A wave can
+/// need a basis two steps up while the one between carries none of it. Beyond a better size one
+/// more is enough: that one gets a refit, and the scores start again from there.
 const SIZES_LOOKED_AHEAD: usize = 2;
 
 /// Whether the `scores` of a smooth's sizes so far, from its first one up, leave a reason to score
@@ -461,7 +454,7 @@ fn asks_for_a_larger_size(scores: &[gam_terms::smooth::SmoothScore]) -> bool {
             better = size;
         }
     }
-    scores.len() <= better + SIZES_LOOKED_AHEAD
+    scores.len() <= better + if better == 0 { SIZES_LOOKED_AHEAD } else { 1 }
 }
 
 /// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
@@ -864,7 +857,8 @@ struct OpenTerm {
 }
 
 /// Compare the sizes of smooth `term_index`, which has this `basis` and the `partial` response
-/// ([`partial_response`]), up to `most`. `None` where the fit meets the data already.
+/// ([`partial_response`]), up to `most`. `None` where the fit meets the data already, or where its
+/// residuals follow no finer centers.
 fn open_term(
     result: &StandardFitResult,
     data: &Dataset,
@@ -920,6 +914,19 @@ fn open_term(
         let spare = (spare_rank + width(&current)).saturating_sub(width(size));
         chain_proposal(size, &support, directions, spare, width).map(|(size, _)| size)
     };
+    if let AdaptiveResolution::Centers(centers) = current {
+        // The next two sizes, for a wave that needs the second.
+        let sizes = std::iter::successors(larger(&current), &larger);
+        let finer: Vec<usize> = sizes.take(2).filter_map(|size| size.scalar()).collect();
+        let design = &result.design.design;
+        let p_value = crate::fit_orchestration::drivers::finer_centers_lack_of_fit(
+            basis, values, design, &finer, &result.fit,
+        );
+        if let Some(p_value) = p_value.filter(|&p_value| p_value >= REFIT_LEVEL) {
+            log::debug!("[growth] {centers} centers, none finer asked for: p={p_value:.3}");
+            return Ok(None);
+        }
+    }
     let compared = working.as_ref().map_or(Ok(None), |working| {
         needed_sizes(basis, data, &limit, working, alone, larger)
     });
@@ -1041,16 +1048,10 @@ fn adaptive_refinements(
                 }
             }
         } else {
-            use AdaptiveResolution::{Centers, TensorIntervals};
+            use AdaptiveResolution::TensorIntervals;
             level = chain_proposal(&current, &support, directions, spare_rank, width);
             if level.is_none() {
                 open[term_index] = 0;
-            }
-            if let Some((larger @ Centers(_), _)) = &level
-                && smooth_alone(result, basis, term_index, data, larger)
-                    .is_some_and(|larger| !residuals_follow(result, None, &larger.design))
-            {
-                level = None;
             }
             if let (TensorIntervals(now), Some((TensorIntervals(all), _))) = (&current, &level) {
                 level = margins_asked_for(result, basis, term_index, data, now, all).map(|asked| {
@@ -1207,7 +1208,7 @@ mod adaptive_spatial_resolution_tests {
             (-558.5480, 8.28),
             (-558.5512, 8.42),
         ];
-        assert_eq!(looked_at(&slow), 4);
+        assert_eq!(looked_at(&slow), 3);
         let hidden = [
             (203.4738, 4.0),
             (203.4738, 4.0),
@@ -1218,7 +1219,7 @@ mod adaptive_spatial_resolution_tests {
             (-395.7342, 226.73),
             (-395.0, 240.0),
         ];
-        assert_eq!(looked_at(&hidden), 7);
+        assert_eq!(looked_at(&hidden), 6);
     }
 
     /// A trial size under constraints is judged by its evidence and forms no moments, whatever
@@ -1664,14 +1665,14 @@ mod adaptive_spatial_resolution_tests {
 
     #[test]
     fn only_a_surface_the_centers_cannot_follow_asks_for_a_refit() {
-        let noise = |i: f64| {
-            let turns = (0.618_033_988_749_895 * i * i).fract();
-            0.3 * (std::f64::consts::TAU * turns).sin()
-        };
-        let plane = wanted("y ~ matern(x, z)", None, noise, |x, z| x - 0.5 * z);
-        assert!(plane.is_empty(), "{plane:?}");
-        let waves = wanted("y ~ matern(x, z)", None, noise, |x, z| (20.0 * x).sin() * (20.0 * z).cos());
-        assert!(matches!(waves[..], [AdaptiveResolution::Centers(_)]), "{waves:?}");
+        // Faster than any basis compared here can follow.
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        for formula in ["y ~ matern(x, z)", "y ~ duchon(x, z)", "y ~ s(x, z)"] {
+            let plane = wanted(formula, None, noise, |x, z| x - 0.5 * z);
+            assert!(plane.is_empty(), "{formula}: {plane:?}");
+            let waves = wanted(formula, None, noise, |x, z| (12.0 * x).sin() * (12.0 * z).cos());
+            assert!(matches!(waves[..], [AdaptiveResolution::Centers(_)]), "{formula}: {waves:?}");
+        }
     }
 
     #[test]
