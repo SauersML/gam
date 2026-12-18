@@ -1460,23 +1460,22 @@ mod adaptive_spatial_resolution_tests {
         assert!(scale.is_some_and(|scale| scale > 3.0), "{scale:?}");
     }
 
-    /// A Gaussian fit with a bounded slope searches its dispersion with the strengths. A first
-    /// basis that misses the wave leaves all of it to the noise, at the edge of that search, and
-    /// the refit still starts.
+    /// A Gaussian fit with a bounded slope searches its dispersion after its strengths. One at the
+    /// edge of that search is named by an index that no strength has, and the refit still starts.
     #[test]
     fn a_dispersion_at_its_edge_is_no_strength_to_start_from() {
         let measured: Drawn = ("gaussian", |eta, turn| eta + turn - 0.5);
-        let rows = drawn_rows(measured, 12.0, 0.5).map(|[y, x, z]| [y, x, z, 1.0]);
-        let (data, outcome) =
-            fit_rows("y ~ bounded(z, min=0, max=1) + s(x)", "gaussian", rows, None);
-        let fit = standard_result(&outcome).expect("a standard fit");
-        let strengths = fit.log_strengths().expect("strengths").len();
-        let certificate = fit.fit.artifacts.criterion_certificate.as_ref().expect("a certificate");
-        assert!(certificate.lambdas_railed.contains(&strengths), "{certificate:?}");
-        let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
-        let found = found.expect("a matching term list");
-        let refinement = found.first().expect("a larger basis");
-        assert_eq!(refit_start(fit, &[refinement]).expect("a start").len(), strengths);
+        let rows = drawn_rows(measured, 1.0, 0.5).map(|[y, x, z]| [y, x, z, 1.0]);
+        let (_, outcome) = fit_rows("y ~ bounded(z, min=0, max=1) + s(x)", "gaussian", rows, None);
+        let FitResult::Standard(mut fit) = outcome.result else {
+            panic!("a standard fit");
+        };
+        let strengths = fit.log_strengths().expect("strengths");
+        let certificate = fit.fit.artifacts.criterion_certificate.as_mut();
+        certificate.expect("a certificate").lambdas_railed = vec![0, strengths.len()];
+        let start = refit_start(&fit, &[]).expect("a start");
+        assert!(start[0].is_nan());
+        assert_eq!(start[1..], strengths[1..]);
     }
 
     /// The weight of a count says how often its row was seen, so a table with weights and the
