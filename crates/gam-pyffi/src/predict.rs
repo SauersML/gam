@@ -2,8 +2,7 @@
 //! designs and synthetic responses.
 
 use crate::errors::{
-    DataError, FormulaError, detach_py_result, detach_typed_py_result, py_value_error,
-    workflow_error_to_pyerr,
+    detach_py_result, detach_typed_py_result, py_value_error, workflow_error_to_pyerr,
 };
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
@@ -192,7 +191,7 @@ fn predict_table_conformal(
     let dataset = rows.for_model(py, &model)?;
     let calibration = calibration_rows.training_rows(py, &model)?;
     let predicting = Arc::clone(&model);
-    let prediction = detach_py_result(py, "predict_table_conformal", move || {
+    let predict = move || {
         gam_inference::predict::conformal_routes::split_conformal_prediction(
             &predicting,
             &dataset,
@@ -203,7 +202,9 @@ fn predict_table_conformal(
                 ..Default::default()
             },
         )
-    })?;
+    };
+    let prediction =
+        detach_typed_py_result(py, "predict_table_conformal", predict, workflow_error_to_pyerr)?;
     prediction_into_py(py, &model, prediction)
 }
 
@@ -234,7 +235,7 @@ fn predict_table_conformal(
 ///
 /// Raises `FormulaError` for ineligible models (prior weights — pointing to split
 /// conformal with `calibration=` — unsupported family, …) and
-/// `DataError` for a numerical failure.
+/// `ConvergenceError` for a set that cannot be computed.
 #[pyfunction(signature = (model, rows, training_rows, conformal_level=0.9))]
 fn predict_table_full_conformal(
     py: Python<'_>,
@@ -243,7 +244,6 @@ fn predict_table_full_conformal(
     training_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
 ) -> PyResult<PyObject> {
-    use gam_inference::predict::conformal_routes::FullConformalError;
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
     let training = training_rows.training_rows(py, &model)?;
@@ -259,11 +259,7 @@ fn predict_table_full_conformal(
                 &gam_inference::predict::PredictOptions { level: Some(conformal_level), ..Default::default() },
             )
         },
-        |error| match error {
-            FullConformalError::Failed(message) => DataError::new_err(message),
-            refused @ (FullConformalError::PriorWeights { .. }
-            | FullConformalError::Unsupported(_)) => FormulaError::new_err(refused.to_string()),
-        },
+        workflow_error_to_pyerr,
     )?;
     prediction_into_py(py, &model, prediction)
 }
