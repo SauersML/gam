@@ -3409,17 +3409,12 @@ impl AsymptoteRailInputs<'_> {
     }
 }
 
-/// Attempt the typed stationary-at-asymptote rail certificate (#2348 Inc 1).
+/// Certify an optimum on the rails (#2348): the interior is stationary on its own and its curvature
+/// is that of a minimum, and every railed coordinate is within the criterion's resolution of its
+/// limit.
 ///
-/// Returns `Some((interior_projected_grad_norm, rails))` when the interior
-/// (non-railed) coordinates are gradient-stationary, the interior Hessian
-/// sub-block is PSD, and EVERY railed coordinate is certified on a confirmed
-/// exponential tail whose remaining criterion value gap to the rail limit is
-/// below the criterion's statistical resolution. Returns `None` (fall through to the generic verdict) on
-/// any failure — a non-stationary interior, indefinite interior curvature, or
-/// any railed coordinate whose tail is not confirmable. Never errors on a
-/// refusal; the only `Err` is a genuinely broken objective that cannot restore
-/// its inner state to the certified point after probing.
+/// The inner `Err` says why not, and the caller goes on without the rails. The outer one is an
+/// objective that cannot be put back at the certified point after probing.
 fn try_certify_asymptote_rail(
     obj: &mut dyn OuterObjective,
     inputs: &AsymptoteRailInputs<'_>,
@@ -3427,16 +3422,7 @@ fn try_certify_asymptote_rail(
     let rho = inputs.rho;
     let projected_gradient = inputs.projected_gradient;
     let railed = inputs.railed;
-    // The interior (non-railed) coordinates must be stationary in their own
-    // right: the asymptote certificate speaks only to the railed directions,
-    // never rescues a still-descending interior. Judged by the SAME two-stage
-    // criterion as the Inc 2c at-point mint: a gradient-magnitude bound may
-    // judge the exact KKT-projected residual directly; a curvature-derived
-    // bound is reminted from the interior sub-block before it may admit
-    // anything. A fit whose remaining interior Newton step would improve the
-    // cost by less than the loop's own cost resolution is at its interior
-    // optimum, and the residual gradient is the deep-λ instrument noise floor
-    // (evaluations beside a saturated rail share the rail's logdet noise).
+    // The rails say nothing about the interior, which has to be stationary on its own.
     let interior_indices = interior_face_indices(projected_gradient, railed);
     let (interior_projected_grad_norm, effective_interior_bound) =
         match certify_interior_stationarity(
@@ -3449,14 +3435,8 @@ fn try_certify_asymptote_rail(
             Ok(certified) => certified,
             Err(reason) => return Ok(Err(reason)),
         };
-    // The interior sub-block (railed coordinates removed) must be admissible
-    // curvature for a minimum. A rail-caused indefiniteness in the saturated
-    // direction is expected and excluded; genuine interior negative curvature is
-    // not, and refuses the certificate.
-    // #2676: read from the objective at THIS point, exactly as the generic
-    // verdict does. A rail certificate that judged the invariance would decline
-    // on the same rounding residual the generic path used to refuse on, and the
-    // two paths would disagree about one matrix.
+    // The railed direction may be indefinite, the interior may not. The invariant directions stay
+    // out here as in the ordinary verdict, or the two would disagree about one matrix (#2676).
     let criterion_invariance = obj.criterion_invariant_directions(rho);
     if certificate_hessian_is_psd_off_railed_above_gradient_floor(
         inputs.hessian,
@@ -3469,10 +3449,7 @@ fn try_certify_asymptote_rail(
     }
     let (lower, upper) = inputs.bounds;
 
-    // #2453: only the log-λ coordinates go to the tail law. A ψ rail stays in
-    // the active set above (it is excluded from the interior gradient and the
-    // interior sub-block just like any other bound-active coordinate) but is
-    // certified by complementarity, not by an asymptote it does not have.
+    // A railed ψ has no asymptote. Its outward slope certifies it (#2453).
     let (tail_railed, box_railed) = inputs.tail_law_coordinates();
     if tail_railed.is_empty() {
         return Ok(Err(format!(
@@ -3494,10 +3471,9 @@ fn try_certify_asymptote_rail(
         );
     }
 
-    // Which rail each coordinate sits on: the box endpoint it is nearest.
-    // `Upper` is λ → ∞ (the penalty pins the model), `Lower` is λ → 0 (the
-    // penalty leaves it). The two ends are different limits with different
-    // laws, so the face is proven at one end or the other, never across both.
+    // The nearer end of the box: `Upper` is λ → ∞, where the penalty pins the model, `Lower` is λ →
+    // 0, where it leaves it. The two limits have different laws, and a face is proven at one end
+    // only.
     let mut upper_face: Vec<usize> = Vec::with_capacity(tail_railed.len());
     let mut lower_face: Vec<usize> = Vec::new();
     for &k in tail_railed.iter() {
@@ -3514,13 +3490,10 @@ fn try_certify_asymptote_rail(
         }
     }
 
-    // #2348 Inc 5 — the λ → 0 end. A covered zero-smoothing face is ANALYTIC
-    // in λ, so its first-order law is exact and the face is proven from the
-    // signs of the slopes `c′_j = ∂V/∂λ_j`. There is no measured fallback:
-    // probing a λ → 0 tail never minted a rail (0 of 11 measured attempts
-    // across the regression suite), and a coordinate the law refuses is on a
-    // barrier, an exact fit, or outside the closed form — none of which a
-    // tail measurement can turn into a minimizer.
+    // At λ → 0 the criterion is analytic in λ where the design covers the penalty's range, so the
+    // signs of the slopes `∂V/∂λ_j` prove the face (#2348). Nothing is measured here: a coordinate
+    // the law refuses is on a barrier, an exact fit or outside the closed form, and no tail makes a
+    // minimum of that.
     if !lower_face.is_empty() {
         if !upper_face.is_empty() {
             return Ok(Err(format!(
@@ -3557,20 +3530,13 @@ fn try_certify_asymptote_rail(
         };
     }
 
-    // #2348 Inc 5 — the ANALYTIC face proof, first resort.
-    //
-    // Measuring a tail beside the ρ box asks the criterion for derivative
-    // information exactly where its logdet pair cancels; and even when it
-    // succeeds it speaks for ONE coordinate along ONE ray. The analytic route
-    // forms the λ=∞ limit itself — the null-space-restricted fit, and the
-    // exact first-order form of the logdet and trace terms there — and proves
-    // the whole face against every way of coming off it: by that form's
-    // positive definiteness, or, when the released penalty ranges are
-    // independent (Σ rank A_j = q, every single-penalty face), by the exact
-    // KKT test c_j > τ_j on the linear first-order law, or, when they overlap,
-    // by a sound lower bound on that law over the whole release simplex. When
-    // the objective cannot form that limit, or the proof does not hold, the
-    // measured-tail path below is unchanged.
+    // At λ → ∞ the limit itself is formed: the fit restricted to the penalties' null space, and the
+    // first-order form of the determinants and traces there (#2348). It proves the whole face
+    // against every way of leaving it: by the form's positive definiteness; where the released
+    // ranges are independent (`Σ rank A_j = q`, every single-penalty face), by `c_j > τ_j`; and
+    // where they overlap, by a lower bound over the whole release simplex. A measured tail speaks
+    // for one coordinate along one ray, and asks for derivatives exactly where the determinants
+    // cancel, so it serves only where the limit cannot be formed or proves nothing.
     match try_certify_face_analytically(obj, inputs, &upper_face)? {
         Ok((rails, proof)) => {
             log::debug!(
@@ -3603,8 +3569,6 @@ fn try_certify_asymptote_rail(
     let mut decline: Option<String> = None;
     let mut probed_any = false;
     for &k in upper_face.iter() {
-        // Every coordinate here rails at λ → ∞: the probes step ρ downward
-        // into the tail.
         probed_any = true;
         match build_and_assess_rail_coordinate(
             obj,
@@ -3623,9 +3587,7 @@ fn try_certify_asymptote_rail(
         }
     }
 
-    // The probes warm-started the inner solve away from ρ̂; restore it so the
-    // shipped fitted state sees the certified point. A failure here is a
-    // genuinely broken objective, not a refusal.
+    // The probes moved the inner solve away from the certified point.
     if probed_any {
         obj.eval_cost(rho).map_err(|err| {
             EstimationError::RemlOptimizationFailed(format!(
@@ -3651,29 +3613,18 @@ fn try_certify_asymptote_rail(
     )))
 }
 
-/// Prove the rail face analytically (#2348 Inc 5): ask the objective for the
-/// exact λ→∞ limit, test the first-order form, and mint the rails from it.
+/// Prove a face at λ → ∞ from the objective's own limit (#2348), or say why not.
 ///
-/// The proof spends no criterion evaluation. Whether each objective's closed
-/// form expands the criterion it actually minimizes is a property of that
-/// code, pinned by the value- and gradient-domain tests beside
-/// `RemlState::rail_face_limit`. It is not re-measured here by differencing
-/// two criterion values against a slack.
-///
-/// Returns the minted rail coordinates plus the proof, or a human-readable
-/// decline that the caller logs before falling back to the measured tail.
+/// No value is spent on it. That the closed form expands the criterion that is minimized is tested
+/// beside `RemlState::rail_face_limit`.
 fn try_certify_face_analytically(
     obj: &mut dyn OuterObjective,
     inputs: &AsymptoteRailInputs<'_>,
     upper_face: &[usize],
 ) -> Result<Result<(Vec<RailCoordinate>, RailFaceProof), String>, EstimationError> {
-    // `upper_face` rails at the INFINITE-smoothing bound only; the caller
-    // routes the zero-smoothing end to its own law.
+    // Which of the two it is matters to the reader: another closed form may cover the first.
     let limit = match obj.rail_face_limit(inputs.rho, upper_face)? {
         RailFaceLimitOutcome::Available(limit) => *limit,
-        // The decline is typed, and the distinction is worth carrying into the
-        // refusal: "outside this closed form" invites a different one, while
-        // "the face is unavailable" is a statement about the face.
         RailFaceLimitOutcome::OutsideClosedForm { reason } => {
             return Ok(Err(format!("outside the analytic closed form: {reason}")));
         }
@@ -3685,13 +3636,9 @@ fn try_certify_face_analytically(
         RailFaceVerdict::Certified(proof) => proof,
         RailFaceVerdict::Refused { reason } => return Ok(Err(reason)),
     };
-    // The face being optimal does not by itself mean the SHIPPED fit is the
-    // limit fit. The gate is the same one the measured path applies: the
-    // criterion value still available by running to the face, `V(ρ̂) − V_∞`,
-    // must be below what the data can resolve. Here it is answered by the
-    // exact first-order form rather than a tail extrapolation. A relative
-    // coefficient tolerance would be a chosen number; the criterion's own
-    // resolution is not (#3565).
+    // An optimal limit does not make this fit the limit. What is left on the way there,
+    // `V(ρ̂) − V_∞`, has to be below what the data resolve, as for a measured tail. A tolerance on
+    // the coefficients would be a chosen number (#3565).
     if !(proof.value_gap <= inputs.objective_tol) {
         return Ok(Err(format!(
             "λ=∞ face proven, but the shipped fit has not reached it: remaining value gap \
@@ -3708,15 +3655,11 @@ fn try_certify_face_analytically(
             index,
             side: AsymptoteSide::Upper,
             tail_constant,
-            // On the tail law the remaining value gap of one coordinate is
-            // exactly `c_k·e^{−ρ_k}`; a coordinate the rest of the face has
-            // already pinned reports `c_k = 0` because releasing it does not
-            // move the criterion at all.
+            // The tail law's own gap `c_k·e^{−ρ_k}`. A coordinate that the rest of the face pins
+            // already has `c_k = 0`: releasing it does not move the criterion.
             value_gap: tail_constant * (-rho_k).exp(),
             estimand_travel_bound: proof.estimand_travel,
-            // The face was PROVEN, so the standard it cleared is the route's
-            // own rounding band on the assembled form — not a finite-difference
-            // floor, and not a quantity comparable with one.
+            // The rounding of the assembled form, not that of a difference.
             evidence: RailTailEvidence::AnalyticFaceProof {
                 route: proof.route,
                 statistic: proof.statistic,
@@ -3727,13 +3670,9 @@ fn try_certify_face_analytically(
     Ok(Ok((rails, proof)))
 }
 
-/// Prove a zero-smoothing rail face analytically (#2348 Inc 5, lower face):
-/// ask the objective for the exact first-order law at `λ_face = 0`, require
-/// every slope to clear its rounding band, and mint the rails from it.
-///
-/// Like the λ=∞ route this spends no criterion evaluation; the law's fidelity
-/// to the criterion production minimizes is pinned by the gradient-domain
-/// tests beside `RemlState::zero_smoothing_face`.
+/// Prove a face at λ → 0 from the criterion's slopes there, each beyond its rounding (#2348), or
+/// say why not. As at the other end no value is spent, and the law is tested beside
+/// `RemlState::zero_smoothing_face`.
 fn try_certify_zero_smoothing_face_analytically(
     obj: &mut dyn OuterObjective,
     inputs: &AsymptoteRailInputs<'_>,
@@ -3754,9 +3693,8 @@ fn try_certify_zero_smoothing_face_analytically(
         Ok(proof) => proof,
         Err(reason) => return Ok(Err(reason)),
     };
-    // Same gate as the λ=∞ proof: the criterion value still available by
-    // running to the face, `V(ρ̂) − V(0) = Σ_j c′_j λ_j` on the exact
-    // first-order law, must be below what the data can resolve (#3565).
+    // As at λ → ∞: what is left on the way, `V(ρ̂) − V(0) = Σ_j c′_j λ_j`, has to be below what the
+    // data resolve (#3565).
     if !(proof.value_gap <= inputs.objective_tol) {
         return Ok(Err(format!(
             "λ=0 face proven, but the shipped fit has not reached it: remaining value gap \
@@ -3772,8 +3710,7 @@ fn try_certify_zero_smoothing_face_analytically(
         .map(|((&index, &rho_k), &slope)| RailCoordinate {
             index,
             side: AsymptoteSide::Lower,
-            // On the lower rail the pencil constant is `ĉ = e^{−ρ}·∂V/∂ρ`,
-            // which at `λ → 0` is exactly the slope `c′_k = ∂V/∂λ_k`.
+            // At λ → 0 the tail constant `e^{−ρ}·∂V/∂ρ` is the slope `∂V/∂λ_k`.
             tail_constant: slope,
             value_gap: slope * rho_k.exp(),
             estimand_travel_bound: proof.estimand_travel,
@@ -3787,30 +3724,15 @@ fn try_certify_zero_smoothing_face_analytically(
     Ok(Ok((rails, proof)))
 }
 
-/// The coordinates a stationarity residual must still account for.
+/// The coordinates a stationarity residual counts: all but those that the box holds.
 ///
-/// A coordinate leaves the interior only when the box has genuinely pinned it:
-/// railed AND the projection zeroed its gradient, i.e. its entire pull was the
-/// infeasible KKT multiplier. [`project_gradient_vector`] keeps a near-bound
-/// coordinate's INWARD component on purpose — that component is feasible
-/// descent — so dropping the row for *every* railed coordinate discards exactly
-/// what the projector was written to preserve.
+/// A railed coordinate is held where the projection removed its whole gradient. A component that
+/// leads back inside is descent and stays, so the norm over these indices is `‖Pg‖`. Leaving out
+/// every railed coordinate once hid 99.99% of the residual and made a point at 67 times the bound
+/// look like one at 1.1 times (#2471).
 ///
-/// Deleting agrees with this only when every railed gradient points strictly
-/// outward. `matern_nu_sweep_uniform_quality_on_sin1` is the counterexample
-/// (#2471): coordinate 3 was reported railed while `1.2018e1` of its projected
-/// gradient survived — 66.7x the stationarity bound, and 99.99% of the reported
-/// `|Pg|`. With it deleted the interior norm read `1.986e-1`, i.e. 1.10x the
-/// bound, which reads as "essentially converged" at a point still carrying that
-/// much feasible descent. The certificate refused anyway, so the number misled
-/// the reader rather than the verdict — but the ledger built on it classified a
-/// genuine non-convergence as a railed-coordinate accounting artifact.
-///
-/// Since the projection either keeps a component unchanged or zeroes it, the
-/// norm over these indices is exactly `‖Pg‖`. Where this differs from deleting
-/// it includes MORE residual coordinates. Curvature evidence is deliberately
-/// recomputed on that exact set: unlike the residual norm, a Newton decrement
-/// is not transferable across Hessian subspaces or their regularization scales.
+/// The curvature is taken from this same set of coordinates: a decrement cannot be carried from one
+/// block of the Hessian to another.
 pub(crate) fn interior_face_indices(
     projected_gradient: &Array1<f64>,
     railed: &[usize],
@@ -3820,23 +3742,13 @@ pub(crate) fn interior_face_indices(
         .collect()
 }
 
-/// Interior stationarity judgment shared by the Inc 1 railed mint and the
-/// Inc 2c at-point mint (#2348/#2559).
+/// Whether the coordinates of `interior_indices` are stationary on their own (#2348, #2559), with
+/// the bound that admitted them.
 ///
-/// The supplied indices make `interior_grad_norm` the exact KKT-projected
-/// residual of the face being judged: normally [`interior_face_indices`]
-/// itself, and with already-proven tail coordinates removed on the Inc 2c
-/// route. A gradient-magnitude ladder rung can therefore judge it directly.
-/// [`StationarityBoundSource::CurvatureResolvability`] is different: its value
-/// contains the caller's Hessian and Newton decrement, so reusing it here would
-/// make the ordinary rail path's early comparison reduce to the caller's own
-/// `Δpred <= objective_tol` test. It must instead be derived from `sub_h` and
-/// `sub_g`. Exact zero is stationary without a curvature scale.
-///
-/// The face-local curvature path certifies only when the active-face Newton
-/// step would improve the objective by at most `objective_tol` — the loop's
-/// own cost resolution. Returns the bound that actually admitted the norm;
-/// `Err` carries both caller and face-local evidence when descent remains.
+/// A bound that is a size of a gradient judges the block's residual directly. One that was derived
+/// from the full Hessian does not, and is derived again from the block: its Newton step must gain
+/// at most `objective_tol`, what the criterion resolves. A residual of exactly zero needs no
+/// curvature.
 pub(crate) fn certify_interior_stationarity(
     gradient: &Array1<f64>,
     hessian: &Array2<f64>,
@@ -3870,10 +3782,7 @@ pub(crate) fn certify_interior_stationarity(
                 let curvature_grad_bound =
                     interior_grad_norm * (objective_tol / predicted_decrease).sqrt();
                 if curvature_grad_bound.is_finite() && curvature_grad_bound >= interior_grad_norm {
-                    // The returned bound is no longer the caller's: it is the
-                    // interior sub-block's own `|Pg_int|·√(τ/Δpred)`. Carrying
-                    // the caller's rung with it would report a widened bound
-                    // under the standard that did NOT set it (#2458).
+                    // The block's own bound goes under its own rule (#2458).
                     return Ok((
                         interior_grad_norm,
                         StationarityBound::from_ladder(
@@ -3901,9 +3810,8 @@ pub(crate) fn certify_interior_stationarity(
     }
 }
 
-/// One rail-tail probe: the railed coordinate's value, its analytic
-/// `∂V/∂ρ`, the rigorous rounding bound on that component at this probe, and
-/// the inner coefficients the evaluation settled at (#3565).
+/// A probe on a rail's tail: where the coordinate stood, its slope `∂V/∂ρ` with the bound on that
+/// slope's rounding, and the coefficients the evaluation settled at (#3565).
 struct RailProbe {
     rho: f64,
     grad: f64,
@@ -3911,27 +3819,22 @@ struct RailProbe {
     beta: Option<Array1<f64>>,
 }
 
-/// The rail-tail probe ladder for a coordinate at `rho_k` on `side`'s rail:
-/// unit e-fold steps `ρ̂ ∓ j`, `j = 1, 2, …`, toward the interior.
+/// Where to probe the tail of a coordinate at `rho_k` on `side`'s rail: at whole e-folds toward the
+/// interior.
 ///
-/// The tail law is a statement about `e^{∓ρ}`, so the natural probe spacing is
-/// one e-fold: consecutive pencil-constant differences then contract by the
-/// next-order ratio `e^{−1}` on a clean tail, which is what
-/// [`settle_tail_constant`] resolves. The ladder stops at the midpoint of the
-/// coordinate's own box: past it the nearer rail is the OTHER one, so a probe
-/// there samples the opposite asymptote (or the interior optimum between
-/// them), not this rail's tail. Every probe is therefore strictly inside the
-/// box and at least one e-fold from the rail it steps away from (#2388).
+/// The tail is a law in `e^{∓ρ}`, so from one e-fold to the next the tail constant's differences
+/// shrink by `e^{−1}`, which [`settle_tail_constant`] resolves. The ladder ends at the middle of
+/// the box: beyond it the other rail is nearer, and a probe samples that one's tail. So every probe
+/// is inside the box and at least one e-fold off its rail (#2388).
 ///
-/// `None` when the box is not finite or does not contain `rho_k`: there is no
-/// rail to probe back from.
+/// `None` where the box is not finite or does not contain `rho_k`.
 fn rail_probe_ladder(rho_k: f64, side: AsymptoteSide, domain: (f64, f64)) -> Option<Vec<f64>> {
     let (lower, upper) = domain;
     if !(lower.is_finite() && upper.is_finite() && (lower..=upper).contains(&rho_k)) {
         return None;
     }
     let midpoint = 0.5 * (lower + upper);
-    // Upper rail (ρ → +∞): step ρ DOWN into the interior. Lower rail: step UP.
+    // Away from the rail.
     let sign = match side {
         AsymptoteSide::Upper => -1.0,
         AsymptoteSide::Lower => 1.0,
@@ -3951,13 +3854,11 @@ fn rail_probe_ladder(rho_k: f64, side: AsymptoteSide, domain: (f64, f64)) -> Opt
     )
 }
 
-/// Evaluate the criterion with `rho[coord]` moved to `stepped` and read the
-/// coordinate's gradient together with its Theorem 9 rounding bound `ε`
-/// ([`outer_coordinate_bands`]) from the parts the evaluation itself
-/// published. A coordinate the evaluation published no parts for is held to
-/// the caller's absolute `tolerance`, the convention every other band reader
-/// uses. `None` when the evaluation fails or yields a non-finite value or
-/// component: a failed probe is not evidence for or against a tail.
+/// The slope of the criterion along `coord` with that coordinate at `stepped`, and the bound on its
+/// rounding from the parts the evaluation published ([`outer_coordinate_bands`]), or the caller's
+/// `tolerance` where it published none.
+///
+/// `None` where the evaluation fails or is not finite: that is no evidence about the tail.
 fn probe_rail_gradient(
     obj: &mut dyn OuterObjective,
     rho: &Array1<f64>,
@@ -3985,11 +3886,8 @@ fn probe_rail_gradient(
     })
 }
 
-/// The asymptote window of consecutive probes, given in ladder order (nearest
-/// the rail first). The window runs from the interior toward the rail, so the
-/// deepest probe is pushed first and the rail-most one is its latest sample.
-/// Each sample's coefficient move is the step into it from the next-deeper
-/// probe; the deepest has no predecessor in the run and records none.
+/// The probes of one run, which come nearest the rail first, as a window that runs toward the rail.
+/// Each sample carries the coefficients' move since the next deeper probe; the deepest has none.
 fn rail_tail_window(run: &[RailProbe]) -> AsymptoteWindow {
     let mut window = AsymptoteWindow::with_capacity(run.len());
     let mut deeper: Option<&RailProbe> = None;
@@ -4028,22 +3926,14 @@ fn rail_probe_rows(side: AsymptoteSide, probes: &[RailProbe]) -> String {
         .join(" ")
 }
 
-/// Reconstruct one railed coordinate's exponential tail by probing the
-/// analytic gradient back from the rail one e-fold at a time
-/// ([`rail_probe_ladder`]) and assess it against the tail law (#2348 Inc 1 /
-/// #2337 Thm 2.1, #3565).
+/// Measure one railed coordinate's exponential tail, one e-fold at a time from the rail inward
+/// ([`rail_probe_ladder`]), and judge it by the tail law (#2337 Theorem 2.1, #2348, #3565).
 ///
-/// Every judgement is made in the probe's own resolution. A probe whose
-/// gradient is inside its rounding band `ε` carries no sign and breaks the
-/// run (the cancellation floor beside the rail); a resolved probe whose pencil
-/// constant is not positive proves the criterion does not keep improving
-/// toward this rail, so no single tail joins the shipped point to it. The
-/// first three consecutive resolved probes whose pencil constants settle
-/// ([`assess_coordinate`]) decide: their value gap to the rail from `ρ̂` is
-/// judged against the criterion's resolution `value_gap_tol`. A settled tail
-/// that still leaves more than that on the table declines; a window that does
-/// not settle slides one probe deeper. Declines name the native coordinate
-/// ([`native_coordinate`], #2817).
+/// - A slope within its rounding has no sign: it ends the run, and the next one starts deeper.
+/// - A resolved slope away from the rail shows that no single tail joins this point to it.
+/// - The first three resolved probes in a row whose tail constants settle ([`assess_coordinate`])
+///   decide. The gap from here to the rail has to be within `value_gap_tol`, what the criterion
+///   resolves. Three that do not settle move one probe deeper.
 fn build_and_assess_rail_coordinate(
     obj: &mut dyn OuterObjective,
     rho: &Array1<f64>,
@@ -4131,52 +4021,36 @@ fn build_and_assess_rail_coordinate(
     )))
 }
 
-/// Roundoff-relative scale below which a drop in the certified objective between
-/// two refusals of the certify-last reseed loop is numerical noise rather than
-/// exploited descent (#2374, #2817). Both values are the certificate's own
-/// evaluations, so a re-run that found no descent certifies a value no lower,
-/// to roundoff, than the previous refusal's, while exploited descent lowers it
-/// by orders of magnitude more than this scale. The gate MUST anchor on
-/// roundoff, not the much larger cost-stall relative floor: a flat valley
-/// crawls out in per-reseed steps far smaller than `rel_cost·(1 + |cost|)` (the
-/// transformation-survival LAML moves ~4e-5 relative per reseed), and gating on
-/// that coarser floor stops the crawl after a single hop and refuses a
-/// well-posed fit.
+/// By how much a new start has to lower the certified value to count as descent rather than
+/// rounding (#2374, #2817). It is rounding and not the coarser floor of a cost stall: a flat valley
+/// is left in small steps, a transformation survival model in steps of 4e-5 relative, and the
+/// coarser floor would end that after the first.
 const CERTIFY_RESUME_PROGRESS_REL: f64 = 32.0 * f64::EPSILON;
 
-/// The kind of strategy change a refused mint certificate published.
+/// How a refused certificate says to start again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CertifyReseedKind {
-    /// A negative-curvature escape stepped strictly below a strict saddle
-    /// (#2357/#2155, #2612).
+    /// From a lower point beside a saddle (#2155, #2357, #2612).
     SaddleEscape,
-    /// A wrong-rail pull-back to the coordinate's clean-band interior (#2392).
+    /// From the lowest state along the tail of a coordinate on the wrong rail (#2392).
     WrongRail,
-    /// An active-set reduction: railed coordinates frozen so the interior
-    /// polishes in the reduced box (#2392).
+    /// With the railed coordinates frozen, so that the interior converges (#2392).
     ActiveSet,
 }
 
-/// A strategy change a refused mint certificate published: where the re-run
-/// starts, and for an active-set reduction the reduced search box.
+/// Where the search starts again, and within which box where that is a reduced one.
 struct CertifyReseed {
     rho: Array1<f64>,
     search_bounds_override: Option<(Array1<f64>, Array1<f64>)>,
     kind: CertifyReseedKind,
 }
 
-/// Take the reseed a refused certificate published, in precedence order: a
-/// saddle escape, then a wrong-rail pull-back, then an active-set reduction.
-/// Every lower-precedence reseed is taken and dropped, so no stale reseed leaks
-/// into a later iteration.
+/// Take the new start a refused certificate published: a saddle's before a wrong rail's before a
+/// frozen set. The others are dropped, so that none is left over for a later point.
 ///
-/// A published reseed is first-order evidence of where the search should go,
-/// so it is taken whether or not the solver claimed convergence: for
-/// exact-Hessian link-wiggle families the terminal certificate, not the in-loop
-/// gate, is where stationarity is first reached. `None` means the certificate
-/// published no strategy change, and the refusal stands: re-running the same
-/// search from the refused checkpoint only continued it with more iterations
-/// (SPEC rules 21 and 23, #2817).
+/// It is taken whether or not the solver claimed convergence: with an exact Hessian the terminal
+/// certificate can be the first to find the point stationary. Without one the refusal stands. The
+/// same search from the same point would only add iterations (SPEC 21 and 23, #2817).
 fn take_certify_reseed(result: &mut OuterResult) -> Option<CertifyReseed> {
     let saddle_escape = result.saddle_escape_reseed.take();
     let wrong_rail = result.wrong_rail_reseed.take();
@@ -4202,19 +4076,17 @@ fn take_certify_reseed(result: &mut OuterResult) -> Option<CertifyReseed> {
     })
 }
 
-/// The kind of a dominated-plateau refusal at the refused checkpoint `result`, whose
-/// certificate published `untaken_reseed` and could not take it (#2953).
+/// How to call the refusal where a lower state than the certified optimum was refused itself
+/// (#2953). `untaken_reseed` is what its certificate published and could not take.
 ///
-/// The checkpoint is a strict saddle whose escape could not be taken when that reseed is a
-/// saddle escape, or when its certificate measured first-order stationarity on inadmissible
-/// curvature, so that the escape declined to publish one.
+/// It is a saddle that could not be left where that was a saddle's, or where the point is
+/// stationary with a curvature that is no minimum's.
 fn dominance_refusal_kind(
     result: &OuterResult,
     untaken_reseed: Option<CertifyReseedKind>,
 ) -> DominanceRefusalKind {
     use crate::model_types::CurvatureAdmissibility;
-    // Every reseed kind and every curvature verdict is named, so an outcome added
-    // later cannot fall into a kind by default.
+    // Every case is named, so that a new one cannot fall into a kind by default.
     let untaken_escape = match untaken_reseed {
         Some(CertifyReseedKind::SaddleEscape) => true,
         Some(CertifyReseedKind::WrongRail | CertifyReseedKind::ActiveSet) | None => false,
@@ -4235,7 +4107,7 @@ fn dominance_refusal_kind(
     }
 }
 
-/// Attach a certify reseed's failure to run to the refusal it leaves standing (#2953).
+/// The refusal that stands, with why the new start could not run (#2953).
 fn with_reseed_failure(
     context: &str,
     refusal: EstimationError,
@@ -4272,10 +4144,9 @@ fn with_reseed_failure(
     }
 }
 
-/// What `run_outer` returns when its terminal certificate refuses `result` and nothing
-/// continues it (#2953). A result carrying a declined certified optimum refuses with
-/// [`EstimationError::DominatedCertifiedPlateau`], which reports that optimum beside
-/// the checkpoint that beat it. Any other result returns `refusal` as it is.
+/// What `run_outer` returns where the terminal certificate refuses `result` and nothing continues
+/// it (#2953). If a certified optimum was declined on the way, the refusal reports it beside the
+/// state that beat it ([`EstimationError::DominatedCertifiedPlateau`]).
 fn dominated_plateau_refusal(
     context: &str,
     result: &OuterResult,
@@ -4307,43 +4178,23 @@ fn dominated_plateau_refusal(
     }
 }
 
-/// Run the outer smoothing-parameter optimization.
-///
-/// This is the single entry point that replaces the scattered optimizer wiring
-/// across estimate.rs, joint.rs, and custom_family.rs. It:
-///
-/// 1. Queries and canonicalizes the objective's capability declaration.
-/// 2. Calls `plan()` to select solver + hessian source.
-/// 3. Logs the plan and the analytic derivative capabilities it will consume.
-/// 4. Generates seed candidates.
-/// 5. Runs the chosen solver on candidates in heuristic order up to budget.
-/// 6. If the configured fallback policy allows it, re-plans with degraded
-///    capabilities chosen centrally inside outer_strategy and retries.
-/// 7. Returns the best result (including which plan was actually used).
-///
-/// Do not wrap `run_outer` calls in try/catch with ad-hoc solver recovery.
-/// Callers should declare only the primary capability and, at most, whether
-/// automatic fallback is enabled at all.
+/// Choose the smoothing parameters: plan from the objective's capabilities, search from the seeds,
+/// and certify the end. This is the one entry for every outer search. A caller declares what its
+/// objective can evaluate and does not recover from a failure around this call.
 pub(crate) fn run_outer(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
 ) -> Result<OuterResult, EstimationError> {
-    // Permutation-invariant outer search (#1538/#1539). When the caller has
-    // supplied per-coordinate structural keys that induce a non-identity
-    // canonical order, run the ENTIRE outer pipeline (seeding, multistart,
-    // optimization, and the #934 certificate) in that
-    // canonical layout against a permuting wrapper, then map the result back to
-    // the native layout. Seeding/tie-breaking then see byte-identical
-    // coordinates for every term order, so both orders select the same λ̂.
+    // The order of the terms must not decide the result (#1538, #1539). With structural keys the
+    // whole search runs in one canonical order, so seeds and ties are the same for every order, and
+    // only the result or the refusal is mapped back.
     if let Some(keys) = config.rho_canonical_keys.as_ref()
         && let Some(perm) = canonical_permutation(keys)
     {
         let canonical_config = canonicalize_outer_config(config, &perm);
         let mut canonical_obj = CanonicalizedObjective::new(obj, perm.clone());
-        // The runner's trail below prints ρ in canonical order; this line is what
-        // lets a reader map it back. Only the returned result and refusal are
-        // mapped to native order, both here.
+        // The log below is in canonical order; this line maps it back.
         log::debug!(
             "[OUTER] {context}: searching in canonical coordinate order; canonical slot c \
              holds native coordinate perm[c], perm={perm:?}"
@@ -4356,68 +4207,19 @@ pub(crate) fn run_outer(
         return search_below_the_winner(obj, config, winner, walked, context);
     }
     let mut result = run_outer_uncertified(obj, config, context)?;
-    // Mandatory analytic optimality certificate (#934): once at the selected
-    // point, outside every hot loop, for every solver path and every iteration
-    // budget. Missing or failed evidence is typed non-convergence; there is no
-    // max-iteration or logging-level bypass.
+    // One certificate at the end of every search, whatever solver, budget or log level (#934).
     //
-    // #2273 STALE-TOLERANCE DESYNC RETRY.
-    //
-    // HISTORY, because the mechanism this was written for no longer exists.
-    // The solver's in-loop threshold used to be resolved ONCE from the SEED's
-    // cost scale (`rel_cost·(1+|seed_cost|)`) while this certificate re-derived
-    // the same formula at the terminal point's own, often far smaller, cost. On
-    // a perfectly-separated binomial the score plunges between the oversmoothed
-    // heuristic seed and the first accepted step, so the solver declared
-    // victory against a bound orders of magnitude looser than the one that then
-    // refused it here (measured: |g|=8.1e-1 accepted in-loop vs bound 8.3e-3 at
-    // certification, "NOT STATIONARY after 1 outer iteration"; the pass/fail
-    // pattern was non-monotone in n because it tracked the seed-to-terminus
-    // cost ratio, not identifiability). The retry removed that by construction:
-    // re-seeded AT the refused checkpoint, the retry's seed cost IS the
-    // certificate's cost.
-    //
-    // #2613 removed the anchor desync itself. The solver's band
-    // (`outer_gradient_tolerance`) is now a function of the declared problem
-    // and of nothing else, and this certificate's band
-    // (`outer_certificate_band_at`, #2954) gives coordinate `j` the band
-    // `τ_j − ε_j ≥ tolerance` whenever its rounding `ε_j` is below the
-    // requested resolution `tolerance·s_j` of its own scale, so a point the
-    // solver legitimately converged at is not refused here for being above
-    // its band. Where rounding exceeds that resolution the band is the
-    // arithmetic's own `ε_j`, labelled `arithmetic-limited`, rather than the
-    // solver's band borrowed.
-    //
-    // What the retry still covers is a different desync with the same shape: a
-    // FIDELITY one. Search-time evaluations may run under the inner-PIRLS cap,
-    // so the gradient the solver stopped on and the gradient re-measured here
-    // at full inner fidelity are not the same number. Re-seeding at the refused
-    // checkpoint still collapses that difference, for the same reason. Bounded
-    // to a single retry; only fires when the solver CLAIMED convergence (a
-    // budget-exhausted result is not a desync — its refusal is genuine).
-    // CERTIFICATION-LAST FIT OWNERSHIP. The terminal reinstallation
-    // re-evaluates at `result.rho`, so any certificate measured BEFORE it
-    // describes a state the caller never receives: on a nonconvex profile the
-    // certificate-time inner mode and the finally-installed inner mode can sit
-    // in different coefficient basins (measured on the cause-specific survival
-    // gate as a stable bitwise mismatch, terminal 9.1931e2 vs certified
-    // 9.1671e2, because the two paths prime the inner solve under different
-    // eval orders). Running the terminal installation FIRST and certifying
-    // LAST makes the certificate's own evaluation the final objective-state
-    // installer, so the sealed terminal identity fit assembly binds against IS
-    // the certified evidence — bitwise, by construction, independent of basin
-    // multiplicity.
+    // The state is installed first and certified last. On a criterion with several inner modes a
+    // certificate taken before the installation describes another mode than the caller gets:
+    // 9.1671e2 against 9.1931e2 on a survival model with several causes. This way the certificate's
+    // own evaluation is the state that the fit is assembled from, bit by bit.
     let certify_and_install = |obj: &mut dyn OuterObjective,
                                result: &mut OuterResult|
      -> Result<OuterCriterionCertificate, EstimationError> {
-        // Reinstall the selected point so the certificate below measures the
-        // state belonging to `result.rho`, not whatever search evaluation last
-        // touched the objective (seeding beta alone does not restore weights,
-        // factors, or link state). The reset, gated by
-        // `terminal_state_is_reset`, forces a real installation from the same
-        // clean baseline the certifying re-eval uses instead of an LRU value
-        // hit. It is not unconditional: stateful objectives outside that gate
-        // retain the very state their evaluation at `result.rho` depends on.
+        // The state of `result.rho`, and not of the last point the search tried: a start for β
+        // restores no weights, factors or link. The reset makes it a real installation instead of a
+        // stored value. An objective outside `terminal_state_is_reset` keeps the state its
+        // evaluation depends on.
         if terminal_state_is_reset(obj, config) {
             obj.reset();
         }
@@ -4435,23 +4237,18 @@ pub(crate) fn run_outer(
         }
         certify_outer_optimality(obj, config, context, result)
     };
-    // Certify-last reseed loop (#2357, #2348, #2392). When the mandatory analytic
-    // certificate refuses and publishes a strategy change (`take_certify_reseed`),
-    // the search re-runs from that reseed with a fresh metric. A refusal that
-    // publishes no reseed is returned as is (#2817). The loop is bounded by
-    // certified descent, not by a count (`certify_reseed_admitted`): after the
-    // first reseed, one is taken only while the value the certificate evaluated at
-    // the refused point is strictly below the value it evaluated at the previous
-    // refusal. A re-run whose warm solver value improved but whose certified value
-    // did not (#2155/#2363) returns the refusal instead of taking another reseed.
+    // Where the certificate refuses and says where to start again (`take_certify_reseed`), the
+    // search runs from there and is certified in turn (#2348, #2357, #2392). After the first, a new
+    // start is taken only while the certified value still falls (`certify_reseed_admitted`), so the
+    // loop ends without a count. What counts is the certified value and not the solver's own
+    // (#2155, #2363).
     //
-    // A certified point is taken as a refused one where the criterion falls from it along a
-    // level stretch. It is a local minimum all the same, so it stands when the search from the
-    // lower state certifies nothing lower: the rule `probe_face_for_a_lower_basin` follows.
+    // A certified point is left too where the criterion falls from it along a level stretch. It is
+    // a local minimum all the same and stands if the search from the lower state certifies nothing
+    // lower, as in `probe_face_for_a_lower_basin`.
     let mut stands: Option<OuterResult> = None;
     let mut last_refused_certified_value: Option<f64> = None;
-    // #2939 — once a mint has certified a strict saddle, every later run in this
-    // solve searches on the declared curvature (`OuterConfig::curvature_search_latched`).
+    // After a certified saddle every later search uses the declared Hessian (#2939).
     let mut curvature_search_latched = config.curvature_search_latched;
     let mut saddle_escapes = 0usize;
     let outcome = loop {
@@ -4477,8 +4274,6 @@ pub(crate) fn run_outer(
                 ));
             }
             (refusal, Some(reseed)) => {
-                // `result.final_value` is the certifying evaluation's value at the
-                // refused point.
                 let certified_value = result.final_value;
                 if !certify_reseed_admitted(last_refused_certified_value, certified_value) {
                     break Err(dominated_plateau_refusal(
@@ -4508,39 +4303,19 @@ pub(crate) fn run_outer(
                 );
                 let mut retry_cfg = config.clone();
                 retry_cfg.initial_rho = Some(reseed.rho);
-                // Active-set reduction (#2392): the polish runs in the REDUCED
-                // (frozen) box so the interior converges without the railed
-                // coordinate's ill-conditioned Hessian row poisoning the step. The
-                // loop re-certifies the polished point under the ORIGINAL box at
-                // the top of the next iteration (`certify_outer_optimality` reads
-                // `model_domain_bounds`, which `search_bounds_override` cannot
-                // redefine), so the reduction can narrow the SEARCH but never the
-                // feasible set a certificate is judged against. `config.clone()`
-                // reset each iteration, so the frozen box never persists past
-                // this run.
-                //
-                // A coordinate is only frozen here if the projector had already
-                // zeroed it (#2454), i.e. it was on an active constraint when the
-                // freeze was taken. That test is at freeze time deliberately: the
-                // retry is one-shot, so there is no second reduction to undo a
-                // wrong freeze, and the only path back off a frozen bound is the
-                // wrong-rail pull-back, which needs a clean opposite-sign
-                // exponential tail and declines on any coordinate without one.
+                // With frozen rails the search has a smaller box (#2392). The certificate at the
+                // top of the loop reads `model_domain_bounds`, which this cannot narrow, and the
+                // next run starts from `config` again.
                 if let Some(frozen_bounds) = reseed.search_bounds_override {
                     retry_cfg.search_bounds_override = Some(frozen_bounds);
                 }
                 retry_cfg.heuristic_log_lambdas = None;
-                // The reseed starts strictly below the refused checkpoint, which is already
-                // below every state an earlier search carried in, so nothing the re-run
-                // certifies can be dominated by a carried state. Carrying one would only let a
-                // re-run whose start is refused hand that older state back as its own stop
-                // (#2953).
+                // The new start is below every state carried so far, so none of them can beat what
+                // it certifies. Carried on, one could only come back as the end of a search whose
+                // start was refused (#2953).
                 retry_cfg.carried_checkpoint = None;
-                // A certified strict saddle latches the declared analytic Hessian into
-                // the search where its escape point is inside the gradient band, so a
-                // gradient-only restart would stop at iteration 0 (#2939), and at every
-                // later escape (`saddle_escape_latch`). The latch survives every later
-                // reseed kind in this solve.
+                // Beside a saddle the gradient is within its band, and a search on gradients alone
+                // would stop where it starts (#2939, `saddle_escape_latch`).
                 if reseed.kind == CertifyReseedKind::SaddleEscape {
                     curvature_search_latched = curvature_search_latched
                         || super::saddle_escape_latch::saddle_escape_needs_curvature_search(
@@ -4563,13 +4338,9 @@ pub(crate) fn run_outer(
                         );
                         result = retried;
                     }
-                    // The reseed could not even run. A fatal evaluation failure is why
-                    // the fit stopped, so it propagates as it is: swallowing it published
-                    // an older refusal as the reason the fit stopped (#2953). Any other
-                    // failure (e.g. the checkpoint is a hard refusal wall for the
-                    // objective) leaves the certification refusal from the point this
-                    // iteration started at, which carries the checkpoint evidence, with
-                    // the reseed's failure attached.
+                    // A fatal failure is why the fit stopped, and an older refusal must not cover
+                    // it (#2953). After any other the refusal of the point before stands, with this
+                    // failure attached.
                     Err(reseed_error) if reseed_error.is_fatal_outer_evaluation() => {
                         break Err(reseed_error);
                     }
@@ -4601,19 +4372,11 @@ pub(crate) fn run_outer(
     Ok(result)
 }
 
-/// Build a CANONICAL-order copy of an [`OuterConfig`] for the
-/// permutation-invariant outer search (#1538/#1539).
-///
-/// `perm[c]` is the native coordinate at canonical slot `c`. Every
-/// per-coordinate config field (initial ρ seed, heuristic-λ seed, per-axis
-/// bounds, transferred warm Hessian) is reordered native→canonical so the
-/// optimizer's seeding and multistart operate entirely in canonical space;
-/// scalar fields are copied verbatim. `rho_canonical_keys` is cleared so the
-/// recursive [`run_outer`] frame runs the normal (identity-order) pipeline on
-/// the already-canonical objective.
+/// `config` in canonical order, for the search that does not depend on the order of the terms
+/// (#1538, #1539). `perm[c]` is the native coordinate at slot `c`. The keys are cleared, so that
+/// the inner [`run_outer`] searches as it is.
 fn canonicalize_outer_config(config: &OuterConfig, perm: &[usize]) -> OuterConfig {
-    // Permute a per-coordinate slice native→canonical; pass through any length
-    // that does not match the permutation (defensive — should not occur).
+    // Other lengths pass through; the validation names them.
     let permute_vec = |v: &[f64]| -> Vec<f64> {
         if v.len() == perm.len() {
             perm.iter().map(|&i| v[i]).collect()
@@ -4659,8 +4422,8 @@ fn canonicalize_outer_config(config: &OuterConfig, perm: &[usize]) -> OuterConfi
     if let Some((lower, upper)) = config.search_bounds_override.as_ref() {
         canonical.search_bounds_override = Some((permute_arr(lower), permute_arr(upper)));
     }
-    // A carried checkpoint and a multistart's winner are in native order. Mapping a result to
-    // native order under the inverse permutation maps it to canonical order.
+    // These are in native order, and the map to it under the inverse permutation leads to canonical
+    // order.
     let mut inverse = vec![0usize; perm.len()];
     for (c, &i) in perm.iter().enumerate() {
         inverse[i] = c;
@@ -4677,7 +4440,7 @@ fn canonicalize_outer_config(config: &OuterConfig, perm: &[usize]) -> OuterConfi
     canonical
 }
 
-/// The solver ladder behind [`run_outer`], without the #934 self-audit.
+/// The search behind [`run_outer`], without its certificate.
 pub(crate) fn run_outer_uncertified(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -4753,8 +4516,8 @@ pub(crate) fn run_outer_uncertified(
                 )
             })?;
     }
-    // A resume attempt (gam#3002) accepts the prior certificate where it stands
-    // or declines; it runs no plan, so no fallback can search from the point.
+    // A resumed fit keeps the certificate where it stands, or declines. No search starts from it
+    // (#3002).
     if config.resume_value.is_some() {
         return resume_prior_certificate(obj, config, &cap, context);
     }
@@ -4767,10 +4530,7 @@ pub(crate) fn run_outer_uncertified(
         return Ok(result);
     }
 
-    // Build the ordered list of capabilities to attempt: primary first, then
-    // any centrally-derived degraded capabilities. Aux direct-search has no
-    // degraded ladder — a single attempt either succeeds or the failure is
-    // surfaced to the caller.
+    // The declared capability first, then those derived from it with less.
     let fallback_attempts = match config.fallback_policy {
         FallbackPolicy::Automatic => automatic_fallback_attempts(&cap),
         FallbackPolicy::Disabled => Vec::new(),
@@ -4782,47 +4542,30 @@ pub(crate) fn run_outer_uncertified(
     }
 
     let mut last_error: Option<EstimationError> = None;
-    // A state an earlier search evaluated is this ladder's first checkpoint, so its first
-    // attempt judges what it certifies against it as every later attempt does (#2953).
+    // A state an earlier search evaluated is what the first attempt is judged against too (#2953).
     let mut best_checkpoint: Option<OuterResult> = config
         .carried_checkpoint
         .as_ref()
         .map(carried_checkpoint_of);
-    // #2953 — the lowest certified optimum an attempt declined because an evaluated
-    // state beat it. It rides on the result this loop returns, so a terminal refusal
-    // reports it instead of losing it.
+    // The lowest certified optimum declined because an evaluated state beat it, for the refusal
+    // (#2953).
     let mut dominated_plateau: Option<DominatedPlateauRecord> = None;
-    // The lowest finite state an earlier attempt of THIS ladder ended at without a
-    // claim (#3306). A degraded plan changes how the search moves, not the
-    // objective, so it resumes that state instead of re-searching from the seed:
-    // restarting discarded every accepted step of the refused attempt. On a binary
-    // Bernoulli marginal-slope fit the gradient-only BFGS attempt ended at the
-    // certified value to seven digits, and exact-curvature ARC re-searched from
-    // the seed. A state carried in from an earlier search is only this ladder's
-    // comparator (`carried_checkpoint`), never its start: the caller chose this
-    // ladder's seed, and a multistart member keeps its own basin.
+    // Where the next plan starts: the lowest state an earlier attempt of this ladder ended at
+    // without a claim (#3306). Another plan moves differently on the same objective, and starting
+    // from the seed again would throw away every accepted step. A state carried in from an earlier
+    // search is only compared with: this ladder's seed was chosen by its caller.
     //
-    // The resume rests on one premise: the next plan continues, from the
-    // incumbent, the descent the refused plan could not finish. A stop whose
-    // guard saw a refused trial whose model promised at most the incumbent's
-    // resolution (`domain_wall_refusals`) puts it in doubt (#3400): the criterion's
-    // domain ends within an unresolvable step along that trial's direction. On the
-    // Gaussian location-scale fit, BFGS stopped against the inner-mode fold (#2765)
-    // at 78.6854; ARC resumed there spent 78 iterations on trials the fold refused
-    // and died at its reject floor, while ARC from the derived start certified a
-    // lower interior optimum at 77.2273. Such a stop stays this ladder's comparator
-    // (`best_checkpoint`), and the next plan searches from the start the caller derived.
+    // A stop against the edge of the criterion's domain (`domain_wall_refusals`) is no such start
+    // (#3400). Resumed at a fold of the inner mode (#2765), at 78.6854, ARC spent 78 iterations on
+    // refused trials; from the derived start it certified 77.2273. So the next plan starts there,
+    // and the stop is only compared with.
     //
-    // Another plan can still descend from there in another direction. When the search
-    // from the derived start certifies nothing, the last plan therefore runs once more,
-    // from the walled stop. On a binomial location-scale fit with a link wiggle, BFGS
-    // stopped at 22.0543 and rounding decided whether its last trial was refused. ARC
-    // certified 21.5395 from there and nothing from the derived start.
+    // Another plan may still descend from the edge in another direction. If nothing is certified
+    // from the derived start, the last plan runs once more, from the edge: on a binomial
+    // location-scale fit ARC certified 21.5395 from there and nothing otherwise.
     let mut ladder_incumbent: Option<OuterResult> = None;
     let mut walled_incumbent: Option<OuterResult> = None;
-    // Iterations spent by attempts whose results this function discards.
-    // `OuterResult.iterations` is the total across solver restarts and these are
-    // the restarts, so the returned result carries them (#2817).
+    // The iterations of attempts that are discarded, which the result's total includes (#2817).
     let mut spent_iterations: usize = 0;
 
     for (attempt_idx, attempt_cap) in attempts.iter().chain(attempts.last()).enumerate() {
@@ -4844,18 +4587,13 @@ pub(crate) fn run_outer_uncertified(
         obj.reset();
 
         let mut attempt_config = config.clone();
-        // The lowest state an earlier attempt evaluated is this attempt's first checkpoint, so a
-        // candidate this attempt certifies above it is declined as one its own search beat
-        // would be. Otherwise this attempt could publish the optimum an earlier attempt declined
-        // (#2953).
+        // What this attempt certifies must not lie above a state an earlier one evaluated (#2953).
         attempt_config.carried_checkpoint = best_checkpoint.as_ref().map(carried_checkpoint_of);
         if let Some(incumbent) = ladder_incumbent.as_ref() {
             attempt_config.initial_rho = Some(incumbent.rho.clone());
-            // The configured inner seed belongs to the configured start, not to
-            // this incumbent; the inner solve warm-starts from its own cache.
+            // The inner seed belongs to the configured start.
             attempt_config.initial_inner_seed = None;
-            // A mid-run incumbent is not a terminal certificate imported from a
-            // prior fit.
+            // Nor is this the certified point of an earlier fit.
             attempt_config.initial_rho_is_prior_terminal_certificate = false;
             log::debug!(
                 "[OUTER] {context}: resuming {the_plan} from the lowest finite state an \
@@ -4867,10 +4605,8 @@ pub(crate) fn run_outer_uncertified(
                 incumbent.final_grad_norm,
             );
         }
-        // An exhausted iteration budget is a refusal, not a reason to rerun the
-        // search for more iterations: the checkpoint and its iteration ledger go to
-        // the certificate, which mints only a stationary point (SPEC rules 21 and
-        // 23, #2817).
+        // An exhausted budget is no reason to search on: the checkpoint goes to the certificate,
+        // which accepts only a stationary point (SPEC 21 and 23, #2817).
         let outcome = match run_outer_with_plan(
             obj,
             &attempt_config,
@@ -4958,24 +4694,10 @@ pub(crate) fn run_outer_uncertified(
     }
 
     if let Some(mut checkpoint) = best_checkpoint {
-        // Every attempt that ended here, this checkpoint's own included, has
-        // already added its iterations to `spent_iterations`.
         checkpoint.iterations = spent_iterations;
-        // The solver ladder produced no result that its OWN internal
-        // (raw-gradient) convergence test accepted — but that test cannot see a
-        // railed or already-stationary optimum. At a smoothing parameter railed to
-        // the ρ box floor (λ→0, e.g. an exact linear fit or a separated smooth),
-        // the RAW gradient stays large along the railed axis — it "wants" to push
-        // past the boundary — so the solver reports non-convergence and can take
-        // zero steps, even though the KKT-PROJECTED gradient (which zeroes
-        // outward-railed axes) is stationary and no feasible step reduces the
-        // objective. Only the mandatory analytic certificate in `run_outer`
-        // computes that projected gradient AND the curvature-scaled flat-valley
-        // bound (½·gᵀH⁻¹g ≤ objective_tol), so IT, not this raw-gradient ladder, is
-        // the sole authority on stationarity. Hand it the best finite checkpoint:
-        // `certify_outer_optimality` mints iff the point is genuinely stationary
-        // (interior, railed, or flat-valley) and returns typed non-convergence
-        // otherwise, so a truly divergent fit is still rejected there.
+        // No solver claimed convergence, but none can see an optimum on a rail, where the raw
+        // gradient stays large, or a flat one. The certificate in `run_outer` can, and it decides
+        // about this checkpoint.
         checkpoint.dominated_plateau =
             lowest_dominated_plateau(checkpoint.dominated_plateau.take(), dominated_plateau);
         return Ok(checkpoint);
@@ -4990,23 +4712,17 @@ pub(crate) fn run_outer_uncertified(
 #[path = "inverted_rho_box_tests.rs"]
 mod inverted_rho_box_tests;
 
-/// The outer ρ box. Opt's box tolerance decides when a coordinate sits AT a
-/// bound: its projected-gradient component is masked and outward direction
-/// components are dropped. That asks whether an iterate is resolvably distinct
-/// from the bound, and a smooth objective's minimizer is resolvable in ρ only to
-/// `√ε`, the band the affine-face REML box (`constrained_gaussian_reml`) already
-/// passes. It replaces a picked `1e-6` (#2469).
+/// The outer box. `opt` takes a coordinate to be at its bound within this tolerance: the minimum of
+/// a smooth objective is resolved to `√ε` in ρ and not better (#2469).
 pub(crate) fn outer_bounds(lo: &Array1<f64>, hi: &Array1<f64>) -> Result<Bounds, EstimationError> {
     Bounds::new(lo.clone(), hi.clone(), f64::EPSILON.sqrt()).map_err(|err| {
         EstimationError::InvalidInput(format!("outer rho bounds are invalid: {err}"))
     })
 }
 
-/// The model domain the runner reasons against: the caller's declared domain,
-/// else the supported log-strength domain `[LOG_STRENGTH_MIN, LOG_STRENGTH_MAX]`
-/// on which `exp(ρ)` is evaluated exactly (`gam_problem::log_strength`). Every
-/// production route declares a derived domain (#2812), so this default binds
-/// only a caller that states none (SPEC rule 20, #2902 row 8).
+/// The declared domain, or the range of `log λ` on which `exp` is exact
+/// (`gam_problem::log_strength`). Every route of the engine declares one derived from its data
+/// (#2812, #2902).
 pub(crate) fn outer_model_domain_bounds_template(
     config: &OuterConfig,
     n: usize,
@@ -5029,28 +4745,18 @@ pub(crate) fn outer_search_bounds_template(
         .unwrap_or_else(|| outer_model_domain_bounds_template(config, n))
 }
 
-/// The criterion's resolution in its own absolute units: the statistical
-/// resolution `τ_stat = 1/(2·n_eff)` over the declared information count
-/// ([`OuterProblemSize::statistical_resolution`], C3).
+/// What the data resolve of the criterion: `τ_stat = 1/(2·n_eff)`
+/// ([`OuterProblemSize::statistical_resolution`]). A smaller decrease moves no reported quantity by
+/// more than its sampling error of order `n^{−1/2}`. It depends neither on the units of `y` nor on
+/// a constant in `V`, and shrinks as `n` grows (#2954).
 ///
-/// It is never a resolution by itself. Every test of the decrease left combines it
-/// with the band of the values it judges, through
-/// [`outer_resolution`](super::decrement_bands::outer_resolution) (#3286): the ARC
-/// online stop, the curvature-resolvability rung, the asymptote-rail and
-/// large-step flatness certificates, and the negative-curvature adjudication's
-/// falsifiable range. One
-/// step's decrease is not the decrease left: the cost-stall guard's
-/// resolved-descent test charges each value its resolution
-/// ([`sample_resolution`](super::bridges::sample_resolution)). A decrease below
-/// `τ_stat` moves no reported quantity by more than the `n^{-1/2}` sampling
-/// error the inference built on the optimum already carries; it does not move
-/// with the units of `y` or with an additive constant in `V`, which the
-/// `rel·(1 + |V|)` floor it replaces did, and it shrinks as `n` grows (#2954).
+/// It is no resolution on its own. Each test of the decrease that is left combines it with the
+/// rounding of the values it compares
+/// ([`outer_resolution`](super::decrement_bands::outer_resolution), #3286). What one step gained is
+/// another question, which the cost stall asks of each value
+/// ([`sample_resolution`](super::bridges::sample_resolution)).
 ///
-/// `0.0` when the route declares no observation count: such a criterion has no
-/// statistical slack, so it decides at the arithmetic's own resolution, the
-/// compared values' bands. Read bare, the `0` resolved every difference and
-/// switched both of ARC's stops off (#3286).
+/// `0.0` where the route declares no count: then rounding alone decides.
 pub(crate) fn outer_criterion_resolution(config: &OuterConfig) -> f64 {
     config
         .problem_size
@@ -5059,51 +4765,29 @@ pub(crate) fn outer_criterion_resolution(config: &OuterConfig) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The least gap by which an evaluated state resolvably beats a certified
-/// optimum of the same criterion: `τ_stat + √ε·max(|V_w|, |V_i|, 1)` (#4024).
+/// By how much an evaluated state has to lie below a certified optimum to contradict its
+/// certificate: `τ_stat + √ε·max(|V_w|, |V_i|, 1)` (#4024).
 ///
-/// The certificate that minted the winner `V_w` admits a remaining decrease of
-/// at most `τ_stat` ([`outer_criterion_resolution`]) to the minimum of the basin
-/// it certifies: its Newton-decrement verdict and curvature-resolvability rung
-/// both accept `½·gᵀH⁻¹g ≤ τ_stat`, so under the quadratic model every state of
-/// that basin scores at least `V_w − τ_stat`. The two values are separately
-/// rounded, which adds [`outer_value_agreement_bound`]. An incumbent `V_i` inside
-/// that sum is consistent with the certificate, whatever basin it came from: a
-/// decrease below `τ_stat` moves no reported quantity by more than the sampling
-/// error the inference already carries, the standard every other "the criterion
-/// cannot tell these apart" judgement reads. Only a gap beyond it contradicts the
-/// certificate, which is the case the dominance decline exists for (a domain face
-/// certified at 110.94 over an evaluated 4.19, #2596).
-///
-/// Judging the gap at the rounding envelope alone held the decline to a standard
-/// `τ_stat/(√ε·|V|)` times stricter than the certificate it overrules (about
-/// `10³` at `n = 400`), so two stops of one flat valley declined each other:
-/// the certified one lost to an uncertified one a hair further down, and the
-/// continuation from there had to certify beneath a checkpoint already inside the
-/// certificate's own tolerance (#4024). With no declared observation count
-/// `τ_stat = 0` and the band is the rounding envelope.
+/// The certificate allows a remaining decrease of `τ_stat` ([`outer_criterion_resolution`]) and the
+/// two values are rounded apart ([`outer_value_agreement_bound`]). Within that sum the two are the
+/// same to the data. Beyond it the certified optimum is not the lowest: a face was once certified
+/// at 110.94 over an evaluated 4.19 (#2596). With the rounding alone, two stops of one flat valley
+/// declined each other.
 pub(crate) fn outer_dominance_band(config: &OuterConfig, winner: f64, incumbent: f64) -> f64 {
     outer_criterion_resolution(config) + outer_value_agreement_bound(winner, incumbent)
 }
 
-/// The largest step the negative-curvature adjudication takes along its eigenvector: one
-/// e-fold of `log λ` ([`adjudicate_negative_curvature`]).
+/// The largest step along a negative direction ([`adjudicate_negative_curvature`]): one e-fold of
+/// λ.
 pub(crate) const NEGATIVE_CURVATURE_LADDER_LARGEST_STEP: f64 = 1.0;
 
-/// The criterion's curvature resolution `2·τ` over its objective resolution
-/// `τ` at the evaluated value
-/// ([`outer_resolution`](super::decrement_bands::outer_resolution); #1082, #2817, #3286).
+/// The smallest curvature the criterion resolves, given what it resolves of its value (#1082,
+/// #2817, #3286).
 ///
-/// Along an eigenvector of `λ < 0` at a stationary point the quadratic model
-/// predicts the decrease `½|λ|α²`. The largest step the negative-curvature
-/// adjudication takes is [`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`], so a direction
-/// with `½|λ|·α_max² ≤ τ` predicts nothing the criterion resolves anywhere in the
-/// range that could falsify it: this is `opt::unresolvable_curvature_magnitude` at
-/// that step and resolution, the number the adjudication's own resolvability verdict
-/// (`opt::negative_curvature_claim`, #3036) reads. The bridge's definiteness verdict,
-/// the seed's verdict, and the decrement that both the in-loop stop and the
-/// certificate's curvature rung take all read it too. `0.0` (the arithmetic shift
-/// alone) when the resolution is zero or unusable.
+/// A direction with eigenvalue `λ < 0` promises `½|λ|α²`. If that is unresolvable at the largest
+/// step ([`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`]), nothing the search may try can tell. The
+/// search's definiteness tests, its stop and the certificate all shift by this number
+/// (`opt::unresolvable_curvature_magnitude`, #3036). `0.0` without a usable resolution.
 pub(crate) fn criterion_curvature_resolution(objective_resolution: f64) -> f64 {
     opt::unresolvable_curvature_magnitude(
         NEGATIVE_CURVATURE_LADDER_LARGEST_STEP,
@@ -5112,15 +4796,9 @@ pub(crate) fn criterion_curvature_resolution(objective_resolution: f64) -> f64 {
     .unwrap_or(0.0)
 }
 
-/// Whether the certified objective strictly dropped between two refusals of the
-/// certify-last reseed loop (#2374, #2817).
-///
-/// `prior_value` is the value certified at the previous refusal and
-/// `retried_value` the value certified at this one. A drop no larger than
-/// `rel_cost_floor·(1 + min(|prior|, |retried|))` means the re-run found no
-/// descent. Anchoring the floor on the SMALLER of the two costs keeps a tiny
-/// uphill wobble from reading as progress, and a non-finite retried value is
-/// never progress.
+/// Whether the certified value fell from one refusal to the next by more than
+/// `rel_cost_floor·(1 + min(|prior|, |retried|))` (#2374, #2817). A value that is not finite is no
+/// progress.
 pub(crate) fn certify_resume_made_progress(
     prior_value: f64,
     retried_value: f64,
@@ -5130,76 +4808,43 @@ pub(crate) fn certify_resume_made_progress(
     retried_value.is_finite() && retried_value < prior_value - floor
 }
 
-/// Whether the certify-last loop may take the reseed published at a refusal whose
-/// certifying evaluation read `certified_value`, given the value certified at the
-/// previous refusal (#2817). The first reseed is taken; every later one only after
-/// strict certified descent (`certify_resume_made_progress` at the roundoff
-/// scale), so the certified values strictly decrease across the loop and it ends
-/// without a count.
+/// Whether a refused certificate's new start is taken: the first always, a later one only after the
+/// certified value has fallen, so that the loop ends without a count (#2817).
 fn certify_reseed_admitted(previous_certified_value: Option<f64>, certified_value: f64) -> bool {
     previous_certified_value.is_none_or(|previous| {
         certify_resume_made_progress(previous, certified_value, CERTIFY_RESUME_PROGRESS_REL)
     })
 }
 
-/// The stationarity band handed to the SOLVER, and to the cost-stall guard's
-/// stationarity gate: the caller's absolute `tolerance`.
+/// The stationarity band of the search itself: the caller's absolute `tolerance`.
 ///
-/// It is a function of the DECLARED problem and of nothing else. `opt` resolves
-/// a `GradientTolerance` exactly once, at run start, against the seed cost —
-/// so handing it a `rel_cost` component makes the band a function of where a
-/// seed happened to land. On #2392's exponentially stiff recovery that produced
-/// an eighteen-order spread across the seeds of ONE fit: a generated lattice
-/// seed at `ρ = 1.0`, where the criterion is `1.79e13`, gave
+/// Nothing of the point or the seed enters. `opt` takes a tolerance relative to the cost once, at
+/// the seed: where the criterion was 1.79e13 there, the search claimed convergence on a wrong rail
+/// against a threshold of 1.8e8 (#2392). Two seeds that reach one optimum must reach one verdict.
 ///
-/// ```text
-/// termination=gradient_tolerance(|g|=1.522998e-4 < 1.792397e8)
-/// ```
-///
-/// i.e. the solver claimed convergence on the wrong rail against a threshold no
-/// gradient can fail. A stationarity test that depends on the starting point is
-/// not a stationarity test: two seeds converging to the same optimum must reach
-/// the same verdict.
-///
-/// #2954: the band no longer grows with the row count. The REML/LAML
-/// ρ-gradient `½[λ_k tr(H⁻¹S_k) − rank(S_k) + λ_k β̂ᵀS_kβ̂]` is a difference of
-/// terms bounded by `rank(S_k)` and the penalty energy, not a sum over rows, so
-/// the `n·√ε` floor and the declared-scale rung `τ·(1 + n)` it replaced charged
-/// the gradient a resolution it does not have: at `n = 490` the floor was
-/// `7.3e-6` and at `n = 300,000` the declared band was `6.0`, so a seed
-/// certified in zero iterations. The certificate's per-coordinate band
-/// ([`outer_certificate_band_at`]) is at least `τ_j − ε_j = tolerance +
-/// (tolerance·s_j − ε_j)`, so at least this one wherever the rounding `ε_j`
-/// stays below `tolerance·s_j`, the case at every rank-bearing coordinate short
-/// of a criterion the arithmetic cannot resolve.
+/// Nor does the row count (#2954): the gradient `½[λ_k tr(H⁻¹S_k) − rank(S_k) + λ_k β̂ᵀS_kβ̂]` is a
+/// difference of terms of the size of the rank and the penalty energy, and no sum over rows. The
+/// certificate's band ([`outer_certificate_band_at`]) is at least this one wherever rounding stays
+/// below the coordinate's own resolution.
 pub(crate) fn outer_gradient_tolerance(config: &OuterConfig) -> GradientTolerance {
     GradientTolerance {
         abs: outer_stationarity_band_and_rung(config).bound,
         rel_initial_grad: None,
-        // Never delegated: `opt`'s only anchor is the seed. See above.
+        // `opt` would take it at the seed.
         rel_cost: None,
         projected: true,
     }
 }
 
-/// A certificate band together with the rung that produced it (#2688).
-///
-/// The band is decided several ways and every one of them used to reach the
-/// call site as a bare `f64` that was then labelled `SolverBand`
-/// unconditionally. Returning the pair is the invariant
-/// [`StationarityBound::from_ladder`] already enforces one level up, pushed
-/// down to where the number is decided.
+/// A band with the rule it came from, decided together (#2688).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CertificateBandAt {
-    /// The band the certificate applies.
     pub(crate) bound: f64,
-    /// Which input produced [`Self::bound`].
     pub(crate) source: StationarityBoundSource,
 }
 
-/// The band a stationarity test applies where no evaluation's gradient parts
-/// are in hand: the caller's absolute `tolerance`. No criterion value enters, so
-/// the band is the same at every point and at every row count (#2954).
+/// The band where no parts of the gradient are at hand: the caller's `tolerance`, at every point
+/// and row count (#2954).
 pub(crate) fn outer_stationarity_band_and_rung(config: &OuterConfig) -> CertificateBandAt {
     CertificateBandAt {
         bound: config.tolerance,
@@ -5207,9 +4852,8 @@ pub(crate) fn outer_stationarity_band_and_rung(config: &OuterConfig) -> Certific
     }
 }
 
-/// One gradient coordinate's Theorem 9 band (#2954): the statistical
-/// tolerance `τ_j`, the rigorous rounding bound `ε_j` of the computed `ĝ_j`, and
-/// the band `τ_j − ε_j` a computed component must clear.
+/// One coordinate's band by Theorem 9 (#2954): its resolution `τ_j` and the bound `ε_j` on the
+/// rounding of its computed gradient.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CoordinateBand {
     pub(crate) tau: f64,
@@ -5217,38 +4861,30 @@ pub(crate) struct CoordinateBand {
 }
 
 impl CoordinateBand {
-    /// `max(ε_j, τ_j − ε_j)`. Where `2ε_j ≤ τ_j` it is `τ_j − ε_j`, and
-    /// `|ĝ_j| ≤ τ_j − ε_j` implies `|g_j| ≤ τ_j` for the exact gradient. Where
-    /// `2ε_j > τ_j` an exact stationary point's computed component may sit
-    /// anywhere in `[−ε_j, ε_j]`, beyond `τ_j − ε_j`, so that band would refuse
-    /// stationary points; `ε_j` is the narrowest band every one of them clears,
-    /// and a pass proves `|g_j| ≤ 2ε_j`.
+    /// `max(ε_j, τ_j − ε_j)`. Where `2ε_j ≤ τ_j`, `|ĝ_j| ≤ τ_j − ε_j` proves `|g_j| ≤ τ_j`. Where
+    /// not, a stationary point's computed gradient may lie anywhere within `ε_j`: that is the
+    /// narrowest band none of them fails, and it proves `|g_j| ≤ 2ε_j`.
     pub(crate) fn band(self) -> f64 {
         self.epsilon.max(self.tau - self.epsilon)
     }
 
-    /// `2ε_j > τ_j`: the arithmetic cannot certify `τ_j` itself.
+    /// The arithmetic cannot certify `τ_j` itself.
     pub(crate) fn is_arithmetic_limited(self) -> bool {
         2.0 * self.epsilon > self.tau
     }
 }
 
-/// The per-coordinate Theorem 9 bands of the gradient an evaluation published
-/// its parts for (#2954), `None` for a coordinate it published none for.
+/// The bands of a gradient whose parts the evaluation published (#2954), `None` for a coordinate
+/// without.
 ///
-/// * `τ_j = tolerance·(1 + s_j)` with `s_j = ½·rank(S_j) + |fixed_beta_j|`, the
-///   magnitudes `∂V/∂ρ_j = ½[λ_j tr(H⁻¹S_j) − rank(S_j) + λ_j β̂ᵀS_jβ̂]` is a
-///   difference of: `λ_j tr(H⁻¹S_j) ≤ rank(S_j)`, and `fixed_beta_j` is the
-///   penalty-energy channel `½λ_jβ̂ᵀS_jβ̂`. The caller's `tolerance` is relative
-///   to the scale of the terms the component is formed from, which is set by
-///   the penalty's rank and the fitted function's roughness, never by `n`.
-/// * `ε_j = γ_m·(|fixed_beta_j| + |logdet_h_j| + |logdet_s_j| + |kkt_j|)`, the
-///   rounding of the four additive channels the component is summed from, at
-///   the u-based growth `γ_m` over the sequential count `m = n + p²` the
-///   Newton-decrement bands charge (`outer_decrement_bands`).
+/// - `τ_j = tolerance·(1 + s_j)` with `s_j = ½·rank(S_j) + |½λ_jβ̂ᵀS_jβ̂|`, the size of the terms
+///   the component is a difference of, since `λ_j tr(H⁻¹S_j) ≤ rank(S_j)`. The rank and the
+///   roughness of the fit set it, never `n`.
+/// - `ε_j = γ_m·(|fixed_beta_j| + |logdet_h_j| + |logdet_s_j| + |kkt_j|)`, the rounding of the four
+///   parts it is summed from, with the growth `γ_m` of a sum of `m = n + p²` terms, as in
+///   `outer_decrement_bands`.
 ///
-/// `None` overall when the route declares no problem size: there is no
-/// formation count to charge `ε_j` at.
+/// `None` for all without a declared problem size, which `m` is taken from.
 pub(crate) fn outer_coordinate_bands(
     config: &OuterConfig,
     coordinates: usize,
@@ -5279,31 +4915,22 @@ pub(crate) fn outer_coordinate_bands(
     )
 }
 
-/// The stationarity band a CERTIFICATE applies at the point it is judging,
-/// from the gradient parts of the evaluation that measured `projected_gradient`
-/// (#2954, Theorem 9 of the convergence theory's floating-point analysis).
+/// The stationarity band at a point, from the parts of the evaluation that measured
+/// `projected_gradient` (#2954, Theorem 9).
 ///
-/// Coordinate `j` certifies iff `|(Pĝ)_j| ≤ max(ε_j, τ_j − ε_j)`
-/// ([`CoordinateBand`]); a coordinate the evaluation published no parts for is
-/// held to the caller's absolute `tolerance`. A pass implies
-/// `|(Pg)_j| ≤ max(τ_j, 2ε_j)` for the exact gradient. The per-coordinate test
-/// is rendered as the scalar gauge the certificate compares `‖Pĝ‖₂` against,
+/// Each coordinate has its band `b_j` ([`CoordinateBand`]), or the caller's `tolerance` where no
+/// parts were published. The certificate compares one norm, so the test is given as
 ///
 /// ```text
 /// bound = ‖Pĝ‖₂ / max_j (|(Pĝ)_j| / b_j),
 /// ```
 ///
-/// which `‖Pĝ‖₂` clears exactly when every coordinate clears its own `b_j`. A
-/// coordinate whose projected component is exactly zero (held on its face, or
-/// genuinely stationary) constrains nothing. At `Pĝ = 0` the bound is the
-/// smallest band.
+/// which `‖Pĝ‖₂` clears exactly when every coordinate clears its own band. A component of exactly
+/// zero constrains nothing. At `Pĝ = 0` the bound is the smallest band.
 ///
-/// [`StationarityBoundSource::ArithmeticLimited`] labels a bound set by a
-/// coordinate with `2ε_j > τ_j`: the verdict there is at the arithmetic's
-/// resolution `2ε_j`, not at the requested `τ_j`, and the label says so.
-///
-/// Without a declared problem size there is no rounding to charge and the
-/// declared band ([`outer_stationarity_band_and_rung`]) stands.
+/// The rule named is that of the coordinate that binds,
+/// [`StationarityBoundSource::ArithmeticLimited`] where `2ε_j > τ_j`. Without a declared problem
+/// size there is no rounding to charge and [`outer_stationarity_band_and_rung`] holds.
 pub(crate) fn outer_certificate_band_at(
     config: &OuterConfig,
     projected_gradient: &Array1<f64>,
@@ -5321,8 +4948,7 @@ pub(crate) fn outer_certificate_band_at(
         Some(band) if band.is_arithmetic_limited() => StationarityBoundSource::ArithmeticLimited,
         _ => StationarityBoundSource::CoordinateBand,
     };
-    // The binding coordinate: the largest `|(Pĝ)_j| / b_j`. Every band is
-    // positive (`max(ε_j, τ_j − ε_j) ≥ τ_j/2`), so the ratio is finite.
+    // The coordinate that binds. Every band is at least `τ_j/2`, so the ratio is finite.
     let mut binding: Option<(f64, Option<CoordinateBand>)> = None;
     for (&component, &band) in projected_gradient.iter().zip(bands.iter()) {
         if component == 0.0 {
@@ -5357,14 +4983,9 @@ pub(crate) fn outer_max_iterations(value: usize) -> Result<MaxIterations, Estima
         .map_err(|err| EstimationError::InvalidInput(format!("outer max_iter is invalid: {err}")))
 }
 
-/// Keeps an objective's typed refusal across an `opt` solver's return, which
-/// hands back only the message.
-///
-/// The kind of an `ObjectiveEvalError` is the producer's verdict: `Recoverable`
-/// for a refusal that is a property of this ρ, `Fatal` for a structural failure.
-/// A fatal verdict ends the seed loop and the whole search, so a recoverable one
-/// must not lose its kind on the way back. The slot is written on every
-/// evaluation and cleared on success, so an error is never read stale.
+/// Keeps an objective's typed error past an `opt` solver, which returns only its message. A fatal
+/// one ends the search, a recoverable one belongs to its ρ. Written at every evaluation and cleared
+/// by a success, so that none is read late.
 pub(crate) struct RetainingObjective<ObjFn> {
     inner: ObjFn,
     last_error: Arc<Mutex<Option<ObjectiveEvalError>>>,
