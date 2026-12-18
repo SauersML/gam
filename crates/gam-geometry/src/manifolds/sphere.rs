@@ -1,5 +1,5 @@
 use faer::Side;
-use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::faer_ndarray::{FaerEigh, fast_atv, fast_av, fast_xt_diag_x};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::manifold::{
@@ -398,16 +398,8 @@ pub fn response_sphere_log_map(
     if d != b_mat.ncols() {
         return Err("spherical values and base point have different dimensions".to_string());
     }
-    // The per-row geodesic angle needs the inner product `pᵢ·base` for every one
-    // of the n rows. Collected together this is `Y · base` (n×d · d → n); cast as
-    // the n×d · d×1 product it row-tiles across ALL GPUs (each device handles its
-    // observation-row tile with `base` broadcast), falling back to the
-    // single-device shim for small batches. The remaining per-row scalar work
-    // (atan2 angle, tangent scaling) is identical to the elementwise form.
-    // f64 throughout.
-    let base_col = b_mat.slice(ndarray::s![0..1, ..]).t().to_owned();
-    let dots_mat = crate::manifold::fast_ab_rows_multi_gpu(y.view(), base_col.view());
-    let dots = dots_mat.column(0).to_owned();
+    // The angle of every row reads its inner product with the base point.
+    let dots = fast_av(&y, &b_mat.row(0));
     let mut out = Array2::<f64>::zeros((n, d));
     let base_l1: f64 = b_mat.row(0).iter().map(|v| v.abs()).sum();
     // `u = q − (p·q)·p` is a d-term inner product and one subtraction per
@@ -469,14 +461,8 @@ pub fn response_sphere_exp_map(
     if !tangent.iter().all(|v| v.is_finite()) {
         return Err("spherical tangent must contain only finite values".to_string());
     }
-    // The radial component `tangentᵢ·base` for every row is `T · base`
-    // (n×d · d → n); cast as the n×d · d×1 product it row-tiles across ALL GPUs
-    // (per-observation-row tiles, `base` broadcast), with a single-device
-    // fallback. The per-row geodesic step that follows is identical scalar math.
-    // f64 throughout.
-    let base_col = b_mat.slice(ndarray::s![0..1, ..]).t().to_owned();
-    let radials_mat = crate::manifold::fast_ab_rows_multi_gpu(tangent, base_col.view());
-    let radials = radials_mat.column(0).to_owned();
+    // The component of every row along the base point.
+    let radials = fast_av(&tangent, &b_mat.row(0));
     let mut out = Array2::<f64>::zeros((n, d));
     for row in 0..n {
         let radial = radials[row];
@@ -543,15 +529,12 @@ fn sphere_mean_candidates(
     weights: ArrayView1<'_, f64>,
 ) -> Result<Vec<Array1<f64>>, String> {
     let mut candidates: Vec<Array1<f64>> = Vec::new();
-    // Weighted extrinsic mean `Σ wᵢ pᵢ = Pᵀ w`: a single matrix–vector product
-    // over all points, dispatched to GPU by `fast_atv` for large batches.
-    let extrinsic = gam_linalg::faer_ndarray::fast_atv(&values, &weights);
+    // Weighted extrinsic mean `Σ wᵢ pᵢ = Pᵀ w`.
+    let extrinsic = fast_atv(&values, &weights);
     let ex_norm = norm(extrinsic.view());
     if ex_norm > 0.0 {
         candidates.push(extrinsic.mapv(|v| v / ex_norm));
     }
-    // `M = Σ wᵢ pᵢ pᵢᵀ = Pᵀ diag(w) P` over all n points: the same GPU-dispatched
-    // weighted cross-product used by `sphere_second_moment`.
     let moment = sphere_second_moment(values, weights);
     if let Some(unit) = sphere_dominant_axis(moment.view()) {
         candidates.push(unit.clone());
@@ -604,15 +587,9 @@ fn sphere_moment_eigensystem(moment: ArrayView2<'_, f64>) -> Option<(Array1<f64>
     moment.eigh(Side::Lower).ok()
 }
 
-/// Build the weighted second-moment matrix `M = Σ wᵢ pᵢ pᵢᵀ = Pᵀ diag(w) P`.
-///
-/// This is a single weighted cross-product over ALL `n` points, so it routes
-/// through [`gam_linalg::faer_ndarray::fast_xt_diag_x`], whose auto-dispatch
-/// shim runs the `Pᵀ diag(w) P` Gram on the GPU (`crate::gpu::try_fast_xt_diag_x`)
-/// when the batch is large enough and otherwise on faer. The result is bit-for-bit
-/// the same `d×d` symmetric Gram as the explicit triple loop (f64 throughout).
+/// The weighted second-moment matrix `M = Σ wᵢ pᵢ pᵢᵀ = Pᵀ diag(w) P`.
 fn sphere_second_moment(values: ArrayView2<'_, f64>, weights: ArrayView1<'_, f64>) -> Array2<f64> {
-    gam_linalg::faer_ndarray::fast_xt_diag_x(&values, &weights)
+    fast_xt_diag_x(&values, &weights)
 }
 
 /// Dominant eigenvector of a symmetric PSD matrix: the eigenvector of its
