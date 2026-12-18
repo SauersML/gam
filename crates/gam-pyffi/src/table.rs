@@ -7,7 +7,7 @@ use crate::PyObject;
 use crate::saved_model::PyFittedModel;
 use gam::data::{ColumnKindTag, EncodedDataset, SchemaColumn, canonical_level_bits};
 use gam::inference::model::FittedModel;
-use gam_predict::model_frame::{
+use gam_inference::predict::model_frame::{
     ModelFrameError, project_columns_to_model_schema, project_labelled_to_model_schema,
     project_observed_to_model_schema, project_to_model_schema,
 };
@@ -346,7 +346,7 @@ fn table_issues(
     let issues = detach_typed_py_result(
         py,
         "table_issues",
-        move || gam_predict::model_frame::frame_issues(&model, dataset),
+        move || gam_inference::predict::model_frame::frame_issues(&model, dataset),
         frame_error_to_pyerr,
     )?;
     Ok(issues

@@ -34,6 +34,8 @@
   splines, survival predictions and several likelihoods, so the last digits of many fits can change.
 - **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
   were the memory budget of the process, which now refuses a matrix that is too large by itself.
+- **Rust: the crate `gam-predict` is now the module `gam_inference::predict`.** Its paths through `gam` stay
+  the same.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
   from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
   `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now

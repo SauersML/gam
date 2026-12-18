@@ -96,7 +96,6 @@ gam-solve = { path = "crates/gam-solve", version = "=0.3.157" }
 gam-models = { path = "crates/gam-models", version = "=0.3.157" }
 gam-event-history = { path = "crates/gam-event-history", version = "=0.3.157" }
 gam-inference = { path = "crates/gam-inference", version = "=0.3.157" }
-gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
 # `gam::test_support`: the helpers the integration tests share.
 gam-test-support = { path = "crates/gam-test-support", version = "=0.3.157" }
 

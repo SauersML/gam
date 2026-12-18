@@ -28,7 +28,7 @@ use gam::ErrorCategory;
 use gam::families::fit_orchestration::{FitFailure, WorkflowError};
 use gam::inference::model::FittedModelError;
 use gam::solver::estimate::EstimationError;
-use gam_predict::model_frame::ModelFrameError;
+use gam_inference::predict::model_frame::ModelFrameError;
 use gam_problem::saved_model::SavedModelError;
 use pyo3::exceptions::{
     PyAttributeError, PyBaseException, PyException, PyRuntimeError, PyValueError,

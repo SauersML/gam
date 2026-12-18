@@ -114,7 +114,7 @@ fn unsaved(error: impl std::fmt::Display) -> WorkflowError {
 }
 
 /// Select a topology by fitting every candidate on a table and ranking their evidence
-/// (`gam_predict::topology_selection`).
+/// (`gam_inference::predict::topology_selection`).
 ///
 /// `candidates_json` is a list of pairs of a name and a `TopologyCandidate`, or `null` for
 /// the named topologies that take the term's columns.
@@ -136,7 +136,7 @@ fn select_topology_table(
     let candidates = serde_json::from_str(candidates_json)
         .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
     let (ranked, failures) = detach_py_result(py, "select_topology_table", move || {
-        let selection = gam_predict::topology_selection::select_topology(
+        let selection = gam_inference::predict::topology_selection::select_topology(
             dataset,
             &formula,
             candidates,

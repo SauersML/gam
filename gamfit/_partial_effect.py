@@ -1,7 +1,7 @@
 """The typed result of :meth:`gamfit.Model.partial_dependence`.
 
 Every number here comes from the Rust core
-(``gam_predict::partial_effect::partial_effect``); this module only holds and
+(``gam_inference::predict::partial_effect::partial_effect``); this module only holds and
 reshapes it.
 """
 

@@ -958,7 +958,6 @@ dependencies = [
  "gam-linalg",
  "gam-math",
  "gam-models",
- "gam-predict",
  "gam-problem",
  "gam-runtime",
  "gam-solve",
@@ -995,8 +994,8 @@ dependencies = [
  "gam",
  "gam-build-identity",
  "gam-data",
+ "gam-inference",
  "gam-math",
- "gam-predict",
  "gam-problem",
  "gam-runtime",
  "gam-test-support",
@@ -1106,8 +1105,10 @@ name = "gam-inference"
 version = "0.3.157"
 dependencies = [
  "approx",
+ "csv",
  "faer",
  "gam-data",
+ "gam-geometry",
  "gam-linalg",
  "gam-math",
  "gam-models",
@@ -1115,11 +1116,15 @@ dependencies = [
  "gam-runtime",
  "gam-solve",
  "gam-terms",
+ "gam-test-support",
  "gam-workspace-hack",
  "log",
  "ndarray",
  "rand 0.10.2",
+ "rand_distr 0.6.0",
+ "rayon",
  "serde",
+ "serde_json",
  "statrs",
 ]
 
@@ -1171,10 +1176,10 @@ dependencies = [
  "gam-data",
  "gam-geometry",
  "gam-gpu",
+ "gam-inference",
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
- "gam-predict",
  "gam-problem",
  "gam-row-macros",
  "gam-runtime",
@@ -1196,34 +1201,6 @@ dependencies = [
  "statrs",
  "tempfile",
  "thiserror 2.0.19",
-]
-
-[[package]]
-name = "gam-predict"
-version = "0.3.157"
-dependencies = [
- "csv",
- "faer",
- "gam-data",
- "gam-geometry",
- "gam-inference",
- "gam-linalg",
- "gam-math",
- "gam-models",
- "gam-problem",
- "gam-runtime",
- "gam-solve",
- "gam-terms",
- "gam-test-support",
- "gam-workspace-hack",
- "log",
- "ndarray",
- "rand 0.10.2",
- "rand_distr 0.6.0",
- "rayon",
- "serde",
- "serde_json",
- "statrs",
 ]
 
 [[package]]
@@ -1249,7 +1226,7 @@ dependencies = [
  "arrow",
  "gam",
  "gam-build-identity",
- "gam-predict",
+ "gam-inference",
  "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",

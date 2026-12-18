@@ -70,10 +70,10 @@ impl PyMultinomialModel {
         &self.model.training_table_kind
     }
 
-    /// See [`gam_predict::model_frame::positional_headers`].
+    /// See [`gam_inference::predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
         let required = self.model.prediction_required_columns().map_err(py_value_error)?;
-        gam_predict::model_frame::positional_headers(
+        gam_inference::predict::model_frame::positional_headers(
             &self.model.training_table_kind,
             &self.training_headers(),
             &required,
