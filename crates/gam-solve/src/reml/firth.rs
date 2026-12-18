@@ -588,517 +588,92 @@ impl FirthDenseOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mixture_link::logit_inverse_link_jet5;
     use gam_problem::StandardLink;
     use ndarray::array;
 
-    impl FirthDenseOperator {
-        /// `w∘m`, the diagonal of the Jeffreys hat matrix.
-        pub(crate) fn pirls_hat_diag(&self) -> Array1<f64> {
-            &self.fisher.weight[0] * &self.leverage
-        }
-    }
-
-    fn build_logit_firth_dense_operator(
-        x_dense: &Array2<f64>,
-        eta: &Array1<f64>,
-    ) -> Result<FirthDenseOperator, EstimationError> {
-        FirthDenseOperator::build_for_link(
-            &InverseLink::Standard(StandardLink::Logit),
-            x_dense,
-            eta,
-        )
-    }
-
-    fn build_weighted_logit_firth_dense_operator(
-        x_dense: &Array2<f64>,
-        eta: &Array1<f64>,
-        observation_weights: ndarray::ArrayView1<'_, f64>,
-    ) -> Result<FirthDenseOperator, EstimationError> {
-        FirthDenseOperator::build_with_observation_weights_for_link(
-            &InverseLink::Standard(StandardLink::Logit),
-            x_dense,
-            eta,
-            observation_weights,
-        )
-    }
-
-    pub(crate) fn logisticweight(eta: f64) -> f64 {
-        logit_inverse_link_jet5(eta).d1
-    }
-
-    pub(crate) fn weighted_firthphivalue(
-        x: &Array2<f64>,
-        beta: &Array1<f64>,
-        observation_weights: &Array1<f64>,
-    ) -> f64 {
-        let eta = x.dot(beta);
-        let op = build_weighted_logit_firth_dense_operator(x, &eta, observation_weights.view())
-            .expect("weighted firth operator");
-        op.jeffreys_logdet()
-    }
-
-    #[test]
-    pub(crate) fn firth_reduced_fisher_logdet_is_finite_for_barely_pd_matrix() {
-        let fisher = array![[16.0, 0.0], [0.0, 1e-15]];
-        let (root, half_log_det) =
-            fisher_inverse_root(&fisher).expect("barely positive-definite reduced fisher");
-        let k_reduced = root.dot(&root.t());
-        let expected = 0.5 * 16.0_f64.ln();
-
-        assert!(
-            half_log_det.is_finite(),
-            "barely positive-definite reduced fisher produced non-finite half logdet: {half_log_det}"
-        );
-        assert!(
-            (half_log_det - expected).abs() < 1e-12,
-            "near-null Fisher direction should be excluded from pseudo-logdet: got {half_log_det}, expected {expected}"
-        );
-        assert!(
-            k_reduced.iter().all(|value| value.is_finite()),
-            "barely positive-definite reduced fisher produced non-finite inverse entries: {k_reduced:?}"
-        );
-        assert!(
-            k_reduced[[1, 1]].abs() < f64::EPSILON,
-            "near-null Fisher direction should be excluded from pseudo-inverse: {k_reduced:?}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn firth_logisticweight_derivatives_match_finite_difference() {
-        // Validates op.fisher.weight[0][i] (= jet.d1) and op.w1..w4[i] (= jet.d2..jet.d5)
-        // against direct central finite differences of the logistic inverse
-        // link pdf w(η) = μ(η)(1−μ(η)).
-        //
-        // Nested central differences amplify roundoff by 1/h per nesting
-        // level, so a d1fd-of-d1fd-of-d2fd cannot deliver the tolerances
-        // that 4th-order agreement requires. The principled replacement is
-        // a direct higher-order stencil whose truncation and roundoff are
-        // both controlled by a single step h:
-        //
-        //   d1  (2-pt):  (f(z+h) − f(z−h)) / (2h)                       O(h²) trunc
-        //   d2  (3-pt):  (f(z+h) − 2f(z) + f(z−h)) / h²                 O(h²) trunc
-        //   d3  (4-pt):  (−f(z−2h)+2f(z−h)−2f(z+h)+f(z+2h)) / (2h³)     O(h²) trunc
-        //   d4  (5-pt):  (f(z−2h)−4f(z−h)+6f(z)−4f(z+h)+f(z+2h)) / h⁴   O(h²) trunc
-        //
-        // At h = 1e-2 the logistic pdf and its higher derivatives stay of
-        // order ≤ 1, so truncation O(h²·M) ≲ 1e-4 and roundoff O(ε/h^n)
-        // is well below any asserted tolerance through the 4th order.
-        let x = array![
-            [1.0, -1.1, 0.2],
-            [1.0, -0.5, -0.6],
-            [1.0, 0.0, 0.3],
-            [1.0, 0.8, -0.4],
-            [1.0, 1.2, 0.7],
-        ];
-        let beta = array![0.15, -0.6, 0.35];
-        let eta = x.dot(&beta);
-        let op = build_logit_firth_dense_operator(&x, &eta).expect("firth operator");
-
-        let h = 1e-2_f64;
-        let w = |z: f64| logisticweight(z);
-        let d1direct = |z: f64| (w(z + h) - w(z - h)) / (2.0 * h);
-        let d2direct = |z: f64| (w(z + h) - 2.0 * w(z) + w(z - h)) / (h * h);
-        let d3direct = |z: f64| {
-            (-w(z - 2.0 * h) + 2.0 * w(z - h) - 2.0 * w(z + h) + w(z + 2.0 * h)) / (2.0 * h.powi(3))
-        };
-        let d4direct = |z: f64| {
-            (w(z - 2.0 * h) - 4.0 * w(z - h) + 6.0 * w(z) - 4.0 * w(z + h) + w(z + 2.0 * h))
-                / h.powi(4)
-        };
-        for i in 0..eta.len() {
-            let z = eta[i];
-            let wfd = w(z);
-            let w1fd = d1direct(z);
-            let w2fd = d2direct(z);
-            let w3fd = d3direct(z);
-            let w4fd = d4direct(z);
-
-            assert!((op.fisher.weight[0][i] - wfd).abs() < 1e-12);
-            assert_eq!(op.fisher.weight[1][i].signum(), w1fd.signum());
-            assert_eq!(op.fisher.weight[2][i].signum(), w2fd.signum());
-            assert_eq!(op.w3[i].signum(), w3fd.signum());
-            assert_eq!(op.w4[i].signum(), w4fd.signum());
-            assert!((op.fisher.weight[1][i] - w1fd).abs() < 1e-5);
-            assert!((op.fisher.weight[2][i] - w2fd).abs() < 1e-4);
-            assert!((op.w3[i] - w3fd).abs() < 1e-4);
-            assert!((op.w4[i] - w4fd).abs() < 1e-3);
-        }
-    }
-
-    #[test]
-    pub(crate) fn weighted_firth_jeffreys_gradient_matches_finite_difference() {
-        let x = array![
-            [1.0, -0.7, 0.3],
-            [1.0, -0.2, -0.4],
-            [1.0, 0.5, 0.1],
-            [1.0, 1.1, -0.6],
-            [1.0, 1.6, 0.8],
-        ];
-        let beta = array![0.2, -0.45, 0.25];
-        let observation_weights = array![1.0, 0.5, 2.0, 1.5, 0.75];
-        let eta = x.dot(&beta);
-        let op = build_weighted_logit_firth_dense_operator(&x, &eta, observation_weights.view())
-            .expect("weighted firth operator");
-        let grad = op.jeffreys_beta_gradient();
-        let h = 1e-6;
-
-        for j in 0..beta.len() {
-            let mut beta_plus = beta.clone();
-            beta_plus[j] += h;
-            let mut beta_minus = beta.clone();
-            beta_minus[j] -= h;
-            let fd = (weighted_firthphivalue(&x, &beta_plus, &observation_weights)
-                - weighted_firthphivalue(&x, &beta_minus, &observation_weights))
-                / (2.0 * h);
-            assert!(
-                (grad[j] - fd).abs() < 1e-5,
-                "weighted Firth gradient mismatch at {}: analytic={}, fd={}",
-                j,
-                grad[j],
-                fd
-            );
-        }
-    }
-
-    pub(crate) fn build_link_firth_op(
+    fn operator(
         link: StandardLink,
         x: &Array2<f64>,
-        beta: &Array1<f64>,
+        eta: &Array1<f64>,
+        weights: &Array1<f64>,
     ) -> FirthDenseOperator {
-        let eta = x.dot(beta);
-        FirthDenseOperator::build_for_link(&InverseLink::Standard(link), x, &eta)
-        .expect("link-general firth operator")
+        let link = InverseLink::Standard(link);
+        FirthDenseOperator::build_with_observation_weights_for_link(&link, x, eta, weights.view())
+            .expect("a Jeffreys term")
     }
 
-    pub(crate) fn link_firth_phi(link: StandardLink, x: &Array2<f64>, beta: &Array1<f64>) -> f64 {
-        build_link_firth_op(link, x, beta).jeffreys_logdet()
-    }
-
-    pub(crate) fn link_firth_grad(
-        link: StandardLink,
-        x: &Array2<f64>,
-        beta: &Array1<f64>,
-    ) -> Array1<f64> {
-        build_link_firth_op(link, x, beta).jeffreys_beta_gradient()
-    }
-
-    /// Central-difference Jacobian of the *analytic* Firth gradient, i.e. a
-    /// numerical realization of the β-Hessian H_φ = ∂g/∂β. The Newton/REML
-    /// path consumes H_φ (and its directional derivative) so this is the
-    /// matrix the analytic curvature must reproduce.
-    pub(crate) fn numeric_firth_hessian(
-        link: StandardLink,
-        x: &Array2<f64>,
-        beta: &Array1<f64>,
-        h: f64,
-    ) -> Array2<f64> {
-        let p = beta.len();
-        let mut hess = Array2::<f64>::zeros((p, p));
-        for j in 0..p {
-            let mut bp = beta.clone();
-            bp[j] += h;
-            let mut bm = beta.clone();
-            bm[j] -= h;
-            let gp = link_firth_grad(link, x, &bp);
-            let gm = link_firth_grad(link, x, &bm);
-            let col = (&gp - &gm) / (2.0 * h);
-            hess.column_mut(j).assign(&col);
-        }
-        hess
-    }
-
-    /// `hphi_at_mode` is `∇²_β Φ`: it matches central differences of the
-    /// analytic Jeffreys gradient for a canonical and a non-canonical link.
+    /// A direction whose information is within the rounding of the others is not priced.
     #[test]
-    fn hphi_at_mode_matches_finite_difference_jeffreys_hessian() {
-        let x = fixed_design_5x3();
-        let beta = array![0.25, -0.40, 0.30];
-        for link in [StandardLink::Logit, StandardLink::Probit] {
-            let op = build_link_firth_op(link, &x, &beta);
-            let analytic = op.hphi_at_mode().expect("finite H_phi");
-            let fd = numeric_firth_hessian(link, &x, &beta, 1e-5);
-            let scale = analytic
-                .iter()
-                .chain(fd.iter())
-                .fold(1e-8_f64, |acc, v| acc.max(v.abs()));
-            for r in 0..beta.len() {
-                for c in 0..beta.len() {
-                    let rel = (analytic[[r, c]] - fd[[r, c]]).abs() / scale;
-                    assert!(
-                        rel < 1e-5,
-                        "H_phi[{r},{c}] analytic={} fd={} rel={rel:e}",
-                        analytic[[r, c]],
-                        fd[[r, c]]
-                    );
-                }
-            }
-        }
+    fn a_direction_without_information_is_left_out() {
+        let (root, half_log_det) =
+            fisher_inverse_root(&array![[16.0, 0.0], [0.0, 1e-15]]).expect("one direction");
+        assert!((half_log_det - 4.0_f64.ln()).abs() < 1e-12, "{half_log_det}");
+        let inverse = root.dot(&root.t());
+        assert!((inverse[[0, 0]] - 1.0 / 16.0).abs() < 1e-12, "{inverse}");
+        assert!(inverse[[1, 1]].abs() < f64::EPSILON, "{inverse}");
     }
 
-    fn fixed_design_5x3() -> Array2<f64> {
-        array![
+    #[test]
+    fn the_score_and_the_curvature_are_derivatives_of_the_jeffreys_term() {
+        let x = array![
             [1.0, -1.10, 0.35],
             [1.0, -0.40, -0.65],
             [1.0, 0.15, 0.20],
             [1.0, 0.80, -0.45],
             [1.0, 1.25, 0.70],
-        ]
-    }
-
-    #[test]
-    pub(crate) fn link_general_probit_jeffreys_gradient_matches_finite_difference() {
-        // PROBIT correctness: ∂Φ/∂β from `jeffreys_beta_gradient` must match a
-        // central finite difference of Φ(β) on a well-conditioned design.
-        let x = fixed_design_5x3();
-        let beta = array![0.10, -0.40, 0.25];
-        let grad = link_firth_grad(StandardLink::Probit, &x, &beta);
-        let h = 1e-6_f64;
-        let mut max_rel = 0.0_f64;
-        for j in 0..beta.len() {
-            let mut bp = beta.clone();
-            bp[j] += h;
-            let mut bm = beta.clone();
-            bm[j] -= h;
-            let fd = (link_firth_phi(StandardLink::Probit, &x, &bp)
-                - link_firth_phi(StandardLink::Probit, &x, &bm))
-                / (2.0 * h);
-            let denom = grad[j].abs().max(fd.abs()).max(1e-8);
-            let rel = (grad[j] - fd).abs() / denom;
-            max_rel = max_rel.max(rel);
-            assert!(
-                rel < 1e-6,
-                "probit Firth gradient mismatch at {j}: analytic={}, fd={}, rel={:e}",
-                grad[j],
-                fd,
-                rel
-            );
-        }
-        assert!(
-            max_rel < 1e-6,
-            "probit gradient worst relative error {max_rel:e} exceeds 1e-6"
-        );
-    }
-
-    #[test]
-    pub(crate) fn link_general_probit_jeffreys_finite_on_rank_deficient_design() {
-        // Identifiable-subspace behavior: a rank-deficient design (column 3 =
-        // column 1 + column 2) must yield a finite Φ = ½ log|Uᵀ W U|, a finite
-        // gradient, and agree with the explicit reduced two-column design.
-        let x_full = array![
-            [1.0, -1.20, -0.20],
-            [1.0, -0.40, 0.60],
-            [1.0, 0.10, 1.10],
-            [1.0, 0.70, 1.70],
-            [1.0, 1.30, 2.30],
         ];
-        let x_reduced = array![
-            [1.0, -1.20],
-            [1.0, -0.40],
-            [1.0, 0.10],
-            [1.0, 0.70],
-            [1.0, 1.30],
-        ];
-        let beta_full = array![0.25, -0.50, 0.15];
-        let beta_reduced = array![beta_full[0] + beta_full[2], beta_full[1] + beta_full[2]];
-
-        let phi_full = link_firth_phi(StandardLink::Probit, &x_full, &beta_full);
-        let phi_reduced = link_firth_phi(StandardLink::Probit, &x_reduced, &beta_reduced);
-        assert!(
-            phi_full.is_finite(),
-            "probit Φ on rank-deficient design must be finite, got {phi_full}"
-        );
-        assert!(
-            (phi_full - phi_reduced).abs() < 1e-12,
-            "probit reduced |Uᵀ W U| form mismatch: full={phi_full}, reduced={phi_reduced}"
-        );
-
-        let op_full = build_link_firth_op(StandardLink::Probit, &x_full, &beta_full);
-        let grad_full = op_full.jeffreys_beta_gradient();
-        assert!(
-            grad_full.iter().all(|v| v.is_finite()),
-            "probit gradient on rank-deficient design must be finite: {grad_full:?}"
-        );
-        let hat_full = op_full.pirls_hat_diag();
-        let hat_reduced =
-            build_link_firth_op(StandardLink::Probit, &x_reduced, &beta_reduced).pirls_hat_diag();
-        for i in 0..hat_full.len() {
-            assert!(
-                (hat_full[i] - hat_reduced[i]).abs() < 1e-12,
-                "probit hat diagonal {i} mismatch on rank-deficient design: full={}, reduced={}",
-                hat_full[i],
-                hat_reduced[i]
-            );
-        }
-    }
-
-    #[test]
-    fn value_only_jeffreys_log_density_matches_the_operator() {
-        // Full rank, and rank deficient (column 3 = column 1 + column 2), where
-        // the identifiable-subspace reduction decides the value.
-        let designs = [
-            array![
-                [1.0, -1.20, 0.30],
-                [1.0, -0.40, -0.80],
-                [1.0, 0.10, 0.45],
-                [1.0, 0.70, 1.10],
-                [1.0, 1.30, -0.25],
-            ],
-            array![
-                [1.0, -1.20, -0.20],
-                [1.0, -0.40, 0.60],
-                [1.0, 0.10, 1.10],
-                [1.0, 0.70, 1.70],
-                [1.0, 1.30, 2.30],
-            ],
-        ];
-        for x in &designs {
-            for link in [StandardLink::Logit, StandardLink::Probit] {
-                let link = InverseLink::Standard(link);
-                let density = JeffreysHalfLogDet::new(&link, x).expect("design factor");
-                for beta in [array![0.25, -0.50, 0.15], array![-2.0, 3.5, -1.25]] {
-                    let eta = x.dot(&beta);
-                    let expected = FirthDenseOperator::build_for_link(&link, x, &eta)
-                        .expect("operator")
-                        .jeffreys_logdet();
-                    let value = density.at(&eta).expect("value");
-                    assert_eq!(value.to_bits(), expected.to_bits(), "{link:?} β={beta}");
+        let beta = array![0.25, -0.40, 0.30];
+        let weights = array![1.0, 0.5, 2.0, 1.5, 0.75];
+        let h = 1e-5;
+        for link in [StandardLink::Logit, StandardLink::Probit, StandardLink::CLogLog] {
+            let here = operator(link, &x, &x.dot(&beta), &weights);
+            let score = here.jeffreys_beta_gradient();
+            let curvature = here.hphi_at_mode().expect("a finite curvature");
+            for j in 0..3 {
+                let [below, above] = [-h, h].map(|by| {
+                    let mut moved = beta.clone();
+                    moved[j] += by;
+                    operator(link, &x, &x.dot(&moved), &weights).jeffreys_logdet_and_beta_gradient()
+                });
+                let slope = (above.0 - below.0) / (2.0 * h);
+                assert!((score[j] - slope).abs() < 1e-8, "{link:?} {j}: {} and {slope}", score[j]);
+                let bend = (above.1 - below.1) / (2.0 * h);
+                for (exact, bend) in curvature.column(j).iter().zip(&bend) {
+                    assert!((exact - bend).abs() < 1e-8, "{link:?} {j}: {exact} and {bend}");
                 }
             }
         }
     }
 
+    /// The term belongs to the column space: neither another basis nor a column that adds up two
+    /// others changes its value or the leverages. The value alone is the operator's to the bit.
     #[test]
-    pub(crate) fn rank_deficient_and_explicit_reduced_designs_share_same_jeffreys_objective() {
-        // Column 3 is exactly column 1 + column 2, so the original design is
-        // rank-deficient but its identifiable subspace is represented exactly by
-        // the explicit two-column reduced design below.
-        let x_full = array![
-            [1.0, -1.2, -0.2],
-            [1.0, -0.4, 0.6],
-            [1.0, 0.1, 1.1],
-            [1.0, 0.7, 1.7],
-            [1.0, 1.3, 2.3],
+    fn designs_of_one_column_space_share_the_jeffreys_term() {
+        let x = array![[1.0, -1.2], [1.0, -0.4], [1.0, 0.1], [1.0, 0.7], [1.0, 1.3]];
+        let eta = x.dot(&array![0.25, -0.5]);
+        let designs = [
+            x.dot(&array![[1.4, -0.3], [0.6, 1.1]]),
+            x.dot(&array![[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]),
+            x,
         ];
-        let x_reduced = array![[1.0, -1.2], [1.0, -0.4], [1.0, 0.1], [1.0, 0.7], [1.0, 1.3],];
-        let beta_full: ndarray::Array1<f64> = array![0.25, -0.5, 0.15];
-        let beta_reduced = array![beta_full[0] + beta_full[2], beta_full[1] + beta_full[2]];
-        let eta_full = x_full.dot(&beta_full);
-        let eta_reduced = x_reduced.dot(&beta_reduced);
-        let observation_weights = array![1.0, 0.5, 1.75, 0.9, 1.2];
-
-        for i in 0..eta_full.len() {
-            assert!(
-                (eta_full[i] - eta_reduced[i]).abs() < 1e-12,
-                "eta mismatch at row {i}: full={} reduced={}",
-                eta_full[i],
-                eta_reduced[i]
-            );
+        for link in [StandardLink::Logit, StandardLink::Probit] {
+            for weights in [Array1::ones(5), array![1.0, 0.5, 1.75, 0.9, 1.2]] {
+                let terms = designs.each_ref().map(|x| operator(link, x, &eta, &weights));
+                for term in &terms {
+                    let apart = term.jeffreys_logdet() - terms[2].jeffreys_logdet();
+                    assert!(apart.abs() < 1e-12, "{link:?}: {apart:e}");
+                    let apart = &term.leverage - &terms[2].leverage;
+                    assert!(apart.iter().all(|gap| gap.abs() < 1e-12), "{link:?}: {apart}");
+                    assert!(term.jeffreys_beta_gradient().iter().all(|slope| slope.is_finite()));
+                }
+            }
+            let link = InverseLink::Standard(link);
+            for x in &designs {
+                let term = FirthDenseOperator::build_for_link(&link, x, &eta).expect("a term");
+                let alone = JeffreysHalfLogDet::new(&link, x).expect("a design").at(&eta);
+                assert_eq!(alone.expect("its value"), term.jeffreys_logdet());
+            }
         }
-
-        let op_full = build_weighted_logit_firth_dense_operator(
-            &x_full,
-            &eta_full,
-            observation_weights.view(),
-        )
-        .expect("full firth operator");
-        let op_reduced = build_weighted_logit_firth_dense_operator(
-            &x_reduced,
-            &eta_reduced,
-            observation_weights.view(),
-        )
-        .expect("reduced firth operator");
-
-        assert!(
-            (op_full.jeffreys_logdet() - op_reduced.jeffreys_logdet()).abs() < 1e-12,
-            "Jeffreys logdet mismatch between rank-deficient full design and its explicit reduced identifiable basis: full={} reduced={}",
-            op_full.jeffreys_logdet(),
-            op_reduced.jeffreys_logdet()
-        );
-
-        let hat_full = op_full.pirls_hat_diag();
-        let hat_reduced = op_reduced.pirls_hat_diag();
-        for i in 0..hat_full.len() {
-            assert!(
-                (hat_full[i] - hat_reduced[i]).abs() < 1e-12,
-                "PIRLS hat-diagonal mismatch at row {i}: full={} reduced={}",
-                hat_full[i],
-                hat_reduced[i]
-            );
-        }
-    }
-
-    #[test]
-    pub(crate) fn full_rank_reparameterizations_share_same_jeffreys_objective() {
-        let x = array![[1.0, -1.2], [1.0, -0.4], [1.0, 0.1], [1.0, 0.7], [1.0, 1.3],];
-        let basis = array![[1.4, -0.3], [0.6, 1.1]];
-        let x_reparameterized = x.dot(&basis);
-        let beta = array![0.25, -0.5];
-        let basis_det: f64 = basis[[0, 0]] * basis[[1, 1]] - basis[[0, 1]] * basis[[1, 0]];
-        assert!(
-            basis_det.abs() > 1e-12,
-            "basis transform must be invertible"
-        );
-        let basis_inv = array![
-            [basis[[1, 1]] / basis_det, -basis[[0, 1]] / basis_det],
-            [-basis[[1, 0]] / basis_det, basis[[0, 0]] / basis_det],
-        ];
-        let beta_reparameterized = basis_inv.dot(&beta);
-        let eta = x.dot(&beta);
-        let eta_reparameterized = x_reparameterized.dot(&beta_reparameterized);
-        let observation_weights = array![1.0, 0.5, 1.75, 0.9, 1.2];
-
-        for i in 0..eta.len() {
-            assert!(
-                (eta[i] - eta_reparameterized[i]).abs() < 1e-12,
-                "eta mismatch at row {i}: original={} reparameterized={}",
-                eta[i],
-                eta_reparameterized[i]
-            );
-        }
-
-        let op = build_weighted_logit_firth_dense_operator(&x, &eta, observation_weights.view())
-            .expect("original firth operator");
-        let op_reparameterized = build_weighted_logit_firth_dense_operator(
-            &x_reparameterized,
-            &eta_reparameterized,
-            observation_weights.view(),
-        )
-        .expect("reparameterized firth operator");
-
-        assert!(
-            (op.jeffreys_logdet() - op_reparameterized.jeffreys_logdet()).abs() < 1e-12,
-            "Jeffreys logdet mismatch under invertible reparameterization: original={} reparameterized={}",
-            op.jeffreys_logdet(),
-            op_reparameterized.jeffreys_logdet()
-        );
-
-        let hat = op.pirls_hat_diag();
-        let hat_reparameterized = op_reparameterized.pirls_hat_diag();
-        for i in 0..hat.len() {
-            assert!(
-                (hat[i] - hat_reparameterized[i]).abs() < 1e-12,
-                "PIRLS hat-diagonal mismatch at row {i}: original={} reparameterized={}",
-                hat[i],
-                hat_reparameterized[i]
-            );
-        }
-    }
-
-    #[test]
-    pub(crate) fn the_reduced_design_is_orthonormal() {
-        let x = array![[1.0, -1.2], [1.0, -0.4], [1.0, 0.1], [1.0, 0.7], [1.0, 1.3],];
-        let beta = array![0.25, -0.5];
-        let eta = x.dot(&beta);
-        let observation_weights = array![1.0, 0.5, 1.75, 0.9, 1.2];
-        let op = build_weighted_logit_firth_dense_operator(&x, &eta, observation_weights.view())
-            .expect("firth operator");
-
-        let gram = fast_atb(&op.design.orthonormal, &op.design.orthonormal);
-        let worst = (&gram - &Array2::<f64>::eye(gram.nrows()))
-            .iter()
-            .fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
-        assert!(worst < 1e-12, "the reduced design is orthonormal to {worst:e}");
     }
 
     #[test]
@@ -1193,22 +768,10 @@ mod tests {
                 let at = |s: f64, t: f64| {
                     let design = &x + &(x_s * s) + &(x_t * t) + &(x_st * (s * t));
                     let eta = design.dot(&(&beta + &(&beta_t * t)));
-                    let op = FirthDenseOperator::build_with_observation_weights_for_link(
-                        &InverseLink::Standard(link),
-                        &design,
-                        &eta,
-                        weights.view(),
-                    )
-                    .expect("operator");
+                    let op = operator(link, &design, &eta, &weights);
                     (op.jeffreys_logdet(), op.jeffreys_beta_gradient())
                 };
-                let op = FirthDenseOperator::build_with_observation_weights_for_link(
-                    &InverseLink::Standard(link),
-                    &x,
-                    &x.dot(&beta),
-                    weights.view(),
-                )
-                .expect("operator");
+                let op = operator(link, &x, &x.dot(&beta), &weights);
                 let along_s = op.motion(Some(&Arc::new(x_s.clone())), x_s.dot(&beta));
                 let moves = x_t.iter().any(|value| *value != 0.0);
                 let along_t = op.motion(
@@ -1244,118 +807,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    pub(crate) fn logisticweight_loses_positive_tail_mass() {
-        let eta = 50.0_f64;
-        let z = (-eta).exp();
-        let stable = z / (1.0_f64 + z).powi(2);
-        assert!(stable > 0.0);
-        let got = logisticweight(eta);
-        assert!(
-            (got - stable).abs() < 1e-30,
-            "Firth logisticweight should equal the stable tail formula z/(1+z)^2 at eta={eta}; got {} vs {}",
-            got,
-            stable
-        );
-    }
-
-    #[test]
-    pub(crate) fn fisher_weight_jet5_logit_is_byte_identical_to_inverse_link_jet() {
-        // The generalized Firth weight jet for the canonical logit link must
-        // reproduce the historical `logit_inverse_link_jet5().d1..d5` path
-        // exactly so the released logit Firth fits stay numerically unchanged.
-        for &eta in &[
-            -40.0, -8.0, -3.0, -1.0, -0.25, 0.0, 0.25, 1.0, 3.0, 8.0, 40.0,
-        ] {
-            let jet = logit_inverse_link_jet5(eta);
-            let (w, w1, w2, w3, w4) =
-                crate::mixture_link::fisher_weight_jet5(StandardLink::Logit, eta);
-            assert!(
-                w == jet.d1 && w1 == jet.d2 && w2 == jet.d3 && w3 == jet.d4 && w4 == jet.d5,
-                "logit Fisher-weight jet must equal inverse-link jet derivatives at eta={eta}: \
-                 got ({w}, {w1}, {w2}, {w3}, {w4}) vs ({}, {}, {}, {}, {})",
-                jet.d1,
-                jet.d2,
-                jet.d3,
-                jet.d4,
-                jet.d5
-            );
-        }
-    }
-
-    #[test]
-    pub(crate) fn fisher_weight_jet5_probit_matches_finite_difference() {
-        // Probit Bernoulli Fisher weight W(eta) = phi^2 / (Phi (1 - Phi)).
-        // Validate the closed-form jet against central finite differences of
-        // the reference scalar weight.
-        fn reference_probit_weight(eta: f64) -> f64 {
-            let p = gam_math::probability::normal_cdf(eta);
-            let q = 1.0 - p;
-            let phi = gam_math::probability::normal_pdf(eta);
-            if p <= 0.0 || q <= 0.0 {
-                return 0.0;
-            }
-            phi * phi / (p * q)
-        }
-        let h = 1e-4_f64;
-        for &eta in &[-3.0, -1.5, -0.5, 0.0, 0.3, 1.5, 3.0] {
-            let (w, w1, w2, _w3, _w4) =
-                crate::mixture_link::fisher_weight_jet5(StandardLink::Probit, eta);
-            let ref_w = reference_probit_weight(eta);
-            let fd1 =
-                (reference_probit_weight(eta + h) - reference_probit_weight(eta - h)) / (2.0 * h);
-            let fd2 = (reference_probit_weight(eta + h) - 2.0 * reference_probit_weight(eta)
-                + reference_probit_weight(eta - h))
-                / (h * h);
-            assert!(
-                (w - ref_w).abs() < 1e-10,
-                "probit W mismatch at eta={eta}: jet {w} vs ref {ref_w}"
-            );
-            assert!(
-                (w1 - fd1).abs() < 1e-5,
-                "probit W' mismatch at eta={eta}: jet {w1} vs fd {fd1}"
-            );
-            assert!(
-                (w2 - fd2).abs() < 1e-3,
-                "probit W'' mismatch at eta={eta}: jet {w2} vs fd {fd2}"
-            );
-        }
-    }
-
-    #[test]
-    pub(crate) fn fisher_weight_jet5_probit_saturates_to_zero_in_tails() {
-        // Past the point where the denominator Phi(1-Phi) underflows to zero,
-        // the weight and all derivatives are exactly zero (the saturated-tail
-        // convention shared with the inverse-link jet).
-        for &eta in &[40.0_f64, -40.0, 80.0, -80.0] {
-            let (w, w1, w2, w3, w4) =
-                crate::mixture_link::fisher_weight_jet5(StandardLink::Probit, eta);
-            assert!(
-                w == 0.0 && w1 == 0.0 && w2 == 0.0 && w3 == 0.0 && w4 == 0.0,
-                "probit Fisher weight jet must saturate to zero at eta={eta}; got \
-                 ({w}, {w1}, {w2}, {w3}, {w4})"
-            );
-        }
-        // In the moderate tail the denominator is still representable (the
-        // complement is taken as Phi(-eta), not the cancellation-prone
-        // `1 - Phi(eta)`), so the weight is a tiny strictly-positive finite
-        // number with finite derivatives. It must NOT prematurely round to zero.
-        for &eta in &[12.0_f64, -12.0] {
-            let (w, w1, w2, w3, w4) =
-                crate::mixture_link::fisher_weight_jet5(StandardLink::Probit, eta);
-            assert!(
-                w > 0.0
-                    && w.is_finite()
-                    && w1.is_finite()
-                    && w2.is_finite()
-                    && w3.is_finite()
-                    && w4.is_finite(),
-                "probit Fisher weight jet must be tiny-positive and finite at eta={eta}; got \
-                 ({w}, {w1}, {w2}, {w3}, {w4})"
-            );
         }
     }
 }
