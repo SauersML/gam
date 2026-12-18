@@ -216,7 +216,7 @@ mod tests {
     fn a_row_is_continuous_where_the_far_tail_begins() {
         let probit = InverseLink::Standard(StandardLink::Probit);
         let u0 = 1.1 * FAR_TAIL_ENTRY;
-        let primary = [u0, u0 + 0.4, 1.3, 0.6, 0.4, 0.25, 0.02, 0.01, -1.0e-4];
+        let primary = [u0, u0 + 0.4, 1.3, 0.6, 0.4, 0.25, 0.01, 0.02, -1.0e-4];
         let [h0, h1, rate, t1, t0, t_rate, ls1, ls0, ls_rate] = primary;
         let state = survival_predictor_state(
             h0 * (-ls0).exp(),
