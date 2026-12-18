@@ -1,26 +1,22 @@
 use super::*;
+use gam_data::{DataSchema, SchemaColumn};
 use std::collections::BTreeSet;
 
-/// The columns a parsed formula reads: the response (or a survival response's
-/// entry, exit and event columns), each term's variables and `by=` column, and
-/// each slope surface's z column and terms.
-pub fn formula_columns(parsed: &ParsedFormula) -> Result<BTreeSet<String>, WorkflowError> {
-    let mut out = BTreeSet::<String>::new();
-    if let Some((entry, exit, event)) =
-        gam_terms::inference::formula_dsl::parse_surv_response(&parsed.response)?
-    {
-        out.extend(entry);
-        out.insert(exit);
-        out.insert(event);
-    } else if let Some((left, right, event)) =
-        gam_terms::inference::formula_dsl::parse_surv_interval_response(&parsed.response)?
-    {
-        out.insert(left);
-        out.insert(right);
-        out.insert(event);
-    } else {
-        out.insert(parsed.response.clone());
+/// The response, or the entry, exit and event columns of a survival response.
+fn response_columns(parsed: &ParsedFormula) -> Result<BTreeSet<String>, WorkflowError> {
+    if let Some((entry, exit, event)) = parse_surv_response(&parsed.response)? {
+        return Ok(entry.into_iter().chain([exit, event]).collect());
     }
+    if let Some((left, right, event)) = parse_surv_interval_response(&parsed.response)? {
+        return Ok(BTreeSet::from([left, right, event]));
+    }
+    Ok(BTreeSet::from([parsed.response.clone()]))
+}
+
+/// The columns a parsed formula reads: [`response_columns`], each term's
+/// variables and `by=` column, and each slope surface's z column and terms.
+pub fn formula_columns(parsed: &ParsedFormula) -> Result<BTreeSet<String>, WorkflowError> {
+    let mut out = response_columns(parsed)?;
     gam_terms::inference::formula_dsl::parsed_term_column_names(&parsed.terms, &mut out);
     for surface in &parsed.slope_surfaces {
         out.insert(surface.z_column.clone());
@@ -75,6 +71,82 @@ pub fn fit_required_columns(
     Ok(required)
 }
 
+/// The columns that a fit reads as factors although their cells may be numbers:
+/// those a formula of the fit writes in `group()` or `factor()`, the classes of a
+/// `multinomial` response, and the factors of a frozen CTN. A CSV file and a NumPy
+/// array cannot say that their numbers are names, so every front door asks here
+/// before it encodes a table. The automatic `.` term reads each column as it is.
+///
+/// A column has one kind in the whole fit. So it stays numeric if anything needs
+/// its numbers, as in `s(year) + group(year)`, and `group(year)` then has one level
+/// for each number.
+pub fn fit_factor_columns(
+    formula: &str,
+    config: &FitConfig,
+) -> Result<BTreeSet<String>, WorkflowError> {
+    use gam_terms::inference::automatic_formula::{
+        formula_has_automatic_term, formula_without_automatic_term,
+    };
+    use gam_terms::inference::formula_dsl::{formula_text, parsed_term_column_roles};
+    let config = resolved(config)?;
+    let main = if formula_has_automatic_term(formula)? {
+        parse_formula(&formula_without_automatic_term(formula)?)?
+    } else {
+        parse_formula(formula)?
+    };
+    let (mut factors, mut numbers) = (BTreeSet::new(), BTreeSet::new());
+    if config.family.as_deref().is_some_and(is_multinomial_family_name) {
+        factors.insert(main.response.clone());
+    } else {
+        numbers.extend(response_columns(&main)?);
+    }
+    numbers.extend(config.z_column.iter().cloned());
+    numbers.extend(config.residual_columns.iter().cloned());
+    numbers.extend(config.weight_column.iter().cloned());
+    numbers.extend(config.offset_column.iter().cloned());
+    numbers.extend(config.noise_offset_column.iter().cloned());
+    let mut formulas = secondary_formulas(&main, &config)?;
+    formulas.push(main);
+    if let Some(stage1) = config.ctn_stage1.as_ref() {
+        numbers.insert(stage1.response_column.clone());
+        numbers.extend(stage1.weight_column.iter().cloned());
+        numbers.extend(stage1.offset_column.iter().cloned());
+        let text = formula_text(&stage1.response_column, &stage1.covariate_formula_rhs)?;
+        formulas.push(parse_formula(&text)?);
+    }
+    for formula in &formulas {
+        numbers.extend(formula.slope_surfaces.iter().map(|surface| surface.z_column.clone()));
+        for terms in term_lists(formula) {
+            parsed_term_column_roles(terms, &mut factors, &mut numbers);
+        }
+    }
+    if let Some(frozen) = config.frozen_ctn.as_ref() {
+        let transform = crate::inference::model::FittedModel::from_payload((*frozen.0).clone());
+        let schema = transform
+            .require_data_schema()
+            .map_err(|error| WorkflowError::InvalidConfig { reason: error.to_string() })?;
+        factors.extend(schema_factor_columns(schema));
+        let numeric = |column: &&SchemaColumn| column.kind != ColumnKindTag::Categorical;
+        numbers.extend(schema.columns.iter().filter(numeric).map(|column| column.name.clone()));
+    }
+    Ok(factors.difference(&numbers).cloned().collect())
+}
+
+/// The factors of a fitted model that a table may hold as numbers: those with a
+/// level that is one. Numbers in any other factor are a mistake, and the check
+/// against the training table says so.
+pub fn schema_factor_columns(schema: &DataSchema) -> BTreeSet<String> {
+    let is_number = |level: &String| level.parse::<f64>().is_ok_and(f64::is_finite);
+    let factors = schema.columns.iter().filter(|column| column.levels.iter().any(is_number));
+    factors.map(|column| column.name.clone()).collect()
+}
+
+/// The terms of a formula, and those of each of its slope surfaces.
+fn term_lists(formula: &ParsedFormula) -> impl Iterator<Item = &[ParsedTerm]> {
+    let surfaces = formula.slope_surfaces.iter().map(|surface| surface.terms.as_slice());
+    std::iter::once(formula.terms.as_slice()).chain(surfaces)
+}
+
 /// The noise and the slope formula of a fit whose main formula is `parsed`.
 fn secondary_formulas(
     parsed: &ParsedFormula,
@@ -103,13 +175,7 @@ pub(crate) fn check_smooths(
         return Ok(());
     }
     let secondary = secondary_formulas(parsed, config)?;
-    let terms: Vec<_> = std::iter::once(parsed)
-        .chain(&secondary)
-        .flat_map(|formula| {
-            let slopes = formula.slope_surfaces.iter().map(|slope| slope.terms.as_slice());
-            std::iter::once(formula.terms.as_slice()).chain(slopes)
-        })
-        .collect();
+    let terms: Vec<_> = std::iter::once(parsed).chain(&secondary).flat_map(term_lists).collect();
     gam_terms::smooth_descriptor::check_columns(&config.smooths, &terms)
         .map_err(|reason| WorkflowError::InvalidConfig { reason })
 }
@@ -126,10 +192,7 @@ pub fn fit_table_columns(
         return Ok(headers);
     }
     let parsed = gam_terms::inference::formula_dsl::parse_formula(formula)?;
-    let config = config
-        .clone()
-        .resolve()
-        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+    let config = resolved(config)?;
     let required = fit_required_columns(&parsed, &config)?;
     // A slope formula may write `z` for the score column, whatever its name.
     let score_alias = config.z_column.is_some() || !parsed.slope_surfaces.is_empty();
@@ -198,6 +261,81 @@ pub(crate) fn resolve_continuous_column(
         }
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod factor_columns_tests {
+    use super::*;
+
+    fn factors(formula: &str, config: FitConfig) -> Vec<String> {
+        let factors = fit_factor_columns(formula, &config);
+        factors.unwrap_or_else(|error| panic!("`{formula}`: {error}")).into_iter().collect()
+    }
+
+    /// A number is a name where `group()` or `factor()` says so and nothing needs its value.
+    #[test]
+    fn a_column_is_a_factor_if_the_formula_says_so_and_nothing_needs_its_numbers() {
+        for (formula, expected) in [
+            ("y ~ x + site", &[] as &[&str]),
+            ("y ~ x + group(site)", &["site"]),
+            ("y ~ x + factor(site)", &["site"]),
+            ("y ~ s(site, bs=re) + group(year)", &["site", "year"]),
+            ("y ~ s(x, by=site)", &[]),
+            ("y ~ s(x, by=site) + group(site)", &["site"]),
+            ("y ~ factor(site) + x + site:x", &["site"]),
+            ("y ~ . + group(site)", &["site"]),
+            // The group of a curve or a line per level is no coordinate, and its axis is one.
+            ("y ~ fs(x, site) + group(site)", &["site"]),
+            ("y ~ s(x, site, bs=re) + group(site)", &["site"]),
+            ("y ~ s(x) + sz(site, x) + group(site)", &["site"]),
+            ("y ~ s(x) + s(x, site, bs=sz) + group(site)", &["site"]),
+            ("y ~ fs(year, site) + group(year)", &[]),
+            ("y ~ year + group(year)", &[]),
+            ("y ~ linear(year) + group(year)", &[]),
+            ("y ~ bounded(year, min=0, max=1) + group(year)", &[]),
+            ("y ~ s(year) + group(year)", &[]),
+            ("y ~ te(x, year) + group(year)", &[]),
+            ("Surv(entry, exit, event) ~ x + group(site) + group(exit)", &["site"]),
+        ] {
+            assert_eq!(factors(formula, FitConfig::default()), expected, "`{formula}`");
+        }
+    }
+
+    /// A column has one kind in the whole fit, whichever formula or role speaks of it.
+    #[test]
+    fn every_formula_and_every_role_of_the_fit_has_a_say() {
+        let noise = |formula: &str| FitConfig {
+            noise_formula: Some(formula.to_string()),
+            ..FitConfig::default()
+        };
+        assert_eq!(factors("y ~ s(x)", noise("y ~ group(site)")), ["site"]);
+        assert_eq!(factors("y ~ group(year)", noise("y ~ s(year)")), [] as [&str; 0]);
+        let weighted = FitConfig { weight_column: Some("n".into()), ..FitConfig::default() };
+        assert_eq!(factors("y ~ group(n) + group(site)", weighted), ["site"]);
+        let classes = FitConfig { family: Some(" Multinomial ".into()), ..FitConfig::default() };
+        assert_eq!(factors("y ~ x + group(site)", classes), ["site", "y"]);
+    }
+
+    /// Numbers can only name levels that are numbers. Where the model has none, a column of
+    /// numbers stays one, and the fit's own check refuses it.
+    #[test]
+    fn numbers_name_the_levels_of_a_model_that_has_numbers_for_levels() {
+        let column = |name: &str, kind, levels: &[&str]| SchemaColumn {
+            name: name.to_string(),
+            kind,
+            levels: levels.iter().map(|level| level.to_string()).collect(),
+        };
+        let schema = DataSchema {
+            columns: vec![
+                column("site", ColumnKindTag::Categorical, &["1", "2"]),
+                column("batch", ColumnKindTag::Categorical, &["7", "control"]),
+                column("species", ColumnKindTag::Categorical, &["inf", "nan", "setosa"]),
+                column("x", ColumnKindTag::Continuous, &[]),
+            ],
+        };
+        let found: Vec<_> = schema_factor_columns(&schema).into_iter().collect();
+        assert_eq!(found, ["batch", "site"]);
+    }
 }
 
 #[cfg(test)]

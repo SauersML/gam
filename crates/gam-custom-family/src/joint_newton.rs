@@ -24,9 +24,10 @@ pub(crate) fn exact_newton_joint_hessian_symmetrized<
         .exact_newton_joint_hessian_with_specs(states, specs)?
         .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
             reason: format!(
-                "{context}: a coupled {}-block likelihood must supply its joint Hessian \
-                 (`exact_newton_joint_hessian` with `has_explicit_joint_hessian`); one that does \
-                 not couple its blocks must declare `likelihood_blocks_uncoupled`",
+                "{context}: {} couples its {} blocks and must supply its joint Hessian \
+                 (`exact_newton_joint_hessian`), or declare `likelihood_blocks_uncoupled` if it \
+                 does not couple them",
+                std::any::type_name::<F>(),
                 specs.len()
             ),
         })?;
@@ -426,31 +427,6 @@ pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
     }
 }
 
-/// The band `ε_f` one evaluation of the inner objective is accurate to, as the
-/// Sun–Nocedal ratio of [`opt::TrustRegionPolicy::noise_tolerant`] reads it (gam#3240).
-///
-/// A realized reduction is a difference of two evaluations.
-/// [`ObjectiveAccumulation::between_endpoints`] bounds the rounding of that difference, so half
-/// of its ceiling is the band of one evaluation. One evaluation can carry more than half when its
-/// rounding sits at one endpoint, so the band is never below what
-/// [`ObjectiveResolutionWitness::measured`] has seen. A ceiling that is not finite bounds
-/// nothing.
-pub(crate) fn joint_objective_evaluation_band(
-    measured_resolution: f64,
-    evaluation_roundoff_ceiling: f64,
-) -> f64 {
-    let measured = if measured_resolution.is_finite() && measured_resolution > 0.0 {
-        measured_resolution
-    } else {
-        0.0
-    };
-    if evaluation_roundoff_ceiling.is_finite() && evaluation_roundoff_ceiling > 0.0 {
-        (0.5 * evaluation_roundoff_ceiling).max(measured)
-    } else {
-        measured
-    }
-}
-
 /// Judge a step on Sun and Nocedal's noise-tolerant ratio (2023, Algorithm 1)
 ///
 /// ```text
@@ -487,35 +463,16 @@ pub(crate) fn update_joint_trust_region_radius(
     )
 }
 
-/// The smallest change in the inner objective that is a fact about `β` rather
-/// than about the arithmetic: what [`ObjectiveResolutionWitness::measured`] has
-/// seen, and at least the rounding of an evaluation that does not cancel.
-///
-/// `ε·|F|` alone is not the resolution. At `λ = 4530` and `|β| = 75` the penalty
-/// is a cancellation at `2.5e7` whose result is of order ten, and one evaluation
-/// carries `1.5e-10` where `ε·|F|` claims `3.6e-15` (gam#2612). A controller that
-/// misses this shrinks on the noise until the radius is at its floor.
-pub(crate) fn joint_objective_roundoff_slack(
-    old_objective: f64,
-    trial_objective: f64,
-    measured_resolution: f64,
-) -> f64 {
-    let arithmetic = 64.0 * f64::EPSILON * (1.0 + old_objective.abs() + trial_objective.abs());
-    if measured_resolution.is_finite() && measured_resolution > arithmetic {
-        measured_resolution
-    } else {
-        arithmetic
-    }
+/// The smallest change of the inner objective that says something about `β`: the rounding of
+/// two evaluations whose terms do not cancel.
+pub(crate) fn joint_objective_roundoff_slack(old_objective: f64, trial_objective: f64) -> f64 {
+    64.0 * f64::EPSILON * (1.0 + old_objective.abs() + trial_objective.abs())
 }
 
 /// What one evaluation of the inner objective accumulates, as opposed to the
 /// value it returns, and the largest rounding that can produce (gam#2748).
 ///
-/// Rounding in a sum of `m` terms is at most `γ_m·Σ|terms|`. A backtracking ladder
-/// far outside the quadratic model's validity shows a discrepancy that does not
-/// decay either, and [`ObjectiveResolutionWitness`] would read that model error as
-/// rounding: one such ladder claimed `9.7e8` for an objective of `2.0e3`, and then
-/// accepted a step that raised it by `8e8`. No claim above this bound can be true.
+/// Rounding in a sum of `m` terms is at most `γ_m·Σ|terms|`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ObjectiveAccumulation {
     /// The likelihood's rows and the penalty's own summands.
@@ -561,108 +518,6 @@ impl ObjectiveAccumulation {
                 + penalty_accumulations[1],
             logdet_roundoff: logdet_roundoffs[0] + logdet_roundoffs[1],
         }
-    }
-}
-
-/// The inner objective's evaluation resolution, measured on the trust region's own
-/// backtracking ladder (gam#2612).
-///
-/// The model's error `actual − predicted` falls at least as `‖δ‖²`, and as `‖δ‖³`
-/// for an exact Hessian. A discrepancy that survives a shrink of two decades is
-/// therefore no model error but what one evaluation carries in rounding, and no
-/// smaller change of `F` can be judged. A solve that never backtracks that far
-/// measures nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ObjectiveResolutionWitness {
-    /// The largest `‖δ‖` of this ladder and `|actual − predicted|` there.
-    coarsest_step_norm: f64,
-    coarsest_discrepancy: f64,
-    /// The smallest `‖δ‖` of this ladder and its discrepancy.
-    finest_step_norm: f64,
-    finest_discrepancy: f64,
-    /// The largest resolution any ladder of this solve has shown.
-    measured: f64,
-    /// The largest claim above its ceiling, with that ceiling (gam#2748).
-    refused: Option<(f64, f64)>,
-}
-
-/// The decades of step norm a ladder must span before its discrepancy says anything,
-/// and the rate the model's error falls at.
-const OBJECTIVE_RESOLUTION_LADDER_DECADES: f64 = 2.0;
-const OBJECTIVE_RESOLUTION_REMAINDER_EXPONENT: i32 = 2;
-
-impl ObjectiveResolutionWitness {
-    /// Record one trust-region attempt over a step of metric norm `step_norm`.
-    /// `accumulation` bounds the rounding it can carry.
-    pub(crate) fn observe(
-        &mut self,
-        step_norm: f64,
-        actual: f64,
-        predicted: f64,
-        accumulation: ObjectiveAccumulation,
-    ) {
-        if !(step_norm.is_finite() && step_norm > 0.0)
-            || !actual.is_finite()
-            || !predicted.is_finite()
-        {
-            return;
-        }
-        let discrepancy = (actual - predicted).abs();
-        if self.coarsest_step_norm == 0.0 || step_norm > self.coarsest_step_norm {
-            self.coarsest_step_norm = step_norm;
-            self.coarsest_discrepancy = discrepancy;
-        }
-        if self.finest_step_norm == 0.0 || step_norm < self.finest_step_norm {
-            self.finest_step_norm = step_norm;
-            self.finest_discrepancy = discrepancy;
-        }
-        if let Some(resolution) = self.ladder_verdict() {
-            let ceiling = accumulation.roundoff_ceiling();
-            if resolution <= ceiling {
-                self.measured = self.measured.max(resolution);
-            } else {
-                let worst = self.refused.map_or(0.0, |(claim, _)| claim);
-                if resolution > worst {
-                    self.refused = Some((resolution, ceiling));
-                }
-            }
-        }
-    }
-
-    /// Start a new ladder. Discrepancies at different `β` are not comparable; what the
-    /// solve has measured stays.
-    pub(crate) fn start_ladder(&mut self) {
-        self.coarsest_step_norm = 0.0;
-        self.coarsest_discrepancy = 0.0;
-        self.finest_step_norm = 0.0;
-        self.finest_discrepancy = 0.0;
-    }
-
-    /// The resolution this solve has measured, `0.0` before any ladder spanned enough.
-    pub(crate) fn measured(&self) -> f64 {
-        self.measured
-    }
-
-    /// The largest `(claim, ceiling)` the arithmetic cannot have produced.
-    pub(crate) fn refused(&self) -> Option<(f64, f64)> {
-        self.refused
-    }
-
-    /// The discrepancy at the finest step where it fell more slowly than the model's error.
-    fn ladder_verdict(&self) -> Option<f64> {
-        if !(self.coarsest_step_norm > 0.0 && self.finest_step_norm > 0.0) {
-            return None;
-        }
-        let ratio = self.finest_step_norm / self.coarsest_step_norm;
-        if !(ratio > 0.0 && ratio < 1.0) {
-            return None;
-        }
-        if -ratio.log10() < OBJECTIVE_RESOLUTION_LADDER_DECADES {
-            return None;
-        }
-        let remainder_bound =
-            self.coarsest_discrepancy * ratio.powi(OBJECTIVE_RESOLUTION_REMAINDER_EXPONENT);
-        (self.finest_discrepancy > remainder_bound).then_some(self.finest_discrepancy)
     }
 }
 

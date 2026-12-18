@@ -371,8 +371,7 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
     // centered contrast `eta_a = psi_a − mean(psi)` (which is then passed as
     // `aniso_log_scales`, already mean-zero). In the kernel argument these two
     // recombine. The Matérn design uses `x = r/ℓ` with the centered-contrast
-    // distance `r = √(Σ_a exp(2·eta_a)·h_a²)` (`aniso_distance_and_components`,
-    // `centered_aniso_metric_weights`), so
+    // distance `r = √(Σ_a exp(2·eta_a)·h_a²)` (`centered_aniso_metric_weights`), so
     //
     //   x² = r²/ℓ² = Σ_a exp(2·(psi_a − mean(psi)))·exp(2·mean(psi))·h_a²
     //              = Σ_a exp(2·psi_a)·h_a²,
@@ -613,9 +612,9 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             .expect("Matérn κ-derivative bundle")
             .implicit_operator
             .expect("design derivative operator");
-        let first = operator.materialize_first(0).expect("first derivative");
+        let first = operator.matrix(PsiDerivative::First(0)).expect("first derivative");
         let second = operator
-            .materialize_second_diag(0)
+            .matrix(PsiDerivative::Second(0, 0))
             .expect("second derivative");
         for i in 0..n {
             for j in 0..k {

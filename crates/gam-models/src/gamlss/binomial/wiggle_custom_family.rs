@@ -3,6 +3,9 @@
 // so `use super::*;` makes the sibling-concern symbols this module references
 // resolve through the parent namespace.
 use super::*;
+use gam_linalg::matrix::LinearOperator;
+
+jeffreys_information_forms!(BinomialLocationScaleWiggleFamily);
 
 impl crate::custom_family::JeffreysArming for BinomialLocationScaleWiggleFamily {
     fn with_jeffreys_armed(
@@ -177,7 +180,9 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
                 },
                 BlockWorkingSet::ExactNewton {
                     gradient: fast_atv(&basis[0], &score_w),
-                    hessian: SymmetricMatrix::Dense(xt_diag_x_dense(&basis[0], &curvature_w)?),
+                    hessian: SymmetricMatrix::Dense(
+                        DesignMatrix::from(basis[0].clone()).diag_xtw_x(&curvature_w)?,
+                    ),
                 },
             ],
         })
@@ -195,43 +200,9 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         )
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     joint_hessian_hooks!(stored: threshold_design, log_sigma_design);
 
-    fn joint_jeffreys_information_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 0)?.hessian(&designs).map(Some)
-    }
-
-    fn joint_jeffreys_information_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 1)?.hessian_along(&designs, d_beta_flat).map(Some)
-    }
-
-    fn joint_jeffreys_information_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 2)?
-            .hessian_along_both(&designs, d_beta_u_flat, d_betav_flat)
-            .map(Some)
-    }
+    jeffreys_information_hooks!();
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
         // Expected Fisher information override (gam#1020): observed-Hessian

@@ -303,7 +303,7 @@ impl BernoulliMarginalSlopeFamily {
         second_design: Option<&PsiDesignMap>,
         all_axes: bool,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let order = slots.len() + usize::from(all_axes);
         let mut maps = slots
@@ -547,7 +547,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let (p, r) = (slices.total, primary.total);
         if weight.dim() != (p, p) {
@@ -991,14 +991,15 @@ mod expected_information_2922_tests {
             let label = if flexible { "flexible" } else { "rigid" };
             let base_blocks = blocks_at(0.0);
             for (psi_i, psi_j, block_j, x_j) in [(0usize, 1usize, 0usize, &x_b), (0, 2, 1, &x_c), (2, 2, 1, &x_c)] {
-                let pair = family
-                    .psi_pair(&base_blocks, psi_i, psi_j)
-                    .expect("psi pair")
-                    .expect("the fixture axes move designs");
-                let along_pair = [Design(&pair.first), Design(&pair.second)];
+                let [first, second] =
+                    [psi_i, psi_j].map(|psi| axis_at(&family, &base_blocks, psi));
+                let second_design = family
+                    .psi_second_design(&base_blocks, &first, &second)
+                    .expect("second design");
+                let along_pair = [Design(&first), Design(&second)];
                 let what = format!("{label} d_psi{psi_j} d_psi{psi_i} I");
                 let value = family
-                    .expected_information(&states, &along_pair, pair.second_design.as_ref())
+                    .expected_information(&states, &along_pair, second_design.as_ref())
                     .expect("d2_psi I");
                 misses.extend(difference_misses(&what, &value, &|t| {
                     let (displaced, moved) = displaced_design(&family, &states, block_j, x_j, t);
@@ -1008,7 +1009,7 @@ mod expected_information_2922_tests {
                         .expect("displaced d_psi I")
                 }));
                 let drifts = family
-                    .expected_information_all_axes(&states, &along_pair, pair.second_design.as_ref())
+                    .expected_information_all_axes(&states, &along_pair, second_design.as_ref())
                     .expect("d2_psi D I");
                 assert_eq!(drifts.len(), p);
                 for (coefficient_axis, analytic) in drifts.iter().enumerate() {
@@ -1019,7 +1020,7 @@ mod expected_information_2922_tests {
                         analytic,
                         &|t| {
                             family
-                                .expected_information(&states_at(&(&beta + &(&unit * t))), &along_pair, pair.second_design.as_ref())
+                                .expected_information(&states_at(&(&beta + &(&unit * t))), &along_pair, second_design.as_ref())
                                 .expect("shifted d2_psi I")
                         },
                     ));

@@ -1,60 +1,14 @@
 use super::*;
 
-/// Collect the columns a parsed formula uses in a *factor-by-construction*
-/// role, so the untyped CSV/TSV/parquet-numeric loader can force them to a
-/// categorical encoding, which a data frame declares by its column types.
-///
-/// Only roles that are factors *regardless of the data's values* are included:
-///
-/// * `group(g)` / `factor(g)` random-effect terms
-///   ([`ParsedTerm::RandomEffect`]) — a grouping factor by construction.
-/// * a categorical / multinomial **response** column, when `response_is_categorical`.
-///
-/// Deliberately EXCLUDED so a genuinely-continuous integer covariate is never
-/// wrongly factorized:
-///
-/// * bare `+ x` linear terms ([`ParsedTerm::Linear`]) — role-ambiguous between a
-///   continuous slope and a factor main effect; the column kind alone
-///   disambiguates, exactly as today. A user who means a numeric-coded factor
-///   writes `factor(x)`.
-/// * smooth arguments `s(x)` / `te(x, z)` and a smooth's `by=` column — a smooth
-///   variable is numeric by construction, and `by=` may be a numeric
-///   varying-coefficient.
-fn collect_categorical_role_columns(terms: &[ParsedTerm], out: &mut BTreeSet<String>) {
-    for term in terms {
-        match term {
-            ParsedTerm::RandomEffect { name, .. } => {
-                out.insert(name.clone());
-            }
-            // Deliberately not categorical-by-role — see the doc comment above
-            // for why bare linear terms and smooth arguments are excluded.
-            ParsedTerm::Linear { .. }
-            | ParsedTerm::BoundedLinear { .. }
-            | ParsedTerm::Smooth { .. }
-            | ParsedTerm::Interaction { .. }
-            | ParsedTerm::NoIntercept => {}
-        }
-    }
-}
-
-/// Build the categorical-role column set for a fit (random-effect grouping
-/// columns plus a categorical/multinomial response) and load the dataset with
-/// those columns forced to a factor encoding. See
-/// [`collect_categorical_role_columns`] and
-/// `gam::data::load_dataset_projected_with_categorical_roles`.
-pub(crate) fn load_fit_dataset_with_roles(
+/// Load the `columns` of a file, or all of them if none is named, and read those in `factors` as
+/// labels although they may hold numbers.
+pub(crate) fn load_dataset_with_factors(
     path: &Path,
-    requested_columns: &[String],
-    parsed: &ParsedFormula,
-    response_is_categorical: bool,
+    columns: &[String],
+    factors: &BTreeSet<String>,
 ) -> Result<Dataset, gam::data::DataError> {
-    let mut roles = BTreeSet::<String>::new();
-    collect_categorical_role_columns(&parsed.terms, &mut roles);
-    if response_is_categorical {
-        roles.insert(parsed.response.clone());
-    }
-    let role_refs: std::collections::HashSet<&str> = roles.iter().map(String::as_str).collect();
-    load_dataset_auto_projected_with_categorical_roles(path, requested_columns, &role_refs)
+    let factors = factors.iter().map(String::as_str).collect();
+    gam::data::load_dataset_projected_with_categorical_roles(path, columns, &factors)
 }
 
 /// Load a dataset for a *post-fit diagnostic* command (diagnose / sample /

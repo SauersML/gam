@@ -45,11 +45,10 @@
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use gam_linalg::utils::splitmix64_hash;
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_math::probability::{
-    normal_cdf, normal_cdf_and_pdf, normal_logcdf, normal_logcdf_derivatives,
-    normal_logcdf_derivatives_through_sixth, normal_pdf,
-    signed_probit_logcdf_and_mills_ratio,
+    normal_cdf_and_pdf, normal_logcdf, normal_logcdf_derivatives,
+    normal_logcdf_derivatives_through_sixth, signed_probit_logcdf_and_mills_ratio,
 };
 use smallvec::SmallVec;
 
@@ -835,253 +834,6 @@ pub(crate) struct LogTailResidual {
     pub(crate) rounding: f64,
 }
 
-/// A calibration `P(a) = E[Φ(η(a, Z))]` at one intercept, read on its smaller
-/// tail (gam#3216, gam#3333) and held in log form (gam#3639).
-///
-/// `T = E[Φ(∓η)]` is `1 − P` on the survival side (`q ≥ 0`) and `P` on the
-/// complement side, summed from positive terms and never formed as `1 − P`.
-/// It is kept as `log T`, and the slopes as ratios to it: `P′/T` and `P″/T`.
-/// Every consumer reads a ratio — the log residual's `F′ = ∓P′/T`, and the
-/// implicit derivatives `a_u = −P_u/P′` in whatever unit the calibration is
-/// divided by ([`Self::density_in_unit`]) — so nothing needs `T` or `P′`
-/// themselves, which both underflow past `|q| ≈ 37.5` while their ratio stays
-/// of order `|q|`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CalibrationTail {
-    pub(crate) log_tail: f64,
-    pub(crate) density_ratio: f64,
-    pub(crate) density_slope_ratio: f64,
-    /// The terms summed into `T`, for its rounding.
-    pub(crate) summands: usize,
-    /// A bound on `T`'s error beyond the correctly rounded sum of its terms
-    /// (gam#3216, from PR #3374), RELATIVE to `T`: what the quadrature's windows
-    /// leave out under a Gaussian law, zero on a finite law. Every term is a
-    /// positive probability to its own relative accuracy. It is relative because
-    /// `T` itself is held only as `log T` (gam#3639), and the residual reads
-    /// exactly this ratio.
-    pub(crate) tail_rounding_ratio: f64,
-}
-
-impl CalibrationTail {
-    /// The log form of a tail summed in linear space: `log T`, `P′/T` and
-    /// `P″/T`, each one rounded operation on the sums. A tail above
-    /// [`LINEAR_RESIDUAL_FLOOR`] is summed linearly and reads it through here.
-    ///
-    /// `tail_rounding` is the route's own absolute bound on `T`, carried as
-    /// the ratio the residual reads; a route whose terms are each a positive
-    /// probability to their own relative accuracy passes `0.0`.
-    pub(crate) fn from_linear(
-        tail: f64,
-        density: f64,
-        density_slope: f64,
-        summands: usize,
-        tail_rounding: f64,
-    ) -> Self {
-        Self {
-            log_tail: tail.ln(),
-            density_ratio: density / tail,
-            density_slope_ratio: density_slope / tail,
-            summands,
-            tail_rounding_ratio: tail_rounding / tail,
-        }
-    }
-
-    /// The residual `log T − log Φ(∓q)` with its slopes: `T′ = ∓P′`,
-    /// `F′ = T′/T` and `F″ = T″/T − F′²`. Its rounding is the tail's own bound
-    /// relative to it plus the logarithms' ([`anchor_residual_rounding`]).
-    ///
-    /// A tail that underflowed to zero is `log T = −∞` (gam#3216, from PR
-    /// #3374): the residual keeps its sign, which is all the bracket of
-    /// [`solve_log_tail_root`] reads from it, with no finite slope and an
-    /// unbounded rounding, and the solve never accepts it. A far probe of the
-    /// bracket search therefore narrows the bracket instead of ending the
-    /// solve. Only a non-finite log tail, bound or slope, or a negative bound,
-    /// is refused; the caller checks `P′ > 0` at the root it accepts.
-    pub(crate) fn log_residual(
-        &self,
-        survival_side: bool,
-        log_target: f64,
-    ) -> Result<LogTailResidual, String> {
-        if self.log_tail == f64::NEG_INFINITY {
-            return Ok(LogTailResidual {
-                value: f64::NEG_INFINITY,
-                first: f64::NAN,
-                second: f64::NAN,
-                rounding: f64::INFINITY,
-            });
-        }
-        if !(self.log_tail.is_finite()
-            && self.tail_rounding_ratio.is_finite()
-            && self.tail_rounding_ratio >= 0.0
-            && self.density_ratio.is_finite()
-            && self.density_slope_ratio.is_finite())
-        {
-            return Err(format!(
-                "calibration tail has no resolvable log residual: log T={:e}, P'/T={:e}, \
-                 P''/T={:e}, tail_rounding/T={:e}",
-                self.log_tail,
-                self.density_ratio,
-                self.density_slope_ratio,
-                self.tail_rounding_ratio
-            ));
-        }
-        let sign = if survival_side { -1.0 } else { 1.0 };
-        let first = sign * self.density_ratio;
-        Ok(LogTailResidual {
-            value: self.log_tail - log_target,
-            first,
-            second: sign * self.density_slope_ratio - first * first,
-            rounding: self.tail_rounding_ratio
-                + anchor_residual_rounding(log_target, self.summands),
-        })
-    }
-
-    /// `P′/U` for a calibration divided by the unit `U = exp(log_unit)`:
-    /// `(P′/T)·exp(log T − log U)`, finite wherever `T` and `U` are within
-    /// the exponential's range of each other. At a root on the unit
-    /// [`CalibrationUnit`] fixes, `T = U` up to the root's residual, so the
-    /// exponent is that residual and the result is `P′/T` to within it; its
-    /// only rounding beyond the ratio's own is the exponential's argument,
-    /// `ε·(|log T| + |log U|)` absolute.
-    #[inline]
-    pub(crate) fn density_in_unit(&self, log_unit: f64) -> f64 {
-        self.density_ratio * (self.log_tail - log_unit).exp()
-    }
-}
-
-/// The running sums of a finite-law calibration tail
-/// `T = Σ_k w_k Φ(∓η_k)`, `P′ = Σ w φ(η)·η_a`, `P″ = Σ w φ(η)·(η_aa − η·η_a²)`
-/// (gam#3639), in linear space or by streaming log-sum-exp.
-///
-/// The linear pass is bitwise the sums every finite-law route formed before
-/// the log form. The log pass holds each term as
-/// `t_k = log w_k + log Φ(∓η_k)` against the running maximum `m`, adding
-/// `e_k = exp(t_k − m)` to the tail and `e_k·ρ_k·η_a` and
-/// `e_k·ρ_k·(η_aa − η·η_a²)` to the slopes, with `ρ_k = φ(η_k)/Φ(∓η_k)` the
-/// Mills ratio from the same `erfcx` evaluation as `log Φ`; a new maximum
-/// rescales all three sums by `exp(m_old − m_new) ≤ 1`. Then
-/// `log T = m + log Σ e`, `P′/T = Σ e·ρ·η_a / Σ e` and likewise `P″/T`, so no
-/// quantity ever leaves the range of its ratio to `T`. Nothing is stored per
-/// node, so a pass allocates nothing.
-pub(crate) struct CalibrationTailSum {
-    survival_side: bool,
-    log_space: bool,
-    log_max: f64,
-    tail: f64,
-    density: f64,
-    density_slope: f64,
-    summands: usize,
-}
-
-impl CalibrationTailSum {
-    fn new(survival_side: bool, log_space: bool) -> Self {
-        Self {
-            survival_side,
-            log_space,
-            log_max: f64::NEG_INFINITY,
-            tail: 0.0,
-            density: 0.0,
-            density_slope: 0.0,
-            summands: 0,
-        }
-    }
-
-    /// Add node `k`: weight `w_k`, index `η_k` and its first two intercept
-    /// derivatives.
-    #[inline]
-    pub(crate) fn push(&mut self, weight: f64, eta: f64, eta_a: f64, eta_aa: f64) {
-        if !self.log_space {
-            let tail_arg = if self.survival_side { -eta } else { eta };
-            let curvature = eta_aa - eta * eta_a * eta_a;
-            let pdf = normal_pdf(eta);
-            self.summands += 1;
-            self.tail += weight * normal_cdf(tail_arg);
-            self.density += weight * pdf * eta_a;
-            self.density_slope += weight * pdf * curvature;
-            return;
-        }
-        self.push_log_weight(weight.ln(), eta, eta_a, eta_aa);
-    }
-
-    /// [`Self::push`] with the node's weight given as its logarithm, for a
-    /// law whose weights may themselves be below `f64::MIN_POSITIVE`: a Gaussian
-    /// law's far out (gam#4504). A linear sum takes `exp(log_weight)`.
-    #[inline]
-    pub(crate) fn push_log_weight(&mut self, log_weight: f64, eta: f64, eta_a: f64, eta_aa: f64) {
-        if !self.log_space {
-            self.push(log_weight.exp(), eta, eta_a, eta_aa);
-            return;
-        }
-        self.summands += 1;
-        let tail_arg = if self.survival_side { -eta } else { eta };
-        let curvature = eta_aa - eta * eta_a * eta_a;
-        let (log_cdf, mills) = signed_probit_logcdf_and_mills_ratio(tail_arg);
-        let term = log_weight + log_cdf;
-        if term == f64::NEG_INFINITY {
-            // A zero weight or a tail that is exactly zero contributes nothing.
-            return;
-        }
-        if term > self.log_max {
-            let rescale = (self.log_max - term).exp();
-            self.tail *= rescale;
-            self.density *= rescale;
-            self.density_slope *= rescale;
-            self.log_max = term;
-        }
-        let scaled = (term - self.log_max).exp();
-        let scaled_density = scaled * mills;
-        self.tail += scaled;
-        self.density += scaled_density * eta_a;
-        self.density_slope += scaled_density * curvature;
-    }
-
-    fn finish(self) -> CalibrationTail {
-        let summands = self.summands;
-        if !self.log_space {
-            // The terms are each a positive probability to their own relative
-            // accuracy, so the sum carries no bound beyond the correctly
-            // rounded one (gam#3216, from PR #3374).
-            return CalibrationTail::from_linear(
-                self.tail,
-                self.density,
-                self.density_slope,
-                summands,
-                0.0,
-            );
-        }
-        CalibrationTail {
-            log_tail: self.log_max + self.tail.ln(),
-            density_ratio: self.density / self.tail,
-            density_slope_ratio: self.density_slope / self.tail,
-            summands,
-            tail_rounding_ratio: 0.0,
-        }
-    }
-}
-
-/// A calibration tail on `survival_side` from `visit`, which pushes every node of
-/// the law once into the sum it is handed (gam#3639).
-///
-/// The tail is summed in linear space; where it falls below
-/// [`LINEAR_RESIDUAL_FLOOR`] or leaves the finite range, `visit` runs once more
-/// into a log-space sum — the same rule and floor the declared-law anchor uses
-/// ([`anchor_log_residual`]), so the two forms agree to rounding wherever both
-/// are finite and the log form alone serves the deep tail. A `visit` that
-/// records per-node values must start its record afresh on each call.
-pub(crate) fn sum_calibration_tail<E>(
-    survival_side: bool,
-    mut visit: impl FnMut(&mut CalibrationTailSum) -> Result<(), E>,
-) -> Result<CalibrationTail, E> {
-    let mut linear = CalibrationTailSum::new(survival_side, false);
-    visit(&mut linear)?;
-    if linear.tail.is_finite() && linear.tail >= LINEAR_RESIDUAL_FLOOR {
-        return Ok(linear.finish());
-    }
-    let mut log_space = CalibrationTailSum::new(survival_side, true);
-    visit(&mut log_space)?;
-    Ok(log_space.finish())
-}
-
 /// The unit a probit calibration constraint `Σ_k w_k Φ(η_k) − Φ(q)` is
 /// written in (gam#3639): the smaller marginal tail `N = Φ(−|q|)`, fixed at
 /// the row's `q`.
@@ -1344,7 +1096,7 @@ pub(crate) fn anchor_residual_rounding(log_target: f64, nodes: usize) -> f64 {
 /// node term is a positive probability, so the sum keeps each term's relative
 /// accuracy; below this floor a term can have underflowed against a sum it is
 /// no longer negligible in, and the log-space form takes over.
-const LINEAR_RESIDUAL_FLOOR: f64 = 1e-250;
+pub(crate) const LINEAR_RESIDUAL_FLOOR: f64 = 1e-250;
 
 /// `log` of [`LINEAR_RESIDUAL_FLOOR`]: a target below it has its root there too.
 const LOG_LINEAR_RESIDUAL_FLOOR: f64 = -250.0 * std::f64::consts::LN_10;
@@ -2326,19 +2078,6 @@ impl AnchorTaylor {
         (parts[ANCHOR_TAYLOR_ORDER].abs() <= parts[1].abs()).then(|| parts.iter().rev().sum())
     }
 
-    /// `∂_q^i ∂_b^j α = i!·j!·c[i][j]` for any `i + j ≤ 5`. The table is
-    /// solved in density-normalized units, so every partial it holds stays
-    /// finite where each node's density underflows; a consumer that reads the
-    /// anchor's fifth order from here needs no linear-probability Jacobian
-    /// (gam#3639).
-    pub(crate) fn partial(&self, i: usize, j: usize) -> f64 {
-        assert!(
-            i + j <= ANCHOR_TAYLOR_ORDER,
-            "anchor Taylor table holds partials through total order {ANCHOR_TAYLOR_ORDER}, asked for ({i}, {j})"
-        );
-        FACTORIAL[i] * FACTORIAL[j] * self.coefficients[i][j]
-    }
-
     /// `α` over any carrier: the table composed with `(q − q*, b − b*)`.
     /// `delta_b` is the observed-slope carrier with its value channel zero.
     #[inline]
@@ -2515,15 +2254,20 @@ mod anchor_tests {
 
     // ── The smaller-tail log residual: its own rounding and underflow (gam#3216, PR #3374) ──
 
-    /// The survival-side calibration `T(α) = Φ(−α)` with root `α = q`, perturbed
-    /// by the factor `exp(±r)` on the side of the root it is evaluated on and
-    /// carrying `bound` as its rounding.
-    fn perturbed_survival_tail(alpha: f64, q: f64, r: f64, bound: f64) -> CalibrationTail {
-        let exact = normal_cdf(-alpha);
-        let above_target = exact.ln() > smaller_tail_log_target(q);
-        let factor = if above_target { r.exp() } else { (-r).exp() };
-        let density = normal_pdf(alpha);
-        CalibrationTail::from_linear(exact * factor, density, -alpha * density, 1, bound * exact)
+    /// The residual of the survival-side calibration `T(α) = Φ(−α)`, whose root is `α = q`,
+    /// perturbed by the factor `exp(±r)` on the side of the root it is evaluated on and carrying
+    /// `bound` as the tail's rounding.
+    fn perturbed_survival_residual(alpha: f64, q: f64, r: f64, bound: f64) -> LogTailResidual {
+        let log_target = smaller_tail_log_target(q);
+        let tail = normal_cdf(-alpha);
+        let shift = if tail.ln() > log_target { r } else { -r };
+        let hazard = normal_pdf(alpha) / tail;
+        LogTailResidual {
+            value: tail.ln() + shift - log_target,
+            first: -hazard,
+            second: hazard * (alpha - hazard),
+            rounding: bound + anchor_residual_rounding(log_target, 1),
+        }
     }
 
     /// gam#3216 (a), from PR #3374: the tail's own rounding bound enters the
@@ -2544,7 +2288,7 @@ mod anchor_tests {
             solve_log_tail_root(
                 q + 3.0,
                 true,
-                |alpha| perturbed_survival_tail(alpha, q, r, bound).log_residual(true, log_target),
+                |alpha| Ok(perturbed_survival_residual(alpha, q, r, bound)),
                 "perturbed survival tail",
                 String::new,
             )
@@ -2573,27 +2317,23 @@ mod anchor_tests {
     fn a_far_probe_whose_tail_underflows_keeps_the_bracket_3216() {
         let q = 5.0;
         let seed = 60.0;
-        let log_target = smaller_tail_log_target(q);
         assert_eq!(normal_cdf(-seed), 0.0, "the seed's tail must underflow");
-        let tail = |alpha: f64| perturbed_survival_tail(alpha, q, 0.0, 0.0);
+        let residual = |alpha: f64| perturbed_survival_residual(alpha, q, 0.0, 0.0);
+        assert_eq!(residual(seed).value, f64::NEG_INFINITY);
         let (root, evaluations) = solve_log_tail_root(
             seed,
             true,
-            |alpha| tail(alpha).log_residual(true, log_target),
+            |alpha| Ok(residual(alpha)),
             "underflowing survival tail",
             String::new,
         )
         .expect("the underflowed seed narrows the bracket instead of ending the solve");
-        let at_root = tail(root)
-            .log_residual(true, log_target)
-            .expect("finite residual at the root");
+        let at_root = residual(root);
         let root_resolution = 4.0 * at_root.rounding.max(ANCHOR_LOG_RESIDUAL_TOL) / at_root.first.abs();
         assert!(
             (root - q).abs() <= root_resolution,
             "root {root} vs {q} after {evaluations} evaluations (resolution {root_resolution:e})"
         );
-        let underflowed = tail(seed).log_residual(true, log_target).expect("a sign, not an error");
-        assert!(underflowed.value == f64::NEG_INFINITY && underflowed.rounding == f64::INFINITY);
     }
 
     // ── The closed-form implicit derivatives the table's orders ≤ 3 are pinned against ──

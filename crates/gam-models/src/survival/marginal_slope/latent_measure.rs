@@ -5,19 +5,15 @@
 //! score since #905: a Rao score test on `E[z|C]` and `Var(z|C)` over the
 //! marginal-index span, escalating to the conditional location-scale correction
 //! `ζ = (z − m(C))/√v(C)` when it fires, with rank inverse-normal and empirical
-//! fallbacks below it. The survival marginal-slope family ran *none* of it. It
-//! called `standardize_latent_z_with_policy` and nothing else, and under the
-//! default policy — `Frozen { mean: 0, sd: 1 }` — that transform is the
-//! identity: it checked, it warned, and it passed z through unchanged.
+//! fallbacks below it. The survival marginal-slope family needs the same gate.
 //!
-//! That is not a cosmetic gap. The survival row index is
-//! `η = q·c(g) + s(g)·z`, so a conditional shift `E[z|C] = m(C) ≠ 0` puts
-//! `s(g(C))·m(C)` into the *influence* channel `q` — the same `b(C)·m(C)`
-//! leakage the Bernoulli gate exists to remove, in a model whose whole point is
-//! that `q` is the marginal index. The pooled marginal gate cannot see it (the
-//! marginal law of z can be exactly N(0,1) while every conditional law is
-//! shifted), and rank-INT provably cannot fix it (no transform depending only on
-//! the marginal `F_Z` can enforce `E[T(Z)|C] ≡ const`).
+//! Its row index is `η = q·c(g) + s(g)·z`, so a conditional shift `E[z|C] = m(C)
+//! ≠ 0` puts `s(g(C))·m(C)` into the *influence* channel `q` — the same
+//! `b(C)·m(C)` leakage the Bernoulli gate exists to remove, in a model whose
+//! whole point is that `q` is the marginal index. The pooled marginal gate cannot
+//! see it (the marginal law of z can be exactly N(0,1) while every conditional
+//! law is shifted), and rank-INT provably cannot fix it (no transform depending
+//! only on the marginal `F_Z` can enforce `E[T(Z)|C] ≡ const`).
 //!
 //! This module is the survival caller of the *shared* gate
 //! ([`build_latent_measure_decision`]), not a second copy of it. The one thing
@@ -31,14 +27,13 @@
 //! kernel as the exact empirical latent measure. On the configurations the
 //! anchored frame does not yet serve (listed by
 //! [`anchored_kernel_unavailable_reason`]) the gate is still asked for
-//! [`EmpiricalLatentMeasureSupport::StandardNormalOnly`] and its residual
-//! verdict is routed through the spec's own [`LatentZCheckMode`].
+//! [`EmpiricalLatentMeasureSupport::StandardNormalOnly`].
 
 use super::*;
 
 use crate::bms::{
     EmpiricalLatentMeasureSupport, LatentLawConsumed, LatentMeasureCalibration, LatentMeasureKind,
-    LatentMeasureSpec, LatentZConditionalCalibration, build_latent_measure_decision,
+    LatentZConditionalCalibration, build_latent_measure_decision,
     empirical_measure_sensitivity::EmpiricalZGridBuild, estimated_latent_law,
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
@@ -192,7 +187,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
     // frame's own reason, never replaced by the closed form.
     let finite_law_requested = spec.declared_latent_law.is_some()
         || !matches!(
-            spec.latent_z_policy.latent_measure,
+            spec.latent_measure,
             LatentMeasureSpec::StandardNormal | LatentMeasureSpec::Auto { .. }
         );
     let frame_unavailable = anchored_kernel_unavailable_reason(spec);
@@ -245,7 +240,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
     let resolved = resolve_latent_score_calibration_from_parts(
         &spec.z,
         &spec.weights,
-        &spec.latent_z_policy,
+        spec.latent_measure,
         &marginal_design.design,
         local_context.as_ref(),
         support,
@@ -275,7 +270,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
 /// The gate itself, over exactly the things it reads.
 ///
 /// Split out from the spec-shaped entry point above so it is directly
-/// exercisable: the decision is about `z`, the weights, the policy, the marginal
+/// exercisable: the decision is about `z`, the weights, the law asked for, the marginal
 /// design and the context covariates, and nothing
 /// else about a survival term spec bears on it.
 pub(crate) struct ResolvedLatentScoreCalibration {
@@ -294,7 +289,7 @@ pub(crate) struct ResolvedLatentScoreCalibration {
 pub(crate) fn resolve_latent_score_calibration_from_parts(
     scores: &Array2<f64>,
     weights: &Array1<f64>,
-    policy: &LatentZPolicy,
+    measure: LatentMeasureSpec,
     marginal_design: &DesignMatrix,
     local_context: Option<&estimated_latent_law::LocalLawContext<'_>>,
     support: EmpiricalLatentMeasureSupport,
@@ -317,7 +312,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
         let mut decision = build_latent_measure_decision(
             &raw,
             weights,
-            policy,
+            measure,
             Some(conditioning.view()),
             local_context,
             support,
@@ -375,11 +370,11 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
     }
     if let Some(evidence) = joint_evidence {
         let (Some(context), LatentMeasureSpec::Auto { grid_size }) =
-            (local_context, policy.latent_measure)
+            (local_context, measure)
         else {
             return Err(
                 "survival marginal-slope: a score's law was found to move without the context or \
-                 the default policy it is estimated under"
+                 the default law it is estimated under"
                     .to_string(),
             );
         };
@@ -394,7 +389,6 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
             &conditioning,
             context.features,
             grid_size,
-            policy,
             evidence,
         )
         .map_err(|error| error.to_string())?;
@@ -526,7 +520,7 @@ fn calibration_label(calibration: &LatentMeasureCalibration) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bms::{LatentZCheckMode, LatentZNormalizationMode, MovingLawArm};
+    use crate::bms::MovingLawArm;
     use gam_linalg::matrix::DenseDesignMatrix;
 
     /// Deterministic standard normals (Box–Muller over splitmix64).
@@ -585,15 +579,6 @@ mod tests {
         )
     }
 
-    fn policy(latent_measure: LatentMeasureSpec) -> LatentZPolicy {
-        LatentZPolicy {
-            check_mode: LatentZCheckMode::WarnOnly,
-            normalization: LatentZNormalizationMode::Frozen { mean: 0.0, sd: 1.0 },
-            latent_measure,
-            ..LatentZPolicy::frozen_transformation_normal()
-        }
-    }
-
     fn location_scale() -> LatentMeasureSpec {
         LatentMeasureSpec::ConditionalLocationScale {
             grid_size: crate::bms::DEFAULT_EMPIRICAL_LATENT_GRID_SIZE,
@@ -611,7 +596,7 @@ mod tests {
         let resolved = resolve_latent_score_calibration_from_parts(
             &z,
             &weights,
-            &policy(location_scale()),
+            location_scale(),
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -674,7 +659,7 @@ mod tests {
         let resolved = resolve_latent_score_calibration_from_parts(
             &clean,
             &weights,
-            &policy(location_scale()),
+            location_scale(),
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -696,7 +681,7 @@ mod tests {
         let estimated = resolve_latent_score_calibration_from_parts(
             &clean,
             &weights,
-            &policy(LatentMeasureSpec::auto_default()),
+            LatentMeasureSpec::auto_default(),
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -730,7 +715,7 @@ mod tests {
         let error = match resolve_latent_score_calibration_from_parts(
             &z,
             &weights,
-            &policy(LatentMeasureSpec::auto_default()),
+            LatentMeasureSpec::auto_default(),
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -745,7 +730,7 @@ mod tests {
         let uncertified = resolve_latent_score_calibration_from_parts(
             &z,
             &weights,
-            &policy(LatentMeasureSpec::auto_default()),
+            LatentMeasureSpec::auto_default(),
             &design,
             None,
             EmpiricalLatentMeasureSupport::StandardNormalOnly,
@@ -774,7 +759,7 @@ mod tests {
         let adequate = resolve_latent_score_calibration_from_parts(
             &clean,
             &weights,
-            &policy(LatentMeasureSpec::auto_default()),
+            LatentMeasureSpec::auto_default(),
             &design,
             None,
             EmpiricalLatentMeasureSupport::StandardNormalOnly,
@@ -909,7 +894,7 @@ mod tests {
         let resolved = resolve_latent_score_calibration_from_parts(
             &two,
             &weights,
-            &policy(location_scale()),
+            location_scale(),
             &design,
             None,
             EmpiricalLatentMeasureSupport::Available,
@@ -965,7 +950,7 @@ mod tests {
         let routed = resolve_latent_score_calibration_from_parts(
             &moving,
             &weights,
-            &policy(LatentMeasureSpec::auto_default()),
+            LatentMeasureSpec::auto_default(),
             &design,
             Some(&context),
             EmpiricalLatentMeasureSupport::Available,
@@ -1005,7 +990,7 @@ mod tests {
         let joint = resolve_latent_score_calibration_from_parts(
             &departing,
             &weights,
-            &policy(LatentMeasureSpec::auto_default()),
+            LatentMeasureSpec::auto_default(),
             &design,
             Some(&context),
             EmpiricalLatentMeasureSupport::Available,

@@ -23,7 +23,7 @@ use crate::estimate::smoothing_correction::with_parabola;
 use crate::model_types::SmoothingCorrectionMethod;
 use crate::strength_average::{QuadraticFit, root_of_the_sum};
 use gam_linalg::faer_ndarray::fast_ata;
-use gam_linalg::matrix::{FiniteSignedWeightsView, LinearOperator};
+use gam_linalg::matrix::LinearOperator;
 
 /// How close the fit has to be to the averages of all `ln λ`, in their standard deviations. What the
 /// average is off by goes with the square of it.
@@ -122,8 +122,7 @@ pub(super) fn averaged_law(
     let failed = |reason: String| EstimationError::RemlOptimizationFailed(reason);
     let state = fit.state;
     let weights = state.start_curvature_weights()?;
-    let weights = FiniteSignedWeightsView::try_new(weights.view()).map_err(failed)?;
-    let information = LinearOperator::xt_diag_x_signed_op(state.x(), weights).map_err(failed)?;
+    let information = state.x().diag_xtw_x(&weights).map_err(failed)?;
     // At an unconstrained mode the gradient is zero.
     let no_step = Array1::<f64>::zeros(state.p);
     let searched = rho_covariance.nrows();

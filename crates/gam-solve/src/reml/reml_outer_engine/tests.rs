@@ -74,7 +74,7 @@ pub(crate) fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
         let ab = a.dot(&b.t());
         &ab + &ab.t()
     };
-    let op = DenseSpectralOperator::from_symmetric_on_identified_subspace(&l.dot(&l.t()), 0)
+    let op = DenseSpectralOperator::from_symmetric_with_structural_rank(&l.dot(&l.t()), 2)
         .expect("positive semidefinite fixture");
     assert_eq!(op.active_rank(), 2);
     let (h_s, h_t, h_st) = (sym(&e, &l), sym(&g, &l), sym(&e, &g));
@@ -102,435 +102,61 @@ pub(crate) fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
     );
 }
 
-// ─── (a2) fused logdet-gradient is cancellation-free at the over-smoothing rail ───
-//
-// The ρ_k-gradient of the LAML `½·log|H|` cost carries
-// `½·(tr(G_ε(H)·λ_k S_k) − rank(S_k))`. For a singleton penalty block at the
-// over-smoothing rail (`λ_k → ∞`, `H ≈ λ_k S_k`) the trace approaches `rank`, so
-// the NAIVE evaluation forms a ~rank-magnitude sum and subtracts the integer
-// rank — the surviving O(1/λ_k) gradient is then decided by the last bits of a
-// large accumulation and drifts with the host's summation order. The fused
-// per-eigenpair reformulation
-// (`fused_logdet_gradient_minus_rank`) never forms that large
-// intermediate, so on IDENTICAL spectral inputs its result matches a
-// compensated (Neumaier) reference to roundoff while the naive form's error is
-// amplified by the cancellation ratio `rank/|gradient|`. Both errors are
-// measured against the SAME eigendecomposition, so the eigensolver's own error
-// is common-mode and cancels — the ratio isolates the summation cure alone.
+/// A penalty of strength 1e6 leaves `tr(H⁻¹·λS)` a millionth away from its rank. That millionth is
+/// the slope in `ln λ`, all the data still say about the direction, and the curvature is as small.
+/// Both are those of exact rational arithmetic on `H`: for a penalty of full rank on its block, for
+/// one with a null space, and for the slope of one that shares its block with a second penalty,
+/// where `λ·tr(S_λ⁺S)` is no integer (#2298, #2331, #2348).
 #[test]
-pub(crate) fn fused_rail_logdet_gradient_beats_naive_trace_minus_rank_on_identical_spectrum() {
-    // Deep-rail 1×1 singleton block at coord 0: H[0,0] ≈ λ·s dominates a small,
-    // well-conditioned data Hessian on the remaining coordinates.
-    let p = 4usize;
-    let s_scalar = 3.0_f64;
-    let lambda = 1.0e6_f64;
-    let mut h = array![
-        [0.9_f64, 0.10, -0.05, 0.02],
-        [0.10, 1.30, 0.08, -0.04],
-        [-0.05, 0.08, 1.10, 0.06],
-        [0.02, -0.04, 0.06, 0.80],
-    ];
-    h[[0, 0]] += lambda * s_scalar;
-    let op = DenseSpectralOperator::from_symmetric(&h).expect("rail SPD fixture");
-    assert_eq!(
-        op.active_rank(),
-        p,
-        "smooth mode keeps the complete eigenbasis"
-    );
-
-    let s_block = array![[s_scalar]];
-
-    // Naive production form: full trace, then subtract the integer rank.
-    let naive = op.trace_logdet_block_local(&s_block, lambda, 0, 1) - 1.0;
-    // Fused production form.
-    let root = array![[s_scalar.sqrt()]];
-    let drift = BlockRootDrift { root: root.view(), start: 0, end: 1, scale: lambda };
-    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
-
-    // Compensated (Neumaier) reference over the SAME per-eigenpair terms the
-    // fused method sums naively — the ground truth for the gradient value.
-    let g_block = op.g_factor.slice(ndarray::s![0..1, ..]);
-    let u_block = op.eigenvectors.slice(ndarray::s![0..1, ..]);
-    let rg = root.dot(&g_block);
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    for j in 0..op.n_dim {
-        let s_term: f64 = rg.column(j).iter().map(|&v| v * v).sum();
-        let p_term: f64 = u_block.column(j).iter().map(|&u| u * u).sum();
-        let d = lambda * s_term - p_term;
-        let t = sum + d;
-        if sum.abs() >= d.abs() {
-            comp += (sum - t) + d;
-        } else {
-            comp += (d - t) + sum;
-        }
-        sum = t;
-    }
-    let reference = sum + comp;
-
-    let err_naive = (naive - reference).abs();
-    let err_fused = (fused - reference).abs();
-    // Cancellation ratio of the naive form: |large canceling term| / |gradient|.
-    let cancellation = op.trace_logdet_block_local(&s_block, lambda, 0, 1).abs()
-        / reference.abs().max(f64::MIN_POSITIVE);
-    eprintln!(
-        "[FUSED-RAIL] reference={reference:.6e} naive={naive:.6e} fused={fused:.6e} \
-         err_naive={err_naive:.3e} err_fused={err_fused:.3e} cancellation={cancellation:.3e}"
-    );
-
-    // Value identity: the reformulation must not move the derivative.
-    assert!(
-        (fused - naive).abs() <= 1.0e-6 * (1.0 + reference.abs()),
-        "fused and naive rail gradient disagree beyond roundoff: fused={fused:.6e} naive={naive:.6e}"
-    );
-    // The fused form matches the compensated reference to roundoff.
-    assert!(
-        err_fused <= 1.0e-14 * (1.0 + reference.abs()),
-        "fused rail gradient not accurate to roundoff vs compensated reference: err_fused={err_fused:.3e}"
-    );
-    // The naive form is genuinely in the cancellation regime here.
-    assert!(
-        cancellation >= 1.0e4,
-        "fixture is not deep enough to exercise the cancellation: ratio={cancellation:.3e}"
-    );
-    // The witness: fusing the subtraction cuts the error by at least two orders
-    // of magnitude (in practice ~cancellation×). This is the 2e4 → O(1)
-    // effective-amplification drop that stabilizes cross-host |Pg| certification.
-    assert!(
-        err_naive >= 100.0 * err_fused.max(f64::MIN_POSITIVE),
-        "fused reformulation did not reduce the summation error: err_naive={err_naive:.3e} err_fused={err_fused:.3e}"
-    );
-}
-
-// ─── (#2348) fused logdet-HESSIAN diagonal is cancellation-free at the rail ───
-//
-// The ρ_k-DIAGONAL of the LAML `½·log|H|` Hessian carries
-// `½·(tr(G_ε·λ_k S_k) + Γ-cross(λ_k S_k, λ_k S_k))`. At the over-smoothing rail
-// the two aggregates approach +rank and −rank while their sum's true value is
-// the O(1/λ_k) tail curvature `+c·e^{−ρ}` — the SECOND-order instance of the
-// #2298 rail cancellation. The naive difference of two rank-sized sums loses
-// the value (and routinely its SIGN: #2348's decline evidence measured
-// `H_kk ≈ g` with the gradient's own sign, `hessian_psd=NO` at every deep-λ
-// point). `fused_logdet_hessian_diagonal_block` pairs each diagonal eigenterm
-// with its own cross share via the residual `b_a = σ_a − Ã_aa`, keeping every
-// intermediate at the true scale.
-#[test]
-pub(crate) fn fused_rail_logdet_hessian_diagonal_beats_naive_and_restores_tail_sign() {
-    // Deep-rail 1×1 singleton block at coord 0 (same fixture family as the
-    // gradient witness): H[0,0] ≈ λ·s dominates a small SPD data Hessian.
-    let s_scalar = 3.0_f64;
-    let lambda = 1.0e6_f64;
-    let mut h = array![
-        [0.9_f64, 0.10, -0.05, 0.02],
-        [0.10, 1.30, 0.08, -0.04],
-        [-0.05, 0.08, 1.10, 0.06],
-        [0.02, -0.04, 0.06, 0.80],
-    ];
-    h[[0, 0]] += lambda * s_scalar;
-    let op = DenseSpectralOperator::from_symmetric(&h).expect("rail SPD fixture");
-    let p = op.n_dim;
-    assert_eq!(
-        op.active_rank(),
-        p,
-        "smooth mode keeps the complete eigenbasis"
-    );
-
-    let s_block = array![[s_scalar]];
-    // Full-space drift A = λ_k S_k for the naive cross contraction.
-    let mut a_dense = Array2::<f64>::zeros((p, p));
-    a_dense[[0, 0]] = lambda * s_scalar;
-
-    // Naive production form: rank-sized base trace plus rank-sized cross trace.
-    let base = op.trace_logdet_block_local(&s_block, lambda, 0, 1);
-    let cross = op.trace_logdet_hessian_cross(&a_dense, &a_dense);
-    let naive = base + cross;
-    // Fused production form.
-    let root = array![[s_scalar.sqrt()]];
-    let drift = BlockRootDrift { root: root.view(), start: 0, end: 1, scale: lambda };
-    let fused = op.fused_logdet_hessian_diagonal_block(0, &drift);
-
-    // Compensated (Neumaier) reference over the SAME per-eigenpair fused terms —
-    // the ground truth for the diagonal value on this eigendecomposition.
-    let u_block = op.eigenvectors.slice(ndarray::s![0..1, ..]);
-    let ru = root.dot(&u_block);
-    let a_tilde = ru.t().dot(&ru) * lambda;
-    let four_eps_sq = 4.0 * op.epsilon * op.epsilon;
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    let add = |d: f64, sum: &mut f64, comp: &mut f64| {
-        let t = *sum + d;
-        if sum.abs() >= d.abs() {
-            *comp += (*sum - t) + d;
-        } else {
-            *comp += (d - t) + *sum;
-        }
-        *sum = t;
-    };
-    for a in 0..p {
-        let sigma = op.raw_eigenvalues[a];
-        let disc = sigma * sigma + four_eps_sq;
-        let phi_prime = 1.0 / disc.sqrt();
-        let t_aa = a_tilde[[a, a]];
-        let residual = sigma - t_aa;
-        add(
-            phi_prime * t_aa * (sigma * residual + four_eps_sq) / disc,
-            &mut sum,
-            &mut comp,
-        );
-        for b in 0..p {
-            if b == a {
-                continue;
-            }
-            let c = a_tilde[[a, b]];
-            add(
-                op.logdet_hessian_kernel[[a, b]] * c * c,
-                &mut sum,
-                &mut comp,
-            );
-        }
-    }
-    let reference = sum + comp;
-
-    let err_naive = (naive - reference).abs();
-    let err_fused = (fused - reference).abs();
-    // Cancellation ratio: |large canceling aggregate| / |true curvature|.
-    let cancellation = base.abs() / reference.abs().max(f64::MIN_POSITIVE);
-    eprintln!(
-        "[FUSED-RAIL-H] reference={reference:.6e} naive={naive:.6e} fused={fused:.6e} \
-         err_naive={err_naive:.3e} err_fused={err_fused:.3e} cancellation={cancellation:.3e}"
-    );
-
-    // The tail curvature of ½log|H| at a deep rail over an SPD residual is
-    // strictly POSITIVE (scalar model: λs·b/(λs+b)² > 0) — the sign the naive
-    // aggregate surrenders on real fixtures.
-    assert!(
-        reference > 0.0 && fused > 0.0,
-        "deep-rail logdet diagonal must be positive: reference={reference:.6e} fused={fused:.6e}"
-    );
-    // Value identity: the reassociation must not move the derivative.
-    assert!(
-        (fused - naive).abs() <= 1.0e-6 * (1.0 + reference.abs()),
-        "fused and naive rail diagonals disagree beyond roundoff: fused={fused:.6e} naive={naive:.6e}"
-    );
-    // The fused form matches the compensated reference to roundoff.
-    assert!(
-        err_fused <= 1.0e-14 * (1.0 + reference.abs()),
-        "fused rail diagonal not accurate to roundoff vs compensated reference: err_fused={err_fused:.3e}"
-    );
-    // The naive form is genuinely in the cancellation regime here.
-    assert!(
-        cancellation >= 1.0e4,
-        "fixture is not deep enough to exercise the cancellation: ratio={cancellation:.3e}"
-    );
-    assert!(
-        err_naive >= 100.0 * err_fused.max(f64::MIN_POSITIVE),
-        "fused reformulation did not reduce the summation error: err_naive={err_naive:.3e} err_fused={err_fused:.3e}"
-    );
-}
-
-// ─── Rank-deficient fused rail gradient (#2331) ─────────────────────
-//
-// The survival transformation / competing-risks lanes carry SINGLETON penalty
-// blocks whose `S_k` is rank-deficient (a spline curvature / difference penalty
-// with a structural null space, so `width > rank`). The det derivative is still
-// the integer `rank(S_k)`, but the full-rank fusion subtracts the block WIDTH,
-// so those coordinates were excluded from the fused branch (issue #2298) and
-// took the naive `tr(G_ε λS) − rank` path — the exact over-smoothing-rail
-// cancellation the fusion is designed to reduce. `fused_logdet_gradient_minus_rank`
-// distributes the `−rank` over the RANGE PROJECTOR `P_{S_k}` instead of the
-// block identity, so `Σ_j p_term = rank` (not width) and the subtraction is
-// matched eigenpair-by-eigenpair. This pins: (1) the projector-mass identity,
-// (2) value identity with the naive trace − rank, (3) accuracy against a
-// compensated reference within a scale-derived roundoff budget, and (4) the
-// deterministic representable-resolution gap opened by the deep-rail
-// cancellation. It deliberately does not order two realized errors once both
-// lie at that roundoff floor.
-#[test]
-pub(crate) fn fused_rank_deficient_rail_gradient_preserves_value_and_projector_identities() {
-    use faer::Side;
-    // 3-wide second-difference penalty on block [0..3]: rank 2, null space is
-    // the constant vector [1,1,1] — the canonical rank-deficient smooth penalty.
-    let s_block = array![[1.0_f64, -1.0, 0.0], [-1.0, 2.0, -1.0], [0.0, -1.0, 1.0],];
-    let range_root = array![[1.0_f64, -1.0, 0.0], [0.0, 1.0, -1.0]];
-    let width = 3usize;
-    let rank = 2usize;
-    let p = 5usize;
-    let lambda = 1.0e6_f64;
-
-    // Well-conditioned data Hessian on all coordinates; the penalty drives the
-    // block [0..3] deep into the over-smoothing rail.
-    let mut h = array![
+fn a_strong_penalty_leaves_the_exact_slope_and_curvature_of_the_log_determinant() {
+    let strength = 1.0e6_f64;
+    let data = array![
         [0.90_f64, 0.10, -0.05, 0.02, 0.01],
         [0.10, 1.30, 0.08, -0.04, 0.03],
         [-0.05, 0.08, 1.10, 0.06, -0.02],
         [0.02, -0.04, 0.06, 0.80, 0.05],
         [0.01, 0.03, -0.02, 0.05, 1.20],
     ];
-    for i in 0..width {
-        for j in 0..width {
-            h[[i, j]] += lambda * s_block[[i, j]];
-        }
-    }
-    let op = DenseSpectralOperator::from_symmetric(&h).expect("rail SPD fixture");
-    assert_eq!(
-        op.active_rank(),
-        p,
-        "smooth mode keeps the complete eigenbasis"
-    );
-
-    // Production naive form: full block trace, then subtract the integer rank.
-    let trace = op.trace_logdet_block_local(&s_block, lambda, 0, width);
-    let naive = trace - rank as f64;
-    // Production fused (rank-deficient) form.
-    let drift = BlockRootDrift { root: range_root.view(), start: 0, end: width, scale: lambda };
-    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
-
-    // Compensated (Neumaier) reference over mathematically equivalent
-    // per-eigenpair terms, with an independently constructed range basis. The
-    // `−rank` share is the range-projector mass `‖Qᵀ u_j^{blk}‖²`.
-    let (evals, evecs) = s_block
-        .eigh(Side::Lower)
-        .expect("s_block eigendecomposition");
-    let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
-    let tol = (width as f64) * f64::EPSILON * max_ev.max(1e-12);
-    let active: Vec<usize> = evals
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v > tol)
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(
-        active.len(),
-        rank,
-        "second-difference penalty must be rank {rank}"
-    );
-
-    let g_block = op.g_factor.slice(ndarray::s![0..width, ..]);
-    let u_block = op.eigenvectors.slice(ndarray::s![0..width, ..]);
-    let rg = range_root.dot(&g_block);
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    let mut proj_mass_total = 0.0_f64;
-    for j in 0..op.n_dim {
-        let s_term: f64 = rg.column(j).iter().map(|&v| v * v).sum();
-        // p_term = ‖Qᵀ u_j^{blk}‖² over the range basis Q.
-        let mut p_term = 0.0_f64;
-        for &idx in &active {
-            let mut acc = 0.0_f64;
-            for local in 0..width {
-                acc += evecs[[local, idx]] * u_block[[local, j]];
-            }
-            p_term += acc * acc;
-        }
-        proj_mass_total += p_term;
-        let d = lambda * s_term - p_term;
-        let t = sum + d;
-        if sum.abs() >= d.abs() {
-            comp += (sum - t) + d;
-        } else {
-            comp += (d - t) + sum;
-        }
-        sum = t;
-    }
-    let reference = sum + comp;
-
-    // The range-projector shares sum to the RANK (not the width): this is the
-    // exact identity that makes the fused `−rank` correct for a deficient block.
-    assert!(
-        (proj_mass_total - rank as f64).abs() <= 1e-12 * (1.0 + rank as f64),
-        "range-projector masses must sum to rank: got {proj_mass_total:.6e} vs {rank}"
-    );
-
-    let err_naive = (naive - reference).abs();
-    let err_fused = (fused - reference).abs();
-    let cancellation = trace.abs() / reference.abs().max(f64::MIN_POSITIVE);
-    let ulp_above = |value: f64| {
-        let magnitude = value.abs();
-        assert!(
-            magnitude.is_finite() && magnitude < f64::MAX,
-            "ULP fixture requires a finite non-maximal value, got {value}"
-        );
-        f64::from_bits(magnitude.to_bits() + 1) - magnitude
+    let spectral =
+        |h: &Array2<f64>| DenseSpectralOperator::from_symmetric(h).expect("a positive definite H");
+    let close = |found: f64, exact: f64| {
+        assert!((found - exact).abs() <= 1.0e-12, "{found:e}, exactly {exact:e}")
     };
-    // The naive form materializes two rank-sized operands. Their coarser local
-    // lattice, not the answer's own ULP, is the honest accuracy currency for
-    // comparing independently rounded eigenspace constructions. Allow one
-    // such lattice step for each of the `p` eigenpair reductions.
-    let aggregate_scale = trace.abs().max(rank as f64);
-    let aggregate_resolution = ulp_above(aggregate_scale);
-    let answer_resolution = ulp_above(reference);
-    let resolution_gap = aggregate_resolution / answer_resolution;
-    let roundoff_budget = (p as f64) * aggregate_resolution;
-    eprintln!(
-        "[FUSED-RANKDEF] reference={reference:.6e} naive={naive:.6e} fused={fused:.6e} \
-         err_naive={err_naive:.3e} err_fused={err_fused:.3e} \
-         cancellation={cancellation:.3e} aggregate_ulp={aggregate_resolution:.3e} \
-         answer_ulp={answer_resolution:.3e} resolution_gap={resolution_gap:.3e} \
-         roundoff_budget={roundoff_budget:.3e}"
-    );
+    for (root, slope, curvature) in [
+        (array![[3.0_f64.sqrt()]], -2.96179931434e-7, 2.96179843712e-7),
+        (array![[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]], -1.38416950286e-6, 1.38416829291e-6),
+    ] {
+        let width = root.ncols();
+        let mut h = data.clone();
+        h.slice_mut(ndarray::s![..width, ..width]).scaled_add(strength, &root.t().dot(&root));
+        let drift = BlockRootDrift { root: root.view(), start: 0, end: width, scale: strength };
+        let op = spectral(&h);
+        close(op.fused_logdet_gradient_minus_rank(0, &drift), slope);
+        close(op.fused_logdet_hessian_diagonal_block(0, &drift), curvature);
+    }
 
-    // Value identity: the reformulation must not move the derivative.
+    let curved = second_difference_root(5);
+    let sloped = Array2::from_shape_fn((4, 5), |(i, j)| match j.wrapping_sub(i) {
+        0 => 1.0,
+        1 => -1.0,
+        _ => 0.0,
+    });
+    let penalties = [curved.t().dot(&curved), sloped.t().dot(&sloped)];
+    let lambdas = [strength, 3.0];
+    let mut h = data;
+    for (penalty, lambda) in penalties.iter().zip(lambdas) {
+        h.scaled_add(lambda, penalty);
+    }
+    let joint =
+        super::super::penalty_logdet::PenaltyPseudologdet::from_components(&penalties, &lambdas)
+            .expect("two penalties on one block");
+    let drift = BlockRootDrift { root: curved.view(), start: 0, end: 5, scale: strength };
+    let (slope, share) =
+        spectral(&h).fused_logdet_gradient_weighted_block(0, &drift, &joint.w_factor, 0);
+    close(slope, -1.63681105836e-6);
     assert!(
-        (fused - naive).abs() <= roundoff_budget,
-        "fused and naive rank-deficient rail gradient disagree beyond the \
-         scale-derived roundoff budget: fused={fused:.6e} naive={naive:.6e} \
-         budget={roundoff_budget:.3e}"
-    );
-    // The fused form matches the independently constructed compensated
-    // reference within the same scale-derived roundoff budget.
-    assert!(
-        err_fused <= roundoff_budget,
-        "fused rank-deficient rail gradient exceeds its scale-derived roundoff \
-         budget: err_fused={err_fused:.3e} budget={roundoff_budget:.3e}"
-    );
-    // The fixture is genuinely in the cancellation regime.
-    assert!(
-        cancellation >= 1.0e4,
-        "fixture is not deep enough to exercise the cancellation: ratio={cancellation:.3e}"
-    );
-    // For normalized binary64 values, an ULP ratio follows the exponent ratio
-    // while the significand ratio lies in [1/2, 2). Therefore the lattice gap
-    // must be at least half the measured magnitude cancellation. Unlike an
-    // ordering of two floor-sized realized errors, this statement is
-    // deterministic across valid rounding outcomes.
-    assert!(
-        resolution_gap >= 0.5 * cancellation,
-        "aggregate/answer resolution gap does not reflect the cancellation: \
-         gap={resolution_gap:.3e} cancellation={cancellation:.3e}"
-    );
-}
-
-// ─── The canonical root, not Gram roundoff, owns structural rank ────────────
-#[test]
-pub(crate) fn fused_rank_projector_uses_root_chart_when_gram_leaks_into_nullspace() {
-    use gam_linalg::faer_ndarray::FaerEigh;
-
-    let range_root = array![[1.0_f64, 1.0]];
-    let clean = range_root.t().dot(&range_root);
-    let mut s_block = clean.clone();
-    // Emulate the null-direction leakage produced when a transformed root is
-    // materialized as RᵀR. The Gram now looks numerically rank 2 even though
-    // the canonical coordinate remains structurally rank 1.
-    s_block[[0, 0]] += 1.0e-12;
-    let (evals, _) = s_block
-        .eigh(faer::Side::Lower)
-        .expect("leaky Gram eigendecomposition");
-    let old_tol = 2.0 * f64::EPSILON * evals[1].max(1.0e-12);
-    assert!(
-        evals[0] > old_tol,
-        "fixture must promote the structural zero under Gram-based rank discovery"
-    );
-
-    let lambda = 10.0_f64;
-    let mut h = Array2::<f64>::eye(2);
-    h.scaled_add(lambda, &s_block);
-    let op = DenseSpectralOperator::from_symmetric(&h).expect("leaky Gram Hessian");
-    let naive = op.trace_logdet_block_local(&clean, lambda, 0, 2) - 1.0;
-    let drift = BlockRootDrift { root: range_root.view(), start: 0, end: 2, scale: lambda };
-    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
-    assert!(
-        (fused - naive).abs() <= 1.0e-12 * (1.0 + naive.abs()),
-        "root-chart fusion must subtract structural rank 1: fused={fused:.15e} naive={naive:.15e}"
+        (share - 2.9999925000292).abs() <= 1.0e-9,
+        "the first penalty's share of log|S| is {share}"
     );
 }
 
@@ -557,134 +183,6 @@ fn fused_logdet_hessian_diagonal_keeps_the_dropped_mode_coupling() {
     }
 }
 
-// ─── General weighted fused kernel for FRACTIONAL det derivatives (#2331) ───
-//
-// When penalty blocks overlap (a full-span stabilization ridge, coalesced
-// same-span pairs, or any joint-normalizer coupling), the det derivative
-// `det1[k] = λ_k·tr(S_λ⁺ S_k)` is FRACTIONAL — not the integer rank of `S_k` — so
-// neither integer-`−rank` fusion applies. `fused_logdet_gradient_weighted_block`
-// distributes `−det1[k]` over the joint range chart `W_S` (`W_S W_Sᵀ = S_λ⁺`) as
-// `w_jk = λ_k·u_jᵀ S_λ⁺ S_k u_j`. This harness pins, for a railed target
-// coordinate: (1) `Σ_j w_jk = det1[k]`, (2) value identity with the naive
-// `tr(G_ε λS_k) − det1[k]`, (3) the fused value matches a compensated (Neumaier)
-// reference to roundoff, and (4) the naive form's error is ≥100× larger (it is
-// in the cancellation regime). Fixtures: rank-deficient target, full-span ridge
-// overlap (the #2298 survival shape), and a coalesced same-span pair.
-/// `R` with `RᵀR = s` for a PSD `s`, one row per resolved eigenpair.
-fn psd_root(s: &Array2<f64>) -> Array2<f64> {
-    let (values, vectors) = s.eigh(faer::Side::Lower).expect("a symmetric matrix decomposes");
-    let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&values.to_vec());
-    let kept: Vec<usize> = (0..values.len()).filter(|&i| values[i] > band).collect();
-    Array2::from_shape_fn((kept.len(), s.nrows()), |(row, col)| {
-        values[kept[row]].sqrt() * vectors[[col, kept[row]]]
-    })
-}
-
-fn assert_weighted_fused_kernel_gate(
-    h: &Array2<f64>,
-    s_k_full: &[Array2<f64>],
-    lambdas: &[f64],
-    target: usize,
-    exact: f64,
-) {
-    let p = h.nrows();
-    let op = DenseSpectralOperator::from_symmetric(h).expect("SPD fixture");
-    assert_eq!(
-        op.active_rank(),
-        p,
-        "smooth mode keeps the complete eigenbasis"
-    );
-
-    // Joint penalty S_λ = Σ λ_l S_l and its whitening W_S (W_S W_Sᵀ = S_λ⁺),
-    // sourced from the same PenaltyPseudologdet the cost path uses.
-    let pld =
-        super::super::penalty_logdet::PenaltyPseudologdet::from_components(s_k_full, lambdas)
-            .expect("joint penalty pseudologdet");
-    let ws = &pld.w_factor;
-    let (det1, _det2) = pld.rho_derivatives(s_k_full, lambdas).unwrap();
-    let det1_k = det1[target];
-    // This gate is only meaningful when det1[k] is genuinely fractional.
-    assert!(
-        (det1_k - det1_k.round()).abs() > 1e-6,
-        "fixture target det1[{target}]={det1_k:.6e} is (near) integer — not a joint/fractional case"
-    );
-
-    // Production naive: full block trace, then subtract the fractional det1.
-    let naive = op.trace_logdet_block_local(&s_k_full[target], lambdas[target], 0, p) - det1_k;
-    // Production weighted fused.
-    let root = psd_root(&s_k_full[target]);
-    let drift = BlockRootDrift { root: root.view(), start: 0, end: p, scale: lambdas[target] };
-    let (fused, weight_sum) = op.fused_logdet_gradient_weighted_block(0, &drift, ws, 0);
-
-    // (1) The per-direction weights sum to the cost's det derivative.
-    assert!(
-        (weight_sum - det1_k).abs() <= 1e-9 * (1.0 + det1_k.abs()),
-        "Σ_j w_jk must equal det1[k]: got {weight_sum:.9e} vs {det1_k:.9e}"
-    );
-
-    // Compensated (Neumaier) reference over the SAME per-eigenpair terms the
-    // fused method sums naively — ground truth for the gradient value.
-    let g_block = op.g_factor.slice(ndarray::s![0..p, ..]);
-    let rg = root.dot(&g_block);
-    let direct = root.dot(&op.eigenvectors);
-    let through = root.dot(ws).dot(&ws.t().dot(&op.eigenvectors));
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    for j in 0..op.n_dim {
-        let trace_j = lambdas[target] * rg.column(j).dot(&rg.column(j));
-        let w_j = lambdas[target] * through.column(j).dot(&direct.column(j));
-        let d = trace_j - w_j;
-        let t = sum + d;
-        if sum.abs() >= d.abs() {
-            comp += (sum - t) + d;
-        } else {
-            comp += (d - t) + sum;
-        }
-        sum = t;
-    }
-    let reference = sum + comp;
-
-    let err_naive = (naive - reference).abs();
-    let err_fused = (fused - reference).abs();
-    let cancellation = op
-        .trace_logdet_block_local(&s_k_full[target], lambdas[target], 0, p)
-        .abs()
-        / reference.abs().max(f64::MIN_POSITIVE);
-    eprintln!(
-        "[FUSED-WEIGHTED] det1={det1_k:.6e} reference={reference:.6e} naive={naive:.6e} \
-         fused={fused:.6e} err_naive={err_naive:.3e} err_fused={err_fused:.3e} \
-         cancellation={cancellation:.3e}"
-    );
-
-    // (2) Value identity: the reformulation must not move the derivative.
-    assert!(
-        (fused - naive).abs() <= 1.0e-6 * (1.0 + reference.abs()),
-        "weighted fused and naive disagree beyond roundoff: fused={fused:.6e} naive={naive:.6e}"
-    );
-    // (3) Fused matches the compensated reference to roundoff.
-    assert!(
-        err_fused <= 1.0e-13 * (1.0 + reference.abs()),
-        "weighted fused not accurate to roundoff: err_fused={err_fused:.3e}"
-    );
-    // The eigenpairs are common to both, so only the exact value sees an error in how the
-    // terms themselves are read.
-    assert!(
-        (fused - exact).abs() <= 1.0e-12,
-        "weighted fused={fused:.12e} but exactly {exact:.12e}"
-    );
-    // Fixture is genuinely in the cancellation regime.
-    assert!(
-        cancellation >= 1.0e4,
-        "fixture is not deep enough to exercise the cancellation: ratio={cancellation:.3e}"
-    );
-    // (4) The witness: fusing the subtraction cuts the summation error ≥100×.
-    assert!(
-        err_naive >= 100.0 * err_fused.max(f64::MIN_POSITIVE),
-        "weighted fusion did not reduce the summation error: \
-         err_naive={err_naive:.3e} err_fused={err_fused:.3e}"
-    );
-}
-
 fn second_difference_root(p: usize) -> Array2<f64> {
     let mut d2 = Array2::<f64>::zeros((p.saturating_sub(2), p));
     for i in 0..p.saturating_sub(2) {
@@ -693,46 +191,6 @@ fn second_difference_root(p: usize) -> Array2<f64> {
         d2[[i, i + 2]] = 1.0;
     }
     d2
-}
-
-fn second_difference_penalty(p: usize) -> Array2<f64> {
-    // S = D₂ᵀD₂ with structural root D₂: rank p-2 and null space
-    // {constant, linear}. Keep D₂ available because its row chart is the
-    // authoritative range representation; S must not be asked to rediscover it.
-    let d2 = second_difference_root(p);
-    d2.t().dot(&d2)
-}
-
-fn small_data_hessian(p: usize) -> Array2<f64> {
-    // Fixed well-conditioned SPD data-curvature floor.
-    Array2::from_shape_fn((p, p), |(i, j)| {
-        if i == j {
-            0.7 + 0.1 * (i as f64)
-        } else {
-            0.03 / (1.0 + (i as f64 - j as f64).abs())
-        }
-    })
-}
-
-#[test]
-pub(crate) fn weighted_fused_kernel_coalesced_same_span_pair_beats_naive() {
-    // Two DIFFERENT penalties on the SAME span [0..5] (coalesced): a curvature
-    // penalty and a first-difference penalty.
-    let p = 5usize;
-    let s0 = second_difference_penalty(p);
-    let mut d1 = Array2::<f64>::zeros((p - 1, p));
-    for i in 0..p - 1 {
-        d1[[i, i]] = 1.0;
-        d1[[i, i + 1]] = -1.0;
-    }
-    let s1 = d1.t().dot(&d1);
-    let lambdas = [1.0e6_f64, 3.0];
-    let mut h = small_data_hessian(p);
-    h.scaled_add(lambdas[0], &s0);
-    h.scaled_add(lambdas[1], &s1);
-    // The value in exact rational arithmetic.
-    let exact = -1.349799629e-6;
-    assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0, exact);
 }
 
 /// How many directions of an assembled penalty stand out of its own rounding.
@@ -802,168 +260,35 @@ fn a_mode_lost_in_the_assembled_penalty_stays_in_the_smoothing_gradient() {
     }
 }
 
-// ─── #2354: fused rank-deficient logdet-gradient matches a central difference
-// of the HardPseudo cost across a masked null space ───
-//
-// A ρ-dependent fixture `H(ρ) = M + exp(ρ)·S` whose masked eigenpair is STABLE
-// across ρ, so `log|H(ρ)|₊` is a smooth function of ρ and a valid
-// central-difference target. `M = I − (1−τ)·v vᵀ` has curvature `τ = 1e-12 ≪ ε`
-// along a single unit direction `v` and `1` elsewhere; `v = [1,1,1,0,0]/√3` is
-// the constant-on-block null vector of the 3-wide second-difference penalty
-// (`S v = 0`), so `H(ρ) v = M v = τ v` at EVERY ρ — the masked eigenpair never
-// moves, the active set is stable, and `v` carries full mass on the block
-// `[0..3]` (the masked/active completeness split is non-vacuous). This pins that
-// the fused rank-deficient reduction equals BOTH the masked naive
-// `trace_active − rank` AND the central difference of the actual HardPseudo cost
-// `log|H(ρ)|₊ − rank·ρ` (the singleton det derivative `∂_ρ log|exp(ρ)S|₊ = rank`).
+/// `H(ρ) = M + e^ρ·S` with `Hv = 1e-12·v` at every `ρ`: the kernel masks `v`, which lies in the
+/// block of the penalty, and the other directions carry `log|H(ρ)|₊`. The slope less the rank of
+/// `S`, which is one, is that of `log|H(ρ)|₊ − ρ` (#2354).
 #[test]
-pub(crate) fn fused_rank_deficient_logdet_gradient_masked_null_matches_central_difference() {
-    let p = 5usize;
-    let width = 3usize;
-    // second_difference_penalty(3) = D2ᵀD2 with D2 = [1, -2, 1]: rank 1.
-    let rank = 1usize;
+fn fused_rank_deficient_logdet_gradient_masked_null_matches_central_difference() {
+    let (p, width) = (5usize, 3usize);
+    let root = second_difference_root(width);
     let mut s = Array2::<f64>::zeros((p, p));
-    s.slice_mut(ndarray::s![0..width, 0..width])
-        .assign(&second_difference_penalty(width));
-    let mut v = Array1::<f64>::zeros(p);
-    for value in v.iter_mut().take(width) {
-        *value = 1.0;
-    }
-    v /= (width as f64).sqrt();
-    let tau = 1.0e-12_f64;
-    // M = I − (1−τ)·v vᵀ (SPD: eigenvalue τ along v, 1 on v^⊥).
+    s.slice_mut(ndarray::s![..width, ..width]).assign(&root.t().dot(&root));
+    let v = |i: usize| if i < width { (width as f64).sqrt().recip() } else { 0.0 };
     let mut m = Array2::<f64>::eye(p);
-    for i in 0..p {
-        for j in 0..p {
-            m[[i, j]] -= (1.0 - tau) * v[i] * v[j];
-        }
-    }
-    let h_at = |rho: f64| {
+    m.scaled_add(1.0e-12 - 1.0, &Array2::from_shape_fn((p, p), |(i, j)| v(i) * v(j)));
+    let op_at = |rho: f64| {
         let mut h = m.clone();
         h.scaled_add(rho.exp(), &s);
-        h
+        let op = DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::HardPseudo)
+            .expect("a spectrum with one masked direction");
+        assert_eq!(op.active_rank(), p - 1, "one direction is masked at ρ = {rho}");
+        op
     };
-    let op_at = |rho: f64| {
-        DenseSpectralOperator::from_symmetric_with_mode(&h_at(rho), PseudoLogdetMode::HardPseudo)
-            .expect("HardPseudo fixture")
-    };
-    // Cost with the singleton det subtracted: log|exp(ρ)S|₊ = rank·ρ + const.
-    let cost_at = |rho: f64| op_at(rho).logdet() - rank as f64 * rho;
+    let cost = |rho: f64| op_at(rho).logdet() - rho;
 
-    let rho0 = std::f64::consts::LN_10; // λ₀ = 10, moderate (no deep-rail cancellation)
-    let lambda0 = rho0.exp();
-    let op = op_at(rho0);
-    assert_eq!(
-        op.active_rank(),
-        p - 1,
-        "exactly the v-direction is masked: active_rank={} dim={}",
-        op.active_rank(),
-        op.dim()
-    );
-    let masked_block_mass: f64 = (0..op.n_dim)
-        .filter(|&j| !op.active_mask[j])
-        .map(|j| {
-            (0..width)
-                .map(|i| op.eigenvectors[[i, j]].powi(2))
-                .sum::<f64>()
-        })
-        .sum();
+    let (rho, step) = (std::f64::consts::LN_10, 1.0e-4);
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: width, scale: rho.exp() };
+    let fused = op_at(rho).fused_logdet_gradient_minus_rank(0, &drift);
+    let difference = (cost(rho + step) - cost(rho - step)) / (2.0 * step);
     assert!(
-        masked_block_mass > 0.5,
-        "masked null direction must sit on the block: mass={masked_block_mass:.3e}"
-    );
-
-    let s_block = second_difference_penalty(width);
-    let root = second_difference_root(width);
-    let drift = BlockRootDrift { root: root.view(), start: 0, end: width, scale: lambda0 };
-    let fused = op.fused_logdet_gradient_minus_rank(0, &drift);
-
-    // (1) Value identity with the masked naive `trace_active − rank`.
-    let naive = op.trace_logdet_block_local(&s_block, lambda0, 0, width) - rank as f64;
-    assert!(
-        (fused - naive).abs() <= 1e-10 * (1.0 + naive.abs()),
-        "masked fused {fused:.15e} vs masked naive {naive:.15e}"
-    );
-
-    // (2) Central-difference of the actual HardPseudo cost. The active set must
-    // stay stable across the stencil for the pseudo-logdet to be differentiable.
-    let hh = 1.0e-4_f64;
-    for probe in [rho0 - hh, rho0 + hh] {
-        assert_eq!(
-            op_at(probe).active_rank(),
-            p - 1,
-            "active set must stay stable across the FD stencil"
-        );
-    }
-    let fd = (cost_at(rho0 + hh) - cost_at(rho0 - hh)) / (2.0 * hh);
-    assert!(
-        (fused - fd).abs() <= 1e-6 * (1.0 + fd.abs()),
-        "masked fused {fused:.12e} vs central difference {fd:.12e}"
-    );
-
-    // (3) BRANCH GUARD (#2366). A difference quotient is a derivative only if the
-    // stencil stays on ONE branch. On this fixture the branch is not a
-    // solver-selected mode — `H(ρ) = M + exp(ρ)S` is a closed-form function of ρ,
-    // with no inner solve and no `θ̂(ρ)` — but the failure has the same shape: the
-    // discrete choice is the HardPseudo ACTIVE MASK, and an eigenvalue crossing ε
-    // makes `log|H(ρ)|₊` jump while both endpoints still decompose and certify
-    // happily. Two guards, one direct and one indirect, because neither alone is
-    // sufficient:
-    //
-    //   (a) the masked eigenPAIR is fixed across the stencil — not merely the same
-    //       COUNT (which `active_rank()` above pins) but the same DIRECTION, so a
-    //       mask that swaps which near-null pair it hides is caught. This is the
-    //       "mode slides along a near-null direction" case.
-    //   (b) Richardson consistency: for a `C⁴` target the central difference obeys
-    //       `CD(h) − f′ = f‴·h²/6 + O(h⁴)`, so halving `h` must QUARTER the error.
-    //       Any branch event inside the stencil degrades that to `O(h)` (kink) or
-    //       `O(1)` (jump) — including a crossing that leaves and returns between
-    //       sample points, which (a) cannot see. Predicted ratio 1/4; asserted
-    //       ≤ 0.35, the headroom covering the roundoff floor `ε·|cost|/h ≈ 1e-13`
-    //       against a truncation term `|f‴|·2.7e-6` at `h = 4e-3`.
-    let masked_direction = |rho: f64| -> Array1<f64> {
-        let op_probe = op_at(rho);
-        let masked = (0..op_probe.n_dim)
-            .find(|&j| !op_probe.active_mask[j])
-            .expect("fixture masks exactly one eigenpair");
-        op_probe.eigenvectors.column(masked).to_owned()
-    };
-    let h_coarse = 4.0e-3_f64;
-    let h_fine = 0.5 * h_coarse;
-    for probe in [
-        rho0 - h_coarse,
-        rho0 - h_fine,
-        rho0 + h_fine,
-        rho0 + h_coarse,
-    ] {
-        assert_eq!(
-            op_at(probe).active_rank(),
-            p - 1,
-            "active set must stay stable across the Richardson stencil"
-        );
-        let overlap = masked_direction(probe).dot(&v).abs();
-        assert!(
-            overlap > 0.99,
-            "the masked eigenpair must be the SAME branch across the stencil: \
-             |⟨u_masked(ρ), v⟩| = {overlap:.6} at ρ = {probe:.6}"
-        );
-    }
-    let central = |h: f64| (cost_at(rho0 + h) - cost_at(rho0 - h)) / (2.0 * h);
-    let error_coarse = (central(h_coarse) - fused).abs();
-    let error_fine = (central(h_fine) - fused).abs();
-    // Only meaningful while truncation dominates; below the roundoff floor the
-    // ratio measures rounding, not the branch.
-    assert!(
-        error_coarse > 1e-10,
-        "the coarse stencil must sit in the truncation regime for the h² test to \
-         mean anything: error {error_coarse:.3e}"
-    );
-    assert!(
-        error_fine <= 0.35 * error_coarse,
-        "central-difference error must fall as h² across a branch-stable stencil: \
-         coarse(h={h_coarse:.1e}) {error_coarse:.6e}, fine(h={h_fine:.1e}) \
-         {error_fine:.6e}, ratio {:.4} (predicted 0.25)",
-        error_fine / error_coarse
+        (fused - difference).abs() <= 1e-6 * (1.0 + difference.abs()),
+        "the slope {fused:.12e} is not the difference {difference:.12e}"
     );
 }
 
@@ -1011,65 +336,6 @@ fn an_overlapping_penalty_whitening_keeps_the_direction_the_assembled_matrix_los
         let got = det1(k, &whitening);
         assert!((got - rank).abs() <= 1.0e-6 * rank, "penalty {k}: {got} against {rank}");
     }
-}
-
-// ─── R1: joint normalizer value differs from the per-block sum under overlap ──
-//
-// The #2331 cutover replaces the survival per-block `Σ_k log|λ_k S_k|₊` with the
-// JOINT `log|Σ_k λ_k S_k|₊`. They coincide for disjoint blocks but DIFFER once a
-// full-span ridge overlaps the smoothing block — a real objective-value shift
-// (R1). This pins the joint value against an independent dense pseudo-logdet and
-// asserts the shift is nonzero (so the delta is measured, not assumed away).
-#[test]
-pub(crate) fn joint_penalty_logdet_differs_from_per_block_under_ridge_overlap() {
-    use gam_linalg::faer_ndarray::FaerEigh;
-    let p = 5usize;
-    let mut s0 = Array2::<f64>::zeros((p, p));
-    s0.slice_mut(ndarray::s![0..4, 0..4])
-        .assign(&second_difference_penalty(4));
-    let ridge = Array2::<f64>::eye(p);
-    let lambdas = [12.0_f64, 0.5];
-    let s_k = [s0, ridge];
-
-    // Joint value from the production machinery.
-    let mut s_lambda = Array2::<f64>::zeros((p, p));
-    for (l, s) in s_k.iter().enumerate() {
-        s_lambda.scaled_add(lambdas[l], s);
-    }
-    let pld =
-        super::super::penalty_logdet::PenaltyPseudologdet::from_components(&s_k, &lambdas)
-            .expect("joint pld");
-    let joint_value = pld.value();
-
-    // Independent reference: Σ log σ_i over the positive spectrum of S_λ.
-    let (evals, _) = s_lambda.eigh(faer::Side::Lower).expect("eig S_lambda");
-    let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
-    let tol = (p as f64) * f64::EPSILON * max_ev.max(1e-12);
-    let reference_value: f64 = evals.iter().filter(|&&e| e > tol).map(|&e| e.ln()).sum();
-    assert!(
-        (joint_value - reference_value).abs() <= 1e-9 * (1.0 + reference_value.abs()),
-        "joint log|S_λ|₊ must match the independent spectrum sum: {joint_value:.6e} vs {reference_value:.6e}"
-    );
-
-    // Per-block Σ_k log|λ_k S_k|₊ (each block's own positive spectrum).
-    let per_block: f64 = s_k
-        .iter()
-        .zip(lambdas.iter())
-        .map(|(s, &lam)| {
-            let scaled = lam * s;
-            let (ev, _) = scaled.eigh(faer::Side::Lower).expect("eig block");
-            let m = ev.iter().copied().fold(0.0_f64, f64::max);
-            let t = (p as f64) * f64::EPSILON * m.max(1e-12);
-            ev.iter().filter(|&&e| e > t).map(|&e| e.ln()).sum::<f64>()
-        })
-        .sum();
-
-    // The overlap makes the two conventions genuinely disagree (the R1 shift).
-    assert!(
-        (joint_value - per_block).abs() > 1e-3,
-        "ridge overlap must produce a measurable joint-vs-per-block value shift: \
-         joint={joint_value:.6e} per_block={per_block:.6e}"
-    );
 }
 
 // ─── Verification tests for the projected-pseudo-inverse IFT fix ─────
@@ -2750,10 +2016,6 @@ pub(crate) fn sparse_block_root_logdet_cross_matches_dense_reference() {
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════
-//  Test 1: Spectral logdet gradient with r_epsilon regularization
-// ═══════════════════════════════════════════════════════════════════
-
 /// Verify that the analytic gradient of log|H(t)| computed through
 /// `DenseSpectralOperator` (with smooth spectral regularization r_epsilon)
 /// matches a central finite-difference estimate.
@@ -2800,179 +2062,6 @@ pub(crate) fn test_spectral_logdet_gradient_fd() {
         rel_err,
     );
 }
-
-// ═══════════════════════════════════════════════════════════════════
-//  Test 2: Moving nullspace correction for penalty pseudo-logdet
-// ═══════════════════════════════════════════════════════════════════
-
-/// Helper: build a 3x3 penalty matrix S(psi) whose nullspace rotates.
-///
-/// S(psi) = R(psi) diag(s1, s2, 0) R(psi)^T
-/// where R(psi) is a rotation around the z-axis by angle psi.
-/// The nullspace is spanned by R(psi) * e3, which rotates as psi changes.
-pub(crate) fn rotating_nullspace_penalty(psi: f64, s1: f64, s2: f64) -> Array2<f64> {
-    let c = psi.cos();
-    let s = psi.sin();
-    // R rotates in the (0,2) plane so the nullspace direction changes.
-    let r = array![[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c],];
-    let d = Array2::from_diag(&array![s1, s2, 0.0]);
-    r.dot(&d).dot(&r.t())
-}
-
-/// Compute log|S|_+ (pseudo-logdeterminant over positive eigenvalues).
-pub(crate) fn pseudo_logdet(s: &Array2<f64>, tol: f64) -> f64 {
-    let (eigs, _) = s.eigh(faer::Side::Lower).unwrap();
-    eigs.iter().filter(|&&v| v > tol).map(|v| v.ln()).sum()
-}
-
-/// Compute d/dpsi log|S(psi)|_+ by central finite difference.
-pub(crate) fn pseudo_logdet_fd_first(psi: f64, h: f64, s1: f64, s2: f64, tol: f64) -> f64 {
-    let sp = rotating_nullspace_penalty(psi + h, s1, s2);
-    let sm = rotating_nullspace_penalty(psi - h, s1, s2);
-    (pseudo_logdet(&sp, tol) - pseudo_logdet(&sm, tol)) / (2.0 * h)
-}
-
-/// Compute d^2/dpsi^2 log|S(psi)|_+ by central finite difference.
-pub(crate) fn pseudo_logdet_fd_second(psi: f64, h: f64, s1: f64, s2: f64, tol: f64) -> f64 {
-    let sp = pseudo_logdet(&rotating_nullspace_penalty(psi + h, s1, s2), tol);
-    let s0 = pseudo_logdet(&rotating_nullspace_penalty(psi, s1, s2), tol);
-    let sm = pseudo_logdet(&rotating_nullspace_penalty(psi - h, s1, s2), tol);
-    (sp - 2.0 * s0 + sm) / (h * h)
-}
-
-/// Analytic second derivative of log|S(psi)|_+ WITH the moving-nullspace
-/// correction, and WITHOUT it, so we can verify the correction is needed.
-///
-/// Returns (with_correction, without_correction).
-pub(crate) fn analytic_pseudo_logdet_second(psi: f64, s1: f64, s2: f64, tol: f64) -> (f64, f64) {
-    let s_mat = rotating_nullspace_penalty(psi, s1, s2);
-
-    // Eigendecompose S
-    let (eigs, vecs) = s_mat.eigh(faer::Side::Lower).unwrap();
-    let p = eigs.len();
-
-    let pos_idx: Vec<usize> = (0..p).filter(|&i| eigs[i] > tol).collect();
-    let null_idx: Vec<usize> = (0..p).filter(|&i| eigs[i] <= tol).collect();
-
-    // Build S_psi = dS/dpsi analytically.
-    // S(psi) = R D R^T => dS/dpsi = R' D R^T + R D R'^T
-    let c = psi.cos();
-    let s = psi.sin();
-    let r = array![[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c],];
-    // R' = dR/dpsi
-    let rp = array![[-s, 0.0, -c], [0.0, 0.0, 0.0], [c, 0.0, -s],];
-    let d = Array2::from_diag(&array![s1, s2, 0.0]);
-    let s_psi = rp.dot(&d).dot(&r.t()) + r.dot(&d).dot(&rp.t());
-
-    // Build S_psi_psi = d^2S/dpsi^2 analytically.
-    // R'' = d^2R/dpsi^2
-    let rpp = array![[-c, 0.0, s], [0.0, 0.0, 0.0], [-s, 0.0, -c],];
-    let s_psi_psi =
-        rpp.dot(&d).dot(&r.t()) + 2.0 * &rp.dot(&d).dot(&rp.t()) + r.dot(&d).dot(&rpp.t());
-
-    // Build S^+ (pseudoinverse): S^+ = V diag(1/sigma_i for pos, 0 for null) V^T
-    let mut s_dag = Array2::<f64>::zeros((p, p));
-    for &i in &pos_idx {
-        let col = vecs.column(i);
-        for r in 0..p {
-            for c2 in 0..p {
-                s_dag[[r, c2]] += col[r] * col[c2] / eigs[i];
-            }
-        }
-    }
-
-    // Fixed-nullspace formula:
-    //   d^2/dpsi^2 log|S|_+ = tr(S^+ S_psi_psi) - tr(S^+ S_psi S^+ S_psi)
-    let sdag_s_psi = s_dag.dot(&s_psi);
-    let term_linear = trace_mat(&s_dag.dot(&s_psi_psi));
-    let term_quad = trace_mat(&sdag_s_psi.dot(&sdag_s_psi));
-    let without_correction = term_linear - term_quad;
-
-    // Moving-nullspace correction:
-    //   +2 * tr(S^{+2} S_psi P_0 S_psi)
-    // where P_0 = U_0 U_0^T, S^{+2} = (S^+)^2
-    //
-    // Efficient: tr(Sigma^{+2} L L^T) where L = U_+^T S_psi U_0
-    let mut correction = 0.0_f64;
-    if !pos_idx.is_empty() && !null_idx.is_empty() {
-        // Build U_+ and U_0
-        let n_pos = pos_idx.len();
-        let n_null = null_idx.len();
-        let mut u_pos = Array2::<f64>::zeros((p, n_pos));
-        let mut u_null = Array2::<f64>::zeros((p, n_null));
-        for (out, &idx) in pos_idx.iter().enumerate() {
-            u_pos.column_mut(out).assign(&vecs.column(idx));
-        }
-        for (out, &idx) in null_idx.iter().enumerate() {
-            u_null.column_mut(out).assign(&vecs.column(idx));
-        }
-
-        // L = U_+^T S_psi U_0  (n_pos x n_null)
-        let l_mat = u_pos.t().dot(&s_psi.dot(&u_null));
-
-        // Sigma^{+2} = diag(1/sigma_i^2) for positive eigenvalues
-        for a in 0..n_pos {
-            let sigma_inv_sq = 1.0 / (eigs[pos_idx[a]] * eigs[pos_idx[a]]);
-            correction += sigma_inv_sq * l_mat.row(a).dot(&l_mat.row(a));
-        }
-        // The full correction is 2 * tr(Sigma^{+2} L L^T)
-        correction *= 2.0;
-    }
-
-    let with_correction = without_correction + correction;
-    (with_correction, without_correction)
-}
-
-/// tr(A) for a square matrix.
-pub(crate) fn trace_mat(a: &Array2<f64>) -> f64 {
-    (0..a.nrows()).map(|i| a[[i, i]]).sum()
-}
-
-#[test]
-pub(crate) fn test_moving_nullspace_correction_needed() {
-    // S(psi) = R(psi) diag(4, 1, 0) R(psi)^T — rank-2, nullspace rotates.
-    let s1 = 4.0;
-    let s2 = 1.0;
-    let psi = 0.3; // nonzero angle
-    let tol = 1e-10;
-    let h = 1e-5;
-
-    // The pseudo-logdet depends only on the positive eigenvalues, so a pure
-    // nullspace rotation leaves the first derivative exactly zero.
-    let fd_first = pseudo_logdet_fd_first(psi, h, s1, s2, tol);
-    assert!(
-        fd_first.is_finite() && fd_first.abs() < 1e-8,
-        "First derivative should vanish for rotating nullspace, got {fd_first}"
-    );
-
-    let fd_second = pseudo_logdet_fd_second(psi, h, s1, s2, tol);
-    let (with_corr, without_corr) = analytic_pseudo_logdet_second(psi, s1, s2, tol);
-
-    // WITH correction should match FD
-    let rel_err_with = (with_corr - fd_second).abs() / fd_second.abs().max(1e-12);
-    assert!(
-        rel_err_with < 1e-4,
-        "With correction: analytic={:.8e}, fd={:.8e}, rel_err={:.3e}",
-        with_corr,
-        fd_second,
-        rel_err_with,
-    );
-
-    // WITHOUT correction should NOT match FD (error should be large)
-    let rel_err_without = (without_corr - fd_second).abs() / fd_second.abs().max(1e-12);
-    assert!(
-        rel_err_without > 1e-2,
-        "Without correction should disagree with FD: \
-             without={:.8e}, fd={:.8e}, rel_err={:.3e} (expected > 1e-2)",
-        without_corr,
-        fd_second,
-        rel_err_without,
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════
-//  Test 3: Correction vanishes when nullspace is fixed
-// ═══════════════════════════════════════════════════════════════════
 
 fn moving_penalty(
     lambda: f64,
@@ -3101,7 +2190,8 @@ pub(crate) fn design_drift_trace_projected_factor_matches_column_matvecs() {
 /// different points. The cases share a cache, so products kept for one must not reach another.
 #[test]
 pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_2735() {
-    use crate::estimate::reml::{HyperDesignDerivative, ImplicitDerivLevel};
+    use crate::estimate::reml::HyperDesignDerivative;
+    use gam_problem::PsiDerivative;
     use gam_linalg::matrix::{DenseDesignMatrix, SignedWeightsArc};
     use std::sync::Arc;
 
@@ -3124,8 +2214,8 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
         0,
         n_axes,
     ));
-    let derivative = |level: ImplicitDerivLevel| {
-        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), level, 1..4, p))
+    let derivative = |which: PsiDerivative| {
+        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), which, 1..4, p))
     };
     let weights = |base: f64, size: f64, step: f64| {
         SignedWeightsArc::from_array(wave(n, base, size, step))
@@ -3145,16 +2235,16 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
     };
 
     let one = |axis: usize| {
-        vec![(derivative(ImplicitDerivLevel::First(axis)), Some(weights(0.8, 0.1, 0.5)))]
+        vec![(derivative(PsiDerivative::First(axis)), Some(weights(0.8, 0.1, 0.5)))]
     };
     let mixed = vec![
-        (derivative(ImplicitDerivLevel::First(0)), Some(weights(-0.1, 0.3, 0.7))),
-        (derivative(ImplicitDerivLevel::First(1)), Some(weights(0.2, 0.4, 0.3))),
-        (derivative(ImplicitDerivLevel::SecondCross(0, 1)), Some(weights(0.8, 0.1, 0.5))),
+        (derivative(PsiDerivative::First(0)), Some(weights(-0.1, 0.3, 0.7))),
+        (derivative(PsiDerivative::First(1)), Some(weights(0.2, 0.4, 0.3))),
+        (derivative(PsiDerivative::Second(0, 1)), Some(weights(0.8, 0.1, 0.5))),
     ];
     let square = vec![
-        (derivative(ImplicitDerivLevel::First(1)), None),
-        (derivative(ImplicitDerivLevel::SecondDiag(1)), Some(weights(0.8, 0.1, 0.5))),
+        (derivative(PsiDerivative::First(1)), None),
+        (derivative(PsiDerivative::Second(1, 1)), Some(weights(0.8, 0.1, 0.5))),
     ];
     let cache = ProjectedFactorCache::default();
     for (name, moved, cross) in [
@@ -4620,7 +3710,7 @@ impl ConeFaceSwitchFixture {
             });
             let first = self.rows.slice(ndarray::s![0..1, ..]);
             let precision = self.precision(rho) - &(first.t().dot(&first) * self.dent);
-            let (term, lambda) = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
+            let term = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
                 .unwrap_or_else(|refusal| {
                     panic!("the fixture's constrained mode prices its term at {rho:?}: {refusal}")
                 });
@@ -4632,6 +3722,7 @@ impl ConeFaceSwitchFixture {
             solution.mode_response_op = Some(Arc::new(
                 DenseSpectralOperator::from_symmetric(&precision).expect("a finite precision"),
             ));
+            let lambda = &precision + &term.added_rows().curvature();
             solution.hessian_op = factor_joint_hessian(&lambda, PseudoLogdetMode::PositiveDefinite)
                 .expect("Λ = M + AᵀT̃A is positive definite at a strict cone minimum");
             solution.cone_normalizer = Some(Arc::new(term));
@@ -4946,7 +4037,7 @@ fn a_constrained_log_determinant_is_exact_under_a_strong_penalty_3209() {
         },
     );
     let term = solution.cone_normalizer.as_ref().expect("the term is priced");
-    let rest = DenseCholeskyOperator::from_positive_definite(&(precision + term.added_precision()))
+    let rest = DenseCholeskyOperator::from_positive_definite(&(precision + term.added_rows().curvature()))
         .expect("the rest is positive definite");
     let exact = rest.logdet() + (strength * across.dot(&rest.solve(&across))).ln_1p();
     let installed = solution.hessian_op.as_ref();

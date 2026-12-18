@@ -350,18 +350,15 @@ impl<'a> RemlState<'a> {
 
         // The eigensystem every step below reads: the block's directions `v_r`,
         // their curvatures `λ_r`, and the resolvent the mode and gap terms are
-        // built from. It is the criterion's own spectral operator for this ρ
-        // whenever the criterion priced one on the full frame. An `eigh` of the
+        // built from. They are the eigenpairs of the factorization the criterion
+        // is priced on, wherever it priced one on the full frame. An `eigh` of the
         // assembled `H` resolves each eigenvalue only to `O(ε·‖H‖)`; with one λ
         // railed, `‖H‖` is many orders above the soft modes this block lives
         // on, so that error is a visible fraction of `λ_r` and of `v_r`, and it
         // changes with the last bits of `H` from one inner solve to the next.
         // `Δ_b` then differs between two evaluations at the same ρ by far more
         // than the outer line search can resolve, and the BFGS continuation
-        // stalls on noise. The criterion's operator is priced from the root
-        // `B` with `H = BᵀB` when the assembled spectrum cannot resolve
-        // `log|H|` (#2644), which prices each soft mode to its own scale — the
-        // same eigenpairs the Laplace term was priced on.
+        // stalls on noise.
         //
         // Only a sparse-exact backend, or a spectral operator priced on an
         // active-constraint face's free basis, leaves no full-frame decision;
@@ -388,10 +385,6 @@ impl<'a> RemlState<'a> {
                         decision.operator.eigenvectors.clone()
                     }
                 };
-                log::trace!(
-                    "[#784] block eigensystem from the criterion's {:?} operator",
-                    decision.predicate,
-                );
                 (evals, evecs, null)
             }
             None => {
@@ -479,10 +472,7 @@ impl<'a> RemlState<'a> {
         // there (gaps down to 7e-4 on the fuzzer's `case45/binomial/n1000`).
         //
         // A position is a rank in ASCENDING eigenvalue order, not an index into
-        // `evals`: the criterion's operator above is an `eigh` of the assembled
-        // `H` (ascending) where that resolves `log|H|` and the root SVD
-        // (descending) where it does not (#2644), and the route can change
-        // between two ρ of one search.
+        // `evals`, whose order is that of the decomposition they come from.
         let ascending = ascending_spectral_order(&evals);
         let latched_quadrature = self
             .block_correction_axis_orders
@@ -1339,15 +1329,10 @@ fn oriented_block_axes(
 ///
 /// The latched Gauss-Hermite orders are bound to axis *positions*, so the
 /// position of each direction must be a property of the direction, not of the
-/// eigensolver that produced it. `eigh` of the assembled `H` returns ascending
-/// eigenvalues; the stacked-root SVD the criterion switches to once the
-/// assembled spectrum cannot resolve `log|H|` (#2644) returns descending ones.
-/// Ordered by index, the block's two axes traded their latched orders at that
-/// switch: on the prostate `s(pc1) + s(pc2)` binomial fit the 16-node rule
-/// moved to the axis certified at 9, `Δ_b` stepped by 1.2e-5 between
-/// `ρ₂ = 18.4366` and `18.4473` where its smooth variation is 1e-7, and the
-/// corrected BFGS continuation failed its line search on the step until
-/// `StepSizeTooSmall`.
+/// decomposition that produced it. Ordered by index, two axes of a block once
+/// traded their latched orders between two evaluations of one search: `Δ_b`
+/// stepped by 1.2e-5 where its smooth variation is 1e-7, and the line search
+/// failed on the step (#2644).
 ///
 /// This is the same comparator as the ascending spectral order the latch
 /// records its block positions in, so the admission's block is sorted before

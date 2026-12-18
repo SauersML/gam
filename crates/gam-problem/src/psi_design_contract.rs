@@ -221,73 +221,49 @@ impl CustomFamilyBlockPsiDerivative {
     }
 }
 
+/// A derivative of a design in the coordinates `ψ` that move it, by their places among the axes of
+/// one operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PsiDerivative {
+    First(usize),
+    /// In two coordinates, or twice in one.
+    Second(usize, usize),
+}
+
+/// The derivatives `∂X` of a design, as products and rows.
 pub trait CustomFamilyPsiDerivativeOperator: Send + Sync + Any {
-    fn as_any(&self) -> &dyn Any;
     fn n_data(&self) -> usize;
     fn p_out(&self) -> usize;
-    fn transpose_mul(
+    /// `(∂X)u`.
+    fn forward(
         &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError>;
-    fn forward_mul(&self, axis: usize, u: &ArrayView1<'_, f64>) -> Result<Array1<f64>, BasisError>;
-    fn transpose_mul_second_diag(
-        &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError>;
-    fn transpose_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError>;
-    fn forward_mul_second_diag(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         u: &ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, BasisError>;
-    fn forward_mul_second_cross(
+    /// `(∂X)ᵀv`.
+    fn transpose(
         &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<'_, f64>,
+        derivative: PsiDerivative,
+        v: &ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, BasisError>;
-    fn row_chunk_first(&self, axis: usize, rows: Range<usize>) -> Result<Array2<f64>, BasisError>;
-    /// Row `row` of [`Self::row_chunk_first`]. Override it to avoid the one-row matrix of the
-    /// default.
-    fn row_vector_first_into(
+    /// Some rows of `∂X`.
+    fn row_chunk(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
+        rows: Range<usize>,
+    ) -> Result<Array2<f64>, BasisError>;
+    /// One row of `∂X`. Override it where that needs no matrix of one row.
+    fn row_into(
+        &self,
+        derivative: PsiDerivative,
         row: usize,
         mut out: ArrayViewMut1<'_, f64>,
     ) -> Result<(), BasisError> {
-        let chunk = self.row_chunk_first(axis, row..row + 1)?;
-        out.assign(&chunk.row(0));
+        out.assign(&self.row_chunk(derivative, row..row + 1)?.row(0));
         Ok(())
     }
-    fn row_chunk_second_diag(
-        &self,
-        axis: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, BasisError>;
-    fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, BasisError>;
-
-    /// This operator as one that can form the dense derivative, if it can. It is for diagnostics,
-    /// tests and small data; fits use the products and row chunks above.
-    fn as_materializable(&self) -> Option<&dyn MaterializablePsiDerivativeOperator> {
-        None
+    /// `∂X` as a matrix, for small data. Fits use the products and the rows.
+    fn matrix(&self, derivative: PsiDerivative) -> Result<Array2<f64>, BasisError> {
+        self.row_chunk(derivative, 0..self.n_data())
     }
-}
-
-/// Forms `∂X/∂ψ` as a dense matrix, for diagnostics and small data. There is no dense second
-/// derivative: second-order code must use the row chunks and products of
-/// [`CustomFamilyPsiDerivativeOperator`].
-pub trait MaterializablePsiDerivativeOperator: CustomFamilyPsiDerivativeOperator {
-    fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, BasisError>;
 }

@@ -789,7 +789,7 @@ pub(crate) fn frozen_time_identification(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::test_support::skewed_latent_law;
     use super::*;
     use crate::custom_family::CustomFamily;
@@ -838,7 +838,9 @@ mod tests {
         DesignMatrix::from(Array2::from_shape_fn((ROWS, 3), |(row, k)| value(row, k)))
     }
 
-    fn family(law: Option<Arc<SurvivalLatentLaw>>) -> SurvivalMarginalSlopeFamily {
+    pub(in super::super) fn family(
+        law: Option<Arc<SurvivalLatentLaw>>,
+    ) -> SurvivalMarginalSlopeFamily {
         let marginal = Array2::from_shape_fn((ROWS, 2), |(row, col)| {
             if col == 0 { 1.0 } else { covariate(row) }
         });

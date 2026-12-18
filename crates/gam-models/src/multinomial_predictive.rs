@@ -1,728 +1,103 @@
-//! Posterior-predictive class probabilities for the penalized multinomial
-//! logit, computed as a RATIO OF NORMALISING CONSTANTS.
+//! Posterior mean class probabilities of the penalized multinomial logit, as a ratio of
+//! normalising constants.
 //!
-//! # Why this exists rather than integrating the Gaussian posterior
+//! The published estimand is `E[softmax(xᵀθ) | data]`. Integrating `softmax` over the Laplace
+//! Gaussian `N(θ̂, H⁻¹)` does not approximate it: that keeps the curvature half of the `O(n⁻¹)`
+//! correction to a posterior mean and drops the skewness half. On a (quasi-)separated fit the two
+//! are large and of opposite sign. The likelihood is flat toward more separation and steep away
+//! from it, while a symmetric Gaussian puts half its mass where the likelihood has excluded it,
+//! and `softmax` turns that mass into flattened probabilities.
 //!
-//! The published estimand is the posterior mean probability
-//! `E[softmax(x'β) | data]`.  The obvious implementation — approximate the
-//! posterior of `β` by the Laplace Gaussian `N(β̂, H⁻¹)` and integrate `softmax`
-//! against it — is **not a valid approximation of that estimand**, and the
-//! failure is not small.
-//!
-//! Write the posterior mean of any positive functional `g(β)` as a ratio of
-//! integrals.  Laplace applied SEPARATELY to numerator and denominator (the
-//! "fully exponential" form of Tierney and Kadane) has its `O(n⁻¹)` errors
-//! cancel between the two, leaving `O(n⁻²)`.  Integrating `g` against the
-//! Gaussian instead keeps only the CURVATURE half of the `O(n⁻¹)` correction
-//! (`½ tr(H⁻¹ ∇²g)`) and silently drops the SKEWNESS half, which comes from the
-//! third derivative of the log-posterior.  On a well-conditioned fit the two
-//! halves are both small and nobody notices.  On a (quasi-)separated
-//! multinomial they are not small and they have opposite signs: the likelihood
-//! is flat toward more separation and steep away from it, so the true posterior
-//! is strongly skewed toward LARGER `|η|`, while the symmetric Gaussian puts
-//! half of its mass on the side the likelihood has already excluded.  `softmax`
-//! is concave along the winning coordinate, so that misplaced mass converts
-//! directly into under-confidence: right argmax, flattened probabilities.
-//!
-//! For `g = p_c(x) = P(new row at x is class c | β)` the ratio is not merely a
-//! device — it is exactly the posterior predictive, because the extra row's
-//! likelihood factor IS the functional being averaged:
+//! A class probability is itself a likelihood factor, so its posterior mean is exactly the ratio
 //!
 //! ```text
-//!     E[p_c(x) | D]  =  Z(D ∪ {(x, c)}) / Z(D)
+//!     E[p_c(x)] = Z(D ∪ {(x, c)}) / Z(D)
+//!               ≈ exp(L⁺(θ̂⁺) − L(θ̂)) · sqrt(det H / det H⁺)
 //! ```
 //!
-//! with `Z` the posterior normalising constant.  Approximating each `Z` by
-//! Laplace at its own mode gives
+//! with each `Z` by Laplace at its own mode. The `O(n⁻¹)` errors cancel between the two and leave
+//! `O(n⁻²)` (the fully exponential form of Tierney and Kadane). Two more rows instead of one give
+//! `E[p_c(x)·p_d(x)]`. `Σ_c E[p_c(x)] = 1` holds for the integrals, so what the computed sum
+//! misses of one is an error every prediction row measures of itself
+//! ([`MultinomialPredictiveMoments::mass_defect`]).
+//!
+//! # The prior is weight on the rows
+//!
+//! The fit maximises `ℓ(θ) − ½θᵀS_λθ + Φ(θ)`, with `Φ = ½ log det ZᵀXᵀW(θ)XZ` the Jeffreys prior
+//! on the directions `Z` that no penalty reaches. The curvature of `Φ` at the mode is indefinite
+//! on ordinary data, so its quadratic model is no density and has no normalising constant. Its
+//! gradient is that of observations. With `H_i` the covariance of row `i`'s logits along `Z`, and
+//! `h_i = tr(W_iH_i)` its leverage, `∇Φ(θ̂)` is the score of
 //!
 //! ```text
-//!     E[p_c(x)] ≈ exp( L⁺(β̂⁺) − L(β̂) ) · sqrt( det H / det H⁺ )
+//!     ½ p_a (e_a − p)ᵀH_i(e_a − p) + ½ h_i p_a / (K − 1)   observations of class a at row i.
 //! ```
 //!
-//! where `L` is the penalized log-posterior, `β̂⁺` the mode with the extra row
-//! present, and `H`, `H⁺` the corresponding negative Hessians.  The `(2π)^{d/2}`
-//! factors cancel exactly (same dimension on both sides).
+//! Two classes get `h_i/2` each, Firth's correction. Where the rows are groups with their own
+//! parameters every class of a group gets one half, and `Φ` is exactly the log likelihood of these
+//! observations. Row `i` has `h_i·K/(2(K − 1))` of them, and with the prior carried as that weight
+//! every objective below is concave and has a proper posterior. The prior of the fit fades where the
+//! data say enough about a direction, and `H_i` with it.
 //!
-//! The identity `Σ_c E[p_c(x)] = 1` is exact for the true integrals, so the
-//! deviation of the computed `Σ_c` from one is a MEASURED accuracy statement
-//! about this approximation, available at every prediction row and requiring no
-//! reference. Every row publishes its renormalised mean together with that
-//! defect (see [`MultinomialPredictiveMoments::mass_defect`]), and the decisions
-//! it drives are per row: a `(1 − α)` interval is declined exactly on the rows
-//! whose missing mass exceeds `α`.
+//! # No label enters
 //!
-//! The same machinery supplies the second moments the standard-error surface
-//! consumes, with two extra rows instead of one:
+//! `θ̂` is stationary, so in the offset `o = θ − θ̂` the linear terms cancel:
 //!
 //! ```text
-//!     E[p_c(x) · p_d(x)]  =  Z(D ∪ {(x, c), (x, d)}) / Z(D)
+//!     L(θ̂ + o) − L(θ̂) = −Σ_i v_i·[log Σ_k p_ik e^{δ_ik} − Σ_k p_ik δ_ik] − ½ oᵀS_λo,
 //! ```
 //!
-//! # Cost
+//! with `δ_i` the change of row `i`'s logits, `p_i` its probabilities at the mode and `v_i` its
+//! weight. Every term is of the size of the difference itself, so a large `S_λ` or a large
+//! likelihood leaves no rounding in the ratio.
 //!
-//! One warm-started Newton solve per (row, class), plus `K(K+1)/2` more per row
-//! when second moments are requested. Every objective is expanded around the
-//! published mode `β̂` as `ℓ(θ) + s(β̂)ᵀo − ½ oᵀ Q o`, with `o = θ − β̂` and
-//! `s = −∇ℓ`, so its curvature is `XᵀW(θ)X + Q` plus the extra rows' (see
-//! [`MultinomialPredictiveModel::terminal_precision`] for `Q`). Where `Q` is
-//! positive definite every augmented objective is strictly concave, so Newton
-//! with backtracking is unconditionally safe. A fitted extra term brings the
-//! second-order completion `−½ tr(K H''[e_a, e_b])`, which is indefinite in
-//! general, so `Q` need not be positive definite, and where it is not the
-//! second-order posterior is improper. `predictive_moments` therefore certifies
-//! `Q` against its rounding band before any solve and integrates it only where it
-//! is positive definite (see `terminal_precision` for what it does otherwise), so
-//! the Cholesky refusal in `augmented_mode` is a numerical exit only. Each Newton
-//! iteration is `O(n·M²·P²)` for the curvature (as `M(M+1)/2` GEMMs) and
-//! `O(d³)` for the factorisation, so the whole predictive is
-//! `O(R·K·iters·(n M² P² + d³))`. The `R` prediction rows are independent and
-//! run in parallel.
-//!
-//! On the fixture this exists for that is a large improvement, not a cost: the
-//! Smolyak integrator it replaces spent ~930 s on one penguins prediction
-//! block, because its level requirement grows with exactly the posterior width
-//! that makes the Gaussian wrong in the first place, while the same block here
-//! is `n = 228`, `P = 37`, `M = 2` — under a second. The scaling is different
-//! in kind, though, and worth stating plainly: this method's cost grows with
-//! the TRAINING size, which the Gaussian route's did not, because evaluating a
-//! posterior away from its mode is what the Gaussian route was avoiding by
-//! being wrong.
+//! One Newton solve per (row, class) costs `O(n·M²P² + (MP)³)` an iteration, with `M = K − 1`, and
+//! second moments take `K(K + 1)/2` more solves a row. The prediction rows run in parallel.
 
 use crate::model_types::EstimationError;
-use crate::multinomial_reml::multinomial_logit_probabilities_into;
-use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2};
+use crate::vector_response::MultinomialLogitLikelihood;
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerCholeskyFactor};
+use gam_linalg::roundoff::accumulation_growth;
+use gam_solve::pirls::dense_block_xtwx;
+use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayViewMut1, Axis, s};
 use rayon::prelude::*;
 
-/// The training data and penalty a saved multinomial model needs in order to
-/// evaluate its own log-posterior away from the mode.
-///
-/// A Laplace SUMMARY (`β̂`, `H⁻¹`) is not enough to compute a posterior mean:
-/// the summary is precisely the quadratic model whose inadequacy is the defect.
-/// The predictive therefore needs the likelihood itself, which means the rows.
+/// What a posterior mean needs of a fit. The likelihood itself is among it, and so are the training
+/// rows: the summary `(θ̂, H⁻¹)` is the quadratic model whose inadequacy is the matter.
 #[derive(Debug, Clone, Copy)]
 pub struct MultinomialPredictiveModel<'a> {
-    /// Training design in the SAME (raw) basis as the saved coefficients and as
-    /// the design rebuilt for prediction, shape `(n, P)`.
+    /// Training design in the basis of the coefficients, `(n, P)`.
     pub training_design: ArrayView2<'a, f64>,
-    /// Training class index per row, values in `0..K`, aligned to
-    /// `class_levels`.
-    pub training_class_index: &'a [u32],
-    /// Training row weights, length `n`.
-    pub training_weights: ArrayView1<'a, f64>,
-    /// The joint penalty `S_λ` at the selected smoothing parameters, in the
-    /// stacked class-major coefficient order `θ[a·P + i] = β[i, a]`, shape
-    /// `(P·M, P·M)` with `M = K − 1`.
+    /// The weight of each training row and the prior's on it, `v_i` above.
+    pub row_weights: ArrayView1<'a, f64>,
+    /// `S_λ` at the selected smoothing parameters, `(M·P, M·P)`.
     pub joint_penalty: ArrayView2<'a, f64>,
-    /// Total class count `K` (the reference class `K − 1` carries `η ≡ 0`).
-    pub n_classes: usize,
-    /// The fitted objective's own terminal posterior precision at the published
-    /// mode, in the same stacked order, shape `(P·M, P·M)`. On a fit that armed a
-    /// proper prior it is `T = H + S_λ + H_Φ + completion`, the matrix the saved
-    /// covariance inverts. `None` when the fitted objective is `ℓ − ½θ'S_λθ`
-    /// itself.
-    ///
-    /// What the objective carries beyond the likelihood has curvature
-    /// `Q = T − Xᵀ W(β̂) X` at the mode: `S_λ` plus the extra term's `−∇²Φ(β̂)`.
-    /// Around `β̂`, `−½θ'S_λθ + Φ(θ)` is `s(β̂)ᵀo − ½ oᵀ Q o` to second order and up
-    /// to a constant, where `o = θ − β̂` and `s(β̂) = −∇ℓ(β̂)` is what the fit's
-    /// stationarity balances. So the predictive integrates `ℓ(θ) + s(β̂)ᵀo − ½ oᵀ Q o`,
-    /// and each ratio integrates the posterior the published coefficients belong to
-    /// (#1082). Without a fitted term `Q = S_λ`, and that objective is
-    /// `ℓ − ½θ'S_λθ` up to a constant.
-    ///
-    /// `Q` is formed once, as `T` less the likelihood curvature. It is never
-    /// rebuilt as `S_λ + (T − XᵀWX − S_λ)`: where `λ` is large `S_λ` dwarfs both
-    /// other terms, and that round trip leaves rounding at the scale of `S_λ` in
-    /// every precision the predictive factors.
-    ///
-    /// `Q` is integrated only where its spectrum certifies it positive definite
-    /// against its rounding band `p·ε·‖Q‖₂`. A negative direction makes the
-    /// second-order posterior improper, because `ℓ ≤ 0` while `−½ oᵀ Q o` grows
-    /// along it, and an unresolved one cannot be certified either way. Such a fit
-    /// has no second-order spread to publish: second moments decline with
-    /// `EstimationError::PredictiveIntervalsDeclined`, carrying `Q`'s inertia. The
-    /// point moments never need `T`, and integrate `ℓ − ½θ'S_λθ` with the measured
-    /// tilt, the published posterior with its extra term carried to first order.
-    pub terminal_precision: Option<ArrayView2<'a, f64>>,
+    /// The coefficients `θ̂[a·P + i]` of column `i` for the active class `a`. The logit of the last
+    /// class is zero.
+    pub mode: ArrayView1<'a, f64>,
 }
 
 /// Posterior-predictive moments at a block of prediction rows.
 #[derive(Debug, Clone)]
 pub struct MultinomialPredictiveMoments {
-    /// `E[p_c(x)]`, shape `(R, K)`, rows summing to one.
+    /// `E[p_c(x)]`, `(R, K)`, rows summing to one.
     pub class_mean: Array2<f64>,
-    /// `E[p_c(x) · p_d(x)]`, shape `(R, K, K)`, present only when second
-    /// moments were requested.
+    /// `E[p_c(x)·p_d(x)]`, `(R, K, K)`, where second moments were requested.
     pub class_second_moment: Option<Array3<f64>>,
-    /// Per-row `|Σ_c E[p_c] − 1|` BEFORE renormalisation — the approximation's
-    /// own measured error at that row, published beside the renormalised mean.
-    ///
-    /// It over-states the error that survives renormalisation. Two independent
-    /// fixtures measured by how much:
-    ///
-    /// ```text
-    ///   K = 3, p = 10, asymmetric quasi-separated, MCMC truth
-    ///       worst-row defect 1.37e-2   worst-row error after normalising 4.4e-3   (3.1x)
-    ///   K = 2, p = 2,  quasi-separated, exact 2-D quadrature truth
-    ///       worst-row defect 4.93e-3   worst-row error after normalising 5.2e-4   (9.5x)
-    /// ```
-    ///
-    /// No block of rows is refused on it. A `(1 − α)` interval cannot be certified
-    /// on a row whose missing mass exceeds `α`, so that row's interval is declined
-    /// and every other row's is published (#1082).
+    /// `|Σ_c E[p_c] − 1|` of each row before its mean is divided by the sum. No row is refused on
+    /// it. A `(1 − α)` interval cannot be certified on a row that misses more than `α`, so that
+    /// row's interval is declined and every other row's is published (#1082).
     pub mass_defect: Array1<f64>,
 }
 
-/// One extra observation appended to the training data: a design row and the
-/// class it is assigned.
-#[derive(Debug, Clone, Copy)]
-struct ExtraRow<'a> {
-    design: ArrayView1<'a, f64>,
-    class: usize,
-}
-
-/// The fitted quadratic `Q = T − XᵀW(β̂)X` and its inertia against its rounding
-/// band. See [`MultinomialPredictiveModel::terminal_precision`].
-struct FittedQuadratic {
-    quadratic: Array2<f64>,
-    positive: usize,
-    negative: usize,
-    unresolved: usize,
-    lowest_eigenvalue: f64,
-    rounding_band: f64,
-}
-
-impl<'a> MultinomialPredictiveModel<'a> {
-    fn active_classes(&self) -> usize {
-        self.n_classes.saturating_sub(1)
-    }
-
-    fn coefficient_dim(&self) -> usize {
-        self.training_design.ncols() * self.active_classes()
-    }
-
-    fn validate(&self) -> Result<(), EstimationError> {
-        let n = self.training_design.nrows();
-        let p = self.training_design.ncols();
-        let m = self.active_classes();
-        if self.n_classes < 2 {
-            crate::bail_invalid_estim!(
-                "multinomial predictive requires K >= 2 classes, got {}",
-                self.n_classes
-            );
-        }
-        if self.training_class_index.len() != n || self.training_weights.len() != n {
-            crate::bail_invalid_estim!(
-                "multinomial predictive training frame has {n} design rows, {} labels and {} \
-                 weights",
-                self.training_class_index.len(),
-                self.training_weights.len(),
-            );
-        }
-        if let Some(bad) = self
-            .training_class_index
-            .iter()
-            .find(|&&c| c as usize >= self.n_classes)
-        {
-            crate::bail_invalid_estim!(
-                "multinomial predictive training label {bad} is outside 0..{}",
-                self.n_classes
-            );
-        }
-        if self.training_weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
-            crate::bail_invalid_estim!(
-                "multinomial predictive training weights must be finite and non-negative"
-            );
-        }
-        if self.training_design.iter().any(|v| !v.is_finite()) {
-            crate::bail_invalid_estim!("multinomial predictive training design must be finite");
-        }
-        let d = p * m;
-        if self.joint_penalty.dim() != (d, d) {
-            crate::bail_invalid_estim!(
-                "multinomial predictive joint penalty is {}x{}, expected {d}x{d}",
-                self.joint_penalty.nrows(),
-                self.joint_penalty.ncols(),
-            );
-        }
-        if self.joint_penalty.iter().any(|v| !v.is_finite()) {
-            crate::bail_invalid_estim!("multinomial predictive joint penalty must be finite");
-        }
-        if let Some(terminal) = self.terminal_precision {
-            if terminal.dim() != (d, d) {
-                crate::bail_invalid_estim!(
-                    "multinomial predictive terminal precision is {}x{}, expected {d}x{d}",
-                    terminal.nrows(),
-                    terminal.ncols(),
-                );
-            }
-            if terminal.iter().any(|v| !v.is_finite()) {
-                crate::bail_invalid_estim!(
-                    "multinomial predictive terminal precision must be finite"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// `log Σ_k exp(η_k)` over the active logits plus the pinned reference `0`.
-    fn row_log_partition(eta: &[f64]) -> f64 {
-        let shift = eta.iter().copied().fold(0.0_f64, f64::max);
-        let mut total = (-shift).exp();
-        for &value in eta {
-            total += (value - shift).exp();
-        }
-        shift + total.ln()
-    }
-
-    fn row_eta(&self, design_row: ArrayView1<'_, f64>, theta: &[f64], eta: &mut [f64]) {
-        let p = self.training_design.ncols();
-        for (a, slot) in eta.iter_mut().enumerate() {
-            let block = &theta[a * p..(a + 1) * p];
-            *slot = design_row
-                .iter()
-                .zip(block.iter())
-                .map(|(x, b)| x * b)
-                .sum::<f64>();
-        }
-    }
-
-    /// The objective this predictive integrates, expanded around `anchor = β̂`:
-    /// `ℓ(θ) + tiltᵀo − ½ oᵀ Q o` with `o = θ − β̂` and `Q = self.joint_penalty`,
-    /// optionally with extra observations appended (see `terminal_precision`).
-    ///
-    /// See [`Self::stationarity_tilt`] for what the tilt is and why it is measured
-    /// rather than assumed.
-    fn log_posterior(
-        &self,
-        theta: &[f64],
-        extra: &[ExtraRow<'_>],
-        anchor: &[f64],
-        tilt: &[f64],
-    ) -> f64 {
-        let m = self.active_classes();
-        let mut eta = vec![0.0_f64; m];
-        let mut total = 0.0_f64;
-        for (row, &label) in self.training_class_index.iter().enumerate() {
-            let weight = self.training_weights[row];
-            if weight == 0.0 {
-                continue;
-            }
-            self.row_eta(self.training_design.row(row), theta, &mut eta);
-            let picked = if (label as usize) < m {
-                eta[label as usize]
-            } else {
-                0.0
-            };
-            total += weight * (picked - Self::row_log_partition(&eta));
-        }
-        for row in extra {
-            self.row_eta(row.design, theta, &mut eta);
-            let picked = if row.class < m { eta[row.class] } else { 0.0 };
-            total += picked - Self::row_log_partition(&eta);
-        }
-        let offset: Vec<f64> = theta
-            .iter()
-            .zip(anchor.iter())
-            .map(|(t, a)| t - a)
-            .collect();
-        let mut quadratic = 0.0_f64;
-        for (i, &oi) in offset.iter().enumerate() {
-            let mut acc = 0.0_f64;
-            for (j, &oj) in offset.iter().enumerate() {
-                acc += self.joint_penalty[[i, j]] * oj;
-            }
-            quadratic += oi * acc;
-        }
-        let linear: f64 = offset.iter().zip(tilt.iter()).map(|(o, c)| o * c).sum();
-        total - 0.5 * quadratic + linear
-    }
-
-    /// The training rows' part of the NEGATIVE log-posterior: their gradient
-    /// `Xᵀ(p(θ) − y)`, returned, and their curvature `XᵀW(θ)X`, added into
-    /// `curvature`, both in the stacked class-major order.
-    ///
-    /// The `(a, b)` curvature block is `Xᵀ diag(w_ab) X` with
-    /// `w_ab[row] = weight · p_a (δ_ab − p_b)`, which is a GEMM. Accumulating it
-    /// row-by-row instead would be the same flops with none of the locality,
-    /// and this is the inner loop of every augmented mode: one per (prediction
-    /// row, class).
-    fn add_training_rows(&self, theta: &[f64], curvature: &mut Array2<f64>) -> Array1<f64> {
-        let n = self.training_design.nrows();
-        let p = self.training_design.ncols();
-        let m = self.active_classes();
-        let mut gradient = Array1::<f64>::zeros(p * m);
-        let mut eta = vec![0.0_f64; m];
-        let mut probs = vec![0.0_f64; self.n_classes];
-        // `curvature_weights[(row, a * m + b)]` is the row's contribution to the
-        // `(a, b)` block, kept as a column so each block is one GEMM.
-        let mut curvature_weights = Array2::<f64>::zeros((n, m * m));
-
-        for (row, &label) in self.training_class_index.iter().enumerate() {
-            let weight = self.training_weights[row];
-            if weight == 0.0 {
-                continue;
-            }
-            let design_row = self.training_design.row(row);
-            self.row_eta(design_row, theta, &mut eta);
-            multinomial_logit_probabilities_into(&eta, &mut probs);
-            let label = label as usize;
-            for a in 0..m {
-                let residual = weight * (probs[a] - if label == a { 1.0 } else { 0.0 });
-                for (i, &xi) in design_row.iter().enumerate() {
-                    gradient[a * p + i] += residual * xi;
-                }
-                for b in 0..m {
-                    let delta = if a == b { 1.0 } else { 0.0 };
-                    curvature_weights[[row, a * m + b]] = weight * probs[a] * (delta - probs[b]);
-                }
-            }
-        }
-
-        for a in 0..m {
-            for b in a..m {
-                let column = curvature_weights.column(a * m + b);
-                let mut scaled = self.training_design.to_owned();
-                for (mut design_row, &w) in scaled.rows_mut().into_iter().zip(column.iter()) {
-                    design_row.map_inplace(|value| *value *= w);
-                }
-                let block = self.training_design.t().dot(&scaled);
-                for i in 0..p {
-                    for j in 0..p {
-                        curvature[[a * p + i, b * p + j]] += block[[i, j]];
-                        if a != b {
-                            // `w_ab = w·p_a(δ_ab − p_b)` is symmetric in `(a, b)`,
-                            // so the mirrored block is the transpose and does not
-                            // need its own GEMM.
-                            curvature[[b * p + j, a * p + i]] += block[[i, j]];
-                        }
-                    }
-                }
-            }
-        }
-        gradient
-    }
-
-    /// The training likelihood's gradient `∇ℓ(θ) = Xᵀ(y − p(θ))` and its Fisher
-    /// information `XᵀW(θ)X`, both in the stacked class-major order. The softmax
-    /// link is canonical, so the information is also the observed curvature.
-    pub(crate) fn likelihood_gradient_and_information(
-        &self,
-        theta: &[f64],
-    ) -> (Array1<f64>, Array2<f64>) {
-        let d = self.coefficient_dim();
-        let mut information = Array2::<f64>::zeros((d, d));
-        let negative_gradient = self.add_training_rows(theta, &mut information);
-        (-negative_gradient, information)
-    }
-
-    /// Gradient of the NEGATIVE of [`Self::log_posterior`] and its Hessian, both
-    /// in the stacked class-major order.
-    fn gradient_and_precision(
-        &self,
-        theta: &[f64],
-        extra: &[ExtraRow<'_>],
-        anchor: &[f64],
-        tilt: &[f64],
-    ) -> (Array1<f64>, Array2<f64>) {
-        let training = self.training_state(theta);
-        self.finish_state(theta, extra, anchor, tilt, training)
-    }
-
-    /// The `θ`-dependent part of [`Self::gradient_and_precision`] that does not
-    /// involve the extra rows: the training rows' gradient and `Q + XᵀW(θ)X`.
-    /// It is the `O(n·M²·P²)` part, and every augmented solve starts at the same
-    /// base mode, so it is computed there once and handed to each solve's first
-    /// iteration rather than rebuilt per (row, class).
-    fn training_state(&self, theta: &[f64]) -> (Array1<f64>, Array2<f64>) {
-        let mut precision = self.joint_penalty.to_owned();
-        let gradient = self.add_training_rows(theta, &mut precision);
-        (gradient, precision)
-    }
-
-    /// Completes a [`Self::training_state`] at the same `θ` with the extra rows,
-    /// the quadratic's gradient and the tilt, in the order the full assembly
-    /// always used, so a cached training state gives a bit-identical result.
-    fn finish_state(
-        &self,
-        theta: &[f64],
-        extra: &[ExtraRow<'_>],
-        anchor: &[f64],
-        tilt: &[f64],
-        training: (Array1<f64>, Array2<f64>),
-    ) -> (Array1<f64>, Array2<f64>) {
-        let p = self.training_design.ncols();
-        let m = self.active_classes();
-        let d = p * m;
-        let (mut gradient, mut precision) = training;
-        let mut eta = vec![0.0_f64; m];
-        let mut probs = vec![0.0_f64; self.n_classes];
-
-        // The extra observations are rank-`m` and there are at most two of them,
-        // so they are accumulated directly rather than through another GEMM.
-        for row in extra {
-            self.row_eta(row.design, theta, &mut eta);
-            multinomial_logit_probabilities_into(&eta, &mut probs);
-            for a in 0..m {
-                let residual = probs[a] - if row.class == a { 1.0 } else { 0.0 };
-                for (i, &xi) in row.design.iter().enumerate() {
-                    gradient[a * p + i] += residual * xi;
-                }
-            }
-            for a in 0..m {
-                for b in 0..m {
-                    let delta = if a == b { 1.0 } else { 0.0 };
-                    let w = probs[a] * (delta - probs[b]);
-                    if w == 0.0 {
-                        continue;
-                    }
-                    for (i, &xi) in row.design.iter().enumerate() {
-                        let scaled = w * xi;
-                        if scaled == 0.0 {
-                            continue;
-                        }
-                        for (j, &xj) in row.design.iter().enumerate() {
-                            precision[[a * p + i, b * p + j]] += scaled * xj;
-                        }
-                    }
-                }
-            }
-        }
-
-        // The quadratic's contribution to the gradient of the NEGATIVE
-        // log-posterior is `Q(θ − β̂)`; the tilt's is `−tilt`. Neither touches the
-        // curvature — `Q` is already in `precision` and a linear term has no
-        // second derivative.
-        for i in 0..d {
-            let mut acc = 0.0_f64;
-            for j in 0..d {
-                acc += self.joint_penalty[[i, j]] * (theta[j] - anchor[j]);
-            }
-            gradient[i] += acc - tilt[i];
-        }
-        (gradient, precision)
-    }
-
-    /// `Q = T − XᵀW(β̂)X` at `anchor`, symmetrized, with its inertia against its
-    /// own rounding band (see `terminal_precision`).
-    fn fitted_quadratic(
-        &self,
-        anchor: &[f64],
-        terminal: ArrayView2<'_, f64>,
-    ) -> Result<FittedQuadratic, EstimationError> {
-        let d = self.coefficient_dim();
-        let mut likelihood_curvature = Array2::<f64>::zeros((d, d));
-        self.add_training_rows(anchor, &mut likelihood_curvature);
-        let mut quadratic = terminal.to_owned();
-        quadratic -= &likelihood_curvature;
-        for i in 0..d {
-            for j in (i + 1)..d {
-                let average = 0.5 * (quadratic[[i, j]] + quadratic[[j, i]]);
-                quadratic[[i, j]] = average;
-                quadratic[[j, i]] = average;
-            }
-        }
-        let eigenvalues = quadratic
-            .eigh(faer::Side::Lower)
-            .map_err(EstimationError::EigendecompositionFailed)?
-            .0
-            .to_vec();
-        let rounding_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&eigenvalues);
-        let positive = eigenvalues
-            .iter()
-            .filter(|value| **value > rounding_band)
-            .count();
-        let negative = eigenvalues
-            .iter()
-            .filter(|value| **value < -rounding_band)
-            .count();
-        let lowest_eigenvalue = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
-        Ok(FittedQuadratic {
-            quadratic,
-            positive,
-            negative,
-            unresolved: eigenvalues.len() - positive - negative,
-            lowest_eigenvalue,
-            rounding_band,
-        })
-    }
-
-    /// The linear term that makes the SUPPLIED coefficients an exact stationary
-    /// point of the objective this predictive integrates.
-    ///
-    /// # What it is measuring
-    ///
-    /// A Laplace ratio is only a Laplace ratio if its denominator is expanded at
-    /// a mode. The published coefficients are the mode of the objective the FIT
-    /// maximised, and that objective is not always `ℓ − ½θ'S_λθ`: the multinomial
-    /// formula path arms a Jeffreys/Firth term `Φ` on separation evidence, and
-    /// on the geometry where it arms, `Φ`'s `O(1)` gradient is what pins a
-    /// direction the penalized likelihood leaves at `O(λ)`. Integrating the
-    /// bare penalized likelihood against a mode that belongs to `ℓ − ½θ'S_λθ + Φ`
-    /// would take every ratio against a posterior the published coefficients do
-    /// not live in.
-    ///
-    /// The first-order content of everything the objective carries beyond the
-    /// likelihood is `−S_λβ̂ + ∇Φ(β̂)`, and by stationarity of the fit's own mode
-    /// it is EXACTLY `s(β̂) = −∇ℓ(β̂)`, the likelihood's part of the gradient at the
-    /// published point. So it is *measured* here rather than reconstructed.
-    /// Carrying it as a linear term is free: it moves no curvature (a linear
-    /// function has no second derivative), so the augmented modes and their
-    /// log-determinants stay the ones the ratio needs.
-    ///
-    /// When the fit carried no extra term, the tilt differs from `−S_λβ̂` by the
-    /// inner solve's own residual gradient — orders below anything that matters,
-    /// and absorbing it makes the base exactly stationary rather than nearly so,
-    /// which is a strict improvement on using the raw mode.
-    ///
-    /// The extra term's CURVATURE cannot be measured from the gradient, and it is
-    /// not second-order in the ratio where the term arms: there `Φ`'s curvature is
-    /// `O(1)` along directions the penalized likelihood leaves at `O(λ)`, so it
-    /// sets how far each augmented mode moves. It is carried in the quadratic `Q`
-    /// read from the fit's own terminal precision (see `terminal_precision`). The
-    /// mass-defect identity below cannot stand in for it: `Σ_c E[p_c] = 1` holds
-    /// for whichever posterior the ratios integrate, so it measures the Laplace
-    /// expansion, not whether the right posterior was integrated (#1082).
-    fn stationarity_tilt(&self, mode: &[f64]) -> Array1<f64> {
-        let zero = vec![0.0_f64; mode.len()];
-        let (gradient, _) = self.gradient_and_precision(mode, &[], mode, &zero);
-        gradient
-    }
-
-    /// Newton with backtracking on the negative log-posterior, warm-started at
-    /// `start`. Its Hessian is `XᵀW(θ)X + Q` plus the extra rows' curvature, which
-    /// is positive definite everywhere when `Q` is, so the objective is then
-    /// strictly convex. A precision that is not positive definite is refused rather
-    /// than stepped on (see the module doc's Cost section).
-    ///
-    /// Returns the mode, the objective value there, and the log-determinant of
-    /// the precision at that point — the three quantities a Laplace ratio needs
-    /// from one side of it.
-    ///
-    /// `start_training`, when given, is [`Self::training_state`] at `start`; the
-    /// first iteration then only adds the extra rows to it.
-    ///
-    /// Both exits are derived rather than budgeted: the Newton decrement falls
-    /// inside the objective's rounding band, or no representable step along the
-    /// Newton direction gains more than that band. Every step that continues
-    /// gains more than the band and the log-posterior is bounded above, so the
-    /// iteration ends on its own.
-    fn augmented_mode(
-        &self,
-        start: &[f64],
-        start_training: Option<&(Array1<f64>, Array2<f64>)>,
-        extra: &[ExtraRow<'_>],
-        anchor: &[f64],
-        tilt: &[f64],
-    ) -> Result<(Vec<f64>, f64, f64), EstimationError> {
-        let d = self.coefficient_dim();
-        let mut theta = start.to_vec();
-        let mut value = self.log_posterior(&theta, extra, anchor, tilt);
-        let mut cached_training = start_training;
-        loop {
-            let (gradient, precision) = match cached_training.take() {
-                Some(training) => self.finish_state(&theta, extra, anchor, tilt, training.clone()),
-                None => self.gradient_and_precision(&theta, extra, anchor, tilt),
-            };
-            let factor = precision.cholesky(faer::Side::Lower).map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "multinomial predictive: augmented posterior precision is not positive \
-                     definite ({error}); the fit's own posterior is not Laplace-describable at \
-                     this prediction row"
-                ))
-            })?;
-            let logdet = factor.diag().iter().map(|v| v.abs().ln()).sum::<f64>() * 2.0;
-            let step = factor.solvevec(&(-&gradient));
-            if step.iter().any(|v| !v.is_finite()) {
-                crate::bail_invalid_estim!(
-                    "multinomial predictive: augmented Newton step is not finite"
-                );
-            }
-            // `½ gᵀH⁻¹g = −½ gᵀ·step`, the quadratic model's predicted gain.
-            let decrement = -0.5
-                * gradient
-                    .iter()
-                    .zip(step.iter())
-                    .map(|(g, s)| g * s)
-                    .sum::<f64>();
-            // The stop is the Newton decrement, not a gradient norm: every ratio this
-            // module publishes is `exp(L⁺ − L)`, so the residual error in `L` is what
-            // has to vanish and the decrement bounds exactly that, while a gradient
-            // norm is `O(n)` and not the currency of the answer. `L` accumulates the
-            // weighted rows, the extra rows, `d²` quadratic products and `d` tilt
-            // products; a predicted gain inside that accumulation's rounding band
-            // `γ·|L|` is one the objective cannot represent.
-            let terms = self.training_class_index.len() + extra.len() + d * d + d;
-            let growth = gam_linalg::roundoff::accumulation_growth(terms);
-            let objective_band = growth * value.abs();
-            if decrement <= objective_band {
-                return Ok((theta, value, logdet));
-            }
-            // Halve along the Newton direction until a trial gains more than the two
-            // evaluations' rounding bands, or until the trial no longer moves `θ` in
-            // floating point, which exhausts every representable step length.
-            let mut length = 1.0_f64;
-            let accepted = loop {
-                let mut trial = vec![0.0_f64; d];
-                for i in 0..d {
-                    trial[i] = theta[i] + length * step[i];
-                }
-                if trial
-                    .iter()
-                    .zip(theta.iter())
-                    .all(|(new, old)| new.to_bits() == old.to_bits())
-                {
-                    break false;
-                }
-                let trial_value = self.log_posterior(&trial, extra, anchor, tilt);
-                // A step is accepted only when the objective rises by more than it
-                // can represent. A trial that leaves the value bit-identical, or
-                // moves it inside the rounding bands, is not progress, and accepting
-                // it (`>=`) let a solve whose remaining gain sat under the
-                // objective's own round-off — a strong penalty makes `L` large and
-                // its resolution larger than the decrement target — burn every
-                // iteration on steps that changed nothing and then report
-                // non-convergence.
-                if trial_value.is_finite()
-                    && trial_value - value > objective_band + growth * trial_value.abs()
-                {
-                    theta = trial;
-                    value = trial_value;
-                    break true;
-                }
-                length *= 0.5;
-            };
-            if !accepted {
-                // A convex objective whose Newton direction admits no gain beyond
-                // the rounding bands at any representable step length is at its
-                // optimum to floating-point resolution; the decrement test above has
-                // not fired only because the remaining gain is below what the
-                // objective can represent, which is the same statement.
-                return Ok((theta, value, logdet));
-            }
-        }
-    }
-
-    /// Posterior-predictive moments at each row of `x_new`.
-    ///
-    /// `mode` is the un-augmented posterior mode in the same stacked class-major
-    /// order; it is the warm start for every augmented solve and the base of
-    /// every ratio.
+impl MultinomialPredictiveModel<'_> {
+    /// The moments at each row of `x_new`.
     pub fn predictive_moments(
         &self,
-        mode: ArrayView1<'_, f64>,
         x_new: ArrayView2<'_, f64>,
         want_second_moments: bool,
     ) -> Result<MultinomialPredictiveMoments, EstimationError> {
-        self.validate()?;
-        let d = self.coefficient_dim();
-        if mode.len() != d {
-            crate::bail_invalid_estim!(
-                "multinomial predictive mode has {} entries, expected {d}",
-                mode.len()
-            );
-        }
+        let posterior = Posterior::new(self)?;
         if x_new.ncols() != self.training_design.ncols() {
             crate::bail_invalid_estim!(
                 "multinomial predictive design has {} columns, training design has {}",
@@ -730,226 +105,288 @@ impl<'a> MultinomialPredictiveModel<'a> {
                 self.training_design.ncols(),
             );
         }
-        let base_theta: Vec<f64> = mode.iter().copied().collect();
-        // Everything the objective carries beyond the likelihood, as the quadratic
-        // `Q` the ratios integrate (see `terminal_precision`): the fit's own terminal
-        // precision less the likelihood curvature at the published mode, used only
-        // where its spectrum certifies it positive definite. Otherwise the point
-        // moments integrate `S_λ` with the measured tilt, and a spread declines.
-        let fitted_quadratic = match self.terminal_precision {
-            Some(terminal) => Some(self.fitted_quadratic(&base_theta, terminal)?),
-            None => None,
+        let (rows, k) = (x_new.nrows(), posterior.probabilities.ncols());
+        let per_row: Vec<_> = (0..rows)
+            .into_par_iter()
+            .map(|row| posterior.moments_at(x_new.row(row), want_second_moments))
+            .collect();
+        let mut moments = MultinomialPredictiveMoments {
+            class_mean: Array2::zeros((rows, k)),
+            class_second_moment: want_second_moments.then(|| Array3::zeros((rows, k, k))),
+            mass_defect: Array1::zeros(rows),
         };
-        let certified_quadratic = match fitted_quadratic {
-            Some(fitted) if fitted.negative == 0 && fitted.unresolved == 0 => {
-                Some(fitted.quadratic)
+        for (row, found) in per_row.into_iter().enumerate() {
+            let (mean, second, defect) = found.map_err(|error| {
+                EstimationError::InvalidInput(format!(
+                    "multinomial predictive: row {row} of its block: {error}"
+                ))
+            })?;
+            moments.class_mean.row_mut(row).assign(&mean);
+            moments.mass_defect[row] = defect;
+            if let (Some(all), Some(second)) = (&mut moments.class_second_moment, second) {
+                all.index_axis_mut(Axis(0), row).assign(&second);
             }
-            Some(fitted) => {
-                if want_second_moments {
-                    return Err(EstimationError::PredictiveIntervalsDeclined {
-                        positive: fitted.positive,
-                        negative: fitted.negative,
-                        unresolved: fitted.unresolved,
-                        lowest_eigenvalue: fitted.lowest_eigenvalue,
-                        rounding_band: fitted.rounding_band,
-                    });
-                }
-                None
-            }
-            None => None,
-        };
-        let model = MultinomialPredictiveModel {
-            training_design: self.training_design,
-            training_class_index: self.training_class_index,
-            training_weights: self.training_weights,
-            joint_penalty: match certified_quadratic.as_ref() {
-                Some(quadratic) => quadratic.view(),
-                None => self.joint_penalty,
-            },
-            n_classes: self.n_classes,
-            terminal_precision: None,
-        };
-        // The base mode and its log-determinant are recomputed here rather than
-        // read from the saved covariance ON PURPOSE: numerator and denominator
-        // of every ratio must come from the same assembly, or the difference of
-        // two log-determinants inherits whatever the two paths disagree about.
-        let tilt = model.stationarity_tilt(&base_theta);
-        let tilt = tilt.as_slice().expect("owned gradient is contiguous");
-        let (base_mode, base_value, base_logdet) =
-            model.augmented_mode(&base_theta, None, &[], &base_theta, tilt)?;
-        // ... and with the stationarity tilt in place the polish must be a
-        // NO-OP: the tilt was measured so that the supplied coefficients ARE the
-        // stationary point of this objective, so the tilted gradient there is only
-        // the rounding residual of `score − tilt`, and its Newton decrement is
-        // that residual squared — far inside the objective's rounding band, where
-        // `augmented_mode` returns its start unchanged. A polish that moves the
-        // coefficients at all is therefore a statement about this module, not about
-        // the fit — the tilt and the gradient it was built from have come apart —
-        // and it is checked rather than assumed, because every ratio below is
-        // expanded at this point and a base that is not a mode makes each of them
-        // something other than a Laplace approximation.
-        let drift = base_mode
-            .iter()
-            .zip(base_theta.iter())
-            .fold(0.0_f64, |acc, (polished, supplied)| {
-                acc.max((polished - supplied).abs())
-            });
-        if drift > 0.0 {
-            let scale = base_theta
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        }
+        Ok(moments)
+    }
+}
+
+/// The posterior around its mode, which every ratio shares.
+struct Posterior<'m, 'a> {
+    model: &'m MultinomialPredictiveModel<'a>,
+    /// Of the training rows at the mode, `(n, K)`.
+    probabilities: Array2<f64>,
+    precision: Array2<f64>,
+    log_determinant: f64,
+}
+
+/// A point `θ̂ + o`: the probabilities of the training rows and of the new row there, and how far
+/// the log posterior lies above its value at the mode, with the size of the terms that make it up.
+struct Moved {
+    probabilities: Array2<f64>,
+    of_new_row: Array1<f64>,
+    value: f64,
+    size: f64,
+}
+
+impl<'m, 'a> Posterior<'m, 'a> {
+    fn new(model: &'m MultinomialPredictiveModel<'a>) -> Result<Self, EstimationError> {
+        let (n, p) = model.training_design.dim();
+        let d = model.mode.len();
+        if d == 0 || p == 0 || d % p != 0 || model.row_weights.len() != n {
             crate::bail_invalid_estim!(
-                "multinomial predictive: the stationarity-tilted base is not stationary — \
-                 polishing the supplied coefficients moved them by {drift:e} (largest \
-                 coefficient magnitude {scale:e}), so the tilt and the gradient it was measured \
-                 from disagree and every ratio below would be expanded somewhere other than a \
-                 mode"
+                "multinomial predictive has {d} coefficients over a {n}x{p} training design with \
+                 {} weights",
+                model.row_weights.len(),
             );
         }
+        if model.joint_penalty.dim() != (d, d) {
+            crate::bail_invalid_estim!(
+                "multinomial predictive joint penalty is {:?}, expected {d}x{d}",
+                model.joint_penalty.dim(),
+            );
+        }
+        if model.row_weights.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
+            crate::bail_invalid_estim!(
+                "multinomial predictive row weights must be finite and non-negative"
+            );
+        }
+        let numbers = model.training_design.iter().chain(&model.joint_penalty).chain(&model.mode);
+        if numbers.copied().any(|value| !value.is_finite()) {
+            crate::bail_invalid_estim!(
+                "multinomial predictive design, penalty and coefficients must be finite"
+            );
+        }
+        let probabilities = probabilities(model.training_design, model.mode)?;
+        let precision = precision(model, &probabilities)?;
+        let log_determinant = factorized(&precision)?.1;
+        Ok(Self { model, probabilities, precision, log_determinant })
+    }
 
-        // Every augmented solve is warm-started at `base_mode`, so its first
-        // iteration's training curvature is this one.
-        let base_training = model.training_state(&base_mode);
-        let base = PredictiveBase {
-            mode: &base_mode,
-            training: &base_training,
-            anchor: &base_theta,
-            tilt,
-            value: base_value,
-            logdet: base_logdet,
-        };
-
-        let rows = x_new.nrows();
-        let k = self.n_classes;
-        // Every prediction row is its own set of augmented solves against the same
-        // base, sharing nothing but read-only views, so the rows run in parallel.
-        // Each row is still computed serially and in the same order, so the result
-        // is bit-identical to a serial sweep; errors are reported for the first
-        // failing row in row order, as the serial sweep would.
-        let per_row: Vec<Result<PredictiveRow, EstimationError>> = (0..rows)
-            .into_par_iter()
-            .map(|row| model.predictive_row(row, x_new.row(row), &base, want_second_moments))
-            .collect();
-        let mut class_mean = Array2::<f64>::zeros((rows, k));
-        let mut mass_defect = Array1::<f64>::zeros(rows);
-        let mut second = if want_second_moments {
-            Some(Array3::<f64>::zeros((rows, k, k)))
+    /// The class means at one row, its second moments where they are wanted, and its mass defect.
+    fn moments_at(
+        &self,
+        x: ArrayView1<'_, f64>,
+        want_second_moments: bool,
+    ) -> Result<(Array1<f64>, Option<Array2<f64>>, f64), EstimationError> {
+        let at_mode = probabilities(x.insert_axis(Axis(0)), self.model.mode)?;
+        let k = at_mode.ncols();
+        let ratio = |observed: &[usize]| self.log_ratio(x, at_mode.row(0), observed).map(f64::exp);
+        let mut mean = Array1::<f64>::zeros(k);
+        for class in 0..k {
+            mean[class] = ratio(&[class])?;
+        }
+        let total = positive(mean.sum())?;
+        mean /= total;
+        let second = if want_second_moments {
+            let mut second = Array2::<f64>::zeros((k, k));
+            for one in 0..k {
+                for other in one..k {
+                    let moment = ratio(&[one, other])?;
+                    second[[one, other]] = moment;
+                    second[[other, one]] = moment;
+                }
+            }
+            // `Σ_{c,d} E[p_c p_d] = E[(Σ_c p_c)²] = 1`, the same identity one order up.
+            let total = positive(second.sum())?;
+            second /= total;
+            Some(second)
         } else {
             None
         };
-        for (row, outcome) in per_row.into_iter().enumerate() {
-            let outcome = outcome?;
-            mass_defect[row] = outcome.mass_defect;
-            class_mean.row_mut(row).assign(&outcome.class_mean);
-            if let (Some(second), Some(row_second)) = (second.as_mut(), outcome.second_moment) {
-                second
-                    .index_axis_mut(ndarray::Axis(0), row)
-                    .assign(&row_second);
-            }
-        }
-
-        Ok(MultinomialPredictiveMoments {
-            class_mean,
-            class_second_moment: second,
-            mass_defect,
-        })
+        Ok((mean, second, (total - 1.0).abs()))
     }
 
-    /// One prediction row's renormalised class means, mass defect and (when
-    /// requested) renormalised second moments: `K` augmented solves for the
-    /// means and `K(K+1)/2` more for the second moments.
-    fn predictive_row(
+    /// `log Z(D ∪ {(x, c) : c ∈ observed}) − log Z(D)`, both by Laplace.
+    ///
+    /// Newton on a strictly concave objective from the mode of `D`. The exponential of its value
+    /// is the answer, so the search ends where no step can raise the value by more than the
+    /// rounding of `1 + size`: along the Newton direction a concave function gains at most
+    /// `t·gᵀs = 2t·(½gᵀH⁻¹g)` over a step `t·s`. Each step that is taken gains more than that, and
+    /// the objective is bounded, so the search ends by itself.
+    fn log_ratio(
         &self,
-        row: usize,
-        design_row: ArrayView1<'_, f64>,
-        base: &PredictiveBase<'_>,
-        want_second_moments: bool,
-    ) -> Result<PredictiveRow, EstimationError> {
-        let k = self.n_classes;
-        let mut raw = vec![0.0_f64; k];
-        for class in 0..k {
-            let extra = [ExtraRow {
-                design: design_row,
-                class,
-            }];
-            let (_, value, logdet) =
-                self.augmented_mode(base.mode, Some(base.training), &extra, base.anchor, base.tilt)?;
-            raw[class] = (value - base.value + 0.5 * (base.logdet - logdet)).exp();
+        x: ArrayView1<'_, f64>,
+        at_mode: ArrayView1<'_, f64>,
+        observed: &[usize],
+    ) -> Result<f64, EstimationError> {
+        let (n, p) = self.model.training_design.dim();
+        let d = self.model.mode.len();
+        let rounding = accumulation_growth(n + d * d + observed.len());
+        let mut offset = Array1::<f64>::zeros(d);
+        let mut here = self.moved(&offset, x, at_mode, observed);
+        let mut curvature = self.precision.clone();
+        loop {
+            let mut gradient = -self.model.joint_penalty.dot(&offset);
+            for a in 0..d / p {
+                let mut block = gradient.slice_mut(s![a * p..(a + 1) * p]);
+                let residual = (&self.probabilities.column(a) - &here.probabilities.column(a))
+                    * self.model.row_weights;
+                block += &self.model.training_design.t().dot(&residual);
+                let seen = observed.iter().filter(|&&class| class == a).count() as f64;
+                block.scaled_add(seen - observed.len() as f64 * here.of_new_row[a], &x);
+            }
+            for i in 0..d {
+                for j in 0..d {
+                    curvature[[i, j]] += observed.len() as f64
+                        * softmax_curvature(here.of_new_row.view(), i / p, j / p)
+                        * x[i % p]
+                        * x[j % p];
+                }
+            }
+            let (factor, log_determinant) = factorized(&curvature)?;
+            let step = factor.solvevec(&gradient);
+            let slope = gradient.dot(&step);
+            if !slope.is_finite() {
+                crate::bail_invalid_estim!("the Newton step of an added observation is not finite");
+            }
+            let band = |point: &Moved| rounding * (1.0 + point.size);
+            let mut length = 1.0;
+            let next = loop {
+                if length * slope <= band(&here) {
+                    return Ok(here.value + 0.5 * (self.log_determinant - log_determinant));
+                }
+                let trial = &offset + &(&step * length);
+                let there = self.moved(&trial, x, at_mode, observed);
+                if there.value - here.value > band(&here) + band(&there) {
+                    break (trial, there);
+                }
+                length *= 0.5;
+            };
+            (offset, here) = next;
+            curvature = precision(self.model, &here.probabilities)?;
         }
-        let total: f64 = raw.iter().sum();
-        if !total.is_finite() || total <= 0.0 {
-            crate::bail_invalid_estim!(
-                "multinomial predictive: row {row} of its block produced a non-positive total predictive \
-                 mass {total}"
-            );
-        }
-        let mass_defect = (total - 1.0).abs();
-        let class_mean = Array1::from_iter(raw.iter().map(|value| value / total));
+    }
 
-        let mut second_moment = None;
-        if want_second_moments {
-            let mut second = Array2::<f64>::zeros((k, k));
-            let mut raw_second = vec![0.0_f64; k * k];
-            for c in 0..k {
-                for dd in c..k {
-                    let extra = [
-                        ExtraRow {
-                            design: design_row,
-                            class: c,
-                        },
-                        ExtraRow {
-                            design: design_row,
-                            class: dd,
-                        },
-                    ];
-                    let (_, value, logdet) =
-                        self.augmented_mode(base.mode, Some(base.training), &extra, base.anchor, base.tilt)?;
-                    let entry = (value - base.value + 0.5 * (base.logdet - logdet)).exp();
-                    raw_second[c * k + dd] = entry;
-                    raw_second[dd * k + c] = entry;
-                }
-            }
-            let second_total: f64 = raw_second.iter().sum();
-            if !second_total.is_finite() || second_total <= 0.0 {
-                crate::bail_invalid_estim!(
-                    "multinomial predictive: row {row} of its block produced a non-positive second-moment \
-                     mass {second_total}"
-                );
-            }
-            // `Σ_{c,d} E[p_c p_d] = E[(Σ_c p_c)²] = 1` is the same exact
-            // identity one order up, so the same normalisation applies.
-            for c in 0..k {
-                for dd in 0..k {
-                    second[[c, dd]] = raw_second[c * k + dd] / second_total;
-                }
-            }
-            second_moment = Some(second);
+    fn moved(
+        &self,
+        offset: &Array1<f64>,
+        x: ArrayView1<'_, f64>,
+        at_mode: ArrayView1<'_, f64>,
+        observed: &[usize],
+    ) -> Moved {
+        let shifts = logits(self.model.training_design, offset.view());
+        let mut probabilities = Array2::<f64>::zeros(shifts.dim());
+        let penalty = 0.5 * offset.dot(&self.model.joint_penalty.dot(offset));
+        let (mut value, mut size) = (-penalty, penalty.abs());
+        for (row, shift) in shifts.rows().into_iter().enumerate() {
+            let p = self.probabilities.row(row);
+            let (top, partition) = shifted(p, shift, probabilities.row_mut(row));
+            let linear: f64 = p.iter().zip(shift).map(|(p, along)| p * (along - shift[top])).sum();
+            let weight = self.model.row_weights[row];
+            value -= weight * (partition - linear);
+            size += weight * (partition.abs() + linear.abs());
         }
-        Ok(PredictiveRow {
-            class_mean,
-            mass_defect,
-            second_moment,
-        })
+        let shifts = logits(x.insert_axis(Axis(0)), offset.view());
+        let shift = shifts.row(0);
+        let mut of_new_row = Array1::<f64>::zeros(shift.len());
+        let (top, partition) = shifted(at_mode, shift, of_new_row.view_mut());
+        for &class in observed {
+            let term = at_mode[class].ln() + (shift[class] - shift[top]) - partition;
+            value += term;
+            size += term.abs();
+        }
+        Moved { probabilities, of_new_row, value, size }
     }
 }
 
-/// The un-augmented side every ratio shares: the base mode, its cached
-/// [`MultinomialPredictiveModel::training_state`], the expansion anchor and
-/// tilt, and the base objective value and log-determinant.
-struct PredictiveBase<'b> {
-    mode: &'b [f64],
-    training: &'b (Array1<f64>, Array2<f64>),
-    anchor: &'b [f64],
-    tilt: &'b [f64],
-    value: f64,
-    logdet: f64,
+/// `Xθ` of every class, `(n, K)`, with zeros for the last one.
+fn logits(design: ArrayView2<'_, f64>, stacked: ArrayView1<'_, f64>) -> Array2<f64> {
+    let (n, p) = design.dim();
+    let active = stacked.len() / p;
+    let mut out = Array2::<f64>::zeros((n, active + 1));
+    for a in 0..active {
+        out.column_mut(a).assign(&design.dot(&stacked.slice(s![a * p..(a + 1) * p])));
+    }
+    out
 }
 
-/// One prediction row's share of [`MultinomialPredictiveMoments`].
-struct PredictiveRow {
-    class_mean: Array1<f64>,
-    mass_defect: f64,
-    second_moment: Option<Array2<f64>>,
+fn probabilities(
+    design: ArrayView2<'_, f64>,
+    stacked: ArrayView1<'_, f64>,
+) -> Result<Array2<f64>, EstimationError> {
+    let logits = logits(design, stacked);
+    let active = logits.ncols() - 1;
+    let softmax = MultinomialLogitLikelihood::with_classes(active + 1)?;
+    Ok(softmax.probabilities(logits.slice(s![.., ..active])))
+}
+
+/// Moves the probabilities `p` by the shift `δ` of their logits into `moved`. Returns the most
+/// probable class `t` of `p` and `log Σ_k p_k e^{δ_k − δ_t}`. The share of `t` itself, at least
+/// `1/K`, stays under the logarithm, so no shift cancels it.
+fn shifted(
+    p: ArrayView1<'_, f64>,
+    shift: ArrayView1<'_, f64>,
+    mut moved: ArrayViewMut1<'_, f64>,
+) -> (usize, f64) {
+    let top = (1..p.len()).fold(0, |top, class| if p[class] > p[top] { class } else { top });
+    let mut growth = 0.0_f64;
+    for class in 0..p.len() {
+        let along = shift[class] - shift[top];
+        growth += p[class] * along.exp_m1();
+        moved[class] = p[class] * along.exp();
+    }
+    moved /= 1.0 + growth;
+    (top, growth.ln_1p())
+}
+
+/// `∂²(−log p_c)/∂η_a∂η_b` of a softmax row, which is the same for every class `c`.
+fn softmax_curvature(p: ArrayView1<'_, f64>, a: usize, b: usize) -> f64 {
+    p[a] * (f64::from(u8::from(a == b)) - p[b])
+}
+
+/// `Σ_i v_i·W(p_i) ⊗ x_ix_iᵀ + S_λ`.
+fn precision(
+    model: &MultinomialPredictiveModel<'_>,
+    probabilities: &Array2<f64>,
+) -> Result<Array2<f64>, EstimationError> {
+    let active = probabilities.ncols() - 1;
+    let blocks = Array3::from_shape_fn((probabilities.nrows(), active, active), |(row, a, b)| {
+        softmax_curvature(probabilities.row(row), a, b)
+    });
+    let information = dense_block_xtwx(model.training_design, blocks.view(), Some(model.row_weights))?;
+    Ok(information + model.joint_penalty)
+}
+
+/// The Cholesky factor of a precision and the logarithm of its determinant.
+fn factorized(
+    precision: &Array2<f64>,
+) -> Result<(FaerCholeskyFactor, f64), EstimationError> {
+    let factor = precision.cholesky(faer::Side::Lower).map_err(|error| {
+        EstimationError::InvalidInput(format!(
+            "the precision of the posterior is not positive definite ({error}), so it has no \
+             Laplace approximation"
+        ))
+    })?;
+    let log_determinant = 2.0 * factor.diag().iter().map(|pivot| pivot.ln()).sum::<f64>();
+    Ok((factor, log_determinant))
+}
+
+fn positive(total: f64) -> Result<f64, EstimationError> {
+    if total.is_finite() && total > 0.0 {
+        return Ok(total);
+    }
+    Err(EstimationError::InvalidInput(format!("the total predictive mass is {total}")))
 }
 
 /// Per-class posterior standard deviation of the probability, from the moments

@@ -16,8 +16,7 @@ use std::sync::Arc;
 // carrier (`ExactNewtonJointHessianWorkspace`) stays local below.
 pub use crate::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperAxis, CustomFamilyHyperLayout,
-    CustomFamilyPsiDerivativeOperator, MaterializablePsiDerivativeOperator,
-    SharedCustomFamilyHyperLayout,
+    CustomFamilyPsiDerivativeOperator, PsiDerivative, SharedCustomFamilyHyperLayout,
 };
 
 /// Family-owned exact coefficient-Hessian workspace for joint Newton fitting.

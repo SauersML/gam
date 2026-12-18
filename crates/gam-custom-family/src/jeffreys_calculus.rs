@@ -571,7 +571,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                     &policy,
                 )?;
                 for direction in directions.columns() {
-                    let moved = design.forward_mul(direction)?;
+                    let moved = design.forward_mul(direction);
                     let predictor = self.specs[block].design.apply_view(direction);
                     if moved.dot(&moved) > still * still * predictor.dot(&predictor) {
                         return Err(refuse(block, "design"));
@@ -606,7 +606,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         completion: bool,
         second_order: bool,
     ) -> Result<Vec<PsiMotion>, CustomFamilyError> {
-        let total = self.total;
         let base = &self.base;
         let (workspace, first) = if self.observed() {
             let first = likelihood
@@ -634,36 +633,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             .iter()
             .map(|information| self.plan.explicit_param_mixed_trace_weights(information))
             .collect::<Result<Vec<_>, String>>()?;
-        // gam#979: one row pass that contracts `{∂_ψ D I[e_a]}` on the two weights a gradient
-        // reads replaces forming them.
-        let contracted = match workspace
-            .as_ref()
-            .filter(|_| !second_order)
-            .and_then(|workspace| workspace.all_beta_axes_contractions())
-        {
-            Some(contractor) => {
-                let mixed: Vec<Array2<f64>> = weights
-                    .iter()
-                    .map(|weights| weights.mixed_information.clone())
-                    .collect();
-                contractor
-                    .hessian_all_beta_axes_contractions(&|| base.ambient_axis_kernels(), &mixed)?
-            }
-            None => None,
-        };
-        if let Some(contracted) = contracted.as_ref()
-            && (contracted.len() != layout.len()
-                || contracted.iter().any(|(kernel, mixed)| {
-                    kernel.dim() != (total, total) || mixed.len() != total
-                }))
-        {
-            return Err(CustomFamilyError::trial_point(format!(
-                "the hyper workspace returned {} explicit Jeffreys contractions of the wrong shape \
-                 for {} hyper axes",
-                contracted.len(),
-                layout.len()
-            )));
-        }
         let traced = match workspace.as_ref() {
             Some(workspace) => workspace.contracted_trace_hessian_psi_axes()?,
             None => Vec::new(),
@@ -678,29 +647,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         let mut motions = Vec::with_capacity(layout.len());
         let mut kept = Vec::new();
         for (psi, information) in motion.first.iter().enumerate() {
-            let (score, mut curvature, axes) = match contracted.as_ref() {
-                Some(contracted) => {
-                    let (kernel, mixed) = &contracted[psi];
-                    (
-                        base.explicit_score(information, None)? + mixed,
-                        base.curvature_drift_from_contractions(information, kernel)?,
-                        None,
-                    )
-                }
-                None => {
-                    let axes = self.psi_axes(motion, psi)?;
-                    let rotated = base.rotate_axes(&axes)?;
-                    (
-                        base.explicit_score(information, Some(&rotated))?,
-                        base.curvature_drift(information, &rotated)?,
-                        Some((axes, rotated)),
-                    )
-                }
-            };
+            let axes = self.psi_axes(motion, psi)?;
+            let rotated = base.rotate_axes(&axes)?;
+            let score = base.explicit_score(information, &rotated)?;
+            let mut curvature = base.curvature_drift(information, &rotated)?;
             if completion {
                 curvature += &self.completion_psi(psi, information)?;
             }
-            if let Some((axes, rotated)) = axes.filter(|_| second_order) {
+            if second_order {
                 let along = Arc::new(Along {
                     information: information.clone(),
                     frame: base.direction_frame(information, rotated)?,

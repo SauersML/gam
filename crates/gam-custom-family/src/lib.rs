@@ -21,6 +21,7 @@
 //! - `jeffreys_calculus` — the derivatives of its curvature the outer criterion reads.
 //! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
 //! - `fit`              — the public fit entry points + result assembly.
+//! - `held_average`     — the one point of a posterior averaged over a held direction.
 //! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
 //!
 //! Cross-submodule items are `pub(crate)`; each submodule pulls the shared
@@ -70,7 +71,6 @@ pub(crate) use faer::Side;
 pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, symmetrize_in_place};
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
-pub(crate) use std::any::Any;
 pub(crate) use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
@@ -111,6 +111,7 @@ pub use gam_problem::{
     ParameterBlockSpec,
     ParameterBlockState,
     PenaltyMatrix,
+    PsiDerivative,
     SharedCustomFamilyHyperLayout,
 };
 
@@ -122,6 +123,7 @@ mod covariance;
 mod face_model;
 mod fit;
 mod fit_result;
+mod held_average;
 pub mod identifiability;
 mod inner_blockwise_fit;
 mod jeffreys;
@@ -157,13 +159,14 @@ pub use covariance::{
 };
 pub use fit::*;
 pub use fit_result::*;
+pub use held_average::{HeldMode, average_of_held_modes};
 pub(crate) use inner_blockwise_fit::*;
 pub use jeffreys_arming::{
     JeffreysArming, arm_on_evidence, fit_custom_family_arming_on_evidence,
     fit_custom_family_arming_on_evidence_with_rho_prior,
 };
 pub(crate) use jeffreys::*;
-pub use jeffreys::unpenalized_directions;
+pub use jeffreys::{build_joint_jeffreys_subspace, unpenalized_directions};
 pub use jeffreys_calculus::*;
 pub use joint_derivatives::*;
 pub use joint_newton::*;

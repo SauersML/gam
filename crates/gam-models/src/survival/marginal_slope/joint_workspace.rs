@@ -1,5 +1,6 @@
-//! The joint-Hessian workspace of the composed frames and the ψ workspace of every single-slope
-//! frame. Every derivative in them is one call of [`RowComposition`].
+//! The joint-Hessian workspace of the composed frames and of one slope per score, and the ψ
+//! workspace of every single-slope frame. Every derivative of a single slope is one call of
+//! [`RowComposition`].
 
 use super::*;
 use gam_problem::{DenseMatrixHyperOperator, HyperOperator};
@@ -23,7 +24,11 @@ impl SurvivalMarginalSlopeExactNewtonJointHessianWorkspace {
         family: SurvivalMarginalSlopeFamily,
         block_states: Vec<ParameterBlockState>,
     ) -> Result<Self, String> {
-        let joint = family.row_composition(&block_states)?.joint()?;
+        let joint = if family.per_z_slope_active() {
+            family.evaluate_exact_newton_joint_dense_per_z(&block_states)?
+        } else {
+            family.row_composition(&block_states)?.joint()?
+        };
         Ok(Self {
             family,
             block_states,
@@ -54,17 +59,20 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         &self,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let terms = self
-            .family
-            .row_composition(&self.block_states)?
-            .axis_terms(JointAxis::Coefficients(d_beta_flat))?;
-        Ok(terms.map(|(_, _, hessian)| hessian))
+        self.family
+            .exact_newton_joint_hessian_directional_derivative(&self.block_states, d_beta_flat)
     }
 
     fn directional_derivative_operators(
         &self,
         d_beta_flats: &[Array1<f64>],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
+        if self.family.per_z_slope_active() {
+            return d_beta_flats
+                .iter()
+                .map(|d_beta_flat| self.directional_derivative_operator(d_beta_flat))
+                .collect();
+        }
         let axes: Vec<_> = d_beta_flats.iter().map(JointAxis::Coefficients).collect();
         let composition = self.family.row_composition(&self.block_states)?;
         let Some(terms) = composition.terms(&axes)? else {
@@ -77,6 +85,9 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
     }
 
     fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
+        if self.family.per_z_slope_active() {
+            return Ok(None);
+        }
         self.family
             .row_composition(&self.block_states)?
             .sweep(&[])
@@ -87,12 +98,11 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let axes = [d_beta_u_flat, d_beta_v_flat].map(JointAxis::Coefficients);
-        let terms = self
-            .family
-            .row_composition(&self.block_states)?
-            .pair_terms(axes)?;
-        Ok(terms.map(|(_, _, hessian)| hessian))
+        self.family.exact_newton_joint_hessiansecond_directional_derivative(
+            &self.block_states,
+            d_beta_u_flat,
+            d_beta_v_flat,
+        )
     }
 
     fn projected_second_correction_traces(
@@ -102,10 +112,21 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         directions: &Array2<f64>,
         pairs: &[(usize, usize)],
     ) -> Result<Option<Array1<f64>>, String> {
-        self.family
-            .row_composition(&self.block_states)?
-            .second_correction_traces(factor, second_modes, directions, pairs)
-            .map(Some)
+        let (family, states) = (&self.family, &self.block_states);
+        let traces = if family.per_z_slope_active() {
+            family.per_score_second_correction_traces(
+                states,
+                factor,
+                second_modes,
+                directions,
+                pairs,
+            )?
+        } else {
+            family
+                .row_composition(states)?
+                .second_correction_traces(factor, second_modes, directions, pairs)?
+        };
+        Ok(Some(traces))
     }
 }
 

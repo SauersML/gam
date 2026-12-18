@@ -7,7 +7,7 @@
 //! derivative stack of the outer real function, so no derivative channel is
 //! ever approximated.
 
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 
 /// A jet that states the highest total order of the derivatives it carries. A jet
 /// minus its own value is nilpotent of that degree, so a polynomial through real

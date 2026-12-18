@@ -2,7 +2,7 @@
 name = "gam-gpu"
 version = "0.3.157"
 edition = "2024"
-description = "GPU (CUDA/NVRTC) dispatch, device runtime, and BLAS kernels for the gam penalized-likelihood engine"
+description = "GPU (CUDA) dispatch, device runtime, and BLAS kernels for the gam penalized-likelihood engine"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 

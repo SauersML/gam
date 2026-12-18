@@ -184,6 +184,13 @@ def answer(name, oid, old):
 
 
 subprocess.run(["git", "init", "-q", "--bare", MAIL], check=True)
+if "--give-back" in sys.argv:  # this runner was ended in the middle of a question: it waits again, now and not only when its time is up
+    for line in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines():
+        oid, ref = line.split("\t"); mail("fetch", "-q", "--no-tags", ORIGIN, oid)
+        s = json.loads(mail("show", oid + ":state.json").stdout or "{}")
+        if (s.get("state"), s.get("run")) == ("started", RUN):
+            mail("push", "-q", f"--force-with-lease={ref}:{oid}", ORIGIN, ":" + ref); print("given back:", s["name"])
+    sys.exit()
 sweep(); last, here, built, build = time.time(), "", "", None
 while time.time() - last < IDLE and time.time() - START < LONGEST and shutil.disk_usage(".").free > ROOM:
     waiting = look()

@@ -130,6 +130,8 @@ fn fit_standard_base(
     mut realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardBaseFit, gam_solve::estimate::EstimationError> {
     let mut options = request.options.clone();
+    // Under a flexible link this fit is only where the joint one starts.
+    options.preliminary |= request.wiggle.is_some();
     if !request.penalty_block_gamma_priors.is_empty() {
         if request.wiggle.is_some() {
             return Err(gam_solve::estimate::EstimationError::InvalidInput(

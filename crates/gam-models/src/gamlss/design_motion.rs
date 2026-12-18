@@ -90,10 +90,10 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         let coefficients = self.designs.iter();
-        Motion::new(
+        Ok(Motion::new(
             designs,
             coefficients.map(|channel| self.block_states[channel.block].beta.view()),
-        )
+        ))
     }
 
     fn first_motion(&self, psi: usize) -> Result<Option<Motion>, String> {

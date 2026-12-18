@@ -438,7 +438,8 @@ fn coupled_blocks_without_a_joint_hessian_are_refused() {
     .err()
     .expect("a refusal")
     .to_string();
-    assert!(error.contains("must supply its joint Hessian"), "{error}");
+    let named = "WithoutJointHessian couples its 2 blocks and must supply its joint Hessian";
+    assert!(error.contains(named), "{error}");
 }
 
 #[test]
@@ -593,7 +594,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
         let mut design = Array2::<f64>::zeros((n, p));
         design.slice_mut(ndarray::s![.., columns]).assign(&(local * 2.0));
         assert_eq!(first.row_chunk(0..n).expect("its rows"), design);
-        assert_eq!(first.forward_mul(u.view()).expect("its product"), design.dot(&u));
+        assert_eq!(first.forward_mul(u.view()), design.dot(&u));
     }
 
     // Two axes of one anisotropic group have one, whichever operator object serves each.
@@ -626,7 +627,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
 }
 
 #[test]
-fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
+fn a_lifted_design_derivative_has_the_rows_and_products_of_its_matrix() {
     let first = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
     let second_diag = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
     let second_cross = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];
@@ -643,39 +644,19 @@ fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
     let time_b = Arc::new(array![[0.25, 2.0], [-1.0, 0.75], [0.0, 1.25]]);
     let op = build_rowwise_kronecker_psi_operator(base, vec![time_a, time_b])
         .expect("rowwise kronecker psi operator");
-    let mat = op
-        .as_materializable()
-        .expect("rowwise operator dense reference");
-    let rows = 1..5;
-
-    let first_dense = mat.materialize_first(0).expect("dense first");
-    let first_chunk = op.row_chunk_first(0, rows.clone()).expect("chunk first");
-    assert_eq!(
-        first_chunk,
-        first_dense.slice(ndarray::s![rows.clone(), ..]).to_owned()
-    );
-
-    let diag_full = op
-        .row_chunk_second_diag(0, 0..op.n_data())
-        .expect("full row-chunk diag");
-    let diag_chunk = op
-        .row_chunk_second_diag(0, rows.clone())
-        .expect("chunk diag");
-    assert_eq!(
-        diag_chunk,
-        diag_full.slice(ndarray::s![rows.clone(), ..]).to_owned()
-    );
-
-    let cross_full = op
-        .row_chunk_second_cross(0, 1, 0..op.n_data())
-        .expect("full row-chunk cross");
-    let cross_chunk = op
-        .row_chunk_second_cross(0, 1, rows.clone())
-        .expect("chunk cross");
-    assert_eq!(
-        cross_chunk,
-        cross_full.slice(ndarray::s![rows, ..]).to_owned()
-    );
+    for derivative in
+        [PsiDerivative::First(0), PsiDerivative::Second(0, 0), PsiDerivative::Second(0, 1)]
+    {
+        let whole = op.matrix(derivative).expect("a derivative");
+        let rows = op.row_chunk(derivative, 1..5).expect("its rows");
+        assert_eq!(rows, whole.slice(ndarray::s![1..5, ..]), "{derivative:?}");
+        let (u, v) = (array![0.5, -1.0, 2.0, 0.25], array![1.0, -2.0, 0.5, 3.0, -1.0, 0.75]);
+        let forward = op.forward(derivative, &u.view()).expect("a product");
+        let back = op.transpose(derivative, &v.view()).expect("a product");
+        for (found, expected) in [(forward, whole.dot(&u)), (back, whole.t().dot(&v))] {
+            assert!((found - expected).iter().all(|gap| gap.abs() < 1e-13), "{derivative:?}");
+        }
+    }
 }
 
 /// Every row is `(radius, ‖δ‖, actual, predicted, ε_f)` and what must follow.
@@ -734,82 +715,12 @@ fn a_refused_step_is_excluded_from_the_next_radius() {
     );
 }
 
-/// The realized reduction is a difference of two evaluations, so each carries half
-/// of the ceiling; an evaluation of unknown rounding carries what was measured.
-#[test]
-fn the_evaluation_band_is_half_the_ceiling_or_the_larger_measurement() {
-    assert_eq!(joint_objective_evaluation_band(0.0, 2.0), 1.0);
-    assert_eq!(joint_objective_evaluation_band(3.0, 2.0), 3.0);
-    assert_eq!(joint_objective_evaluation_band(0.0, f64::INFINITY), 0.0);
-}
-
-/// A change of the objective that a finer step doesn't shrink is rounding, but only up to what the
-/// sums behind the objective can round by (#2612, #2718, #2748, #2959).
-///
-/// The ladders are measured ones, as `(‖δ‖, actual change, predicted change)`. Beyond its sums a
-/// claim is something else: the error of a quadratic model far outside its range, or two
-/// evaluators that disagree by a constant.
-#[test]
-fn a_ladder_measures_rounding_up_to_what_its_sums_can_carry() {
-    let sums = |summed_terms, magnitude, logdet_roundoff| ObjectiveAccumulation {
-        summed_terms,
-        magnitude,
-        logdet_roundoff,
-    };
-    let penalty: &[_] =
-        &[(1.0e-1, -2.6e-10, 6.7e-11), (1.0e-4, -2.1e-10, 5.9e-13), (1.0e-7, -1.9e-10, 5.9e-16)];
-    let cancelling: &[_] = &[
-        (1.034222e-5, -6.883027e-11, 5.176451e-16),
-        (2.309286e-6, -1.837535e-10, 2.053588e-16),
-        (3.608260e-8, -6.112799e-11, 3.605685e-18),
-    ];
-    let floored: &[_] = &[(1.0e-4, -3.0e-7, 1.0e-8), (1.0e-7, -6.0e-8, 1.0e-14)];
-    let far: &[_] = &[(2.144e5, -2.063e11, 2.064e10), (8.376e2, -8.049e8, 1.609e8)];
-    let two_evaluators: &[_] = &[
-        (2.074986e-4, -2.482921e-10, 2.031140e-13),
-        (1.037493e-4, -3.444886e-4, 1.523355e-13),
-        (1.621083e-6, -3.444896e-4, 3.161259e-15),
-        (1.036508e-12, -3.444889e-4, 2.029211e-21),
-    ];
-    // 3,000 rows and 432 penalty entries, with what the penalty summed at both ends.
-    let summed = ObjectiveAccumulation::between_endpoints(
-        3000,
-        432,
-        [2.837656175870e3, 2.837656520358e3],
-        [0.5 * 1.352930e8, 0.5 * 1.352930e8],
-        [0.0, 0.0],
-    );
-    for (name, sums, ladder, claim, admitted) in [
-        ("a penalty that cancels", sums(344, 2.0e8, 0.0), penalty, 2.1e-10, true),
-        ("a sum of unknown size", sums(1, f64::NAN, 0.0), penalty, 2.1e-10, true),
-        ("1,664 penalty entries", sums(180 + 1664, 6.005779e6, 0.0), cancelling, 6.11e-11, true),
-        ("a prior at its floor", sums(160, 2.2e2, 1.34e-4), floored, 6.0e-8, true),
-        ("a prior of unknown rounding", sums(160, 2.2e2, f64::NAN), floored, 6.0e-8, true),
-        ("the same without the prior", sums(160, 2.2e2, 0.0), floored, 6.0e-8, false),
-        ("a step far too long", sums(6000, 1.0e12, 0.0), far, 9.658e8, false),
-        ("two evaluators", summed, two_evaluators, 3.444896e-4, false),
-    ] {
-        let mut witness = ObjectiveResolutionWitness::default();
-        witness.start_ladder();
-        for &(step, actual, predicted) in ladder {
-            witness.observe(step, actual, predicted, sums);
-        }
-        let (found, other) = if admitted {
-            (witness.measured(), witness.refused().is_none())
-        } else {
-            let (found, ceiling) = witness.refused().expect(name);
-            (found, witness.measured() == 0.0 && ceiling == sums.roundoff_ceiling())
-        };
-        assert!((found - claim).abs() <= 0.01 * claim && other, "{name}: {witness:?}");
-    }
-}
-
 /// Two evaluations of an objective near 1.2e5 differed by 2.2e-10 at one point. That is no reason
 /// to refuse a step.
 #[test]
 fn rounding_at_a_large_objective_refuses_no_step() {
     let objective = 1.218530e5;
-    assert!(joint_objective_roundoff_slack(objective, objective + 2.183e-10, 0.0) > 2.183e-10);
+    assert!(joint_objective_roundoff_slack(objective, objective + 2.183e-10) > 2.183e-10);
 }
 
 /// The generalized eigenvalues `γ` of a design's Gram matrix `G` against a penalty `S` give the

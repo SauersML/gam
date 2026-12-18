@@ -5,7 +5,7 @@
 //!
 //! The fixture is gam#2768's location-scale score on a raw scale, which m(a)
 //! and v(a) absorb (the saved normalisation is the identity under the default
-//! latent-z policy):
+//! latent law):
 //!
 //! ```text
 //!     x, ζ ~ N(0,1) independent,   z = m·x + √(1−m²)·ζ,   z_raw = 3 + 2·z

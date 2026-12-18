@@ -81,7 +81,7 @@ pub fn validate_survival_baseline_config(
 }
 
 /// The `latent_measure` spellings a request may carry. `None` is the default
-/// estimated law (the default policy), so the caller need not construct one.
+/// estimated law, so the caller need not construct one.
 pub(crate) fn parse_latent_measure_spec(
     value: &str,
 ) -> Result<Option<crate::bms::LatentMeasureSpec>, String> {
@@ -138,21 +138,19 @@ impl FitConfig {
             || super::materialize::requests_bernoulli_marginal_slope(self)
     }
 
-    pub(crate) fn marginal_slope_latent_policy(&self) -> crate::bms::LatentZPolicy {
-        let mut policy = crate::bms::LatentZPolicy::default();
-        if self.frozen_score {
-            policy.latent_measure = crate::bms::LatentMeasureSpec::StandardNormal;
-        }
+    /// The law of the latent score a marginal-slope fit anchors on.
+    pub(crate) fn marginal_slope_latent_measure(&self) -> crate::bms::LatentMeasureSpec {
         // Validated by `resolve`; an unresolved config keeps the gate rather
         // than failing on a spelling, and `"auto"` names the gate itself.
-        if let Some(Ok(Some(spec))) = self
+        let named = self
             .latent_measure
             .as_deref()
-            .map(parse_latent_measure_spec)
-        {
-            policy.latent_measure = spec;
+            .and_then(|name| parse_latent_measure_spec(name).ok().flatten());
+        match named {
+            Some(measure) => measure,
+            None if self.frozen_score => crate::bms::LatentMeasureSpec::StandardNormal,
+            None => crate::bms::LatentMeasureSpec::default(),
         }
-        policy
     }
 
     /// Normalize and validate the canonical configuration contract.

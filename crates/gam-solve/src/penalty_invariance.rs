@@ -57,44 +57,20 @@
 //! The deflated directions are not claimed to be minima. They are not measurements (#2614).
 
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, Axis};
 
-/// A double-double (unevaluated two-term) real, carrying `hi + lo` with
-/// `|lo| <= ulp(hi)/2` — roughly 32 decimal digits.
+/// The unevaluated sum `hi + lo` with `|lo| <= ulp(hi)/2`: about 32 decimal digits.
 ///
-/// # Why this site needs more than `f64`
+/// The rank of the penalty map is decided by the defect `delta = min_w ||sum_i w_i A_i||_F / ||w||`,
+/// and the Gram matrix has its square: `delta = 1.5e-8` is an eigenvalue of `2.2e-16`. In `f64` every
+/// map within that distance of a dependency would read as exactly dependent. It did at a Matérn
+/// smooth with a pair defect of `1.238e-8`: the direction was deflated, and the criterion's own
+/// curvature along it, `1.170e-8`, was then taken for the error of the assembly (#2676).
 ///
-/// The penalty map's rank is `rank({A_i})`, and the quantity that decides it is
-/// the DEFECT `delta = min_w ||sum_i w_i A_i||_F / ||w||` — a linear measure of
-/// how far the operators are from dependent. The Gram `G_ij = <A_i, A_j>_F`
-/// carries it SQUARED: `lambda_min(G) = delta^2`. So a rank test taken on `G` in
-/// working precision, at `G`'s own `eps`, is a defect test at `sqrt(eps)`:
-///
-/// ```text
-///     delta = 1.5e-8   =>   lambda_min(G) = 2.2e-16 = eps
-/// ```
-///
-/// and every penalty map within `1.5e-8` of a linear dependency reads as
-/// EXACTLY dependent. Measured on `geo_disease_matern` (centers=24, n=4000,
-/// #2676 penalty-map probe): pair defect `1.238e-8`, certified
-/// nullity 1, the direction deflated, and the invariance residual the deflation
-/// then feeds into the curvature resolution read `1.170e-8` — a number that was
-/// reported as the ASSEMBLY'S ERROR and is in fact the criterion's own genuine
-/// curvature along a direction it is not flat along.
-///
-/// The classical repair is to never form the normal equations: factor the
-/// operator stack instead, whose singular values ARE the defects. Materializing
-/// that stack costs `k * block^2` doubles, which at a shared block of a few
-/// thousand columns is hundreds of megabytes. Doing the same arithmetic in
-/// double-double instead costs a constant factor of TIME and no memory at all,
-/// and it restores exactly what the squaring took: with `G` accurate to
-/// `~eps^2` and its Cholesky taken in the same precision, the pivot
-/// `sqrt(d_j)` is the defect, accurate to `~eps` RELATIVE, at any magnitude
-/// down to `eps` itself.
-///
-/// This is the same lesson as this module's other compensation (#2748) one
-/// level up: compute the quantity to the accuracy the decision needs, rather
-/// than widening the bar.
+/// A factorization of the stacked operators has the defects as singular values, but the stack takes
+/// `k * block^2` numbers, hundreds of megabytes at a block of a few thousand columns. Twice the
+/// precision takes only time: with the Gram matrix and its Cholesky factor good to `eps^2`, a pivot
+/// `sqrt(d_j)` is the defect to a relative `eps`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DoubleDouble {
     hi: f64,
@@ -159,9 +135,8 @@ impl DoubleDouble {
         Self { hi, lo }
     }
 
-    /// Exact product of two `f64`, as a double-double. This is how every term
-    /// of the Gram enters: rounding the product first would put an `eps`-sized
-    /// error on a quantity the decision reads at `eps^2`.
+    /// Exact product of two `f64`: rounded first, a term of the Gram matrix would be off by `eps`,
+    /// and the decision reads it at `eps^2`.
     fn from_product(a: f64, b: f64) -> Self {
         let (hi, lo) = Self::two_product(a, b);
         Self { hi, lo }
@@ -196,14 +171,10 @@ impl DoubleDouble {
     }
 }
 
-/// The exact null space of the penalty map, in `lambda` coordinates.
+/// The exact null space of the penalty map, in `lambda` coordinates, from the penalties alone.
 ///
-/// Built from the canonical penalties alone. No tolerance is chosen: the rank
-/// boundary is decided in the DEFECT's own units — the norm of what is left of
-/// an operator after projecting onto the ones already accepted — against the
-/// construction error operators of that size carry. See `DoubleDouble` for
-/// why the Gram's eigenvalues cannot answer this and what it cost when they
-/// were asked to (#2676).
+/// A penalty counts as dependent where what is left of it, projected off the ones accepted before,
+/// is no larger than the rounding of operators of that size.
 #[derive(Debug, Clone)]
 pub struct PenaltyMapInvariance {
     /// Orthonormal columns spanning `null({A_i})`, shape `k x d`.
@@ -213,18 +184,13 @@ pub struct PenaltyMapInvariance {
 }
 
 impl PenaltyMapInvariance {
-    /// Dimension of the invariance, i.e. the certified structural nullity of
-    /// the penalty map. This is the number `k - rank(G)` the smoothing
-    /// correction's nullity identity is denominated in.
+    /// How many directions leave the criterion constant, whatever the data.
     pub fn dimension(&self) -> usize {
         self.basis.ncols()
     }
 
-    /// The DEFECT floor the rank boundary was decided at, i.e. the largest
-    /// `min_c ||A_j - sum c_i A_i||_F` this constructor is willing to call
-    /// zero. Denominated in the operators' own norm, NOT in the Gram's — a
-    /// defect of `r` shows up in the Gram as `r^2`, and reporting the square
-    /// is what let a `1.2e-8` near-dependency read as exact (#2676).
+    /// The largest defect `min_c ||A_j - sum c_i A_i||_F` that counts as zero, in the operators' own
+    /// norm.
     pub fn resolution(&self) -> f64 {
         self.resolution
     }
@@ -258,22 +224,10 @@ impl PenaltyMapInvariance {
             }
         }
 
-        // ── Disjoint supports carry no invariance, and that is a theorem ──
-        //
-        // If no two penalties share a coefficient column then `tr(S_i S_j) = 0`
-        // for every `i != j`, so
-        //
-        //     G = diag(||S_i||_F^2),
-        //
-        // which is strictly positive definite, hence `null(G) = {0}`. This is the ordinary
-        // additive model — one penalty per smooth, on its own coefficient block
-        // — i.e. very nearly every fit, and it exits here in `O(k^2)` range
-        // comparisons instead of the `O(k^2 * block^2)` Gram. That matters
-        // because this runs at every certification and `block` can be large.
-        //
-        // Guarded on every `||S_i||_F > 0`: a rank-zero penalty would make the
-        // diagonal singular, and `canonicalize_penalty_specs` drops those, but
-        // this constructor is public and must not assume it.
+        // Penalties on disjoint columns have `tr(S_i S_j) = 0`, so the Gram matrix is a positive
+        // diagonal and has no null space. That is nearly every fit, and this runs at every
+        // certification: `O(k^2)` comparisons here and `O(k^2 * block^2)` products below. A penalty
+        // of rank zero would make the diagonal singular, so it takes the long way.
         let norms: Vec<f64> = canonical
             .iter()
             .map(|penalty| penalty.local.iter().map(|value| value * value).sum::<f64>())
@@ -291,16 +245,8 @@ impl PenaltyMapInvariance {
             });
         }
 
-        // Gram of the unscaled maps, in DOUBLE-DOUBLE. Positive
-        // lambdas only rescale the columns of the map and therefore cannot
-        // change this rank.
-        //
-        // Every term enters as an EXACT product (`from_product`) and every
-        // addition is exact to the second word, so a Gram entry of size `O(1)`
-        // carries `O(m * eps^2)` of error rather than `O(eps)`. That is what
-        // makes the rank boundary below a statement about the OPERATORS rather
-        // than about `sqrt(eps)`; see `DoubleDouble` for the measurement that
-        // forced it.
+        // Of the unscaled penalties: positive strengths only scale the columns of the map and leave
+        // its rank alone.
         let mut gram = vec![DoubleDouble::ZERO; k * k];
         for i in 0..k {
             for j in i..k {
@@ -341,26 +287,17 @@ impl PenaltyMapInvariance {
             .map(|penalty| penalty.local.len())
             .max()
             .unwrap_or(0) as f64;
-        // The largest operator norm in the group, NOT `max(1)`: the residual
-        // lives in the operators' own absolute units, and clamping the scale up
-        // would make the floor loose in exact proportion to how small the
-        // operators are. An all-zero map has scale zero, floor zero, and every
-        // pivot fails `> 0` — so every direction is null, which is what an
-        // all-zero penalty map means.
+        // Not at least one: the residual is in the operators' own units, and a floor on the scale
+        // would loosen the decision for small ones. A map of zeros has scale zero, no pivot exceeds
+        // it, and every direction is null, as it should be.
         let scale = norms
             .iter()
             .fold(0.0_f64, |worst, value| worst.max(value.sqrt()));
         let operator_error = entries.sqrt() * f64::EPSILON * scale;
         let defect_floor = |accepted: usize| operator_error * ((accepted + 1) as f64).sqrt();
 
-        // ── Pivoted Cholesky of the double-double Gram ──
-        //
-        // `G = L L'` with column pivoting. At step `s` the pivot `d[j]` is the
-        // SQUARED norm of `A_j`'s residual against the span already accepted,
-        // so `sqrt(d[j])` IS the defect of column `j` against that span —
-        // exactly the quantity the boundary is denominated in, and (unlike
-        // `lambda_min(G)` read off an `f64` eigensolver) known to full relative
-        // accuracy because the whole recurrence runs in double-double.
+        // `G = L L'` with pivoting. The pivot `d[j]` is the squared norm of what is left of `A_j` beside
+        // the columns accepted before, so its root is the defect itself.
         let mut lower = vec![DoubleDouble::ZERO; k * k];
         let mut diagonal: Vec<DoubleDouble> = (0..k).map(|i| gram[i * k + i]).collect();
         let mut order: Vec<usize> = (0..k).collect();
@@ -374,9 +311,8 @@ impl PenaltyMapInvariance {
                 }
             });
             let residual = diagonal[pivot];
-            // A true Gram is PSD, so a pivot below `-floor^2` is not a rank
-            // statement — it is a malformed input, and saying so beats
-            // silently truncating the rank.
+            // A Gram matrix has no negative pivot beyond its rounding: this is a malformed input and
+            // says nothing about the rank.
             let floor = defect_floor(step);
             if residual.to_f64() < -(floor * floor) {
                 return Err(format!(
@@ -409,15 +345,9 @@ impl PenaltyMapInvariance {
             }
         }
 
-        // ── The null space of the MAP, from the factor rather than the Gram ──
-        //
-        // Column `j` of the permuted stack is `sum_t L[j][t] q_t` in the
-        // orthonormal frame the factorisation produced, so
-        // `sum_j w_j A_j = 0` reads `L[:, 0..rank]' w = 0`. With `L1` the
-        // leading `rank x rank` triangle (nonsingular by the pivot test above)
-        // and `L2` the rows below it, the solutions are
-        // `w1 = -(L1')^{-1} L2' w2` for free `w2`, which is a basis of exactly
-        // `k - rank` columns.
+        // Column `j` of the permuted stack is `sum_t L[j][t] q_t` in an orthonormal frame, so
+        // `sum_j w_j A_j = 0` reads `L[:, 0..rank]' w = 0`. With the leading triangle `L1`, regular by
+        // the test above, and the rows `L2` below it, `w1 = -(L1')^{-1} L2' w2` for every `w2`.
         let mut basis = Array2::<f64>::zeros((k, k - rank));
         for (column, free) in (rank..k).enumerate() {
             let mut w = Array1::<f64>::zeros(k);
@@ -444,28 +374,17 @@ impl PenaltyMapInvariance {
         } else {
             match orthonormalize_columns(&basis) {
                 Some(orthonormal) => orthonormal,
-                // Every column of a null basis is independent by construction,
-                // so losing them all means the back-substitution produced
-                // nothing usable. Certify nothing rather than a wrong subspace.
+                // The columns are independent by construction. If none is left, the substitution
+                // failed, and nothing is certified.
                 None => Array2::<f64>::zeros((k, 0)),
             }
         };
 
-        // The one number that decides whether the curvature certificate gets to
-        // deflate anything, in the DEFECT's units and with the bar it was
-        // decided against (#2748).
         log::trace!(
-            "[PENALTY-INVARIANCE] k={k} rank={rank} certified_nullity={} \
-             defect_floor={operator_error:.6e} pivot_defects={:?} gram_diagonal={:?} \
-             (a column is certified dependent when its residual defect sqrt(d_j) — the norm of \
-             what is left of it after projecting onto the columns already accepted — is at or \
-             under the floor; the floor is one operator-construction error per operator involved, \
-             in quadrature)",
+            "[PENALTY-INVARIANCE] {} of {k} directions leave the penalty unchanged: defects {:?} \
+             against {operator_error:.6e}",
             basis.ncols(),
-            (0..k)
-                .map(|i| diagonal[i].sqrt().to_f64())
-                .collect::<Vec<_>>(),
-            (0..k).map(|i| gram[i * k + i].to_f64()).collect::<Vec<_>>(),
+            (0..k).map(|i| diagonal[i].sqrt().to_f64()).collect::<Vec<_>>(),
         );
         Ok(Self {
             basis,
@@ -473,33 +392,17 @@ impl PenaltyMapInvariance {
         })
     }
 
-    /// Lift the invariance to the outer coordinate vector.
-    ///
-    /// `t = diag(lambda)^{-1} w` is the tangent, at `lambda`, of the curve in `rho` that the line
-    /// `lambda + s w` traces. `rho` leads the outer vector of length `theta_dimension`; the
-    /// coordinates after it (ψ, or a link's shape) are not part of the invariance and stay zero.
-    ///
-    /// Returns `None` when there is nothing to deflate.
-    pub(crate) fn theta_directions(
-        &self,
-        lambdas: &Array1<f64>,
-        theta_dimension: usize,
-    ) -> Option<Array2<f64>> {
-        let k = self.basis.nrows();
-        if self.basis.ncols() == 0 || k == 0 {
+    /// The invariance at `lambda` in the coordinates `rho`, or `None` where there is none:
+    /// `t = diag(lambda)^{-1} w` is the tangent of the curve in `rho` that the line `lambda + s w`
+    /// traces.
+    pub(crate) fn directions_at(&self, lambdas: &Array1<f64>) -> Option<Array2<f64>> {
+        let positive = lambdas.iter().all(|value| value.is_finite() && *value > 0.0);
+        if self.basis.ncols() == 0 || lambdas.len() != self.basis.nrows() || !positive {
             return None;
         }
-        if lambdas.len() != k || k > theta_dimension {
-            return None;
-        }
-        if !lambdas.iter().all(|value| value.is_finite() && *value > 0.0) {
-            return None;
-        }
-        let mut lifted = Array2::<f64>::zeros((theta_dimension, self.basis.ncols()));
-        for column in 0..self.basis.ncols() {
-            for row in 0..k {
-                lifted[[row, column]] = self.basis[[row, column]] / lambdas[row];
-            }
+        let mut lifted = self.basis.clone();
+        for (mut row, &lambda) in lifted.rows_mut().into_iter().zip(lambdas) {
+            row /= lambda;
         }
         orthonormalize_columns(&lifted)
     }
@@ -555,168 +458,78 @@ pub fn orthonormalize_columns(columns: &Array2<f64>) -> Option<Array2<f64>> {
     Some(basis)
 }
 
-/// Orthonormal basis of the subspace a curvature certificate is entitled to
-/// judge: the orthogonal complement of `span({e_k : k in excluded} U deflate)`.
-///
-/// Returns `None` when the complement is empty (nothing left to judge) and
-/// `Some(Z)` with `Z' Z = I` otherwise. With `deflate = None` this is exactly
-/// the indicator basis of the un-excluded coordinates, so `Z' H Z` is the
-/// interior sub-block the certificate has always taken — bit for bit.
+/// Orthonormal basis of the complement of `basis`, whose columns are orthonormal; `None` where nothing
+/// is left. `I - Z Z'` has the eigenvalues 0 and 1, and no rounding crosses the cut at one half.
+fn complement(basis: &Array2<f64>) -> Option<Array2<f64>> {
+    use gam_linalg::faer_ndarray::FaerEigh;
+    let mut projector = Array2::<f64>::eye(basis.nrows());
+    projector -= &basis.dot(&basis.t());
+    gam_linalg::matrix::symmetrize_in_place(&mut projector);
+    let (eigenvalues, eigenvectors) = projector.eigh(faer::Side::Lower).ok()?;
+    let kept: Vec<usize> = (0..basis.nrows()).filter(|&index| eigenvalues[index] > 0.5).collect();
+    let mut rest = Array2::<f64>::zeros((basis.nrows(), kept.len()));
+    for (mut column, &source) in rest.columns_mut().into_iter().zip(&kept) {
+        column.assign(&eigenvectors.column(source));
+    }
+    (!kept.is_empty()).then_some(rest)
+}
+
+/// Orthonormal basis `Z` of what a curvature certificate may judge: the complement of the axes
+/// `excluded` and of the orthonormal columns of `deflate`. `None` where nothing is left. Without a
+/// `deflate` it is the axes that are not excluded, and `Z' H Z` is their block of `H` to the bit.
 pub(crate) fn judged_subspace_basis(
     dimension: usize,
     excluded: &[usize],
     deflate: Option<&Array2<f64>>,
 ) -> Option<Array2<f64>> {
-    if dimension == 0 {
-        return None;
-    }
-    let excluded_set: std::collections::BTreeSet<usize> =
-        excluded.iter().copied().filter(|k| *k < dimension).collect();
-    let interior: Vec<usize> = (0..dimension)
-        .filter(|k| !excluded_set.contains(k))
-        .collect();
+    use gam_linalg::faer_ndarray::FaerEigh;
+    let (excluded, interior): (Vec<usize>, Vec<usize>) =
+        (0..dimension).partition(|index| excluded.contains(index));
     if interior.is_empty() {
         return None;
     }
-    let deflate = match deflate {
-        Some(matrix) if matrix.nrows() == dimension && matrix.ncols() > 0 => matrix,
-        // Nothing to deflate: the interior indicator basis, which reproduces
-        // the historical sub-block extraction exactly.
-        _ => {
-            let mut basis = Array2::<f64>::zeros((dimension, interior.len()));
-            for (column, &row) in interior.iter().enumerate() {
-                basis[[row, column]] = 1.0;
-            }
-            return Some(basis);
+    let embed = |inner: Array2<f64>| {
+        let mut basis = Array2::<f64>::zeros((dimension, inner.ncols()));
+        for (row, &target) in inner.rows().into_iter().zip(&interior) {
+            basis.row_mut(target).assign(&row);
         }
+        basis
     };
-    use gam_linalg::faer_ndarray::FaerEigh;
-    // Deflate only the part of the invariance that lives INSIDE the judged
-    // face.
-    //
-    // The identity that licenses deflation — `t' H_rho t = sum_k g_k t_k^2` —
-    // is a statement about the FULL direction `t`. Simply dropping `t`'s
-    // excluded components and deflating what is left would break it by
-    // `O(||t_excluded|| * ||H||)`, and in the extreme (an invariance direction
-    // that is mostly ON an excluded coordinate) it would deflate a direction
-    // carrying REAL curvature — hiding exactly what the certificate exists to
-    // find. So take the maximal subspace of `span(deflate)` whose excluded
-    // components vanish: `deflate * null(R)` with `R` the excluded rows.
-    //
-    // "Vanish" is judged at orthonormality round-off (`64 * n * EPSILON`,
-    // squared because `R'R` carries squared norms) — the columns of `deflate`
-    // are orthonormal, so that is the scale at which a component is
-    // indistinguishable from an exact zero. Anything above it is kept in the
-    // judged block, i.e. the pre-#2676 verdict, which is the conservative
-    // direction and costs nothing on a fit with no railed coordinate (the case
-    // every #2676 refusal reports).
-    let deflate_owned;
-    let deflate = if excluded_set.is_empty() {
-        deflate
+    let axes = || embed(Array2::eye(interior.len()));
+    let Some(deflate) = deflate.filter(|own| own.nrows() == dimension && own.ncols() > 0) else {
+        return Some(axes());
+    };
+    // The identity `t' H_rho t = sum_k g_k t_k^2` holds for the whole direction `t`. Without its
+    // excluded components it is off by `O(||t_excluded|| * ||H||)`, and a direction that lies mostly
+    // on an excluded axis would hide real curvature. So only the directions of `span(deflate)`
+    // without excluded components go, to the rounding of orthonormal columns, which the Gram matrix
+    // of their excluded rows has squared.
+    let within = if excluded.is_empty() {
+        deflate.clone()
     } else {
-        let mut excluded_rows =
-            Array2::<f64>::zeros((excluded_set.len(), deflate.ncols()));
-        for (target, &row) in excluded_set.iter().enumerate() {
-            for column in 0..deflate.ncols() {
-                excluded_rows[[target, column]] = deflate[[row, column]];
-            }
-        }
-        let mut gram = excluded_rows.t().dot(&excluded_rows);
+        let rows = deflate.select(Axis(0), &excluded);
+        let mut gram = rows.t().dot(&rows);
         gam_linalg::matrix::symmetrize_in_place(&mut gram);
         let (eigenvalues, eigenvectors) = gram.eigh(faer::Side::Lower).ok()?;
         let round_off = 64.0 * (dimension as f64) * f64::EPSILON;
         let free: Vec<usize> = (0..deflate.ncols())
             .filter(|&index| eigenvalues[index] <= round_off * round_off)
             .collect();
-        if free.is_empty() {
-            let mut basis = Array2::<f64>::zeros((dimension, interior.len()));
-            for (column, &row) in interior.iter().enumerate() {
-                basis[[row, column]] = 1.0;
-            }
-            return Some(basis);
-        }
-        let mut selector = Array2::<f64>::zeros((deflate.ncols(), free.len()));
-        for (column, &source) in free.iter().enumerate() {
-            selector
-                .column_mut(column)
-                .assign(&eigenvectors.column(source));
-        }
-        deflate_owned = deflate.dot(&selector);
-        &deflate_owned
+        deflate.dot(&eigenvectors.select(Axis(1), &free))
     };
-    // Restrict to the interior coordinates. Exact by the selection above: every
-    // surviving column's excluded components are zero to round-off.
-    let mut restricted = Array2::<f64>::zeros((interior.len(), deflate.ncols()));
-    for column in 0..deflate.ncols() {
-        for (target, &row) in interior.iter().enumerate() {
-            restricted[[target, column]] = deflate[[row, column]];
-        }
+    match orthonormalize_columns(&within.select(Axis(0), &interior)) {
+        Some(removed) => complement(&removed).map(embed),
+        None => Some(axes()),
     }
-    let interior_dimension = interior.len();
-    let orthonormal = match orthonormalize_columns(&restricted) {
-        Some(basis) => basis,
-        None => {
-            let mut basis = Array2::<f64>::zeros((dimension, interior_dimension));
-            for (column, &row) in interior.iter().enumerate() {
-                basis[[row, column]] = 1.0;
-            }
-            return Some(basis);
-        }
-    };
-    // Complement inside the interior block, taken as the range of the
-    // orthogonal projector `P = I - Q Q'`. `P` is symmetric with spectrum
-    // exactly {0, 1}, so selecting eigenvalues above 1/2 is a decision with an
-    // O(1) margin rather than one taken at round-off scale — the whole point of
-    // this module is to stop deciding things at round-off scale.
-    let mut projector = Array2::<f64>::eye(interior_dimension);
-    projector -= &orthonormal.dot(&orthonormal.t());
-    gam_linalg::matrix::symmetrize_in_place(&mut projector);
-    let (eigenvalues, eigenvectors) = projector.eigh(faer::Side::Lower).ok()?;
-    let kept: Vec<usize> = (0..interior_dimension)
-        .filter(|&index| eigenvalues[index] > 0.5)
-        .collect();
-    if kept.is_empty() {
-        return None;
-    }
-    let mut basis = Array2::<f64>::zeros((dimension, kept.len()));
-    for (column, &source) in kept.iter().enumerate() {
-        for (target, &row) in interior.iter().enumerate() {
-            basis[[row, column]] = eigenvectors[[target, source]];
-        }
-    }
-    Some(basis)
 }
 
-/// Orthonormal basis of the orthogonal complement of `basis` in `R^dimension`
-/// — i.e. exactly the directions `judged_subspace_basis` removed.
-///
-/// Derived from `basis` rather than from whatever was passed in as the
-/// deflation: the judged basis is the authority on what was actually deflated
-/// (the face restriction and the dependence drop can both shrink it), and a
-/// caller reconstructing that set from its own input would be reading a
-/// different subspace than the one the verdict was taken on.
-///
-/// Same `I - Z Z'` projector construction, with the same O(1) selection margin.
+/// Orthonormal basis of the directions that [`judged_subspace_basis`] left out of `basis`. What it was
+/// asked to deflate can be more: the excluded axes and a dependence both shrink that.
 pub(crate) fn deflated_directions(dimension: usize, basis: &Array2<f64>) -> Option<Array2<f64>> {
-    use gam_linalg::faer_ndarray::FaerEigh;
-    if basis.nrows() != dimension || dimension == 0 || basis.ncols() >= dimension {
+    if basis.nrows() != dimension || basis.ncols() >= dimension {
         return None;
     }
-    let mut projector = Array2::<f64>::eye(dimension);
-    projector -= &basis.dot(&basis.t());
-    gam_linalg::matrix::symmetrize_in_place(&mut projector);
-    let (eigenvalues, eigenvectors) = projector.eigh(faer::Side::Lower).ok()?;
-    let kept: Vec<usize> = (0..dimension)
-        .filter(|&index| eigenvalues[index] > 0.5)
-        .collect();
-    if kept.is_empty() {
-        return None;
-    }
-    let mut removed = Array2::<f64>::zeros((dimension, kept.len()));
-    for (column, &source) in kept.iter().enumerate() {
-        removed.column_mut(column).assign(&eigenvectors.column(source));
-    }
-    Some(removed)
+    complement(basis)
 }
 
 /// A measured lower bound on `‖δH_ρ‖₂`, read off the one identity the penalty map guarantees to be
@@ -757,8 +570,6 @@ pub(crate) fn invariance_residual_2norm(
             outer_gradient.len()
         ));
     }
-    // `T'(H - diag(g))T`, formed as `T'HT - T'diag(g)T` so the large `H` product
-    // is a single GEMM pair and the diagonal term costs `O(n·d²)`.
     let mut residual = directions.t().dot(hessian_rho).dot(directions);
     for row in 0..d {
         for col in 0..d {
@@ -770,9 +581,6 @@ pub(crate) fn invariance_residual_2norm(
         }
     }
     gam_linalg::matrix::symmetrize_in_place(&mut residual);
-    // Spectral norm of a symmetric block: the largest eigenvalue magnitude.
-    // `d` is the certified nullity of the penalty map — 1 or 2 in practice — so
-    // this eigendecomposition is free.
     let (eigenvalues, _) = residual
         .eigh(faer::Side::Lower)
         .map_err(|error| format!("the residual along the flat directions: {error}"))?;

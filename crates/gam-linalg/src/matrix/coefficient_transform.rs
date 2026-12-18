@@ -134,13 +134,8 @@ impl DenseDesignOperator for CoefficientTransformOperator {
         Some(self.inner.sparse_factor()?.then(&self.transform))
     }
 
-    /// Expose the cached X·T materialization when populated. This is what lets
-    /// `BlockDesignOperator::cross_block` recognize a Dense × Dense pair and
-    /// route to `weighted_crossprod_dense` (BLAS-3 GEMM) instead of the
-    /// scalar `weighted_cross_chunked` triple loop. Without this override the
-    /// default trait impl returns `None`, the fast path is skipped, and a
-    /// 4-block large-scale fit (pgs + sex + smooth_age + duchon) pays a 24 s
-    /// cross-block cost per PIRLS curvature build.
+    /// The cached X·T, where there is one: a product with it needs no rows
+    /// computed again.
     fn as_dense_ref(&self) -> Option<&Array2<f64>> {
         self.materialized_combined()
     }

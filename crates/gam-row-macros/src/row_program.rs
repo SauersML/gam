@@ -1,4 +1,4 @@
-use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
+use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use std::collections::{HashMap, HashSet};
 use syn::parse::{Parse, ParseStream};
@@ -14,13 +14,10 @@ struct Leaf {
 
 /// How a leaf produces the derivative stack a `compose` consumes.
 enum LeafKind {
-    /// A stack builder: one Rust function and one CUDA function, each taking
-    /// the composition point followed by the compose's scalar arguments.
-    Function {
-        rust: Path,
-        cuda: Ident,
-        fifth: Option<Path>,
-    },
+    /// A stack builder: a function taking the composition point followed by
+    /// the compose's scalar arguments, and the one with a sixth entry that a
+    /// fifth-order surface calls instead.
+    Function { rust: Path, fifth: Option<Path> },
     /// The stack is supplied: the compose's five scalar arguments ARE
     /// `[value, first, second, third, fourth]` at the composition point, as
     /// the kernel builder evaluated them there. Nothing is called and the
@@ -93,22 +90,6 @@ impl Leaf {
             )),
         }
     }
-
-    /// The CUDA prelude declaring `stack` (three entries: the order-2
-    /// lowering reads value, first and second) and filling it.
-    fn cuda_stack_prelude(&self, point: &str, arguments: &[String], stack: &str) -> String {
-        match &self.kind {
-            LeafKind::Function { cuda, .. } => {
-                let mut all = vec![point.to_string()];
-                all.extend(arguments.iter().cloned());
-                all.push(stack.to_string());
-                format!("double {stack}[3];\n{cuda}({});", all.join(", "))
-            }
-            LeafKind::Supplied => {
-                format!("double {stack}[3] = {{{}}};", arguments[..3].join(", "))
-            }
-        }
-    }
 }
 
 enum RawStatement {
@@ -131,7 +112,6 @@ struct RawBody {
 #[derive(Default)]
 struct EmissionSurfaces {
     generic: bool,
-    runtime: bool,
     order2: bool,
     third: bool,
     fourth: bool,
@@ -139,14 +119,12 @@ struct EmissionSurfaces {
     fifth_contracted: bool,
     full: bool,
     witnesses: bool,
-    cuda: bool,
 }
 
 impl EmissionSurfaces {
     fn insert(&mut self, surface: &Ident) -> Result<()> {
         let selected = match surface.to_string().as_str() {
             "generic" => &mut self.generic,
-            "runtime" => &mut self.runtime,
             "order2" => &mut self.order2,
             "third" => &mut self.third,
             "fourth" => &mut self.fourth,
@@ -154,11 +132,10 @@ impl EmissionSurfaces {
             "fifth_contracted" => &mut self.fifth_contracted,
             "full" => &mut self.full,
             "witnesses" => &mut self.witnesses,
-            "cuda" => &mut self.cuda,
             _ => {
                 return Err(syn::Error::new_spanned(
                     surface,
-                    "row_program emission surface must be one of `generic`, `runtime`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, `witnesses`, or `cuda`",
+                    "row_program emission surface must be one of `generic`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`",
                 ));
             }
         };
@@ -174,15 +151,13 @@ impl EmissionSurfaces {
 
     fn is_empty(&self) -> bool {
         !(self.generic
-            || self.runtime
             || self.order2
             || self.third
             || self.fourth
             || self.fifth
             || self.fifth_contracted
             || self.full
-            || self.witnesses
-            || self.cuda)
+            || self.witnesses)
     }
 }
 
@@ -309,18 +284,16 @@ impl Parse for Input {
             let alias = leaf_tokens.parse()?;
             leaf_tokens.parse::<Token![=>]>()?;
             let rust: Path = leaf_tokens.parse()?;
-            let kind = if rust.is_ident("supplied") && !leaf_tokens.peek(Token![=>]) {
+            let kind = if rust.is_ident("supplied") {
                 LeafKind::Supplied
             } else {
-                leaf_tokens.parse::<Token![=>]>()?;
-                let cuda = leaf_tokens.parse()?;
                 let fifth = if leaf_tokens.peek(Token![=>]) {
                     leaf_tokens.parse::<Token![=>]>()?;
                     Some(leaf_tokens.parse()?)
                 } else {
                     None
                 };
-                LeafKind::Function { rust, cuda, fifth }
+                LeafKind::Function { rust, fifth }
             };
             leaves.push(Leaf { alias, kind });
             if leaf_tokens.peek(Token![,]) {
@@ -678,56 +651,6 @@ fn rust_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenStream2 {
     }
 }
 
-fn rust_runtime_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenStream2 {
-    match expression {
-        ProgramExpr::Path(ident) => quote!(#ident.clone()),
-        ProgramExpr::Zero => quote!(S::constant(
-            0.0,
-            __row_program_dimension,
-            __row_program_workspace
-        )),
-        ProgramExpr::Neg(value) => {
-            let value = rust_runtime_expression(value, leaves);
-            quote!({ let value = #value; value.neg() })
-        }
-        ProgramExpr::Scale(value, scalar) => {
-            let value = rust_runtime_expression(value, leaves);
-            quote!({ let value = #value; value.scale(#scalar) })
-        }
-        ProgramExpr::AddConstant(value, scalar) => {
-            let value = rust_runtime_expression(value, leaves);
-            quote!({
-                let value = #value;
-                value.add_constant(#scalar)
-            })
-        }
-        ProgramExpr::Add(left, right) => {
-            let left = rust_runtime_expression(left, leaves);
-            let right = rust_runtime_expression(right, leaves);
-            quote!({ let left = #left; let right = #right; left.add(&right) })
-        }
-        ProgramExpr::Mul(left, right) => {
-            let left = rust_runtime_expression(left, leaves);
-            let right = rust_runtime_expression(right, leaves);
-            quote!({ let left = #left; let right = #right; left.mul(&right) })
-        }
-        ProgramExpr::Compose {
-            leaf,
-            value,
-            arguments,
-            ..
-        } => {
-            let value_ident = value;
-            let stack = leaves[*leaf].rust_application(quote!(value.value()), arguments);
-            quote!({
-                let value = #value_ident.clone();
-                let stack = #stack;
-                value.compose_unary([stack[0], stack[1], stack[2], stack[3], stack[4]])
-            })
-        }
-    }
-}
-
 fn rust_scalar_expression(expression: &ProgramExpr, leaves: &[Leaf]) -> TokenStream2 {
     match expression {
         ProgramExpr::Path(ident) => quote!(#ident),
@@ -817,7 +740,7 @@ fn validate_compositions(
             if *information && !has_information_surfaces {
                 return Err(syn::Error::new_spanned(
                     value,
-                    "`information` needs more than two primaries and emits only `order2`, `third`, `fourth`, `fifth_contracted`, and `cuda`",
+                    "`information` needs more than two primaries and emits only `order2`, `third`, `fourth`, and `fifth_contracted`",
                 ));
             }
             if matches!(leaves[*leaf].kind, LeafKind::Supplied) && !matches!(arguments.len(), 5 | 6)
@@ -986,25 +909,12 @@ fn witness_scalar_dependencies(
     Ok(dependencies)
 }
 
-#[derive(Clone, Copy)]
-enum SymbolicTarget {
-    Rust,
-    Cuda,
-}
-
-fn symbolic_scalar(
-    expression: &Expr,
-    constants: &HashSet<String>,
-    target: SymbolicTarget,
-) -> Result<String> {
+fn symbolic_scalar(expression: &Expr, constants: &HashSet<String>) -> Result<String> {
     match expression {
         Expr::Path(path) => {
             let ident = path_ident(path)?;
             if constants.contains(&ident.to_string()) {
-                Ok(match target {
-                    SymbolicTarget::Rust => ident.to_string(),
-                    SymbolicTarget::Cuda => format!("in.{ident}"),
-                })
+                Ok(ident.to_string())
             } else {
                 Err(syn::Error::new_spanned(
                     ident,
@@ -1014,13 +924,13 @@ fn symbolic_scalar(
         }
         Expr::Lit(literal) if numeric_literal(literal) => Ok(quote!(#literal).to_string()),
         Expr::Paren(ExprParen { expr, .. }) | Expr::Group(ExprGroup { expr, .. }) => {
-            Ok(format!("({})", symbolic_scalar(expr, constants, target)?))
+            Ok(format!("({})", symbolic_scalar(expr, constants)?))
         }
         Expr::Unary(ExprUnary {
             op: UnOp::Neg(_),
             expr,
             ..
-        }) => Ok(format!("-({})", symbolic_scalar(expr, constants, target)?)),
+        }) => Ok(format!("-({})", symbolic_scalar(expr, constants)?)),
         Expr::Binary(ExprBinary {
             left, op, right, ..
         }) => {
@@ -1046,8 +956,8 @@ fn symbolic_scalar(
             };
             Ok(format!(
                 "({} {operator} {})",
-                symbolic_scalar(left, constants, target)?,
-                symbolic_scalar(right, constants, target)?
+                symbolic_scalar(left, constants)?,
+                symbolic_scalar(right, constants)?
             ))
         }
         _ => Err(syn::Error::new_spanned(
@@ -1061,8 +971,8 @@ fn symbolic_scalar(
 struct SymbolicJet {
     value: String,
     gradient: Vec<Option<String>>,
-    // Only entries with a <= b are populated. The generated CUDA computes the
-    // packed triangle once and scatters it symmetrically at the output seam.
+    // Only entries with a <= b are populated: the lowering computes the packed
+    // triangle once and scatters it symmetrically at the output seam.
     hessian: Vec<Option<String>>,
 }
 
@@ -1361,7 +1271,6 @@ fn symbolic_expression(
     signs: &HashSet<String>,
     bindings: &HashMap<String, SymbolicJet>,
     aliases: &HashMap<String, ScaledAlias>,
-    target: SymbolicTarget,
     dimension: usize,
     stack_index: &mut usize,
     preludes: &mut Vec<String>,
@@ -1375,7 +1284,6 @@ fn symbolic_expression(
             signs,
             bindings,
             aliases,
-            target,
             dimension,
             stack_index,
             preludes,
@@ -1404,7 +1312,7 @@ fn symbolic_expression(
         }
         ProgramExpr::Scale(value, scalar) => {
             let value = child(value)?;
-            let scalar = symbolic_scalar(scalar, constants, target)?;
+            let scalar = symbolic_scalar(scalar, constants)?;
             Ok(SymbolicJet {
                 value: symbolic_multiply(&value.value, &scalar),
                 gradient: value
@@ -1421,7 +1329,7 @@ fn symbolic_expression(
         }
         ProgramExpr::AddConstant(value, scalar) => {
             let mut value = child(value)?;
-            value.value = symbolic_add(&value.value, &symbolic_scalar(scalar, constants, target)?);
+            value.value = symbolic_add(&value.value, &symbolic_scalar(scalar, constants)?);
             Ok(value)
         }
         ProgramExpr::Add(left, right) => Ok(symbolic_add_jets(child(left)?, child(right)?)),
@@ -1440,22 +1348,10 @@ fn symbolic_expression(
             let stack = format!("{owner}_stack{suffix}");
             let mut leaf_arguments = Vec::new();
             for argument in arguments {
-                leaf_arguments.push(symbolic_scalar(argument, constants, target)?);
+                leaf_arguments.push(symbolic_scalar(argument, constants)?);
             }
-            match target {
-                SymbolicTarget::Rust => {
-                    let application =
-                        leaves[*leaf].rust_application_source(&input.value, &leaf_arguments);
-                    preludes.push(format!("let {stack} = {application};"));
-                }
-                SymbolicTarget::Cuda => {
-                    preludes.push(leaves[*leaf].cuda_stack_prelude(
-                        &input.value,
-                        &leaf_arguments,
-                        &stack,
-                    ));
-                }
-            }
+            let application = leaves[*leaf].rust_application_source(&input.value, &leaf_arguments);
+            preludes.push(format!("let {stack} = {application};"));
 
             // A scaled composition point: the scalar goes into the outer
             // stack once, and the chain rule reads the unscaled binding.
@@ -1475,7 +1371,7 @@ fn symbolic_expression(
                                     .is_ok_and(|ident| signs.contains(&ident.to_string())),
                                 _ => false,
                             };
-                            let scalar = symbolic_scalar(scalar, constants, target)?;
+                            let scalar = symbolic_scalar(scalar, constants)?;
                             (
                                 symbolic_multiply(&entries[1], &scalar),
                                 // A sign squares to one: `f''` is read as is.
@@ -1491,16 +1387,8 @@ fn symbolic_expression(
                         }
                         None => (symbolic_negate(&entries[1]), entries[2].clone()),
                     };
-                    match target {
-                        SymbolicTarget::Rust => {
-                            preludes.push(format!("let {first}: f64 = {first_value};"));
-                            preludes.push(format!("let {second}: f64 = {second_value};"));
-                        }
-                        SymbolicTarget::Cuda => {
-                            preludes.push(format!("double {first} = {first_value};"));
-                            preludes.push(format!("double {second} = {second_value};"));
-                        }
-                    }
+                    preludes.push(format!("let {first}: f64 = {first_value};"));
+                    preludes.push(format!("let {second}: f64 = {second_value};"));
                     (inner.clone(), first, second)
                 }
                 // The information's weight is its stack's value entry.
@@ -1518,14 +1406,7 @@ fn symbolic_expression(
             for axis in 0..dimension {
                 if let Some(product) = symbolic_scale_component(&input.gradient[axis], &second) {
                     let name = format!("{stack}_c{axis}");
-                    match target {
-                        SymbolicTarget::Rust => {
-                            preludes.push(format!("let {name}: f64 = {product};"));
-                        }
-                        SymbolicTarget::Cuda => {
-                            preludes.push(format!("double {name} = {product};"));
-                        }
-                    }
+                    preludes.push(format!("let {name}: f64 = {product};"));
                     curvature_coefficient[axis] = Some(name);
                 }
             }
@@ -2469,17 +2350,14 @@ fn dense_taylor_expression(
         }
         ProgramExpr::Zero => DenseTaylorJet::zero(dimension, order),
         ProgramExpr::Neg(value) => dense_taylor_negate(child(value)?),
-        ProgramExpr::Scale(value, scalar) => dense_taylor_scale(
-            child(value)?,
-            &symbolic_scalar(scalar, constants, SymbolicTarget::Rust)?,
-        ),
+        ProgramExpr::Scale(value, scalar) => {
+            dense_taylor_scale(child(value)?, &symbolic_scalar(scalar, constants)?)
+        }
         ProgramExpr::AddConstant(value, scalar) => {
             let mut value = child(value)?;
             let point = value.value(0).unwrap_or_else(|| "0.0".to_string());
-            value.coefficients[0] = Some(symbolic_add(
-                &point,
-                &symbolic_scalar(scalar, constants, SymbolicTarget::Rust)?,
-            ));
+            value.coefficients[0] =
+                Some(symbolic_add(&point, &symbolic_scalar(scalar, constants)?));
             value.factors[0] = Rational::ONE;
             value
         }
@@ -2500,7 +2378,7 @@ fn dense_taylor_expression(
             let point = input.value(0).unwrap_or_else(|| "0.0".to_string());
             let mut leaf_arguments = Vec::new();
             for argument in arguments {
-                leaf_arguments.push(symbolic_scalar(argument, constants, SymbolicTarget::Rust)?);
+                leaf_arguments.push(symbolic_scalar(argument, constants)?);
             }
             let application =
                 leaves[*leaf].rust_application_source_at_order(&point, &leaf_arguments, order)?;
@@ -2566,7 +2444,7 @@ fn directional_expression(
         }
         ProgramExpr::Scale(value, scalar) => {
             let value = child(value)?;
-            let scalar = symbolic_scalar(scalar, constants, SymbolicTarget::Rust)?;
+            let scalar = symbolic_scalar(scalar, constants)?;
             let value = value.map(|channel| symbolic_scale_jet(channel, &scalar));
             Ok(materialize_directional(
                 value,
@@ -2578,10 +2456,8 @@ fn directional_expression(
         }
         ProgramExpr::AddConstant(value, scalar) => {
             let mut value = child(value)?;
-            value.base.value = symbolic_add(
-                &value.base.value,
-                &symbolic_scalar(scalar, constants, SymbolicTarget::Rust)?,
-            );
+            value.base.value =
+                symbolic_add(&value.base.value, &symbolic_scalar(scalar, constants)?);
             Ok(materialize_directional(
                 value,
                 owner,
@@ -2628,7 +2504,7 @@ fn directional_expression(
             let stack = format!("__row_program_{owner}_stack{suffix}");
             let mut leaf_arguments = Vec::new();
             for argument in arguments {
-                leaf_arguments.push(symbolic_scalar(argument, constants, SymbolicTarget::Rust)?);
+                leaf_arguments.push(symbolic_scalar(argument, constants)?);
             }
             // The fifth order reads the stack's sixth entry through the
             // compose's third derivative jet, so it requires a certified
@@ -2859,7 +2735,7 @@ fn dense_taylor_schedule(
                     });
                 }
                 dense_statements.push(DenseTaylorStatement::If {
-                    condition: symbolic_scalar(condition, constants, SymbolicTarget::Rust)?,
+                    condition: symbolic_scalar(condition, constants)?,
                     assignments: dense_assignments,
                 });
             }
@@ -2880,7 +2756,7 @@ fn dense_taylor_schedule(
             let point = input.value(0).unwrap_or_else(|| "0.0".to_string());
             let mut leaf_arguments = Vec::new();
             for argument in arguments {
-                leaf_arguments.push(symbolic_scalar(argument, constants, SymbolicTarget::Rust)?);
+                leaf_arguments.push(symbolic_scalar(argument, constants)?);
             }
             let application = leaves[*leaf].rust_application_source(&point, &leaf_arguments);
             result_preludes.push(format!("let {stack} = {application};"));
@@ -2919,18 +2795,16 @@ fn dense_taylor_schedule(
 /// One emitted line or `if` block of a direct lowering's body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ItemKind {
-    /// A pure `let`/`double` definition: placed at the innermost gate that
-    /// dominates every use of it and sunk to its first use there.
+    /// A pure `let` definition: placed at the innermost gate that dominates
+    /// every use of it and sunk to its first use there.
     Definition,
-    /// A leaf call (`let stack = leaf(...)`, or CUDA's `double stack[3];`
-    /// filled by `leaf(..., stack);`): placed like a definition, and issued
-    /// as early as its inputs allow, so independent calls sit next to each
-    /// other with nothing live between them.
+    /// A leaf call (`let stack = leaf(...)`): placed like a definition, and
+    /// issued as early as its inputs allow, so independent calls sit next to
+    /// each other with nothing live between them.
     Call,
     /// An `if` block: an anchor, kept in program order.
     Gate,
-    /// Anything else (the result lines, the CUDA closing brace): an anchor,
-    /// kept in program order.
+    /// Anything else (the result lines): an anchor, kept in program order.
     Anchor,
 }
 
@@ -2986,44 +2860,13 @@ fn is_call_definition(line: &str) -> bool {
     call_callee(rhs).is_some()
 }
 
-/// A CUDA leaf-call statement `leaf(point, args..., stack);`.
-fn is_cuda_call_statement(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    !trimmed.starts_with("let ")
-        && !trimmed.starts_with("double ")
-        && !trimmed.starts_with("if ")
-        && trimmed.ends_with(");")
-        && !trimmed.contains(" = ")
-        && call_callee(trimmed).is_some()
-}
-
-/// The stack a bare CUDA declaration `double stack[3];` declares, filled by
-/// the leaf call on the next line.
-fn cuda_stack_declaration(line: &str) -> Option<String> {
-    let rest = line.trim_start().strip_prefix("double ")?;
-    if rest.contains('=') || !rest.ends_with("];") {
-        return None;
-    }
-    let name: String = rest
-        .chars()
-        .take_while(|character| character.is_alphanumeric() || *character == '_')
-        .collect();
-    (!name.is_empty()).then_some(name)
-}
-
-/// The name a top-level `let`/`let mut`/`double` line binds. The result
+/// The name a top-level `let`/`let mut` line binds. The result
 /// lines (`__row_program_*`) are anchors, never definitions.
 fn defined_name(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
-    let rest = if let Some(rest) = trimmed.strip_prefix("let mut ") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("let ") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("double ") {
-        rest
-    } else {
-        return None;
-    };
+    let rest = trimmed
+        .strip_prefix("let mut ")
+        .or_else(|| trimmed.strip_prefix("let "))?;
     let name: String = rest
         .chars()
         .take_while(|character| character.is_alphanumeric() || *character == '_')
@@ -3034,7 +2877,7 @@ fn defined_name(line: &str) -> Option<String> {
 /// The mutable local a gate-block line assigns (`name = ...;`), if any.
 fn assigned_name(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("let ") || trimmed.starts_with("double ") || trimmed.starts_with("if ") {
+    if trimmed.starts_with("let ") || trimmed.starts_with("if ") {
         return None;
     }
     let (lhs, _) = trimmed.split_once(" = ")?;
@@ -3044,8 +2887,7 @@ fn assigned_name(line: &str) -> Option<String> {
     (bare && !lhs.is_empty()).then(|| lhs.to_string())
 }
 
-/// Parse a body into items: one per top-level line, one per `if` block, one
-/// per CUDA declaration-plus-call pair.
+/// Parse a body into items: one per top-level line, one per `if` block.
 fn emitted_items(body: &str) -> Vec<EmittedItem> {
     let lines: Vec<&str> = body.lines().collect();
     let mut items = Vec::new();
@@ -3075,23 +2917,6 @@ fn emitted_items(body: &str) -> Vec<EmittedItem> {
                 references,
                 kind: ItemKind::Gate,
             });
-            continue;
-        }
-        if let Some(name) = cuda_stack_declaration(line)
-            && index + 1 < lines.len()
-            && is_cuda_call_statement(lines[index + 1])
-            && identifier_tokens(lines[index + 1]).contains(&name)
-        {
-            let text = format!("{line}\n{}\n", lines[index + 1]);
-            let references = identifier_tokens(&text);
-            items.push(EmittedItem {
-                text,
-                defines: Some(name),
-                assigns: Vec::new(),
-                references,
-                kind: ItemKind::Call,
-            });
-            index += 2;
             continue;
         }
         let text = format!("{line}\n");
@@ -3480,7 +3305,7 @@ fn schedule_direct_lowering(body: &str) -> String {
         }
     }
     // A definition nothing mentions keeps its place before the body's last
-    // anchor (the result lines, or CUDA's closing brace), never after it.
+    // anchor (the result lines), never after it.
     let last = order.pop();
     order.extend(pending);
     order.extend(last);
@@ -3512,7 +3337,6 @@ fn symbolic_schedule(
     statements: &[Statement],
     result: &ProgramExpr,
     witnesses: &[Ident],
-    target: SymbolicTarget,
 ) -> Result<SymbolicSchedule> {
     let dimension = primaries.len();
     let mut bindings = HashMap::<String, SymbolicJet>::new();
@@ -3582,7 +3406,6 @@ fn symbolic_schedule(
                     signs,
                     &bindings,
                     &aliases,
-                    target,
                     dimension,
                     &mut stack_index,
                     &mut preludes,
@@ -3618,7 +3441,6 @@ fn symbolic_schedule(
                         signs,
                         &bindings,
                         &aliases,
-                        target,
                         dimension,
                         &mut stack_index,
                         &mut preludes,
@@ -3638,7 +3460,7 @@ fn symbolic_schedule(
                     });
                 }
                 symbolic_statements.push(SymbolicStatement::If {
-                    condition: symbolic_scalar(condition, constants, target)?,
+                    condition: symbolic_scalar(condition, constants)?,
                     assignments: symbolic_assignments,
                 });
             }
@@ -3664,7 +3486,6 @@ fn symbolic_schedule(
         signs,
         &bindings,
         &aliases,
-        target,
         dimension,
         &mut stack_index,
         &mut result_preludes,
@@ -3825,7 +3646,7 @@ fn directional_schedule(
                     });
                 }
                 directional_statements.push(DirectionalStatement::If {
-                    condition: symbolic_scalar(condition, constants, SymbolicTarget::Rust)?,
+                    condition: symbolic_scalar(condition, constants)?,
                     assignments: directional_assignments,
                 });
             }
@@ -4146,6 +3967,49 @@ fn push_dense_taylor_schedule_body(source: &mut String, schedule: &DenseTaylorSc
     push_preludes(source, &schedule.result_preludes, "    ");
 }
 
+/// How many scalars one declaration in a long run of definitions names.
+const NAMES_PER_SCOPE: usize = 64;
+
+/// `(mut name, name, value;)` of a line that defines one scalar.
+fn scalar_definition(line: &str) -> Option<(&str, &str, &str)> {
+    let (pattern, value) = line.trim_start().strip_prefix("let ")?.split_once(": f64 = ")?;
+    value.ends_with(';').then(|| (pattern, pattern.trim_start_matches("mut "), value))
+}
+
+/// The body `source` of the lowering `what`.
+///
+/// Every `let` opens a scope inside the one before it, and the compiler walks nested scopes
+/// recursively when it writes debug information. The higher orders of a row with 27 primaries have
+/// so many of them that its stack ran over. So a long run of definitions declares its names
+/// [`NAMES_PER_SCOPE`] at a time, in one scope, and assigns them below.
+fn generated_block(source: &str, what: &str) -> Result<syn::Block> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut grouped = String::with_capacity(source.len());
+    let mut at = 0;
+    while at < lines.len() {
+        let run = lines[at..].iter().take(NAMES_PER_SCOPE).map_while(|line| scalar_definition(line));
+        let run: Vec<_> = run.collect();
+        if run.len() < NAMES_PER_SCOPE {
+            grouped.push_str(lines[at]);
+            grouped.push('\n');
+            at += 1;
+            continue;
+        }
+        let patterns: Vec<&str> = run.iter().map(|&(pattern, _, _)| pattern).collect();
+        grouped.push_str(&format!("let [{}]: [f64; {NAMES_PER_SCOPE}];\n", patterns.join(", ")));
+        for (_, name, value) in &run {
+            grouped.push_str(&format!("{name} = {value}\n"));
+        }
+        at += run.len();
+    }
+    syn::parse_str(&grouped).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("failed to parse generated Rust {what} row program: {error}\n{grouped}"),
+        )
+    })
+}
+
 /// Third-order Faà di Bruno component. Repeated partitions are combined before
 /// emission, so both dense and directional lowerings use the same algebra.
 fn root_third_component(
@@ -4237,14 +4101,7 @@ fn rust_dense_taylor_body(
             }
             source.push_str("    ];\n    [[derivative[0], derivative[1]], [derivative[1], derivative[2]]]\n");
             source.push_str("}\n");
-            return syn::parse_str(&source).map_err(|error| {
-                syn::Error::new(
-                    error.span(),
-                    format!(
-                        "failed to parse generated Rust dense root-compose third-order row program: {error}\n{source}"
-                    ),
-                )
-            });
+            return generated_block(&source, "dense root-compose third-order");
         }
     }
     if dimension == 2 {
@@ -4304,14 +4161,7 @@ fn rust_dense_taylor_body(
     }
     source.push_str("}\n");
     let order = if fourth { "fourth" } else { "third" };
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!(
-                "failed to parse generated Rust dense {order}-order row program: {error}\n{source}"
-            ),
-        )
-    })
+    generated_block(&source, &format!("dense {order}-order"))
 }
 
 fn rust_dense_taylor_uncontracted_body(
@@ -4352,14 +4202,7 @@ fn rust_dense_taylor_uncontracted_body(
              \x20       [[derivative[1], derivative[2]], [derivative[2], derivative[3]]],\n\
              \x20   ]\n}\n"
         );
-        return syn::parse_str(&source).map_err(|error| {
-            syn::Error::new(
-                error.span(),
-                format!(
-                    "failed to parse generated Rust root-compose uncontracted order-3 row program: {error}\n{source}"
-                ),
-            )
-        });
+        return generated_block(&source, "root-compose uncontracted order-3");
     }
     push_dense_taylor_derivative_array(&mut source, "derivative", &schedule.result, order);
     if order == 3 {
@@ -4391,14 +4234,7 @@ fn rust_dense_taylor_uncontracted_body(
              }\n",
         );
     }
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!(
-                "failed to parse generated Rust uncontracted order-{order} row program: {error}\n{source}"
-            ),
-        )
-    })
+    generated_block(&source, &format!("uncontracted order-{order}"))
 }
 
 fn rust_directional_body(
@@ -4493,14 +4329,7 @@ fn rust_directional_body(
         DirectionalOrder::Fourth => "fourth",
         DirectionalOrder::Fifth => "fifth",
     };
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!(
-                "failed to parse generated Rust {order_name}-order contracted row program: {error}\n{source}"
-            ),
-        )
-    })
+    generated_block(&source, &format!("{order_name}-order contracted"))
 }
 
 fn rust_order2_body(
@@ -4521,7 +4350,6 @@ fn rust_order2_body(
         statements,
         result,
         witnesses,
-        SymbolicTarget::Rust,
     )?;
     let mut source = "{\n".to_string();
     // Channels whose value is `0.0` on EVERY path reaching the statement being
@@ -4703,151 +4531,7 @@ fn rust_order2_body(
         .split_once('\n')
         .expect("the order-2 body opens with a brace");
     let source = format!("{open}\n{}", schedule_direct_lowering(body));
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!("failed to parse generated Rust order-2 row program: {error}\n{source}"),
-        )
-    })
-}
-
-fn cuda_source(
-    name: &Ident,
-    primaries: &[Ident],
-    constants: &HashSet<String>,
-    signs: &HashSet<String>,
-    leaves: &[Leaf],
-    statements: &[Statement],
-    result: &ProgramExpr,
-) -> Result<String> {
-    let dimension = primaries.len();
-    let parameters = primaries
-        .iter()
-        .map(|primary| format!("double {primary}"))
-        .chain([
-            "const RowIn& in".to_string(),
-            "double* row_value".to_string(),
-            "double* row_gradient".to_string(),
-            "double* row_hessian".to_string(),
-        ])
-        .collect::<Vec<_>>()
-        .join(", ");
-    let schedule = symbolic_schedule(
-        primaries,
-        constants,
-        signs,
-        leaves,
-        statements,
-        result,
-        &[],
-        SymbolicTarget::Cuda,
-    )?;
-
-    let mut source = format!("__device__ __forceinline__ void {name}(\n        {parameters}) {{\n");
-    for statement in &schedule.statements {
-        match statement {
-            SymbolicStatement::Local(local) => {
-                push_preludes(&mut source, &local.preludes, "    ");
-                let support = if local.mutable {
-                    schedule
-                        .mutable_support
-                        .get(&local.name)
-                        .expect("mutable symbolic support exists")
-                        .clone()
-                } else {
-                    local.value.support()
-                };
-                source.push_str(&format!(
-                    "    double {}_v = {};\n",
-                    local.name, local.value.value
-                ));
-                for axis in 0..dimension {
-                    if support.gradient[axis] {
-                        source.push_str(&format!(
-                            "    double {}_g{axis} = {};\n",
-                            local.name,
-                            symbolic_component(&local.value.gradient[axis]),
-                        ));
-                    }
-                    for other in axis..dimension {
-                        let index = axis * dimension + other;
-                        if support.hessian[index] {
-                            source.push_str(&format!(
-                                "    double {}_h{axis}_{other} = {};\n",
-                                local.name,
-                                symbolic_component(&local.value.hessian[index]),
-                            ));
-                        }
-                    }
-                }
-            }
-            SymbolicStatement::If {
-                condition,
-                assignments,
-            } => {
-                source.push_str(&format!("    if ({condition}) {{\n"));
-                for assignment in assignments {
-                    push_preludes(&mut source, &assignment.preludes, "        ");
-                    let support = schedule
-                        .mutable_support
-                        .get(&assignment.target)
-                        .expect("mutable symbolic assignment support exists");
-                    source.push_str(&format!(
-                        "        {}_v = {};\n",
-                        assignment.target, assignment.value.value,
-                    ));
-                    for axis in 0..dimension {
-                        if support.gradient[axis] {
-                            source.push_str(&format!(
-                                "        {}_g{axis} = {};\n",
-                                assignment.target,
-                                symbolic_component(&assignment.value.gradient[axis]),
-                            ));
-                        }
-                        for other in axis..dimension {
-                            let index = axis * dimension + other;
-                            if support.hessian[index] {
-                                source.push_str(&format!(
-                                    "        {}_h{axis}_{other} = {};\n",
-                                    assignment.target,
-                                    symbolic_component(&assignment.value.hessian[index]),
-                                ));
-                            }
-                        }
-                    }
-                }
-                source.push_str("    }\n");
-            }
-        }
-    }
-    push_preludes(&mut source, &schedule.result_preludes, "    ");
-    source.push_str(&format!("    *row_value = {};\n", schedule.result.value));
-    for axis in 0..dimension {
-        source.push_str(&format!(
-            "    row_gradient[{axis}] = {};\n",
-            symbolic_component(&schedule.result.gradient[axis]),
-        ));
-        for other in axis..dimension {
-            let index = axis * dimension + other;
-            let component = symbolic_component(&schedule.result.hessian[index]);
-            source.push_str(&format!(
-                "    row_hessian[{}] = {component};\n",
-                axis * dimension + other,
-            ));
-            if axis != other {
-                source.push_str(&format!(
-                    "    row_hessian[{}] = {component};\n",
-                    other * dimension + axis,
-                ));
-            }
-        }
-    }
-    source.push_str("}\n");
-    let (header, body) = source
-        .split_once(") {\n")
-        .expect("the CUDA signature closes before the body");
-    let scheduled = schedule_direct_lowering(body);
-    Ok(format!("{header}) {{\n{scheduled}"))
+    generated_block(&source, "order-2")
 }
 
 pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
@@ -4975,7 +4659,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
     let result = parse_program_expr(&body.result, &bindings, &constant_names, &leaf_indices)?;
     let has_information_surfaces = primaries.len() > 2
         && !(emissions.generic
-            || emissions.runtime
             || emissions.fifth
             || emissions.full
             || emissions.witnesses);
@@ -5048,55 +4731,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
                 #(#rust_statements)*
                 let emitted_row_program_value = #rust_result;
                 (emitted_row_program_value, [#(#witness_values),*])
-            }
-        }
-    } else {
-        quote!()
-    };
-
-    let runtime_function = if emissions.runtime {
-        let runtime_name = format_ident!("{}_runtime", name);
-        let runtime_primary_bindings = primaries
-            .iter()
-            .map(|primary| quote!(let #primary = (*#primary).clone();));
-        let runtime_statements = statements.iter().map(|statement| match statement {
-            Statement::Local {
-                name,
-                mutable,
-                value,
-            } => {
-                let value = rust_runtime_expression(value, &leaves);
-                if *mutable {
-                    quote!(let mut #name = #value;)
-                } else {
-                    quote!(let #name = #value;)
-                }
-            }
-            Statement::If {
-                condition,
-                assignments,
-            } => {
-                let assignments = assignments.iter().map(|(target, value)| {
-                    let value = rust_runtime_expression(value, &leaves);
-                    quote!(#target = #value;)
-                });
-                quote!(if #condition { #(#assignments)* })
-            }
-        });
-        let runtime_result = rust_runtime_expression(&result, &leaves);
-        let runtime_witness_values = witnesses.iter().map(|witness| quote!(#witness.value()));
-        quote! {
-            #[inline(always)]
-            #visibility fn #runtime_name<'arena, S: ::gam_math::jet_scalar::RuntimeJetScalar<'arena>>(
-                #(#primaries: &S,)*
-                #(#constant_parameters,)*
-                __row_program_dimension: usize,
-                __row_program_workspace: &'arena S::Workspace,
-            ) -> (S, [f64; #witness_count]) {
-                #(#runtime_primary_bindings)*
-                #(#runtime_statements)*
-                let emitted_row_program_value = #runtime_result;
-                (emitted_row_program_value, [#(#runtime_witness_values),*])
             }
         }
     } else {
@@ -5358,26 +4992,8 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         quote!()
     };
 
-    let cuda_constant = if emissions.cuda {
-        let cuda = cuda_source(
-            &name,
-            &primaries,
-            &constant_names,
-            &sign_names,
-            &leaves,
-            &statements,
-            &result,
-        )?;
-        let cuda_literal = Literal::string(&cuda);
-        let cuda_name = format_ident!("{}_CUDA_VGH", name.to_string().to_uppercase());
-        quote!(#visibility const #cuda_name: &str = #cuda_literal;)
-    } else {
-        quote!()
-    };
-
     Ok(quote! {
         #generic_function
-        #runtime_function
         #order2_function
         #third_function
         #fourth_function
@@ -5385,7 +5001,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         #fifth_contracted_function
         #full_function
         #scalar_witness_function
-        #cuda_constant
     })
 }
 
@@ -5393,27 +5008,6 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
 mod tests {
     use super::*;
     use quote::quote;
-
-    fn emitted_cuda(input: TokenStream2) -> String {
-        let input = syn::parse2::<Input>(input).expect("parse row program");
-        let expanded = expand(input).expect("expand row program");
-        let file = syn::parse2::<syn::File>(expanded).expect("parse macro expansion");
-        file.items
-            .into_iter()
-            .find_map(|item| {
-                let syn::Item::Const(item) = item else {
-                    return None;
-                };
-                let syn::Expr::Lit(expression) = *item.expr else {
-                    return None;
-                };
-                let syn::Lit::Str(source) = expression.lit else {
-                    return None;
-                };
-                Some(source.value())
-            })
-            .expect("expanded CUDA source constant")
-    }
 
     fn emitted_function(input: TokenStream2, name: &str) -> String {
         let input = syn::parse2::<Input>(input).expect("parse row program");
@@ -5438,7 +5032,6 @@ mod tests {
             .into_iter()
             .map(|item| match item {
                 syn::Item::Fn(item) => item.sig.ident.to_string(),
-                syn::Item::Const(item) => item.ident.to_string(),
                 _ => panic!("unexpected emitted row-program item"),
             })
             .collect()
@@ -5452,13 +5045,30 @@ mod tests {
     }
 
     #[test]
-    fn emits_generic_and_shared_symbolic_rust_cuda_schedules() {
+    fn a_long_run_of_definitions_opens_few_scopes() {
+        let chain = |index: usize| {
+            let mutable = if index == 70 { "mut " } else { "" };
+            format!("    let {mutable}x{}: f64 = 2.0 * x{index};\n", index + 1)
+        };
+        let source = format!("{{\n{}    x200\n}}\n", (0..200).map(chain).collect::<String>());
+        let block = generated_block(&source, "test").expect("the grouped body parses");
+        let locals = block.stmts.iter().filter(|statement| matches!(statement, syn::Stmt::Local(_)));
+        assert_eq!(locals.count(), 200 / NAMES_PER_SCOPE + 200 % NAMES_PER_SCOPE);
+        assert_eq!(block.stmts.len(), 200 + 200 / NAMES_PER_SCOPE + 1);
+        let text = quote!(#block).to_string();
+        for part in ["let [x1 , x2 ,", "x64] : [f64 ; 64] ; x1 = 2.0 * x0 ; x2 = 2.0 * x1 ;", "mut x71 ,"] {
+            assert!(text.contains(part), "{part} is missing in {text}");
+        }
+    }
+
+    #[test]
+    fn emits_every_surface_of_one_program() {
         let input = syn::parse2::<Input>(quote! {
             pub(crate) fn sample(q, g; weight, event, scale)
-            emit [generic, runtime, order2, third, fourth, full, witnesses, cuda];
+            emit [generic, order2, third, fourth, full, witnesses];
             leaves {
-                sqrt => sqrt_stack => d_sqrt,
-                log => log_stack => d_log,
+                sqrt => sqrt_stack,
+                log => log_stack,
             }
             witnesses [adjusted];
             {
@@ -5476,8 +5086,6 @@ mod tests {
         .expect("parse row program");
         let expanded = expand(input).expect("expand row program").to_string();
         assert!(expanded.contains("JetScalar < __ROW_PROGRAM_DERIVATIVE_DIMENSION >"));
-        assert!(expanded.contains("RuntimeJetScalar"));
-        assert!(expanded.contains("fn sample_runtime"));
         assert!(expanded.contains("fn sample_order2"));
         assert!(expanded.contains("fn sample_third_contracted"));
         assert!(expanded.contains("fn sample_fourth_contracted"));
@@ -5487,10 +5095,8 @@ mod tests {
         assert!(expanded.contains("direction_v"));
         assert!(expanded.contains("sqrt_stack"));
         assert!(expanded.contains("log_stack"));
-        assert!(expanded.contains("SAMPLE_CUDA_VGH"));
-        assert!(expanded.contains("double event_term_v = 0.0"));
-        assert!(expanded.contains("if ((in.event > 0.0))"));
-        assert!(expanded.contains("d_log(adjusted_v"));
+        assert!(expanded.contains("let mut event_term_v : f64 = 0.0"));
+        assert!(expanded.contains("log_stack (adjusted_v"));
         assert!(!expanded.contains("J2"));
         assert!(!expanded.contains("j2_"));
     }
@@ -5499,8 +5105,8 @@ mod tests {
     fn emits_exactly_the_mandatory_per_program_surfaces() {
         let names = emitted_item_names(quote! {
             fn selective(x; shift)
-            emit [runtime, order2, third, fourth];
-            leaves { curve => curve_stack => d_curve }
+            emit [order2, third, fourth];
+            leaves { curve => curve_stack }
             witnesses [curved];
             {
                 let shifted = add_constant(x, shift);
@@ -5512,7 +5118,6 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "selective_runtime".to_owned(),
                 "selective_order2".to_owned(),
                 "selective_third_contracted".to_owned(),
                 "selective_fourth_contracted".to_owned(),
@@ -5525,7 +5130,7 @@ mod tests {
         let source = quote! {
             fn fifth_example(x, y;)
             emit [fifth];
-            leaves { curve => curve_four => cuda_curve => curve_five }
+            leaves { curve => curve_four => curve_five }
             witnesses [];
             { let product = mul(x, y); return compose(curve, product); }
         };
@@ -5536,7 +5141,7 @@ mod tests {
         let missing = syn::parse2::<Input>(quote! {
             fn missing_fifth(x, y;)
             emit [fifth];
-            leaves { curve => curve_four => cuda_curve }
+            leaves { curve => curve_four }
             witnesses [];
             { let product = mul(x, y); return compose(curve, product); }
         })
@@ -5554,7 +5159,7 @@ mod tests {
         let source = quote! {
             fn wide_fifth(x, y, z; weight)
             emit [fourth, fifth_contracted];
-            leaves { curve => curve_four => cuda_curve => curve_five }
+            leaves { curve => curve_four => curve_five }
             witnesses [];
             {
                 let product = mul(mul(x, y), z);
@@ -5581,7 +5186,7 @@ mod tests {
         let missing = syn::parse2::<Input>(quote! {
             fn missing_fifth_contracted(x, y, z;)
             emit [fifth_contracted];
-            leaves { curve => curve_four => cuda_curve }
+            leaves { curve => curve_four }
             witnesses [];
             { let product = mul(mul(x, y), z); return compose(curve, product); }
         })
@@ -5618,18 +5223,18 @@ mod tests {
         });
         assert!(
             unknown.contains(
-                "must be one of `generic`, `runtime`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, `witnesses`, or `cuda`"
+                "must be one of `generic`, `order2`, `third`, `fourth`, `fifth`, `fifth_contracted`, `full`, or `witnesses`"
             )
         );
 
         let duplicate = parse_error(quote! {
             fn duplicate(x;)
-            emit [runtime, runtime];
+            emit [order2, order2];
             leaves {}
             witnesses [];
             { return x; }
         });
-        assert!(duplicate.contains("duplicate row_program emission surface `runtime`"));
+        assert!(duplicate.contains("duplicate row_program emission surface `order2`"));
     }
 
     #[test]
@@ -5647,49 +5252,12 @@ mod tests {
     }
 
     #[test]
-    fn runtime_rust_schedule_clones_reusable_bindings_and_uses_runtime_workspace() {
-        let rust = emitted_function(
-            quote! {
-                fn runtime_formula(x, y; take, shift)
-                emit [runtime];
-                leaves { curve => curve_stack => d_curve }
-                witnesses [curved];
-                {
-                    let sum = add(x, y);
-                    let shifted = add_constant(sum, shift);
-                    let curved = compose(curve, shifted);
-                    let mut out = zero();
-                    if (take > 0.0) { out = add(curved, x); }
-                    return add(out, curved);
-                }
-            },
-            "runtime_formula_runtime",
-        )
-        .replace(' ', "");
-
-        for formula in [
-            "S:::gam_math::jet_scalar::RuntimeJetScalar<'arena>",
-            "letx=(*x).clone();",
-            "lety=(*y).clone();",
-            "value.add_constant(shift)",
-            "S::constant(0.0,__row_program_dimension,__row_program_workspace)",
-            "letvalue=shifted.clone();",
-            "[curved.value()]",
-        ] {
-            assert!(
-                rust.contains(formula),
-                "missing generated runtime formula: {formula}\n{rust}"
-            );
-        }
-    }
-
-    #[test]
     fn rust_order2_formulas_pin_sparse_mul_compose_branch_witness_and_symmetry() {
         let rust = emitted_function(
             quote! {
                 fn formulas(x, y; take)
                 emit [order2];
-                leaves { curve => curve_stack => d_curve }
+                leaves { curve => curve_stack }
                 witnesses [curved];
                 {
                     let product = mul(x, y);
@@ -5751,7 +5319,7 @@ mod tests {
             quote! {
                 fn two_terms(x, y; take_a, take_b)
                 emit [order2];
-                leaves { curve => curve_stack => d_curve }
+                leaves { curve => curve_stack }
                 witnesses [];
                 {
                     let mut out = zero();
@@ -5822,7 +5390,7 @@ mod tests {
         let input = quote! {
             fn directional(x, y; take)
             emit [third, fourth];
-            leaves { curve => curve_stack => d_curve }
+            leaves { curve => curve_stack }
             witnesses [];
             {
                 let product = mul(x, y);
@@ -5886,8 +5454,8 @@ mod tests {
             emit [third, fourth, full];
             leaves {
                 link => supplied,
-                observed => observed_stack => d_observed,
-                probit => probit_stack => d_probit
+                observed => observed_stack,
+                probit => probit_stack
             }
             witnesses [];
             {
@@ -5949,7 +5517,7 @@ mod tests {
         let input = syn::parse2::<Input>(quote! {
             fn bad(q; event)
             emit [generic];
-            leaves { log => log_stack => d_log }
+            leaves { log => log_stack }
             witnesses [];
             {
                 let mut out = zero();
@@ -5963,11 +5531,11 @@ mod tests {
     }
 
     #[test]
-    fn cuda_formulas_pin_sparse_mul_compose_and_mutable_support_union() {
-        let cuda = emitted_cuda(quote! {
+    fn order2_formulas_pin_sparse_mul_compose_and_mutable_support_union() {
+        let program = quote! {
             fn formulas(x, y; take)
-            emit [cuda];
-            leaves { curve => curve_stack => d_curve }
+            emit [order2];
+            leaves { curve => curve_stack }
             witnesses [];
             {
                 let product = mul(x, y);
@@ -5976,43 +5544,44 @@ mod tests {
                 if (take > 0.0) { out = add(curved, y); }
                 return out;
             }
-        });
+        };
+        let rust = emitted_function(program, "formulas_order2").replace(' ', "");
 
         for formula in [
-            "double product_g0 = y;",
-            "double product_h0_1 = 1.0;",
-            "double product_g1 = x;",
+            "letproduct_g0:f64=y;",
+            "letproduct_h0_1:f64=1.0;",
+            "letproduct_g1:f64=x;",
             // The curvature coefficient `f''·g_a` is hoisted once per axis, so
             // every Hessian entry is one multiply.
-            "double curved_stack0_c0 = (product_g0 * curved_stack0[2]);",
-            "double curved_stack0_c1 = (product_g1 * curved_stack0[2]);",
-            "double curved_g0 = (product_g0 * curved_stack0[1]);",
-            "double curved_h0_0 = (curved_stack0_c0 * product_g0);",
-            "double curved_h0_1 = ((product_h0_1 * curved_stack0[1]) + (curved_stack0_c0 * product_g1));",
-            "double curved_g1 = (product_g1 * curved_stack0[1]);",
-            "double curved_h1_1 = (curved_stack0_c1 * product_g1);",
-            "double out_g0 = 1.0;",
-            "double out_h0_0 = 0.0;",
-            "double out_h0_1 = 0.0;",
-            "double out_g1 = 0.0;",
-            "double out_h1_1 = 0.0;",
-            "out_g0 = curved_g0;",
-            "out_h0_0 = curved_h0_0;",
-            "out_h0_1 = curved_h0_1;",
-            "out_g1 = (curved_g1 + 1.0);",
-            "out_h1_1 = curved_h1_1;",
-            "row_hessian[0] = out_h0_0;",
-            "row_hessian[1] = out_h0_1;",
-            "row_hessian[2] = out_h0_1;",
-            "row_hessian[3] = out_h1_1;",
+            "letcurved_stack0_c0:f64=(product_g0*curved_stack0[2]);",
+            "letcurved_stack0_c1:f64=(product_g1*curved_stack0[2]);",
+            "letcurved_g0:f64=(product_g0*curved_stack0[1]);",
+            "letcurved_h0_0:f64=(curved_stack0_c0*product_g0);",
+            "letcurved_h0_1:f64=((product_h0_1*curved_stack0[1])+(curved_stack0_c0*product_g1));",
+            "letcurved_g1:f64=(product_g1*curved_stack0[1]);",
+            "letcurved_h1_1:f64=(curved_stack0_c1*product_g1);",
+            "letmutout_g0:f64=1.0;",
+            "letmutout_h0_0:f64=0.0;",
+            "letmutout_h0_1:f64=0.0;",
+            "letmutout_g1:f64=0.0;",
+            "letmutout_h1_1:f64=0.0;",
+            "out_g0=curved_g0;",
+            "out_h0_0=curved_h0_0;",
+            "out_h0_1=curved_h0_1;",
+            "out_g1=(curved_g1+1.0);",
+            "out_h1_1=curved_h1_1;",
+            "let__row_program_h0_0:f64=out_h0_0;",
+            "let__row_program_h0_1:f64=out_h0_1;",
+            "let__row_program_h1_1:f64=out_h1_1;",
+            "[__row_program_h0_0,__row_program_h0_1],[__row_program_h0_1,__row_program_h1_1]",
         ] {
             assert!(
-                cuda.contains(formula),
-                "missing generated formula: {formula}"
+                rust.contains(formula),
+                "missing generated formula {formula} in:\n{rust}"
             );
         }
-        assert!(!cuda.contains("* 0.0"));
-        assert!(!cuda.contains("0.0 *"));
+        assert!(!rust.contains("*0.0"));
+        assert!(!rust.contains("0.0*"));
     }
 
     /// A supplied stack composes without a call: the five entries ARE the
@@ -6024,7 +5593,7 @@ mod tests {
     fn supplied_stack_composes_without_a_call() {
         let program = quote! {
             fn given(x; a, b, c, d, e)
-            emit [order2, cuda];
+            emit [order2];
             leaves { stack => supplied }
             witnesses [];
             {
@@ -6032,7 +5601,7 @@ mod tests {
                 return out;
             }
         };
-        let rust = emitted_function(program.clone(), "given_order2");
+        let rust = emitted_function(program, "given_order2");
         let compact = rust.replace(' ', "");
         assert!(compact.contains("letout_stack0=[a,b,c,d,e];"), "{rust}");
         assert!(!rust.contains("supplied"), "{rust}");
@@ -6040,13 +5609,6 @@ mod tests {
         // read, and the parameter says so instead of tripping the unused
         // lint under `deny(warnings)`. Callers stay positional.
         assert!(compact.contains("fngiven_order2(_x:f64,"), "{rust}");
-        let cuda = emitted_cuda(program);
-        // CUDA reads program constants through the row-input struct.
-        assert!(
-            cuda.contains("double out_stack0[3] = {in.a, in.b, in.c};"),
-            "{cuda}"
-        );
-        assert!(!cuda.contains("supplied"), "{cuda}");
 
         let short = syn::parse2::<Input>(quote! {
             fn given(x; a, b)
@@ -6070,7 +5632,7 @@ mod tests {
         let program = |constants: TokenStream2, leaves: TokenStream2, compose: TokenStream2| {
             quote! {
                 fn given(x, y; #constants)
-                emit [generic, runtime, order2, third, fourth, full, witnesses, cuda];
+                emit [generic, order2, third, fourth, full, witnesses];
                 leaves { #leaves }
                 witnesses [out];
                 {
@@ -6162,8 +5724,8 @@ mod tests {
     fn definitions_ready_before_a_call_run_are_issued_before_it() {
         let program = quote! {
             fn sunk(x, y; w)
-            emit [order2, cuda];
-            leaves { probit => probit_stack => d_probit }
+            emit [order2];
+            leaves { probit => probit_stack }
             witnesses [];
             {
                 let a = mul(x, y);
@@ -6173,15 +5735,11 @@ mod tests {
         };
         // `a`'s channels are computable before the call and read after it:
         // they are issued before it, where the hand kernel would write them.
-        let rust = emitted_function(program.clone(), "sunk_order2");
+        let rust = emitted_function(program, "sunk_order2");
         let call = rust.find("probit_stack (a_v").expect("the leaf call");
         let gradient = rust.find("let a_g0").expect("the gradient of `a`");
         let hessian = rust.find("let a_h0_1").expect("the Hessian of `a`");
         assert!(gradient < call && hessian < call, "{rust}");
-        let cuda = emitted_cuda(program);
-        let call = cuda.find("d_probit(a_v").expect("the CUDA leaf call");
-        let gradient = cuda.find("double a_g0").expect("the CUDA gradient of `a`");
-        assert!(gradient < call, "{cuda}");
 
         // Two leaf calls with independent inputs are issued back to back, in
         // program order: the value that reads the first call's result depends
@@ -6190,7 +5748,7 @@ mod tests {
         let program = quote! {
             fn adjacent(x, y, z;)
             emit [order2];
-            leaves { exponential => exp_stack => d_exp }
+            leaves { exponential => exp_stack }
             witnesses [];
             {
                 let a = compose(exponential, x);
@@ -6223,7 +5781,7 @@ mod tests {
         let program = quote! {
             fn chained(x, y;)
             emit [order2];
-            leaves { exponential => exp_stack => d_exp }
+            leaves { exponential => exp_stack }
             witnesses [];
             {
                 let a = compose(exponential, x);
@@ -6250,8 +5808,8 @@ mod tests {
     fn gate_exclusive_work_is_emitted_inside_its_gate() {
         let program = quote! {
             fn gated(x, y; a, b)
-            emit [order2, cuda];
-            leaves { exponential => exp_stack => d_exp }
+            emit [order2];
+            leaves { exponential => exp_stack }
             witnesses [];
             {
                 let shared = compose(exponential, y);
@@ -6264,7 +5822,7 @@ mod tests {
                 return out;
             }
         };
-        let rust = emitted_function(program.clone(), "gated_order2");
+        let rust = emitted_function(program, "gated_order2");
         let shared_call = rust.find("exp_stack (y)").expect("the shared leaf call");
         let only_call = rust.find("exp_stack (x)").expect("the exclusive leaf call");
         let first_gate = rust.find("if (a != 0.0)").expect("the first gate");
@@ -6289,23 +5847,6 @@ mod tests {
             .expect("the gate's assignment")
             + first_gate;
         assert!(only_call < assignment, "{rust}");
-
-        let cuda = emitted_cuda(program);
-        let shared_call = cuda.find("d_exp(y,").expect("the shared CUDA call");
-        let only_call = cuda.find("d_exp(x,").expect("the exclusive CUDA call");
-        let first_gate = cuda
-            .find("if ((in.a != 0.0))")
-            .expect("the first CUDA gate");
-        let first_close = cuda[first_gate..]
-            .find("\n    }")
-            .expect("the first CUDA gate closes")
-            + first_gate;
-        assert!(shared_call < first_gate, "{cuda}");
-        assert!(first_gate < only_call && only_call < first_close, "{cuda}");
-        let inner = cuda
-            .find("double inner_g0")
-            .expect("the exclusive CUDA index jet");
-        assert!(first_gate < inner && inner < first_close, "{cuda}");
     }
 
     /// The composition point of a supplied stack is never read (the stack was
@@ -6316,7 +5857,7 @@ mod tests {
     fn a_dead_value_channel_is_not_emitted() {
         let program = quote! {
             fn point(x, y; a, b, c, d, e)
-            emit [order2, cuda];
+            emit [order2];
             leaves { stack => supplied }
             witnesses [];
             {
@@ -6325,13 +5866,10 @@ mod tests {
                 return out;
             }
         };
-        let rust = emitted_function(program.clone(), "point_order2");
+        let rust = emitted_function(program, "point_order2");
         assert!(!rust.contains("let p_v"), "{rust}");
         assert!(rust.contains("let p_g0"), "{rust}");
         assert!(rust.contains("let p_h0_1"), "{rust}");
-        let cuda = emitted_cuda(program);
-        assert!(!cuda.contains("double p_v"), "{cuda}");
-        assert!(cuda.contains("double p_g0"), "{cuda}");
     }
 
     /// A definition that reads a mutable local between two gates that
@@ -6342,8 +5880,8 @@ mod tests {
     fn a_mutable_read_stays_between_the_gates_that_reassign_it() {
         let program = quote! {
             fn snapshot(x, y; a, b)
-            emit [order2, cuda];
-            leaves { exponential => exp_stack => d_exp }
+            emit [order2];
+            leaves { exponential => exp_stack }
             witnesses [];
             {
                 let mut acc = x;
@@ -6354,7 +5892,7 @@ mod tests {
                 return add(mul(between, late), acc);
             }
         };
-        let rust = emitted_function(program.clone(), "snapshot_order2");
+        let rust = emitted_function(program, "snapshot_order2");
         let first_gate = rust.find("if (a != 0.0)").expect("the first gate");
         let first_close = rust[first_gate..].find('}').expect("the first gate closes") + first_gate;
         let second_gate = rust.find("if (b != 0.0)").expect("the second gate");
@@ -6365,26 +5903,13 @@ mod tests {
                 "{channel} is not between the gates:\n{rust}"
             );
         }
-        let cuda = emitted_cuda(program);
-        let first_gate = cuda
-            .find("if ((in.a != 0.0))")
-            .expect("the first CUDA gate");
-        let first_close = cuda[first_gate..]
-            .find('}')
-            .expect("the first CUDA gate closes")
-            + first_gate;
-        let second_gate = cuda
-            .find("if ((in.b != 0.0))")
-            .expect("the second CUDA gate");
-        let at = cuda.find("double between_v").expect("the CUDA value");
-        assert!(first_close < at && at < second_gate, "{cuda}");
 
         // Read only inside a later gate, it is still emitted before the
         // reassigning gate, not at the top of the gate that reads it.
         let program = quote! {
             fn inside(x, y; a, b, c)
             emit [order2];
-            leaves { exponential => exp_stack => d_exp }
+            leaves { exponential => exp_stack }
             witnesses [];
             {
                 let mut acc = x;
@@ -6411,8 +5936,8 @@ mod tests {
     fn a_scaled_composition_point_is_absorbed_into_the_outer_stack() {
         let program = quote! {
             fn signed(x, y; s, a)
-            emit [order2, cuda];
-            leaves { probit => probit_stack => d_probit }
+            emit [order2];
+            leaves { probit => probit_stack }
             witnesses [];
             {
                 let p = mul(x, y);
@@ -6422,7 +5947,7 @@ mod tests {
             }
         };
         // The stack is named after the compose's owner, `out`.
-        let rust = emitted_function(program.clone(), "signed_order2");
+        let rust = emitted_function(program, "signed_order2");
         assert!(rust.contains("probit_stack (m_v"), "{rust}");
         assert!(
             rust.contains("let out_stack0_u1 : f64 = (out_stack0 [1] * s)"),
@@ -6438,18 +5963,12 @@ mod tests {
         // The point, `s·f'`, and `s²·f''` (two factors): four sign multiplies
         // in the whole row, independent of the point's support.
         assert_eq!(rust.matches("* s)").count(), 4, "{rust}");
-        let cuda = emitted_cuda(program);
-        assert!(
-            cuda.contains("double out_stack0_u1 = (out_stack0[1] * in.s);"),
-            "{cuda}"
-        );
-        assert!(!cuda.contains("double m_g0"), "{cuda}");
 
         // A negated point is the same rule with `s = -1`: no multiply at all.
         let program = quote! {
             fn negated(x, y;)
             emit [order2];
-            leaves { exponential => exp_stack => d_exp }
+            leaves { exponential => exp_stack }
             witnesses [];
             {
                 let p = mul(x, y);
@@ -6475,8 +5994,8 @@ mod tests {
         // hand kernel that knows the sign does.
         let program = quote! {
             fn signed_role(x, y; s: sign, a)
-            emit [order2, cuda];
-            leaves { probit => probit_stack => d_probit }
+            emit [order2];
+            leaves { probit => probit_stack }
             witnesses [];
             {
                 let p = mul(x, y);
@@ -6485,24 +6004,19 @@ mod tests {
                 return out;
             }
         };
-        let rust = emitted_function(program.clone(), "signed_role_order2");
+        let rust = emitted_function(program, "signed_role_order2");
         assert!(
             rust.contains("let out_stack0_u2 : f64 = out_stack0 [2]"),
             "{rust}"
         );
         assert_eq!(rust.matches("* s)").count(), 2, "{rust}");
-        let cuda = emitted_cuda(program);
-        assert!(
-            cuda.contains("double out_stack0_u2 = out_stack0[2];"),
-            "{cuda}"
-        );
 
         // A point scaled from a mutable local is not aliased: a gate may
         // reassign the local, and the alias would read the wrong state.
         let program = quote! {
             fn guarded(x, y; s, a)
             emit [order2];
-            leaves { probit => probit_stack => d_probit }
+            leaves { probit => probit_stack }
             witnesses [];
             {
                 let mut p = mul(x, y);
@@ -6526,8 +6040,8 @@ mod tests {
     fn activity_conditions_accept_logical_connectives() {
         let program = quote! {
             fn gated(x; a, b)
-            emit [order2, cuda];
-            leaves { log => log_stack => d_log }
+            emit [order2];
+            leaves { log => log_stack }
             witnesses [];
             {
                 let mut out = zero();
@@ -6537,39 +6051,18 @@ mod tests {
                 return out;
             }
         };
-        let rust = emitted_function(program.clone(), "gated_order2");
+        let rust = emitted_function(program, "gated_order2");
         // Each binary operand is parenthesised by the scalar renderer.
         assert!(rust.contains("(a != 0.0) || (b != 0.0)"), "{rust}");
-        let cuda = emitted_cuda(program);
-        assert!(cuda.contains("(in.a != 0.0) || (in.b != 0.0)"), "{cuda}");
     }
 
     #[test]
-    fn cuda_compose_temporaries_are_unique_across_repeated_assignments() {
-        let cuda = emitted_cuda(quote! {
-            fn repeated(q; event)
-            emit [order2, cuda];
-            leaves { log => log_stack => d_log }
-            witnesses [];
-            {
-                let mut out = q;
-                if (event > 0.0) {
-                    out = compose(log, out);
-                    out = compose(log, out);
-                }
-                return out;
-            }
-        });
-
-        assert_eq!(cuda.matches("double out_stack0[3]").count(), 1);
-        assert_eq!(cuda.matches("double out_stack1[3]").count(), 1);
-        assert_eq!(cuda.matches("d_log(out_v, out_stack").count(), 2);
-
+    fn compose_temporaries_are_unique_across_repeated_assignments() {
         let rust = emitted_function(
             quote! {
                 fn repeated(q; event)
-                emit [order2, cuda];
-                leaves { log => log_stack => d_log }
+                emit [order2];
+                leaves { log => log_stack }
                 witnesses [];
                 {
                     let mut out = q;
@@ -6596,8 +6089,8 @@ mod tests {
                 fn sliced(q, g; event)
                 emit [witnesses];
                 leaves {
-                    sqrt => sqrt_stack => d_sqrt,
-                    log => log_stack => d_log,
+                    sqrt => sqrt_stack,
+                    log => log_stack,
                 }
                 witnesses [adjusted];
                 {

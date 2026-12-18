@@ -250,7 +250,7 @@ impl SinglePredictorGlmDerivatives {
         // Xᵀ diag(weights) X via the design's matrix-free weighted gram.
         let result = self
             .x_transformed
-            .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(&weights)?)
+            .diag_xtw_x(&weights)
             .map_err(|e| format!("second-order curvature drift XᵀWX: {e}"))?;
 
         Ok(Some(DriftDerivResult::Dense(result)))

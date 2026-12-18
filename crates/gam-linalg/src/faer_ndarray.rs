@@ -754,6 +754,17 @@ pub fn inverse_of_upper(r: &Array2<f64>) -> Array2<f64> {
     mat_to_array(inverse.as_ref())
 }
 
+/// `X` with `X·R = rows`, for an upper triangular `R` without a zero on its diagonal.
+pub fn rows_over_upper(rows: &Array2<f64>, r: &Array2<f64>) -> Array2<f64> {
+    let mut solved = FaerArrayView::new(rows).as_ref().transpose().to_owned();
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(
+        FaerArrayView::new(r).as_ref().transpose(),
+        solved.as_mut(),
+        decomposition_parallelism(),
+    );
+    mat_to_array(solved.as_ref().transpose())
+}
+
 /// The unit lower trapezoidal reflector basis of a factored `QR` buffer.
 fn reflector_basis(qr: MatRef<'_, f64>) -> Mat<f64> {
     let (m, n) = qr.shape();

@@ -1,7 +1,16 @@
 ## Unreleased
 
-- **Rust: a custom family has six methods fewer, and the curvature's derivatives have eight instead of
-  fifteen.** `CustomFamily` loses the flags `inner_coefficient_hessian_hvp_available`,
+- **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
+  the one before a search over length scales, only say where the next search starts. They still corrected their
+  criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
+  rows and 120 columns one step of that took 85 seconds.
+- **The rows of a survival marginal slope are always computed on the processor.** A graphics card could save at
+  most 2% of such a fit. The matrix products still use one, and `config={"gpu": "required"}` no longer
+  refuses a survival slope that varies along follow-up or has a declared law of the score.
+- **Rust: a custom family has nine methods fewer, and the curvature's derivatives have eight instead of
+  fifteen.** A `CustomFamily` with coupled blocks supplies its joint Hessian or its fit is refused by name:
+  `exact_newton_joint_hessian` no longer defaults to a matrix without the terms between blocks, and the marker
+  `has_explicit_joint_hessian` is gone. The trait also loses the flags `inner_coefficient_hessian_hvp_available`,
   `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and
   `outer_hyper_hessian_hvp_available`, and the two workspace methods ending in `_with_options`; the solver asks
   the workspace what it holds. `outer_hyper_hessian_dense_available` is now `outer_hessian_available`. A
@@ -49,7 +58,10 @@
   that bend the link until the curvature of the likelihood cancels. The search followed them away from the
   data, and many fits with `sas` ended in an error. The criterion now reads the expected curvature, and
   the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
-  `reml_score` of these fits change.
+  `reml_score` of these fits change. `sas` stays unreliable: of 18 made-up tables with 300 rows it refused
+  three, and on four its probabilities were two to eight times as far from the true ones as those of
+  `probit`. `beta-logistic` learns the same two properties and was never more than 1.5 times as far, but
+  took over a minute on one table with 19 events.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
@@ -60,6 +72,10 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **The draws of `sample()` no longer depend on the units of the data.** After sampling, the draws of a model
+  without constraints are widened by the uncertainty of the smoothing. The map that did it changed with
+  the units of the response and of the columns, though the covariance it gave was right. It now belongs
+  to the two covariances alone.
 - **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with
   a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link drew from a
   normal distribution cut at the constraint, unless it was Gaussian, where that is exact. All of them

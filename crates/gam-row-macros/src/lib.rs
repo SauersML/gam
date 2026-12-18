@@ -2443,20 +2443,6 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
             packed_hessian.extend_from_slice(&channels[row..]);
         }
         let packed = dimension * (dimension + 1) / 2;
-        let gradient_bits = gradient
-            .iter()
-            .enumerate()
-            .fold(0u128, |bits, (axis, &id)| {
-                bits | (u128::from(!graph.is_zero(id)) << axis)
-            });
-        let hessian_bits = packed_hessian
-            .iter()
-            .enumerate()
-            .fold(0u128, |bits, (slot, &id)| {
-                bits | (u128::from(!graph.is_zero(id)) << slot)
-            });
-        let gradient_bits = Literal::u128_unsuffixed(gradient_bits);
-        let hessian_bits = Literal::u128_unsuffixed(hessian_bits);
         let primary_parameters = if at_zero {
             quote!()
         } else {
@@ -2492,12 +2478,7 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
             #visibility fn #order2_name(
                 #primary_parameters
                 #(#surface_parameters),*
-            ) -> ::gam_math::jet_scalar::StaticOrder2Atom<
-                #dimension,
-                #packed,
-                #gradient_bits,
-                #hessian_bits,
-            > {
+            ) -> ::gam_math::jet_scalar::StaticOrder2Atom<#dimension, #packed> {
                 #body
             }
         });
@@ -2649,24 +2630,22 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Define one backend-neutral row program and emit its generic `JetScalar`
-/// evaluator plus symbolically sparse order-2 Rust and CUDA functions. The
-/// declaration owns the complete algebraic schedule; stable unary primitives
-/// are explicit leaves mapped to one Rust derivative-stack builder and one CUDA
-/// stack function, or declared `supplied` when a kernel builder has already
-/// evaluated the stack at the composition point (the compose's five scalar
-/// entries are the stack; nothing is called and the point is not inspected).
-/// An entry supplied as the literal `0.0` or `1.0` costs nothing: the terms it
-/// cancels are not emitted.
-/// Both direct backends consume the same symbolic SSA lowering,
-/// compute each nonzero gradient and packed Hessian component once, and scatter
-/// Hessian symmetry only at the output seam.
+/// Define one row program and emit its generic `JetScalar` evaluator plus a
+/// symbolically sparse order-2 function. The declaration owns the complete
+/// algebraic schedule; stable unary primitives are explicit leaves mapped to
+/// one derivative-stack builder, or declared `supplied` when a kernel builder
+/// has already evaluated the stack at the composition point (the compose's five
+/// scalar entries are the stack; nothing is called and the point is not
+/// inspected). An entry supplied as the literal `0.0` or `1.0` costs nothing:
+/// the terms it cancels are not emitted.
+/// The order-2 function computes each nonzero gradient and packed Hessian
+/// component once and scatters Hessian symmetry only at the output seam.
 ///
 /// Two-primary programs may request `emit [fifth]` for the full symmetric
 /// fifth tensor. Such a program must supply six derivatives per leaf: either
-/// six `supplied` entries or an explicit sixth-stack Rust builder declared as
-/// `leaf => order_four_rust => cuda => order_five_rust`. Lower-order emissions
-/// continue to call the order-four builder, preserving their evaluation cost.
+/// six `supplied` entries or a second builder with the sixth entry, declared as
+/// `leaf => order_four => order_five`. Lower-order emissions continue to call
+/// the order-four builder, preserving their evaluation cost.
 ///
 /// A constant may be declared with the role `name: sign`, a value in
 /// `{-1, +1}`: its square is one, so a composition on `scale(x, s)` forms

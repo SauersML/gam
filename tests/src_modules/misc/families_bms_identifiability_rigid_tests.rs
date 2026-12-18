@@ -320,7 +320,7 @@ fn base_spec(
         frailty: FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -435,34 +435,6 @@ fn rigid_standard_normal_generated_full_tensors_match_tower_oracle_932() {
     }
 }
 
-/// Build a tiny synthetic rigid-probit family with `n` rows. The marginal
-/// and slope blocks each carry a single all-ones column so the
-/// per-row eta is simply the scalar block beta. No flex deviations are
-/// active, so `log_likelihood_only` takes the closed-form rigid path.
-fn make_rigid_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let y: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 7) as f64 * 0.1));
-    let z: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -1.5 + 3.0 * (((i * 17 + 5) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let ones_col = Array2::from_shape_fn((n, 1), |_| 1.0);
-    test_family_with_dense_designs(y, weights, z, ones_col.clone(), ones_col)
-}
-
-/// The largest `|a - b| / max(|b|, 1)`, or NaN if any entry is NaN.
-fn rel_diff<D: ndarray::Dimension>(
-    a: &ndarray::Array<f64, D>,
-    b: &ndarray::Array<f64, D>,
-) -> f64 {
-    assert_eq!(a.shape(), b.shape());
-    a.iter().zip(b).fold(0.0, |max, (a, b)| {
-        let gap = (a - b).abs() / b.abs().max(1.0);
-        if gap.is_nan() || gap > max { gap } else { max }
-    })
-}
-
 fn build_test_link_deviation_block_from_seed(
     seed: &Array1<f64>,
     cfg: &DeviationBlockConfig,
@@ -532,7 +504,7 @@ fn bernoulli_marginal_slope_rejects_nonprobit_base_link() {
         frailty: FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -847,36 +819,16 @@ fn flex_block_gradients_match_loglik_finite_differences() {
     }
 }
 
-#[test]
-fn latent_z_normalization_rejects_extreme_non_gaussian_scores() {
-    let z = array![0.0, 0.0, 0.0, 0.0, 10.0, -10.0];
-    let weights = Array1::from_elem(6, 1.0);
-    let strict_policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Strict,
-        ..LatentZPolicy::default()
-    };
-    let err =
-        standardize_latent_z_with_policy(&z, &weights, "bernoulli-marginal-slope", &strict_policy)
-            .expect_err("expected non-gaussian rejection");
-    assert!(err.contains("approximately latent N(0,1)"));
-}
-
 fn decide_latent_law(
     z: &Array1<f64>,
     weights: &Array1<f64>,
     latent_measure: LatentMeasureSpec,
     conditioning: Option<ArrayView2<'_, f64>>,
 ) -> Result<LatentMeasureDecision, String> {
-    let policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Off,
-        normalization: LatentZNormalizationMode::None,
-        latent_measure,
-        ..LatentZPolicy::default()
-    };
     build_latent_measure_decision(
         z,
         weights,
-        &policy,
+        latent_measure,
         conditioning,
         None,
         EmpiricalLatentMeasureSupport::Available,
@@ -1216,12 +1168,6 @@ fn a_conditional_shift_is_a_moving_law_by_default_and_location_scale_by_declarat
     // With the covariate as context the default fits the simplest admissible
     // location-scale arm first, carrying the certificate's candidates, and its local
     // arm tracks the conditional mean `0.8·c` across the span.
-    let policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Off,
-        normalization: LatentZNormalizationMode::None,
-        latent_measure: LatentMeasureSpec::Auto { grid_size: 5 },
-        ..LatentZPolicy::default()
-    };
     let context = estimated_latent_law::LocalLawContext {
         features: a_block.view(),
         feature_cols: vec![0],
@@ -1229,7 +1175,7 @@ fn a_conditional_shift_is_a_moving_law_by_default_and_location_scale_by_declarat
     let provisional = build_latent_measure_decision(
         &z,
         &weights,
-        &policy,
+        LatentMeasureSpec::Auto { grid_size: 5 },
         Some(a_block.view()),
         Some(&context),
         EmpiricalLatentMeasureSupport::Available,
@@ -1385,19 +1331,4 @@ fn a_standard_normal_score_passes_the_gaussian_declaration() {
         rigid_intercept_from_marginal(target_q, slope, scale),
         target_q * (1.0 + (scale * slope).powi(2)).sqrt()
     );
-}
-
-/// `make_rigid_test_family` with one varying column in each design, so the
-/// linear predictors differ between rows.
-fn make_block_psi_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let column = |low: f64, width: f64, step: usize, shift: usize| {
-        dense_design(Array2::from_shape_fn((n, 1), |(i, _)| {
-            low + width * ((i * step + shift) % n) as f64 / n as f64
-        }))
-    };
-    BernoulliMarginalSlopeFamily {
-        marginal_design: column(0.3, 0.4, 29, 11),
-        slope_design: column(0.2, 0.5, 37, 9),
-        ..make_rigid_test_family(n)
-    }
 }

@@ -2,15 +2,19 @@
 //! The design-motion terms of every family with likelihood rows against
 //! Richardson differences of the quantity one order below, starting from the
 //! log-likelihood; an implicit design against its dense matrix; and the outer
-//! Hessian they enter against differences of its gradient.
+//! Hessian they enter against differences of its gradient. On the way, what each
+//! of these families hands its Jeffreys term in one walk over the rows.
 
+use super::test_support::assert_jeffreys_walks;
 use super::*;
-use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
+use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedPsiDerivatives};
 use gam_problem::EvalMode;
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalLocationScaleFamily, residual_distribution_inverse_link,
 };
-use gam_terms::basis::{ImplicitDesignPsiDerivative, initializewiggle_knots_from_seed};
+use gam_terms::basis::{
+    ImplicitDesignPsiDerivative, PsiDerivative, initializewiggle_knots_from_seed,
+};
 
 const N: usize = 12;
 const PT: usize = 3;
@@ -162,6 +166,16 @@ impl<F: CustomFamily> Case<'_, F> {
         states
     }
 
+    fn specs(
+        &self,
+        designs: &[Array2<f64>],
+        states: &[ParameterBlockState],
+    ) -> Vec<ParameterBlockSpec> {
+        let wiggle = states[designs.len()..].iter();
+        let wiggle = wiggle.map(|state| spec(&Array2::zeros((N, state.beta.len()))));
+        designs.iter().map(spec).chain(wiggle).collect()
+    }
+
     fn workspace(
         &self,
         family: &F,
@@ -170,13 +184,12 @@ impl<F: CustomFamily> Case<'_, F> {
     ) -> Arc<dyn ExactNewtonJointPsiWorkspace> {
         let designs = self.designs(psi);
         let states = self.states(family, &designs, beta);
-        let mut specs: Vec<ParameterBlockSpec> = designs.iter().map(spec).collect();
+        let specs = self.specs(&designs, &states);
         let mut derivatives: Vec<_> = self
             .by_block(psi)
             .map(|(block, psi)| block.derivatives(psi))
             .collect();
         if self.warp.is_some() {
-            specs.push(spec(&Array2::zeros((N, states[designs.len()].beta.len()))));
             derivatives.push(Vec::new());
         }
         let layout = CustomFamilyHyperLayout::new(derivatives, Vec::new(), Array1::zeros(psi.len()))
@@ -214,6 +227,13 @@ impl<F: CustomFamily> Case<'_, F> {
         let beta = &self.beta;
         let workspace = workspace_at(&origin, beta);
         let direction = self.direction();
+        let family = family_at(&origin);
+        if family.jeffreys_rotated_first_derivative().is_some() {
+            let designs = self.designs(&origin);
+            let states = self.states(&family, &designs, beta);
+            let specs = self.specs(&designs, &states);
+            assert_jeffreys_walks(&family, &states, &specs, &direction);
+        }
         let along_beta = |j: usize, h: f64| {
             let mut moved = beta.clone();
             moved[j] += h;
@@ -693,12 +713,12 @@ fn an_implicit_design_moves_like_its_dense_matrix_932() {
         1,
     ));
     let dense = axis(
-        base.materialize_first(0).expect("first derivative"),
-        vec![base.materialize_second_diag(0).expect("second derivative")],
+        base.matrix(PsiDerivative::First(0)).expect("first derivative"),
+        vec![base.matrix(PsiDerivative::Second(0, 0)).expect("second derivative")],
     );
     let mut implicit = axis(Array2::zeros((0, 0)), vec![Array2::zeros((0, 0))]);
     implicit.implicit_operator = Some(Arc::new(
-        EmbeddedImplicitPsiDerivativeOperator::new(base, 0..PT, PT).expect("operator"),
+        EmbeddedPsiDerivatives::new(base, 0..PT, PT).expect("operator"),
     ));
     let family = binomial(StandardLink::Logit, case_weights());
     let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];

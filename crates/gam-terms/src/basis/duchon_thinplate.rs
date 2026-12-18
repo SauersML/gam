@@ -731,10 +731,9 @@ fn build_duchon_basis_uncached(
             }
             prebuilt_raw_basis = Some(resolved.basis);
         }
-        let basis = if let Some(basis) = prebuilt_raw_basis {
-            basis
-        } else {
-            build_duchon_basis_designwithworkspace(
+        let basis = match prebuilt_raw_basis {
+            Some(basis) => basis,
+            None => build_duchon_basis_designwithworkspace(
                 data,
                 centers.view(),
                 hybrid_length_scale,
@@ -746,8 +745,7 @@ fn build_duchon_basis_uncached(
                     .as_ref()
                     .and_then(DuchonSpectralBasis::kernel_transform),
                 workspace,
-            )?
-            .basis
+            )?,
         };
         let identifiability_transform =
             spec.identifiability.transform(basis.ncols(), "Duchon", || {
@@ -1434,10 +1432,10 @@ pub(crate) fn duchon_resolve_radial_chart(
     if kernel_cols == 0 {
         return Ok(DuchonResolvedRadialChart {
             reparam: None,
-            basis: raw.basis,
+            basis: raw,
         });
     }
-    let kernel_block = raw.basis.slice(s![.., 0..kernel_cols]);
+    let kernel_block = raw.slice(s![.., 0..kernel_cols]);
     // Canonical row order so the realized Gram (and the near-degenerate reparam
     // it feeds) is bit-identical under a pure row permutation (#1378).
     let design_gram = data_metric_design_gram(kernel_block);
@@ -1456,7 +1454,7 @@ pub(crate) fn duchon_resolve_radial_chart(
         // No reparam adopted: `raw` already IS the fit-time design.
         return Ok(DuchonResolvedRadialChart {
             reparam: None,
-            basis: raw.basis,
+            basis: raw,
         });
     }
     // The fit-time design is `[K·Z·V | P] = [(K·Z)·V | P]`, where `K·Z` and `P`
@@ -1466,7 +1464,7 @@ pub(crate) fn duchon_resolve_radial_chart(
     // rather than re-evaluating the kernel — the same model space the un-fused
     // rebuild would produce.
     Ok(DuchonResolvedRadialChart {
-        basis: transform_leading_columns(raw.basis, &v)?,
+        basis: transform_leading_columns(raw, &v)?,
         reparam: Some(v),
     })
 }
@@ -3844,11 +3842,9 @@ mod range_floor_psi_jet_tests {
         let omega_psi = ndarray::array![[0.3, 0.2], [0.2, 0.7]];
         let omega_psi_psi = ndarray::array![[0.1, -0.05], [-0.05, 0.4]];
         let factor = duchon_curvature_factor(&omega, EMBEDDED_DIM).expect("range floor");
-        // The value is put together from the spectrum, which is known to the rounding of its
-        // largest entry, 1. A clamp to the old floor moves it by 8e-8.
         let low = fast_ata(&factor)[[1, 1]];
         assert!(
-            (low - omega[[1, 1]]).abs() < 8.0 * f64::EPSILON,
+            (low - omega[[1, 1]]).abs() < 1e-15,
             "the fixture's low mode must sit above the value's floor, and is {low:e}"
         );
         let jet = duchon_range_floor_curvature_psi_jet(

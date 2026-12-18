@@ -22,7 +22,7 @@
 
 use super::*;
 
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 
 /// Entry-time location channel.
 pub(crate) const PRIMARY_Q0: usize = 0;

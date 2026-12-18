@@ -156,7 +156,7 @@ fn term_completeness_is_scoped_to_formula_columns() {
     assert!(
         error
             .to_string()
-            .contains("model term column 'x' contains a non-finite value at row 5")
+            .contains("non-finite value at row 5, column 'x'")
     );
 }
 
@@ -244,7 +244,7 @@ fn default_matern_2d_seeds_resolving_length_scale_not_overscaled_diameter() {
     let ds = square(576);
     let mut terms = build_formula("y ~ matern(x, z)", &ds);
     let basis = &mut terms.smooth_terms[0].basis;
-    crate::smooth::auto_init_length_scale_in_basis(ds.values.view(), basis);
+    crate::smooth::spatial_centers::auto_init_length_scale_in_basis(ds.values.view(), basis);
     let SmoothBasisSpec::Matern { spec, .. } = basis else {
         panic!("expected a Matérn smooth");
     };
@@ -269,7 +269,8 @@ fn a_matern_range_is_searched_unless_it_is_given() {
     let mut auto = build_formula("y ~ matern(x, z)", &ds);
     assert_eq!(length_scale(&auto), MaternLengthScale::auto());
     assert!(searched(&auto, 0));
-    crate::smooth::auto_init_length_scale_in_place(ds.values.view(), &mut auto.smooth_terms[0]);
+    let basis = &mut auto.smooth_terms[0].basis;
+    crate::smooth::spatial_centers::auto_init_length_scale_in_basis(ds.values.view(), basis);
     let start = length_scale(&auto);
     assert!(
         matches!(start, MaternLengthScale::Auto { resolved: Some(value) } if value > 0.0),
@@ -1847,9 +1848,10 @@ fn canonical_penalty_partition_agrees_with_declared_nullity_across_families_2469
 #[test]
 fn col_minmax_refuses_a_constant_column_and_keeps_a_tiny_real_range_2469() {
     let err = col_minmax("dose", array![2.5, 2.5, 2.5].view()).unwrap_err();
-    assert!(err.contains("`dose` is constant"), "{err}");
+    assert!(matches!(err, TermBuilderError::DegenerateData { .. }), "{err}");
+    assert!(err.to_string().contains("`dose` is constant"), "{err}");
     let tiny = array![1.0, 1.0 + 4.0e-13, 1.0 + 2.0e-13];
-    assert_eq!(col_minmax("dose", tiny.view()), Ok((1.0, 1.0 + 4.0e-13)));
+    assert_eq!(col_minmax("dose", tiny.view()).unwrap(), (1.0, 1.0 + 4.0e-13));
 }
 
 /// #2469: how many directions a penalty has is decided in one place, the spectrum's rounding band.
@@ -2731,6 +2733,42 @@ fn a_categorical_column_is_refused_as_a_numeric_coordinate() {
     }
     for terms in ["s(x, by=g)", "fs(x, g)", "s(x) + s(g, bs=re)", "s(x) + factor(g)", "x + group(g)"] {
         build_formula(&format!("y ~ {terms}"), &ds);
+    }
+}
+
+/// `s(x, by=g)` and `g:x` multiply by a number. Beside `group(g)` they may mean a curve and a
+/// slope per level, so the formula has to say which. A factor of numbers alone says too little.
+#[test]
+fn numbers_that_are_also_a_group_multiply_nothing() {
+    let data = |levels: &'static [&'static str]| {
+        let rows = (0..60).map(|i| vec![i as f64 / 59.0, (i % 3) as f64, (i as f64).cos()]);
+        mixed_dataset(&[("x", &[]), ("g", levels), ("y", &[])], rows.collect())
+    };
+    let (numbers, labels) = (data(&[]), data(&["1", "2", "3"]));
+    for (terms, term, group) in [
+        ("s(x, by=g) + group(g)", "`s(x, by=g)`", "group(g)"),
+        ("x + g:x + factor(g)", "`g:x`", "factor(g)"),
+        ("g*x + group(g)", "`g:x`", "group(g)"),
+    ] {
+        let formula = format!("y ~ {terms}");
+        let error = formula_error(&formula, &numbers);
+        for part in ["`g` is a column of numbers", term, group, "levels of `g` as text"] {
+            assert!(error.contains(part), "{terms}, {part}: {error}");
+        }
+    }
+    for (terms, data) in [
+        ("s(x, by=g) + group(g)", &labels),
+        ("x + g:x + factor(g)", &labels),
+        ("s(x, by=g)", &numbers),
+        ("g*x", &numbers),
+        ("g + group(g)", &numbers),
+    ] {
+        build_formula(&format!("y ~ {terms}"), data);
+    }
+    for (term, place) in [("fs(x, g)", "second"), ("sz(g, x)", "first")] {
+        let error = formula_error(&format!("y ~ {term}"), &numbers);
+        let advice = format!("Write the group {place}, and add group(g)");
+        assert!(error.contains(&advice), "{term}: {error}");
     }
 }
 
