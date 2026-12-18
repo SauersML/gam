@@ -2696,10 +2696,12 @@ mod baseline_chart_pairs;
 mod custom_family;
 mod row_likelihood;
 mod row_passes;
+mod saved_posterior;
 
 use baseline_chart_pairs::LatentChartMotion;
 use row_likelihood::{LatentOutcome, LatentRowPoint, LatentSeed};
 use row_passes::{LatentRowFamily, LatentTerms, RowResult};
+pub use saved_posterior::LatentSurvivalPosterior;
 
 #[cfg(test)]
 mod tests_moving_guard;

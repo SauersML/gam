@@ -40,21 +40,15 @@ pub(super) enum GaussianStandardRoute {
     /// The deterministic zero-residual boundary fit.
     Exact(StandardFitResult),
     /// The iterative REML solver, handed the design the boundary check
-    /// realized from this request's `spec`, `data` and `resource_policy`, when
-    /// it realized one.
+    /// realized from this request's `spec` and `data`, when it realized one.
     Iterative(Option<TermCollectionDesign>),
 }
 
-/// The design every standard fit of `request` realizes, built with the fit's
-/// own resource policy so that the REML fit can start from it.
+/// The design every standard fit of `request` realizes. The REML fit can start from it.
 fn realize_standard_design(
     request: &StandardFitRequest<'_>,
 ) -> Result<TermCollectionDesign, gam_terms::basis::BasisError> {
-    gam_terms::smooth::build_term_collection_design_with_policy(
-        request.data.view(),
-        &request.spec,
-        &request.options.resource_policy,
-    )
+    gam_terms::smooth::build_term_collection_design(request.data.view(), &request.spec)
 }
 
 /// `Iterative` means the shortcut does not apply and the iterative REML solver
@@ -133,10 +127,7 @@ fn deterministic_gaussian_standard_fit(
     // The rest of the inference bundle is assembled at the boundary (#2254).
     let x_dense = design
         .design
-        .try_to_dense_arc_with_policy(
-            "deterministic Gaussian inference bundle",
-            &request.options.resource_policy,
-        )
+        .try_to_dense_arc("deterministic Gaussian inference bundle")
         .map_err(|reason| raised_fit_failure(FailureCategory::Input, reason))?;
     let weights = request.weights.as_ref().clone();
     let xtwx = gam_linalg::faer_ndarray::fast_xt_diag_x(&x_dense, &weights);
@@ -1183,13 +1174,10 @@ fn exact_gaussian_boundary(
     {
         return Ok(ExactGaussianVerdict::Interior(design));
     }
-    // The certificate factors the dense design, so it is admitted through the
-    // fit's own resource policy. A refusal leaves the question undecided; it
-    // is not evidence either way, and the iterative solver owns the fit.
-    let x = match design.design.try_to_dense_arc_with_policy(
-        "deterministic Gaussian boundary",
-        &request.options.resource_policy,
-    ) {
+    // The certificate factors the dense design. Where memory has no room for it, the
+    // question stays undecided; that is not evidence either way, and the iterative
+    // solver owns the fit.
+    let x = match design.design.try_to_dense_arc("deterministic Gaussian boundary") {
         Ok(x) => x,
         Err(_) => return Ok(ExactGaussianVerdict::Undecided(design)),
     };

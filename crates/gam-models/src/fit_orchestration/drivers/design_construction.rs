@@ -3,8 +3,8 @@
 // The joint-build variants below STAY here: they return a `gam_solve`
 // `EstimationError` / call `freeze_term_collection_from_design`
 // (`spatial_optimization.rs`), so they belong to the gam-models orchestration
-// tier. They reach the relocated `build_term_collection_design_with_policy` /
-// `build_term_collection_design` via the module's `use gam_terms::smooth::*`.
+// tier. They reach the relocated `build_term_collection_design` via the module's
+// `use gam_terms::smooth::*`.
 pub fn build_term_collection_designs_joint(
     data: ArrayView2<'_, f64>,
     specs: &[TermCollectionSpec],
@@ -17,16 +17,11 @@ pub fn build_term_collection_designs_joint(
         .map(|spec| spec.smooth_terms.clone())
         .collect::<Vec<_>>();
     let planned_blocks = plan_joint_spatial_centers_for_term_blocks(data, &smooth_blocks)?;
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let mut out = Vec::with_capacity(specs.len());
     for (spec, planned_terms) in specs.iter().zip(planned_blocks.into_iter()) {
         let mut planned_spec = spec.clone();
         planned_spec.smooth_terms = planned_terms;
-        out.push(build_planned_term_collection_design(
-            data,
-            &planned_spec,
-            &policy,
-        )?);
+        out.push(build_planned_term_collection_design(data, &planned_spec)?);
     }
     Ok(out)
 }
@@ -67,8 +62,7 @@ fn fit_term_collection_forspecwith_heuristic_log_lambdas(
     family: LikelihoodSpec,
     options: &FitOptions,
 ) -> Result<FittedTermCollection, EstimationError> {
-    let base_design =
-        build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
+    let base_design = build_term_collection_design(data, spec)?;
     fit_term_collection_on_realized_design(
         y,
         weights,

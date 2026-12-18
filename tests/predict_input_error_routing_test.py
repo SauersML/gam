@@ -11,6 +11,7 @@ inside the design build without naming its column's training levels.
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import gamfit
@@ -107,6 +108,16 @@ def test_check_names_what_predict_refuses(frame, column, cells, kind):
     with pytest.raises(DataError) as refused:
         model.predict(bad)
     assert check.issues[0].message in str(refused.value)
+    with pytest.raises(SchemaMismatchError):
+        check.raise_for_error()
+
+
+def test_a_null_of_arrow_is_a_missing_value(label_model):
+    rows = pa.table({"x": pa.array([0.1, None]), "g": ["L0", "L1"]})
+    issues = label_model.check(rows).issues
+    assert [(issue.kind, issue.column) for issue in issues] == [("non_finite", "x")]
+    with pytest.raises(DataError, match="column 'x'"):
+        label_model.predict(rows)
 
 
 def test_a_random_effect_may_have_an_unknown_level(frame):
@@ -150,6 +161,15 @@ def test_an_observation_band_of_a_weighted_model_needs_the_weights(frame):
     assert "posterior_mean_lower" in model.predict(rows, interval=0.9)
     with pytest.raises(DataError, match="'w'"):
         model.predict(rows, interval=0.9, observation_interval=True)
+
+
+def test_a_conformal_set_takes_its_labelled_rows_once(label_model, frame):
+    """The model does not hold them."""
+    for rows in ({}, {"training_data": frame, "calibration": frame}):
+        with pytest.raises(FormulaError, match="exactly one of training_data"):
+            label_model.predict(frame, interval="conformal", **rows)
+    with pytest.raises(FormulaError, match="training_data= applies only"):
+        label_model.predict(frame, training_data=frame)
 
 
 @pytest.mark.parametrize(

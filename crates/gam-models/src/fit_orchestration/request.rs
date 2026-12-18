@@ -536,10 +536,6 @@ pub struct FitConfig {
     /// large workloads, `Off` pins execution to CPU kernels, and `Required` fails
     /// loudly when a requested GPU kernel has no compiled backend.
     pub gpu_policy: gam_gpu::GpuPolicy,
-    /// Optional override of the [`gam_runtime::resource::ResourcePolicy`] used when
-    /// planning spatial bases (TPS / Matern / Duchon) during term construction.
-    /// When `None`, the default-library policy is used.
-    pub resource_policy: Option<gam_runtime::resource::ResourcePolicy>,
 
     /// Optional per-group metadata supplied by the caller. Fitting ignores this
     /// field; saved-model builders pass it through so deployment consumers can
@@ -647,7 +643,6 @@ impl Default for FitConfig {
             spatial_optimization: SpatialLengthScaleOptimizationOptions::default(),
             firth: false,
             gpu_policy: gam_gpu::GpuPolicy::Auto,
-            resource_policy: None,
             group_metadata: None,
             training_table_kind: "unknown".to_string(),
             penalty_block_gamma_priors: Vec::new(),

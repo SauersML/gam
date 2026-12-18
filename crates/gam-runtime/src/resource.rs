@@ -3,7 +3,7 @@ pub use crate::cgroup_memory::CgroupMemory;
 use crate::cgroup_memory::detect_cgroup_memory;
 
 /// The byte target of one streamed chunk of rows (8 MiB), a `const` so that compile-time
-/// consumers (device tile geometry) agree with [`ResourcePolicy::default_library`].
+/// consumers (device tile geometry) agree with those at run time.
 ///
 /// **The value is unmeasured.** No cache level, throughput or cost of being wrong stands
 /// behind it; only the need for one copy does (#2704). Whoever retunes it overrides no
@@ -22,15 +22,6 @@ pub fn byte_balanced_row_chunk(cols: usize, n_rows: usize) -> usize {
     (LIBRARY_ROW_CHUNK_TARGET_BYTES / bytes_per_row)
         .max(MIN_CHUNK_ROWS)
         .min(n_rows.max(1))
-}
-
-#[derive(Clone, Debug)]
-pub struct ResourcePolicy {
-    pub max_single_materialization_bytes: usize,
-    pub max_operator_cache_bytes: usize,
-    pub max_owned_data_cache_bytes: usize,
-    pub row_chunk_target_bytes: usize,
-    pub derivative_storage_mode: DerivativeStorageMode,
 }
 
 pub const OWNED_DATA_CACHE_MAX_ENTRIES: usize = 2;
@@ -625,20 +616,6 @@ impl SearchLaneBudget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DerivativeStorageMode {
-    /// Operator-backed only; no dense fallback.
-    AnalyticOperatorRequired,
-    /// Allow dense materialization if under the single-materialization budget.
-    MaterializeIfSmall,
-}
-
-#[derive(Clone, Debug)]
-pub struct MaterializationPolicy {
-    pub max_single_dense_bytes: usize,
-    pub allow_operator_materialization: bool,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum MatrixMaterializationError {
     #[error("{context}: operator does not implement chunked row access")]
@@ -652,57 +629,6 @@ pub enum MatrixMaterializationError {
 
 pub trait ResidentBytes {
     fn resident_bytes(&self) -> usize;
-}
-
-impl ResourcePolicy {
-    /// The default for general use: `MaterializeIfSmall`, so small-data families without an
-    /// implicit operator work as they are, while a matrix too large for memory gets a typed
-    /// refusal that forces the operator path.
-    ///
-    /// The byte caps all equal the governor's budget and do not move with load. They are routing
-    /// thresholds, not separate budgets: what bounds the categories together, and decides whether
-    /// something fits right now, is the reservation on the shared governor (#2684).
-    pub fn default_library() -> Self {
-        Self::for_observed_memory(process_memory_availability())
-    }
-
-    /// The default policy of a process that observes `availability`.
-    ///
-    /// Every scalar comes from [`MemoryAvailability::capacity_bytes`], not
-    /// [`MemoryAvailability::available_bytes`]: two observations of a machine that differ only in
-    /// free memory give the same policy, so a route chosen from a cap is reproducible across
-    /// processes and load (#2684). Public so that a test can hold capacity fixed and vary free
-    /// memory.
-    pub fn for_observed_memory(availability: &MemoryAvailability) -> Self {
-        let single_cap = budget_of(availability);
-        Self {
-            max_single_materialization_bytes: single_cap,
-            max_operator_cache_bytes: single_cap,
-            max_owned_data_cache_bytes: single_cap,
-            row_chunk_target_bytes: LIBRARY_ROW_CHUNK_TARGET_BYTES,
-            derivative_storage_mode: DerivativeStorageMode::MaterializeIfSmall,
-        }
-    }
-
-    /// Reject every dense fallback: for fits that run only on operator-backed bases (large-scale
-    /// Duchon/TPS, exact GAMLSS marginal slope, CTN).
-    pub fn analytic_operator_required() -> Self {
-        let base = Self::default_library();
-        Self {
-            derivative_storage_mode: DerivativeStorageMode::AnalyticOperatorRequired,
-            ..base
-        }
-    }
-
-    pub const fn material_policy(&self) -> MaterializationPolicy {
-        MaterializationPolicy {
-            max_single_dense_bytes: self.max_single_materialization_bytes,
-            allow_operator_materialization: matches!(
-                self.derivative_storage_mode,
-                DerivativeStorageMode::MaterializeIfSmall
-            ),
-        }
-    }
 }
 
 /// Rows of `cols` `f64` values that fit `target_bytes`, at least one.
@@ -733,7 +659,7 @@ pub fn prediction_chunk_rows(parameter_dim: usize, local_dim: usize, total_rows:
         .saturating_mul(local_dim.max(1))
         .saturating_mul(4);
     rows_for_target_bytes(
-        ResourcePolicy::default_library().row_chunk_target_bytes,
+        LIBRARY_ROW_CHUNK_TARGET_BYTES,
         live_f64_values_per_row,
     )
     .clamp(MIN_ROWS, MAX_ROWS)
@@ -1032,7 +958,7 @@ mod byte_lru_tests {
 }
 
 #[cfg(test)]
-mod resource_policy_tests {
+mod chunk_and_budget_tests {
     use super::*;
 
     /// At least one row, and no division by the width of a table without columns.

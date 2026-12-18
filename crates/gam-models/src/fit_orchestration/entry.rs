@@ -26,7 +26,6 @@ pub fn canonical_standard_fit_options(
     inputs: StandardFitOptionsInputs,
 ) -> FitOptions {
     FitOptions {
-        resource_policy: resolved_resource_policy(config),
         latent_cloglog: inputs.latent_cloglog,
         mixture_link: inputs.mixture_link,
         optimize_mixture: inputs.optimize_mixture,
@@ -132,20 +131,6 @@ fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError
             .map(FitResult::TransformationNormal)
             .map_err(wrap_solver_err),
     }
-}
-
-/// Resolve the [`gam_runtime::resource::ResourcePolicy`] backing term construction
-/// for a given [`FitConfig`] + dataset.
-///
-/// The caller's policy when there is one, else
-/// [`gam_runtime::resource::ResourcePolicy::default_library`].
-pub(crate) fn resolved_resource_policy(
-    config: &FitConfig,
-) -> gam_runtime::resource::ResourcePolicy {
-    config
-        .resource_policy
-        .clone()
-        .unwrap_or_else(gam_runtime::resource::ResourcePolicy::default_library)
 }
 
 /// The training table with every zero-weight row removed.

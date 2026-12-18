@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -141,9 +142,72 @@ def test_polars_frame_with_string_categorical_and_enum_columns_fits() -> None:
         np.testing.assert_allclose(np.asarray(model.predict(frame)).ravel(), reference, rtol=1e-8)
 
 
-def test_polars_numeric_string_labels_stay_categorical() -> None:
-    frame = pl.DataFrame({"g": ["0", "1", "2"], "y": [1.0, 2.0, 3.0]})
-    assert _cells(frame) == {"g": ["0", "1", "2"], "y": [1.0, 2.0, 3.0]}
+# A string makes a column one of labels, whatever it looks like and whatever is beside it.
+@pytest.mark.parametrize("cells", [["0", "1", "2"], ["a", 1, 2.5], [1.0, "NA"], [True, "yes"]])
+def test_a_column_with_a_string_has_labels(cells) -> None:
+    tables = [{"g": cells}, [{"g": cell} for cell in cells], pd.DataFrame({"g": cells})]
+    if len({type(cell) for cell in cells}) == 1:
+        tables.append(pl.DataFrame({"g": cells}))
+    for table in tables:
+        assert all(isinstance(cell, str) for cell in _cells(table)["g"]), type(table)
+
+
+def test_the_numbers_of_numpy_are_those_of_python() -> None:
+    columns = {
+        "x": np.array([-3.0, 0.5]),
+        "h": np.array([2.5, -1.0], dtype="float16"),
+        "i": np.array([3, -7]),
+        "b": np.array([True, False]),
+    }
+    expected = {"x": [-3.0, 0.5], "h": [2.5, -1.0], "i": [3.0, -7.0], "b": [1.0, 0.0]}
+    assert _cells(columns) == expected
+    assert _cells({name: cells.tolist() for name, cells in columns.items()}) == expected
+    # Such a label was once `np.float64(2.5)` (#387).
+    assert _cells({"g": ["a", np.int64(1), np.float64(2.5)]}) == {"g": ["a", "1", "2.5"]}
+
+
+def test_the_index_of_a_frame_is_no_column() -> None:
+    frame = pd.DataFrame({"x": [1.0, 2.0], "y": [4.0, 5.0]}, index=[11, 17])
+    assert _cells(frame) == {"x": [1.0, 2.0], "y": [4.0, 5.0]}
+
+
+@pytest.mark.parametrize(
+    ("table", "error", "message"),
+    [
+        ({"x": [], "y": []}, gamfit.errors.DataError, "the table has no rows"),
+        (
+            {"x": [1.0, 2.0], "y": [1.0, 2.0, 3.0]},
+            gamfit.errors.SchemaMismatchError,
+            "column 'y' has 3 rows but column 'x' has 2",
+        ),
+        (
+            {"x": np.ones((3, 2)), "y": [1.0, 2.0, 3.0]},
+            gamfit.errors.SchemaMismatchError,
+            "column 'x' must be 1D, got 2 dimensions (shape (3, 2))",
+        ),
+        (
+            {"x": {"a": 1.0}, "y": [1.0]},
+            TypeError,
+            "column 'x' must be a 1D array-like sequence of cells, got dict",
+        ),
+    ],
+)
+def test_columns_that_make_no_table_are_refused(table, error, message) -> None:
+    with pytest.raises(error, match=re.escape(message)):
+        normalize_table(table)
+
+
+def test_a_missing_column_is_named_beside_one_that_no_fit_can_read() -> None:
+    table = {
+        "speed": np.linspace(0.0, 1.0, 20),
+        "y": np.linspace(1.0, 2.0, 20) ** 2,
+        "when": np.arange(20).astype("datetime64[D]"),
+    }
+    with pytest.raises(gamfit.errors.ColumnNotFoundError) as caught:
+        gamfit.fit(table, "y ~ s(sped)")
+    assert caught.value.column == "sped"
+    assert caught.value.available == ["speed", "y", "when"]
+    assert "speed" in caught.value.similar
 
 
 @pytest.mark.parametrize(

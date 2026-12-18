@@ -472,7 +472,7 @@ impl Window<'_> {
 /// materialisation budget.
 fn within_budget(values: f64, what: &str) -> Result<(), EventHistoryError> {
     let bytes = values * std::mem::size_of::<f64>() as f64;
-    let budget = gam_runtime::resource::ResourcePolicy::default_library().max_single_materialization_bytes as f64;
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes() as f64;
     if bytes > budget {
         return Err(EventHistoryError::NumericalFailure {
             reason: format!(

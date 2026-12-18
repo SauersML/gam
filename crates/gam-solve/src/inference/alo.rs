@@ -327,7 +327,7 @@ fn multiblock_alo_parallel_plan(
     // The live chunks together are one materialization, admitted against the
     // process's single-materialization cap.
     let budget =
-        gam_runtime::resource::ResourcePolicy::default_library().max_single_materialization_bytes;
+        gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     let max_concurrent_chunks = (budget / bytes_per_obs).max(1).min(workers);
     let per_worker_budget = (budget / max_concurrent_chunks).max(bytes_per_obs);
     let budget_obs = (per_worker_budget / bytes_per_obs).max(1);

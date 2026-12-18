@@ -398,27 +398,6 @@ pub fn standard_normal_gauss_hermite_order_is_representable(order: usize) -> boo
         .is_ok_and(|rule| rule.iter().all(|&(_, weight)| weight > 0.0))
 }
 
-/// The largest order up to which every [`standard_normal_gauss_hermite_rule`] builds with every
-/// weight positive (#784): where a search that raises one order at a time stops.
-///
-/// Found by scanning every order from one. The scan ends because the extreme weight of an `n`-node
-/// rule decays like `e^{−2n}` and underflows at a few hundred nodes. It builds every rule on the
-/// way, which costs most of a second, so no fit calls it: it is the reference an order search's
-/// stop is checked against.
-pub fn max_representable_standard_normal_gauss_hermite_order() -> usize {
-    static MAX_REPRESENTABLE_ORDER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX_REPRESENTABLE_ORDER.get_or_init(|| {
-        let mut order = 1usize;
-        while order
-            .checked_add(1)
-            .is_some_and(standard_normal_gauss_hermite_order_is_representable)
-        {
-            order += 1;
-        }
-        order
-    })
-}
-
 /// A Gauss-Legendre rule and its Kronrod extension on `[-1, 1]` sharing nodes (#784).
 ///
 /// `nodes` holds the `2n+1` Kronrod nodes ascending. `kronrod_weights` integrates polynomials
@@ -868,24 +847,6 @@ mod tests {
                 "E[z^{degree}] by the five-node rule is {integrated}, expected {moment}"
             );
         }
-    }
-
-    #[test]
-    fn the_representable_order_ceiling_is_where_a_weight_first_stops_being_positive_784() {
-        let ceiling = max_representable_standard_normal_gauss_hermite_order();
-        let at_ceiling = standard_normal_gauss_hermite_rule(ceiling).expect("rule at the ceiling");
-        assert!(
-            at_ceiling.iter().all(|&(_, weight)| weight > 0.0),
-            "every weight of the order-{ceiling} rule must be positive"
-        );
-        let past_ceiling = standard_normal_gauss_hermite_rule(ceiling + 1);
-        assert!(
-            past_ceiling
-                .as_ref()
-                .map_or(true, |rule| rule.iter().any(|&(_, weight)| !(weight > 0.0))),
-            "the order-{} rule must carry a non-positive weight or fail to build",
-            ceiling + 1
-        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::gram::{
     certify_signed_weights, dense_diag_gram, filled_sparse_gram, sparse_column, sparse_diag_gram,
     sparse_matvec, sparse_row, sparse_transpose_matvec, sparse_xt_diag_x,
 };
-use super::materialize::{allow_dense, charged_dense};
+use super::materialize::charged_dense;
 use super::operator::{
     DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
 };
@@ -15,9 +15,7 @@ use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
 use super::weights::FiniteSignedWeightsView;
 use faer::sparse::{SparseColMat, Triplet};
-use gam_runtime::resource::{
-    Governed, MaterializationPolicy, MatrixMaterializationError, ResourcePolicy,
-};
+use gam_runtime::resource::{Governed, MatrixMaterializationError};
 use ndarray::{
     Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2, Axis, CowArray, Ix1, s,
 };
@@ -102,13 +100,6 @@ impl DenseDesignOperator for DesignMatrix {
     fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
         match self {
             Self::Dense(design) => design.structured_row_energy(factor),
-            Self::Sparse(_) => None,
-        }
-    }
-
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        match self {
-            Self::Dense(design) => design.materialization_policy(),
             Self::Sparse(_) => None,
         }
     }
@@ -345,7 +336,6 @@ impl DesignMatrix {
     /// A dense copy that holds its ledger charge as long as it lives. A refusal comes before the
     /// allocation; the caller then stays with chunks of rows or with products.
     pub fn try_to_dense_governed(&self, context: &str) -> Result<Governed<Array2<f64>>, String> {
-        allow_dense(self, &ResourcePolicy::default_library(), context)?;
         charged_dense(self, context).map(|(charge, dense)| charge.bind(dense))
     }
 
@@ -582,19 +572,6 @@ impl DesignMatrix {
     pub fn try_to_dense_arc(&self, context: &str) -> Result<Arc<Array2<f64>>, String> {
         match self {
             Self::Dense(matrix) => matrix.try_to_dense_arc(context),
-            Self::Sparse(matrix) => matrix.try_to_dense_arc(context),
-        }
-    }
-
-    /// Policy-aware densify: callers that own the consumer's dense budget can
-    /// override the conservative default cap used by [`Self::try_to_dense_arc`].
-    pub fn try_to_dense_arc_with_policy(
-        &self,
-        context: &str,
-        policy: &ResourcePolicy,
-    ) -> Result<Arc<Array2<f64>>, String> {
-        match self {
-            Self::Dense(matrix) => matrix.try_to_dense_arc_with_policy(context, policy),
             Self::Sparse(matrix) => matrix.try_to_dense_arc(context),
         }
     }

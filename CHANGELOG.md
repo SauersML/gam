@@ -28,6 +28,12 @@
   workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
   leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
   being read as constant.
+- **Integrals by the Gauss-Legendre rule are right in their last digits, and so move there.** Near the ends of
+  the interval the weights were wrong by up to 2e-15 with 16 points, 3e-13 with 128 and 3e-12 with 384. Up to
+  384 points, all of them are now within 1.5e-16 of their exact values. The rule integrates penalties of
+  splines, survival predictions and several likelihoods, so the last digits of many fits can change.
+- **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
+  were the memory budget of the process, which now refuses a matrix that is too large by itself.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
   from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
   `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now
@@ -37,6 +43,11 @@
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
   posterior, as in every other fit with a curved mean, and the prior counts in it.
+- **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
+  the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
+- **Draws of a survival model with late entry and few events reach a baseline that hardly rises.** The
+  posterior can have a narrow corner there, which the chains seldom entered without any sign of it. With 24
+  events the level of a Weibull hazard spread up to 16% too little.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
@@ -90,6 +101,10 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **`sample()` draws from the exact posterior of the latent survival models.** With
+  `survival_likelihood="latent"` or `"latent-binary"` the draws came from a normal approximation. They
+  now come from the model's own likelihood, with `method == "hmc"`. A fit whose events are separated by
+  a covariate keeps the approximation.
 - **`sample()` draws from the exact posterior of a transformation-normal model.** The draws came from a
   normal distribution, cut where the transformation would fall. They now come from the model's own
   likelihood inside the same bounds, with `method == "hmc"`.

@@ -10,7 +10,7 @@ use gam_math::quantile::quantile_from_sorted;
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::survival::predict::saved_fit_result;
 use gam_problem::{BlockRole, Gauge};
-use gam_runtime::resource::{ResourcePolicy, rows_for_target_bytes};
+use gam_runtime::resource::{LIBRARY_ROW_CHUNK_TARGET_BYTES, rows_for_target_bytes};
 use gam_solve::model_types::{FitGeometry, UnifiedFitResult};
 use gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
 use ndarray::{Array2, ArrayView1, ArrayView2, Axis, s};
@@ -52,10 +52,7 @@ pub fn predict_posterior_draw_bands(
     let mut replay = DrawReplay::new(model, table, &col_map, draws)?;
     let (count, width) = draws.dim();
     let block = rayon::current_num_threads()
-        * rows_for_target_bytes(
-            ResourcePolicy::default_library().row_chunk_target_bytes,
-            2 * count + width,
-        );
+        * rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, 2 * count + width);
     let rows = table.values.nrows();
     let mut bands = |start: usize| {
         let draws = replay.rows(start..(start + block).min(rows))?;
@@ -502,8 +499,8 @@ mod tests {
     #[test]
     fn a_draw_outside_the_fitted_cone_or_gauge_is_refused() {
         let geometry = FitGeometry {
-            coefficient_gauge: Gauge::from_block_transform_with_shift(
-                array![[1.0, 0.0], [0.0, 2.0], [1.0, -1.0]],
+            coefficient_gauge: Gauge::from_block_transforms_with_shift(
+                &[array![[1.0, 0.0], [0.0, 2.0], [1.0, -1.0]]],
                 array![0.5, -1.0, 3.0],
             ),
             penalized_hessian: Array2::<f64>::eye(2).into(),

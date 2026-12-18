@@ -1,4 +1,5 @@
 pub mod curvature_estimand;
+pub mod fisher_rao;
 pub mod manifold;
 pub mod manifolds;
 pub mod response_curvature;
@@ -12,7 +13,6 @@ pub use manifolds::{
 
 pub use curvature_estimand::{
     CurvatureVerdict, FlatnessTest, KappaEstimateSupport, KappaProfileCi, flatness_lr_test,
-    wald_half_width,
 };
 pub use manifold::{GeometryError, GeometryResult, ManifoldSpec, RiemannianManifold};
 pub use manifolds::{

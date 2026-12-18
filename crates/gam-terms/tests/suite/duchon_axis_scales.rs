@@ -2,7 +2,6 @@
 //! of the axes, a design that is too large to store, and one that is built from a kept basis.
 
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-use gam_runtime::resource::ResourcePolicy;
 use gam_terms::basis::{
     BasisMetadata, BasisWorkspace, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
     DuchonOperatorPenaltySpec, FixedRowSpaceProjector, ImplicitDesignPsiDerivative,
@@ -140,9 +139,7 @@ fn a_design_that_is_not_stored_has_orthonormal_radial_columns_1818() {
     let mut spec = spec(CenterStrategy::UserProvided(centers), 0.5, 0.7);
     // A constraint would turn the columns once more.
     spec.identifiability = SpatialIdentifiability::None;
-    let mut policy = ResourcePolicy::default_library();
-    policy.max_single_materialization_bytes = 1;
-    let mut workspace = BasisWorkspace::with_policy(policy);
+    let mut workspace = BasisWorkspace::with_dense_limit(1);
     let basis = build_duchon_basiswithworkspace(data.view(), &spec, &mut workspace);
     let basis = basis.expect("a basis");
     let BasisMetadata::Duchon { radial_reparam: Some(radial), .. } = &basis.metadata else {
