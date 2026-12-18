@@ -149,13 +149,6 @@ impl DenseDesignOperator for CoefficientTransformOperator {
         self.inner.materialization_policy()
     }
 
-    fn to_dense(&self) -> Array2<f64> {
-        if let Some(combined) = self.materialized_combined() {
-            return combined.clone();
-        }
-        let x = self.inner.to_dense();
-        fast_ab(&x, &self.transform)
-    }
     fn row_chunk_into(
         &self,
         rows: Range<usize>,

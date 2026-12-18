@@ -17,7 +17,6 @@
 
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::gradient_paths::*;
 use super::hessian_paths::*;
 use super::psi_rows::{moves_design, psi_design_rows};
 use super::*;
@@ -268,23 +267,7 @@ impl BernoulliMarginalSlopeFamily {
                 let slope = states[1].eta[row];
                 let t3 = self.rigid_row_third_full(row, marginal, slope)?;
                 let t4 = self.rigid_row_fourth_full(row, marginal, slope)?;
-                let t5 = match self.training_row_grid(row)? {
-                    None => rigid_standard_normal_fifth_full(
-                        marginal,
-                        slope,
-                        self.z[row],
-                        self.y[row],
-                        self.weights[row],
-                        self.probit_frailty_scale(),
-                    )?,
-                    Some(grid) => self.empirical_rigid_row_fifth_full(
-                        row,
-                        marginal,
-                        slope,
-                        &grid.nodes,
-                        &grid.weights,
-                    )?,
-                };
+                let t5 = self.rigid_row_fifth_full(row, marginal, slope)?;
                 let fifth = along(v, &t5.each_ref().map(|tensor| along(u, tensor)));
                 let still = along([1.0, 1.0], &[fifth, along(uv, &t4)]);
                 Ok([still, along(v, &t4), along(u, &t4), t3])

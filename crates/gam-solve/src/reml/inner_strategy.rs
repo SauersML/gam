@@ -60,7 +60,7 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let stats = SparsePenalizedSystemStats::new(x_sparse, &s_lambda)?;
+        let stats = SparsePenalizedSystemStats::new(x_sparse, &s_lambda);
         Ok(if stats.density < Self::SPARSE_HESSIAN_MAX_DENSITY && block_count > 0 {
             SparseRemlDecision {
                 geometry: RemlGeometry::SparseExactSpd,

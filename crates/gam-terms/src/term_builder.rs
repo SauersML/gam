@@ -1401,13 +1401,14 @@ pub(crate) fn duchon_center_strategy(
     }
 }
 
-pub(crate) fn col_minmax(col: ArrayView1<'_, f64>) -> Result<(f64, f64), String> {
+/// The least and the greatest value of the covariate `name`.
+pub(crate) fn col_minmax(name: &str, col: ArrayView1<'_, f64>) -> Result<(f64, f64), String> {
     let min = col.iter().fold(f64::INFINITY, |a, &b| a.min(b));
     let max = col.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
     if !min.is_finite() || !max.is_finite() {
-        return Err(TermBuilderError::degenerate_data(
-            "non-finite data encountered while inferring knot range",
-        )
+        return Err(TermBuilderError::degenerate_data(format!(
+            "`{name}` has missing or infinite values, so a smooth of it has no range"
+        ))
         .to_string());
     }
     // A covariate with no spread supports no smooth: the basis builders refuse a
@@ -1415,9 +1416,10 @@ pub(crate) fn col_minmax(col: ArrayView1<'_, f64>) -> Result<(f64, f64), String>
     // whose every row sits at one end of its own basis. Any real spread, however
     // small in absolute units, is the covariate's range.
     if max == min {
-        return Err(TermBuilderError::degenerate_data(
-            "a smooth needs a covariate with spread, but this column is constant",
-        )
+        return Err(TermBuilderError::degenerate_data(format!(
+            "`{name}` is constant, and a smooth needs a covariate that varies; take it out of the \
+             term or check the data"
+        ))
         .to_string());
     }
     Ok((min, max))
@@ -1848,12 +1850,16 @@ pub(crate) fn validate_known_options(
         return Ok(());
     };
     let typed = key.to_ascii_lowercase();
-    // One name in the other, or three letters in common at the start.
+    // One name in the other, or three letters in common at the start. A single letter is in
+    // half of all names and hints at none.
+    fn within(part: &str, whole: &str) -> bool {
+        part.len() > 1 && whole.contains(part)
+    }
     let near: Vec<String> = known
         .iter()
         .filter(|name| {
             let common = typed.bytes().zip(name.bytes()).take_while(|(a, b)| a == b).count();
-            common >= 3 || name.len() > 1 && (name.contains(&typed) || typed.contains(**name))
+            common >= 3 || within(&typed, name) || within(name, &typed)
         })
         .map(|name| format!("`{name}`"))
         .collect();

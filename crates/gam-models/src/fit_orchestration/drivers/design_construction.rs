@@ -1646,7 +1646,7 @@ fn fit_bounded_term_collection_with_design(
         &design.design,
         &unpenalized,
     );
-    let fit_design = conditioning.transform_matrix_columnswith_a(&design.design.to_dense_cow());
+    let fit_design = conditioning.transform_matrix_columnswith_a(&design.design.to_dense_arc());
     // The only penalty on one of these columns is the ridge of a bounded coefficient, which acts
     // on its logit. So no penalty changes with the columns.
     let fit_penalties: Vec<PenaltySpec> =
@@ -2659,7 +2659,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             let BasisMetadata::Duchon {
                 centers,
                 identifiability_transform,
-                operator_collocation_points,
                 radial_reparam,
                 aniso_log_scales,
                 ..
@@ -2681,14 +2680,11 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             if let Some(resolved) = aniso_log_scales.as_ref() {
                 spec_local.aniso_log_scales = Some(resolved.clone());
             }
-            gam_terms::basis::build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspace(
+            gam_terms::basis::build_duchon_basis_log_kappa_aniso_derivatives(
                 x.view(),
                 &spec_local,
                 centers.view(),
                 identifiability_transform.as_ref(),
-                operator_collocation_points
-                    .as_ref()
-                    .map(|points| points.view()),
                 &mut BasisWorkspace::default(),
             )
             .map_err(EstimationError::from)?

@@ -698,6 +698,7 @@ impl Channels {
         let pairs: Vec<(usize, usize)> = (0..count)
             .flat_map(|c| (c..count).map(move |d| (c, d)))
             .filter(|&(c, d)| R::TAYLOR_ORDER[c] + R::TAYLOR_ORDER[d] <= directions)
+            .filter(|&(c, d)| !self.ranges[c].is_empty() && !self.ranges[d].is_empty())
             .collect();
         let used = pairs.iter().map(|&(_, d)| d + 1).max().unwrap_or(0);
         let channels = self.ranges.iter().cloned().zip(self.designs.iter().cloned());
@@ -794,6 +795,22 @@ impl Channels {
             }
         }
         Ok(operators)
+    }
+
+    /// `term` along the unit vector of every coefficient.
+    pub(crate) fn along_every_axis(
+        &self,
+        term: impl Fn(&Array1<f64>) -> Result<Array2<f64>, String> + Sync,
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let total = self.coefficient_count();
+        (0..total)
+            .into_par_iter()
+            .map(|axis| {
+                let mut unit = Array1::zeros(total);
+                unit[axis] = 1.0;
+                term(&unit)
+            })
+            .collect()
     }
 
     /// The second derivative of `tr(W H)` in the coefficients, for a fixed `W`.

@@ -230,7 +230,8 @@ impl IndexGeometry {
                 gradient.push((gamma, basis(side, 0, l)));
                 trace = trace + basis(side, 1, l).scale(2.0 * weight[[side, gamma]]);
             }
-            let value = Pairs::constant(self.sides[side].h) + moved[side] + m(side, 0);
+            // `m₁` carries the identity, so `m₀` along the motion holds that of `h` too.
+            let value = Pairs::constant(self.sides[side].h) + m(side, 0);
             TracedMarginal::new(weight, value, gradient, trace)
         };
         let dr = Pairs::constant(self.dr) + moved[ZETA_DR];
@@ -1100,6 +1101,16 @@ impl<'f> RowComposition<'f> {
         let q = zeta.q_values();
         let q = [q.q0, q.q1, q.qd1];
         self.family.flex_row(row, self.states, &self.primary, q)
+    }
+
+    /// The flexible row `row` with the index its latent scores move.
+    pub(crate) fn flex_row_in_scores(
+        &self,
+        row: usize,
+        zeta: &ZetaRow<'_>,
+    ) -> Result<FlexRowInScores<'_>, String> {
+        let q = zeta.q_values();
+        self.family.flex_row_in_scores(row, self.states, &self.primary, [q.q0, q.q1, q.qd1])
     }
 
     /// Row `row`'s calculus for ζ derivatives through order `order`.

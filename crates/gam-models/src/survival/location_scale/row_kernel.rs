@@ -1,63 +1,15 @@
 use super::*;
 
-use gam_math::jet_scalar::{
-    DynamicJetArena, DynamicOrder2, JetScalar, Order2AtomChannels, RuntimeJetScalar,
-};
+use super::channel_rows::Tied;
+use super::family_solver::hessian_along;
+use super::wiggle_row::{Bend, EXIT_ORDERS, LINK_WIGGLE, LOCATION, TIME_WIGGLE};
+use crate::gamlss::channel_rows::ChannelRow;
+use gam_math::jet_scalar::{JetScalar, Order2AtomChannels};
 use gam_row_macros::{row_atom, row_program};
 use gam_problem::row_reduction::{
-    ARROW_ROW_CHUNK, arrow_row_chunk_count, par_reduce_rows, par_try_reduce_rows,
+    ARROW_ROW_CHUNK, arrow_row_chunk_count, par_reduce_rows,
 };
 use gam_solve::inference::alo::AloRowGeometry;
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SurvivalExactRowKernel {
-    pub(crate) w: f64,
-    pub(crate) d: f64,
-    pub(crate) log_s0: f64,
-    pub(crate) r0: f64,
-    pub(crate) dr0: f64,
-    pub(crate) ddr0: f64,
-    pub(crate) dddr0: f64,
-    pub(crate) log_s1: f64,
-    pub(crate) r1: f64,
-    pub(crate) dr1: f64,
-    pub(crate) ddr1: f64,
-    pub(crate) dddr1: f64,
-    pub(crate) logphi1: f64,
-    pub(crate) dlogphi1: f64,
-    pub(crate) d2logphi1: f64,
-    pub(crate) d3logphi1: f64,
-    pub(crate) d4logphi1: f64,
-    /// Stable pair value `log f(u1) − log S(u0)` (exit event density against
-    /// entry survival). In the far tail both log stacks are astronomically
-    /// large (|log| up to ~1e300) while their true difference is moderate —
-    /// for a left-truncated event row with entry == exit it is exactly
-    /// `log hazard(u0)` — so the naked stack difference is pure roundoff
-    /// (#2335). Built cancellation-free per link at kernel construction.
-    pub(crate) log_pdf1_minus_log_s0: f64,
-    /// Stable pair value `log S(u1) − log S(u0)` (censored exit against entry
-    /// survival), same construction.
-    pub(crate) log_s1_minus_log_s0: f64,
-    pub(crate) log_g: f64,
-    pub(crate) d_log_g: f64,
-    pub(crate) d2_log_g: f64,
-    pub(crate) d3_log_g: f64,
-    pub(crate) d4_log_g: f64,
-}
-
-/// The fifth derivative of each residual-distribution stack the row kernel
-/// carries through the fourth, at the same indices and under the same
-/// derivative log-rescale: `−(log S)⁽⁵⁾` at the entry and exit indices, the
-/// log-density's fifth derivative at the exit index, and the guarded `log g`'s
-/// fifth derivative. Only the fifth-order row program reads them, so no
-/// lower-order path evaluates them (#2677).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SlsFifthEntries {
-    pub(crate) ddddr0: f64,
-    pub(crate) ddddr1: f64,
-    pub(crate) d5logphi1: f64,
-    pub(crate) d5_log_g: f64,
-}
 
 /// Render a shared barrier-step refusal into the location-scale error
 /// vocabulary, preserving the distinction the shared rule draws: a width
@@ -73,19 +25,6 @@ fn map_barrier_step_error(
             SurvivalLocationScaleError::DimensionMismatch { reason }.into()
         }
         _ => SurvivalLocationScaleError::ConstraintViolation { reason }.into(),
-    }
-}
-
-/// Mix event and censored contributions, avoiding `0 * Inf = NaN` when
-/// `d ∈ {0, 1}` and one branch is non-finite.
-#[inline]
-pub(crate) fn event_mix(d: f64, event_val: f64, censored_val: f64) -> f64 {
-    if d == 1.0 {
-        event_val
-    } else if d == 0.0 {
-        censored_val
-    } else {
-        d * event_val + (1.0 - d) * censored_val
     }
 }
 
@@ -121,47 +60,6 @@ pub(crate) fn survival_predictor_state(
         g_operand_scale: g_diff.operand_scale,
         log_rate_scale,
         entry_active,
-    }
-}
-
-impl SurvivalExactRowKernel {
-    #[inline]
-    pub(crate) fn log_likelihood(self) -> f64 {
-        // `mix(d, a, b) − c == mix(d, a − c, b − c)` exactly for d ∈ {0, 1}
-        // (and to rounding for fractional d); the pre-paired differences keep
-        // the far-tail value from cancelling (#2335).
-        self.w
-            * event_mix(
-                self.d,
-                self.log_pdf1_minus_log_s0 + self.log_g,
-                self.log_s1_minus_log_s0,
-            )
-    }
-
-    /// The row log-likelihood at `state`. The kernel's rate stack is taken at
-    /// the unscaled `ĝ`, so the event log-density adds the scale's
-    /// `log_rate_scale` here (#2695).
-    #[inline]
-    pub(crate) fn log_likelihood_at(self, state: &SurvivalPredictorState) -> f64 {
-        self.log_likelihood() + self.w * self.d * state.log_rate_scale
-    }
-}
-
-/// `softplus(a) − softplus(b)`, cancellation-free for large same-sign
-/// arguments where the naked difference of two ~|a| softplus values would
-/// round away the O(a−b) result.
-#[inline]
-fn softplus_diff(a: f64, b: f64) -> f64 {
-    if a >= 0.0 && b >= 0.0 {
-        // softplus(x) = x + ln(1 + e^{−x}) on x ≥ 0; the log terms are ≤ ln 2.
-        (a - b) + ((-a).exp().ln_1p() - (-b).exp().ln_1p())
-    } else if a <= 0.0 && b <= 0.0 {
-        // softplus(x) = ln(1 + e^{x}) on x ≤ 0; both values are ≤ ln 2.
-        a.exp().ln_1p() - b.exp().ln_1p()
-    } else {
-        // Mixed signs: both magnitudes are bounded by max(|a|,|b|) + 1 and the
-        // difference is at least min(|a|,|b|)-scale, so the naked form is fine.
-        softplus(a) - softplus(b)
     }
 }
 
@@ -336,7 +234,6 @@ impl SurvivalLsRowKernel<'_> {
                     let Some((primary, exact)) = self.row_nll_inputs_opt(row)? else {
                         continue;
                     };
-                    let plan = sls_outer_plan::<5>(&exact);
                     let chans = self.cached_channel_rows(row);
                     let weights: Vec<[[f64; SLS_ROW_K]; SLS_ROW_K]> = kernels
                         .iter()
@@ -379,7 +276,7 @@ impl SurvivalLsRowKernel<'_> {
                             let mut unit = [0.0_f64; SLS_ROW_K];
                             unit[c] = 1.0;
                             let fourth =
-                                sls_row_fourth_generated_with_plan(&primary, &plan, &direction_u, &unit);
+                                sls_row_fourth_generated(&primary, &exact, &direction_u, &unit);
                             for (b, w) in weights.iter().enumerate() {
                                 let mut value = 0.0_f64;
                                 for x in 0..SLS_ROW_K {
@@ -422,7 +319,7 @@ impl SurvivalLsRowKernel<'_> {
     ///   Uᵀ I'[e_a] U = Σ_row Σ_c r_c[a] · M_c,   M_c = Σ_{x,y} T3[e_c]_{xy} g_x g_yᵀ .
     /// ```
     ///
-    /// Each row forms its nine `T3[e_c]` from one outer plan and projects its channel rows onto
+    /// Each row forms its nine `T3[e_c]` and projects its channel rows onto
     /// `U` once. Each channel then scatters its `M_c` rows through one design product per
     /// `ARROW_ROW_CHUNK` tile, and tiles combine in tile order. That is `K·p_b·r + K²·r + K·r²`
     /// row work per channel plus one `n × r²` product, against the dense route's `p` axis
@@ -456,7 +353,6 @@ impl SurvivalLsRowKernel<'_> {
                     let local = row - start;
                     let row_chans = self.cached_channel_rows(row);
                     if let Some((primary, exact)) = self.row_nll_inputs_opt(row)? {
-                        let plan = sls_outer_plan::<5>(&exact);
                         let g = &mut projected[local * stride..(local + 1) * stride];
                         for (c, slot) in row_chans.iter().enumerate() {
                             let Some((off_c, row_c)) = slot.as_ref() else {
@@ -464,8 +360,7 @@ impl SurvivalLsRowKernel<'_> {
                             };
                             let mut unit = [0.0_f64; SLS_ROW_K];
                             unit[c] = 1.0;
-                            thirds[local][c] =
-                                sls_row_third_generated_with_plan(&primary, &plan, &unit);
+                            thirds[local][c] = sls_row_third_generated(&primary, &exact, &unit);
                             let g_c = &mut g[c * r..(c + 1) * r];
                             for (ib, &entry) in row_c.iter().enumerate() {
                                 if entry == 0.0 {
@@ -565,10 +460,10 @@ impl SurvivalLsRowKernel<'_> {
     }
 
     /// `Σ_i J_iᵀ C_i(J_i e_a) J_i` for every coefficient axis `a`, with
-    /// `C_i = contract(primary, plan, fixed(i), ·)`.
+    /// `C_i = contract(primary, kernel, fixed(i), ·)`.
     ///
     /// Only the direction depends on the axis. The row's exact kernel (exp, log and log-Φ
-    /// ladders), its outer plan and its channel rows are built once and serve every axis.
+    /// ladders) and its channel rows are built once and serve every axis.
     ///
     /// Matrix `a` equals the sweep of [`crate::row_kernel`] along `e_a` bit for bit: the same
     /// contraction, pullback order and reduction. A row without an exact kernel
@@ -578,7 +473,7 @@ impl SurvivalLsRowKernel<'_> {
         fixed: impl Fn(usize) -> T + Sync,
         contract: impl Fn(
             &[f64; SLS_ROW_K],
-            &SlsOuterPlan<5>,
+            &SurvivalExactRowKernel,
             &T,
             &[f64; SLS_ROW_K],
         ) -> [[f64; SLS_ROW_K]; SLS_ROW_K]
@@ -589,9 +484,8 @@ impl SurvivalLsRowKernel<'_> {
         let inputs = (0..n)
             .into_par_iter()
             .map(|row| {
-                Ok(self
-                    .row_nll_inputs_opt(row)?
-                    .map(|(primary, kernel)| (primary, sls_outer_plan::<5>(&kernel), fixed(row))))
+                let inputs = self.row_nll_inputs_opt(row)?;
+                Ok(inputs.map(|(primary, kernel)| (primary, kernel, fixed(row))))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let channels = (0..n)
@@ -606,11 +500,11 @@ impl SurvivalLsRowKernel<'_> {
                         n,
                         || Array2::<f64>::zeros((p, p)),
                         |mut acc, row| {
-                            let Some((primary, plan, fixed)) = inputs[row].as_ref() else {
+                            let Some((primary, kernel, fixed)) = inputs[row].as_ref() else {
                                 return acc;
                             };
                             let axis = axis_direction_from_channel_cache(&channels[row], a);
-                            let h = contract(primary, plan, fixed, &axis);
+                            let h = contract(primary, kernel, fixed, &axis);
                             add_channel_pullback(&channels[row], |x, y| h[x][y], &mut acc);
                             acc
                         },
@@ -638,9 +532,8 @@ impl SurvivalLsRowKernel<'_> {
     }
 
     /// The row's exact f64 derivative-stack kernel and the nine primary values
-    /// `p` — the scalar-independent inputs the generic row NLL
-    /// ([`sls_row_nll`]) consumes. Computed once per row; reused across every
-    /// `JetScalar` instantiation (value/grad/Hessian, contracted third/fourth).
+    /// `p`: what every lowering of [`sls_row_program`] reads. The kernel carries the
+    /// factor `exp(−deriv_log_scale)` in every part, so every derivative of the row does.
     ///
     /// Returns `Ok(None)` for rows whose observation weight is non-positive:
     /// such a row carries no likelihood term, and every consumer treats it as a
@@ -652,237 +545,8 @@ impl SurvivalLsRowKernel<'_> {
     ) -> Result<Option<([f64; SLS_ROW_K], SurvivalExactRowKernel)>, String> {
         let p = self.row_primary_values(row);
         let state = self.family.row_predictor_state_at(self.dynamic, row);
-        let kernel = self
-            .family
-            .exact_row_kernel_rescaled(row, state, self.deriv_log_scale)?;
-        Ok(kernel.map(|k| (p, k)))
-    }
-
-    /// [`Self::row_nll_inputs_opt`] with each residual-distribution stack's
-    /// fifth derivative at the same predictor state. A link without a
-    /// closed-form fifth stack is an error: the family declares the fifth-order
-    /// channel unavailable for it, so no consumer reaches here.
-    pub(crate) fn row_nll_fifth_inputs_opt(
-        &self,
-        row: usize,
-    ) -> Result<Option<([f64; SLS_ROW_K], SurvivalExactRowKernel, SlsFifthEntries)>, String> {
-        let p = self.row_primary_values(row);
-        let state = self.family.row_predictor_state_at(self.dynamic, row);
-        let fifth = SurvivalLocationScaleFamily::exact_row_kernel_fifth_from_parts(
-            &self.family.inverse_link,
-            self.family.derivative_guard,
-            &state,
-            self.deriv_log_scale,
-        )
-        .ok_or_else(|| {
-            format!(
-                "survival location-scale row {row}: the inverse link has no closed-form \
-                 fifth derivative stack"
-            )
-        })?;
-        let kernel = self
-            .family
-            .exact_row_kernel_rescaled(row, state, self.deriv_log_scale)?;
-        Ok(kernel.map(|k| (p, k, fifth)))
-    }
-}
-
-/// The survival location-scale row negative log-likelihood, written ONCE over a
-/// generic [`JetScalar<9>`] so a single expression yields every derivative
-/// channel a consumer needs:
-///
-/// * `S = Tower4<9>` → full `(v, g, H, t3, t4)` (the all-channels oracle path,
-///   [`SurvivalLsRowKernel::row_nll_tower`]),
-/// * `S = OneSeed<9>` → the contracted third `Σ_c ℓ_{abc} dir_c` (1.46 KiB/row,
-///   the `RowKernel::row_third_contracted` directional path),
-/// * `S = TwoSeed<9>` → the contracted fourth `Σ_{cd} ℓ_{abcd} u_c v_d`
-///   (2.8 KiB/row, the `RowKernel::row_fourth_contracted` path).
-///
-/// The value/gradient/Hessian consumer lowers the same three scalar indices
-/// `(u0,u1,g)` through one axis-mapped order-two scatter. Each index is differentiated
-/// in its natural 3/3/5-dimensional support and scattered through a literal
-/// axis map, so no dense 9×9 intermediates or runtime dependency masks survive.
-///
-/// The nine primary channels are `(h_entry, h_exit, hdot_exit, eta_t_exit,
-/// eta_t_entry, eta_t_deriv, eta_ls_exit, eta_ls_entry, eta_ls_deriv)` — see
-/// [`SurvivalLsRowKernel::row_primary_values`]. From them the survival index
-/// quantities are
-///   `u0 = (h_entry − eta_t_entry)·e^{−eta_ls_entry}`  (entry / left-truncation),
-///   `u1 = (h_exit  − eta_t_exit) ·e^{−eta_ls_exit}`   (exit),
-///   `g  = e^{−eta_ls_exit}·(hdot_exit − eta_t_deriv − (h_exit − eta_t_exit)·eta_ls_deriv)`
-/// (the event log-density's Jacobian factor, `du1/dt`), and the NLL is
-///   `w[ logS0(u0) − (1−d)·logS1(u1) − d·(logφ1(u1) + log g(g)) ]`,
-/// each residual-distribution stack `logS/logφ/log g` supplied as a hand-certified
-/// `[f64; 5]` derivative stack on the kernel and entered through
-/// [`JetScalar::compose_unary`]. There is exactly one source for value and every
-/// derivative order (the #736/#932 single-source contract).
-#[derive(Clone, Copy)]
-struct SlsOuterPlan<const ORDER: usize> {
-    u0: [f64; ORDER],
-    u1: Option<[f64; ORDER]>,
-    g: Option<[f64; ORDER]>,
-    /// The NLL's coefficient on `eta_ls_exit` from the event log-density's
-    /// `log(du1/dt) = log g − eta_ls` (#2695): the event weight wherever the rate
-    /// stack is live, zero otherwise. It is linear, so only the value and the
-    /// gradient see it.
-    g_log_scale: f64,
-}
-
-/// Exactly the three index-space NLL gradient channels read by the row
-/// derivatives: order one for `(u0, u1, g)`. The channel count is encoded in
-/// the array width, so no unconsumed higher order can be materialized or
-/// accidentally consumed.
-#[derive(Clone, Copy, Debug)]
-struct SlsIndexDerivativeChannels {
-    gradient: [f64; 3],
-}
-
-/// Project one derivative order from the canonical outer stacks. Both the
-/// number of live indices and the derivative order are compile-time constants;
-/// optimized code is a fixed set of scalar loads with no dense jet storage.
-#[inline(always)]
-fn project_index_diagonal<const CHANNELS: usize, const ORDER: usize>(
-    stacks: &[[f64; 5]; 3],
-) -> [f64; CHANNELS] {
-    assert!(CHANNELS <= stacks.len());
-    assert!(ORDER < stacks[0].len());
-    std::array::from_fn(|index| stacks[index][ORDER])
-}
-
-impl SlsOuterPlan<5> {
-    /// Mechanically lower the canonical `(u0, u1, g)` outer derivative stacks
-    /// to the sparse gradient channels read by the row derivatives.
-    /// Inactive event/censoring branches are structural zero stacks, while the
-    /// active `u1` stack retains [`sls_outer_plan`]'s censored-then-event
-    /// accumulation order. No derivative formula exists in this lowering.
-    #[inline(always)]
-    fn lower_index_derivative_channels(self) -> SlsIndexDerivativeChannels {
-        let stacks = [
-            self.u0,
-            self.u1.unwrap_or([0.0; 5]),
-            self.g.unwrap_or([0.0; 5]),
-        ];
-        SlsIndexDerivativeChannels {
-            gradient: project_index_diagonal::<3, 1>(&stacks),
-        }
-    }
-}
-
-#[inline(always)]
-fn add_scaled_stack<const ORDER: usize>(
-    target: &mut [f64; ORDER],
-    stack: [f64; 6],
-    scale: f64,
-) {
-    for i in 0..ORDER {
-        target[i] += scale * stack[i];
-    }
-}
-
-/// Collapse the row's additive unary terms by scalar index. The censoring and
-/// event transforms of `u1` share the same inner index, so linearity lets the
-/// compiler combine their derivative stacks before one Faà di Bruno pass.
-#[inline(always)]
-fn sls_outer_plan<const ORDER: usize>(
-    kernel: &SurvivalExactRowKernel,
-) -> SlsOuterPlan<ORDER> {
-    assert!(ORDER <= 5);
-    // Through the fourth derivative no stack's sixth entry is read, so the
-    // accumulation is the fifth-order one with nothing in that entry.
-    sls_outer_plan_with_fifth(
-        kernel,
-        &SlsFifthEntries {
-            ddddr0: 0.0,
-            ddddr1: 0.0,
-            d5logphi1: 0.0,
-            d5_log_g: 0.0,
-        },
-    )
-}
-
-/// [`sls_outer_plan`] through the fifth derivative: the same accumulation in
-/// the same order, each stack's sixth entry read from `fifth`. The fifth-order
-/// row program is its only consumer.
-#[inline(always)]
-fn sls_outer_plan_with_fifth<const ORDER: usize>(
-    kernel: &SurvivalExactRowKernel,
-    fifth: &SlsFifthEntries,
-) -> SlsOuterPlan<ORDER> {
-    assert!(ORDER <= 6);
-    let mut u0 = [0.0; ORDER];
-    add_scaled_stack(
-        &mut u0,
-        [
-            kernel.log_s0,
-            -kernel.r0,
-            -kernel.dr0,
-            -kernel.ddr0,
-            -kernel.dddr0,
-            -fifth.ddddr0,
-        ],
-        kernel.w,
-    );
-
-    let censored_weight = kernel.w * (1.0 - kernel.d);
-    let event_weight = kernel.w * kernel.d;
-    let mut u1 = [0.0; ORDER];
-    if censored_weight != 0.0 {
-        add_scaled_stack(
-            &mut u1,
-            [
-                kernel.log_s1,
-                -kernel.r1,
-                -kernel.dr1,
-                -kernel.ddr1,
-                -kernel.dddr1,
-                -fifth.ddddr1,
-            ],
-            -censored_weight,
-        );
-    }
-    if event_weight != 0.0 {
-        add_scaled_stack(
-            &mut u1,
-            [
-                kernel.logphi1,
-                kernel.dlogphi1,
-                kernel.d2logphi1,
-                kernel.d3logphi1,
-                kernel.d4logphi1,
-                fifth.d5logphi1,
-            ],
-            -event_weight,
-        );
-    }
-    let g = (event_weight != 0.0).then(|| {
-        let mut stack = [0.0; ORDER];
-        add_scaled_stack(
-            &mut stack,
-            [
-                kernel.log_g,
-                kernel.d_log_g,
-                kernel.d2_log_g,
-                kernel.d3_log_g,
-                kernel.d4_log_g,
-                fifth.d5_log_g,
-            ],
-            -event_weight,
-        );
-        stack
-    });
-    // The log-scale term rides with the rate stack: it is the `−η_σ` of the same
-    // `log(du1/dt)`, so a row whose rate stack is exactly zero (an inactive rate
-    // term, or a stack of shape partials that `log g` does not have) carries none.
-    let g_log_scale = if g.as_ref().is_some_and(|stack| !stack_is_exactly_zero(stack)) {
-        event_weight
-    } else {
-        0.0
-    };
-    SlsOuterPlan {
-        u0,
-        u1: (censored_weight != 0.0 || event_weight != 0.0).then_some(u1),
-        g,
-        g_log_scale,
+        let kernel = self.family.exact_row_kernel(row, state)?;
+        Ok(kernel.map(|kernel| (p, kernel.scaled((-self.deriv_log_scale).exp()))))
     }
 }
 
@@ -904,19 +568,6 @@ row_atom! {
     }
 }
 
-/// Whether a composition stack is exactly zero in every entry. Such a stack
-/// contributes nothing to the row NLL at ANY derivative order, so it must be
-/// SKIPPED rather than composed: at a clamped far-tail row (a censored
-/// observation with `S ≈ 1` carries `q` at f64 extremes) the index jet's
-/// direction channels are enormous, and Faà di Bruno would form jet-channel
-/// products that overflow to `∞` BEFORE the zero outer derivative multiplies
-/// them — manufacturing `0·∞ = NaN` out of an exactly-zero term (#2342
-/// far-tail dH NaN, localized by `zz_measure_2342_far_tail_dh_nan_localization`).
-#[inline(always)]
-fn stack_is_exactly_zero<const ORDER: usize>(stack: &[f64; ORDER]) -> bool {
-    stack.iter().all(|v| *v == 0.0)
-}
-
 #[inline(always)]
 fn sls_program_exp_stack(value: f64) -> [f64; 5] {
     let exp = value.exp();
@@ -929,6 +580,19 @@ fn sls_program_exp_stack_fifth(value: f64) -> [f64; 6] {
     [exp; 6]
 }
 
+// The survival location-scale row's negative log-likelihood, written once. Its value, its
+// gradient and Hessian and its contracted third, fourth and fifth derivatives are all
+// emitted from this expression.
+//
+// The nine primary channels are `(h_entry, h_exit, hdot_exit, eta_t_exit,
+// eta_t_entry, eta_t_deriv, eta_ls_exit, eta_ls_entry, eta_ls_deriv)` — see
+// [`SurvivalLsRowKernel::row_primary_values`]. From them the survival index
+// quantities are
+//   `u0 = (h_entry − eta_t_entry)·e^{−eta_ls_entry}`  (entry / left-truncation),
+//   `u1 = (h_exit  − eta_t_exit) ·e^{−eta_ls_exit}`   (exit),
+//   `g  = hdot_exit − eta_t_deriv − (h_exit − eta_t_exit)·eta_ls_deriv`,
+// where the event log-density's Jacobian `du1/dt` is `e^{−eta_ls_exit}·g`. The row's part
+// in each index ([`SurvivalExactRowKernel`]) is composed with it.
 row_program! {
     fn sls_row_program(
         h0,
@@ -1035,32 +699,42 @@ row_program! {
     }
 }
 
-/// The stacks the row program takes from a plan: an absent slot is the
-/// all-zero stack, which the program's own activity condition reads as
-/// inactive (an all-zero stack is also how the kernel spells "this term is
-/// not on this row", an untruncated row's entry stack). The program takes no
-/// activity flag: a flag computed here ran before the inlined program could
-/// issue its first leaf call, and held both `exp` calls behind the scans.
-#[inline(always)]
-fn sls_program_stacks<const ORDER: usize>(
-    plan: &SlsOuterPlan<ORDER>,
-) -> ([f64; ORDER], [f64; ORDER]) {
-    (plan.u1.unwrap_or([0.0; ORDER]), plan.g.unwrap_or([0.0; ORDER]))
+/// Call a lowering of [`sls_row_program`] with a row's primaries, its parts through the
+/// derivative that the lowering reads, and the directions it is contracted with. The parts'
+/// higher entries go in as literal zeros, which the compiler folds out of the program's
+/// tests for an absent part.
+macro_rules! on_row {
+    ($lowering:ident through 2, $($rest:tt)*) => {
+        on_row!(@ $lowering, [0 1 2], [0.0 0.0 0.0], $($rest)*)
+    };
+    ($lowering:ident through 4, $($rest:tt)*) => {
+        on_row!(@ $lowering, [0 1 2 3 4], [0.0], $($rest)*)
+    };
+    ($lowering:ident through 5, $($rest:tt)*) => {
+        on_row!(@ $lowering, [0 1 2 3 4 5], [], $($rest)*)
+    };
+    (@ $lowering:ident, [$($order:tt)*], [$($unread:tt)*], $primary:expr, $kernel:expr
+        $(, $direction:expr)*) => {{
+        let [h0, h1, hdot, eta_t1, eta_t0, eta_td, eta_ls1, eta_ls0, eta_lsd] = $primary;
+        let SurvivalExactRowKernel { u0, u1, g, log_scale, .. } = $kernel;
+        $lowering(
+            h0, h1, hdot, eta_t1, eta_t0, eta_td, eta_ls1, eta_ls0, eta_lsd,
+            $(u0[$order],)* $($unread,)*
+            $(u1[$order],)* $($unread,)*
+            $(g[$order],)* $($unread,)*
+            *log_scale,
+            $($direction,)*
+        )
+    }};
 }
 
 #[inline(always)]
 pub(crate) fn sls_row_nll<S: JetScalar<SLS_ROW_K>>(
     vars: &[S; SLS_ROW_K],
     kernel: &SurvivalExactRowKernel,
-) -> Result<S, String> {
-    let plan = sls_outer_plan::<5>(kernel);
-    let (u1, g) = sls_program_stacks(&plan);
-    let (nll, []) = sls_row_program(
-        &vars[0], &vars[1], &vars[2], &vars[3], &vars[4], &vars[5], &vars[6], &vars[7], &vars[8],
-        plan.u0[0], plan.u0[1], plan.u0[2], plan.u0[3], plan.u0[4], 0.0, u1[0],
-        u1[1], u1[2], u1[3], u1[4], 0.0, g[0], g[1], g[2], g[3], g[4], 0.0, plan.g_log_scale,
-    );
-    Ok(nll)
+) -> S {
+    let (nll, []) = on_row!(sls_row_program through 4, vars, kernel);
+    nll
 }
 
 #[inline(always)]
@@ -1068,42 +742,22 @@ pub(crate) fn sls_row_vgh_generated(
     primary: &[f64; SLS_ROW_K],
     kernel: &SurvivalExactRowKernel,
 ) -> (f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]) {
-    let plan = sls_outer_plan::<3>(kernel);
-    let (u1, g) = sls_program_stacks(&plan);
-    let (value, gradient, hessian, []) = sls_row_program_order2(
-        primary[0], primary[1], primary[2], primary[3], primary[4], primary[5], primary[6],
-        primary[7], primary[8], plan.u0[0], plan.u0[1], plan.u0[2], 0.0, 0.0, 0.0,
-        u1[0], u1[1], u1[2], 0.0, 0.0, 0.0, g[0], g[1], g[2], 0.0, 0.0, 0.0, plan.g_log_scale,
-    );
+    let (value, gradient, hessian, []) =
+        on_row!(sls_row_program_order2 through 2, *primary, kernel);
     (value, gradient, hessian)
 }
 
+/// `Σ_c ℓ_{abc} d_c`.
 #[inline(always)]
 pub(crate) fn sls_row_third_generated(
     primary: &[f64; SLS_ROW_K],
     kernel: &SurvivalExactRowKernel,
     direction: &[f64; SLS_ROW_K],
 ) -> [[f64; SLS_ROW_K]; SLS_ROW_K] {
-    sls_row_third_generated_with_plan(primary, &sls_outer_plan::<5>(kernel), direction)
+    on_row!(sls_row_program_third_contracted through 4, *primary, kernel, direction)
 }
 
-/// [`sls_row_third_generated`] from the row's outer derivative plan, for a sweep over many
-/// directions of one row; the contraction has this one source either way.
-#[inline(always)]
-fn sls_row_third_generated_with_plan(
-    primary: &[f64; SLS_ROW_K],
-    plan: &SlsOuterPlan<5>,
-    direction: &[f64; SLS_ROW_K],
-) -> [[f64; SLS_ROW_K]; SLS_ROW_K] {
-    let (u1, g) = sls_program_stacks(plan);
-    sls_row_program_third_contracted(
-        primary[0], primary[1], primary[2], primary[3], primary[4], primary[5], primary[6],
-        primary[7], primary[8], plan.u0[0], plan.u0[1], plan.u0[2], plan.u0[3],
-        plan.u0[4], 0.0, u1[0], u1[1], u1[2], u1[3], u1[4], 0.0, g[0], g[1], g[2], g[3],
-        g[4], 0.0, plan.g_log_scale, direction,
-    )
-}
-
+/// `Σ_{cd} ℓ_{abcd} u_c v_d`.
 #[inline(always)]
 pub(crate) fn sls_row_fourth_generated(
     primary: &[f64; SLS_ROW_K],
@@ -1111,110 +765,28 @@ pub(crate) fn sls_row_fourth_generated(
     direction_u: &[f64; SLS_ROW_K],
     direction_v: &[f64; SLS_ROW_K],
 ) -> [[f64; SLS_ROW_K]; SLS_ROW_K] {
-    sls_row_fourth_generated_with_plan(
-        primary,
-        &sls_outer_plan::<5>(kernel),
-        direction_u,
-        direction_v,
+    on_row!(
+        sls_row_program_fourth_contracted through 4,
+        *primary, kernel, direction_u, direction_v
     )
 }
 
-/// [`sls_row_fourth_generated`] from the row's outer derivative plan. The plan is a
-/// function of the row alone, so a sweep over many directions for one row builds it
-/// once; the contraction has this one source either way.
-#[inline(always)]
-fn sls_row_fourth_generated_with_plan(
-    primary: &[f64; SLS_ROW_K],
-    plan: &SlsOuterPlan<5>,
-    direction_u: &[f64; SLS_ROW_K],
-    direction_v: &[f64; SLS_ROW_K],
-) -> [[f64; SLS_ROW_K]; SLS_ROW_K] {
-    let (u1, g) = sls_program_stacks(plan);
-    sls_row_program_fourth_contracted(
-        primary[0],
-        primary[1],
-        primary[2],
-        primary[3],
-        primary[4],
-        primary[5],
-        primary[6],
-        primary[7],
-        primary[8],
-        plan.u0[0],
-        plan.u0[1],
-        plan.u0[2],
-        plan.u0[3],
-        plan.u0[4],
-        0.0,
-        u1[0],
-        u1[1],
-        u1[2],
-        u1[3],
-        u1[4],
-        0.0,
-        g[0],
-        g[1],
-        g[2],
-        g[3],
-        g[4],
-        0.0,
-        plan.g_log_scale,
-        direction_u,
-        direction_v,
-    )
-}
-
-/// `Σ_{cde} ℓ_{abcde} u_c v_d w_e`: the fifth-order lowering of the same
-/// canonical [`sls_row_program`], reading each residual-distribution stack
-/// through its fifth derivative (#2677).
+/// `Σ_{cde} ℓ_{abcde} u_c v_d w_e` (#2677).
 #[inline(always)]
 pub(crate) fn sls_row_fifth_generated(
     primary: &[f64; SLS_ROW_K],
     kernel: &SurvivalExactRowKernel,
-    fifth: &SlsFifthEntries,
     direction_u: &[f64; SLS_ROW_K],
     direction_v: &[f64; SLS_ROW_K],
     direction_w: &[f64; SLS_ROW_K],
 ) -> [[f64; SLS_ROW_K]; SLS_ROW_K] {
-    let plan = sls_outer_plan_with_fifth::<6>(kernel, fifth);
-    let (u1, g) = sls_program_stacks(&plan);
-    sls_row_program_fifth_contracted(
-        primary[0],
-        primary[1],
-        primary[2],
-        primary[3],
-        primary[4],
-        primary[5],
-        primary[6],
-        primary[7],
-        primary[8],
-        plan.u0[0],
-        plan.u0[1],
-        plan.u0[2],
-        plan.u0[3],
-        plan.u0[4],
-        plan.u0[5],
-        u1[0],
-        u1[1],
-        u1[2],
-        u1[3],
-        u1[4],
-        u1[5],
-        g[0],
-        g[1],
-        g[2],
-        g[3],
-        g[4],
-        g[5],
-        plan.g_log_scale,
-        direction_u,
-        direction_v,
-        direction_w,
+    on_row!(
+        sls_row_program_fifth_contracted through 5,
+        *primary, kernel, direction_u, direction_v, direction_w
     )
 }
 
-/// Hessian-only lowering of the same build-time symbolic atoms used by
-/// [`sls_row_vgh_compiled`]. Only the 24 structurally live upper-triangle
+/// Hessian-only lowering of the index atoms. Only the 24 structurally live upper-triangle
 /// channels exist in the output; no 9×9 primary Hessian is materialized.
 #[inline(always)]
 fn add_composed_hessian_pairs<const N: usize, const H: usize, A: Order2AtomChannels<N>>(
@@ -1280,33 +852,23 @@ fn sls_row_hessian_pairs_compiled(
         primary[SLS_G_AXES[3]],
         primary[SLS_G_AXES[4]],
     );
-    let plan = sls_outer_plan::<5>(kernel);
     let mut output = [0.0; SLS_HESSIAN_PAIRS.len()];
-    add_composed_hessian_pairs(
-        &mut output,
-        &u0,
-        SLS_U0_AXES,
-        plan.u0[1],
-        plan.u0[2],
-        [false; 6],
-    );
-    if let Some(stack) = plan.u1 {
-        add_composed_hessian_pairs(
-            &mut output,
-            &u1,
-            SLS_U1_AXES,
-            stack[1],
-            stack[2],
-            [false; 6],
-        );
+    if !stack_is_exactly_zero(&kernel.u0) {
+        let [_, first, second, ..] = kernel.u0;
+        add_composed_hessian_pairs(&mut output, &u0, SLS_U0_AXES, first, second, [false; 6]);
     }
-    if let Some(stack) = plan.g {
+    if !stack_is_exactly_zero(&kernel.u1) {
+        let [_, first, second, ..] = kernel.u1;
+        add_composed_hessian_pairs(&mut output, &u1, SLS_U1_AXES, first, second, [false; 6]);
+    }
+    if !stack_is_exactly_zero(&kernel.g) {
+        let [_, first, second, ..] = kernel.g;
         add_composed_hessian_pairs(
             &mut output,
             &g,
             SLS_G_AXES,
-            stack[1],
-            stack[2],
+            first,
+            second,
             // Upper triangle of the event rate's axes (h1, hdot, eta_t, eta_t',
             // eta_ls'): the pairs among (h1, eta_t) were written by `u1` and
             // accumulate; every other pair is first written here.
@@ -1343,196 +905,45 @@ pub(crate) fn axpy_dense_row_into(jac: &Array2<f64>, row: usize, alpha: f64, out
     }
 }
 
-/// The composed warp basis and every derivative order the row program's jet
-/// composes it at, at one row's entry and exit index. Each inner slice has one
-/// entry per wiggle column (`pw` long); bundling the slices keeps
-/// [`sls_row_nll_wiggle`] within the argument budget.
+/// One saved monotone wiggle of a survival location-scale ALO row: its coefficients, and its
+/// basis with three derivatives at the unwarped entry and exit index of that row.
 ///
-/// The jet is order 4, so a `compose_unary` stack has five slots, and the row
-/// program reads the basis at two places whose stacks are offset by one:
-///
-/// ```text
-///   u0w, u1w = index + Σ βw_j·I_j(index)    stack [I,  I′, I″, I‴, I⁗ ]
-///   m₁       = 1 + Σ βw_j·I′_j(q1)          stack [I′, I″, I‴, I⁗, I⁗′]   <- SHIFTED BY ONE
-/// ```
-///
-/// So the entry stack `b_u0` carries five orders (`I … I⁗`) and the exit stack
-/// `b_u1` carries SIX (`I … I⁗′`): the exit index feeds both the warp `u1w` and
-/// the event-Jacobian slope `m₁`. Every slot is the evaluated derivative of the
-/// basis actually built — none is a literal. Slot 4 of the value stack was once
-/// the literal `0.0` (exact only for degree ≤ 3), and slot 4 of `m₁`'s stack
-/// was once the literal `0.0` (exact only for degree ≤ 4); the composed-warp
-/// floor is `4` and is a floor, not a cap, so both literals differentiated a
-/// different function than the value at a degree the path admits — the first
-/// at the floor itself, the second at any requested degree above it (gam#2695).
-/// The ramp evaluator returns exact zeros for orders above the degree, so the
-/// evaluated table is bit-identical to the literal wherever the literal was
-/// right. A slot that is short changes nothing in the order-2 Hessian and
-/// leaves an O(1) error in `row_third_contracted` / `row_fourth_contracted`,
-/// which the FD oracle `survival_ls_wiggle_third_and_fourth_directional_match_fd_932`
-/// catches (#932).
-pub(crate) struct SlsWiggleRowBasis<'b> {
-    pub(crate) b_u0: [&'b [f64]; 5],
-    pub(crate) b_u1: [&'b [f64]; 6],
-}
-
-/// #932 link-wiggle: the survival-LS row NLL extended with the link warp
-/// `q = q0 + Σ_j βw_j·B_j(q0)` and the time-derivative coupling
-/// `du1/dt = e^{−η_ls}·g`, `g = (hdot − h·η_ls') + m1·qdot0`,
-/// `qdot0 = η_t·η_ls' − η_t'`, `m1 = 1 + Σ_j βw_j·B'_j(q0_exit)`, with the time
-/// channel scaled like the location (`u = h·e^{−η_ls} + q`, #2695) and the
-/// scale's `−η_ls` entering the event log-density linearly, written ONCE over
-/// a generic jet scalar (`KW = SLS_ROW_K + pw`). `vars[0..9]` are the base
-/// channels (exactly [`sls_row_nll`]); `vars[9..9+pw]` are the wiggle
-/// amplitudes βw. The per-row basis stacks are evaluated at the BASE indices
-/// (the warp composes the basis onto the index jet) — see
-/// [`SlsWiggleRowBasis`] for which orders each stack carries. Bit-identical
-/// (modulo association) to the nested witness in
-/// `survival_ls_wiggle_joint_hessian_matches_assembler_932`.
-pub(crate) fn sls_row_nll_wiggle<'arena, S: RuntimeJetScalar<'arena>>(
-    vars: &[S],
-    kernel: &SurvivalExactRowKernel,
-    pw: usize,
-    basis: &SlsWiggleRowBasis<'_>,
-) -> S {
-    assert_eq!(
-        vars.len(),
-        SLS_ROW_K + pw,
-        "link-wiggle row primary layout mismatch"
-    );
-    let [b0e, b1e, b2e, b3e, b4e] = basis.b_u0;
-    let [b0x, b1x, b2x, b3x, b4x, b5x] = basis.b_u1;
-    let inv_sigma_entry = vars[7].neg().exp();
-    let q0 = vars[4].mul(&inv_sigma_entry).neg();
-    let inv_sigma_exit = vars[6].neg().exp();
-    let q1 = vars[3].mul(&inv_sigma_exit).neg();
-    let qdot0 = vars[3].mul(&vars[8]).sub(&vars[5]);
-    let hs0 = vars[0].mul(&inv_sigma_entry);
-    let hs1 = vars[1].mul(&inv_sigma_exit);
-    let time_rate = vars[2].sub(&vars[1].mul(&vars[8]));
-    let mut q0w = q0.clone();
-    let mut q1w = q1.clone();
-    let mut m1 = vars[0].constant_like(1.0);
-    for j in 0..pw {
-        let bw = &vars[SLS_ROW_K + j];
-        // The composition stacks are the basis's OWN derivative tower at the
-        // current index; `m₁` reads it shifted by one because it is built from
-        // `I′` rather than `I`, so its top slot is the FIFTH derivative. That
-        // slot is evaluated, not stated: the composed-warp floor of 4 is a
-        // floor and not a cap, and at a requested degree ≥ 5 the fifth
-        // derivative is not zero (gam#2695).
-        q0w = q0w.add(&bw.mul(&q0.compose_unary([b0e[j], b1e[j], b2e[j], b3e[j], b4e[j]])));
-        q1w = q1w.add(&bw.mul(&q1.compose_unary([b0x[j], b1x[j], b2x[j], b3x[j], b4x[j]])));
-        m1 = m1.add(&bw.mul(&q1.compose_unary([b1x[j], b2x[j], b3x[j], b4x[j], b5x[j]])));
-    }
-    let u0w = hs0.add(&q0w);
-    let u1w = hs1.add(&q1w);
-    let g = time_rate.add(&m1.mul(&qdot0));
-    // Skip exactly-zero stacks instead of composing them (same #2342 far-tail
-    // 0·∞ = NaN guard as [`sls_row_nll`]); `vars[0]` is a plain seed jet with
-    // finite channels, so scaling it by zero is a safe zero of the right type.
-    let u0_stack = [
-        kernel.log_s0,
-        -kernel.r0,
-        -kernel.dr0,
-        -kernel.ddr0,
-        -kernel.dddr0,
-    ];
-    let mut nll = if stack_is_exactly_zero(&u0_stack) {
-        vars[0].scale(0.0)
-    } else {
-        u0w.compose_unary(u0_stack).scale(kernel.w)
-    };
-    let censored_weight = kernel.w * (1.0 - kernel.d);
-    if censored_weight != 0.0 {
-        let u1_stack = [
-            kernel.log_s1,
-            -kernel.r1,
-            -kernel.dr1,
-            -kernel.ddr1,
-            -kernel.dddr1,
-        ];
-        if !stack_is_exactly_zero(&u1_stack) {
-            nll = nll.add(&u1w.compose_unary(u1_stack).scale(-censored_weight));
-        }
-    }
-    let event_weight = kernel.w * kernel.d;
-    if event_weight != 0.0 {
-        let pdf_stack = [
-            kernel.logphi1,
-            kernel.dlogphi1,
-            kernel.d2logphi1,
-            kernel.d3logphi1,
-            kernel.d4logphi1,
-        ];
-        if !stack_is_exactly_zero(&pdf_stack) {
-            nll = nll.add(&u1w.compose_unary(pdf_stack).scale(-event_weight));
-        }
-        let g_stack = [
-            kernel.log_g,
-            kernel.d_log_g,
-            kernel.d2_log_g,
-            kernel.d3_log_g,
-            kernel.d4_log_g,
-        ];
-        if !stack_is_exactly_zero(&g_stack) {
-            nll = nll.add(&g.compose_unary(g_stack).scale(-event_weight));
-            // `log(du1/dt) = log g − η_ls` (#2695).
-            nll = nll.add(&vars[6].scale(event_weight));
-        }
-    }
-    nll
-}
-
-/// One saved monotone warp of a survival location-scale ALO row: its
-/// coefficients, and its basis and derivatives at the unwarped entry and exit
-/// indices of that row.
-///
-/// The time warp composes `h = h_base + B(h_base) beta` and
-/// `h_dot = (1 + B'(h_base) beta) h_dot_base`; the link warp does the same to the
-/// standardized residual. The row program composes them inside its order-two
-/// jet, because a post-warp Jacobian alone omits score-times-map-Hessian
-/// curvature. The exit third derivative is needed at order two because the
-/// event-rate multiplier contains `B'`.
+/// The time wiggle bends the time transform, `h = h_base + B(h_base)·β` and
+/// `ḣ = (1 + B′(h_base)·β)·ḣ_base`, the link wiggle the standardized residual. Both bend inside
+/// the row program: the Jacobian after the bend alone omits the curvature that the bend has
+/// itself. The factor `1 + B′·β` makes a Hessian read the third derivative at exit.
 pub struct SurvivalLocationScaleAloWiggleInput<'a> {
     pub beta: &'a [f64],
-    pub entry_basis: &'a [f64],
-    pub entry_basis_d1: &'a [f64],
-    pub entry_basis_d2: &'a [f64],
-    pub entry_basis_d3: &'a [f64],
-    pub exit_basis: &'a [f64],
-    pub exit_basis_d1: &'a [f64],
-    pub exit_basis_d2: &'a [f64],
-    pub exit_basis_d3: &'a [f64],
+    pub entry: [&'a [f64]; 4],
+    pub exit: [&'a [f64]; 4],
 }
 
 impl SurvivalLocationScaleAloWiggleInput<'_> {
-    /// The warp's coefficient count, once every basis row has that many entries.
-    fn dimension(&self, warp: &str) -> Result<usize, String> {
+    /// Refuses a wiggle without coefficients, or with a basis row of another length.
+    fn validate(&self, wiggle: &str) -> Result<(), String> {
         let dimension = self.beta.len();
         if dimension == 0 {
-            return Err(format!(
-                "survival location-scale ALO {warp} metadata has zero coefficients"
-            ));
+            return Err(format!("a survival location-scale ALO {wiggle} has no coefficients"));
         }
-        for (label, values) in [
-            ("entry basis", self.entry_basis),
-            ("entry basis d1", self.entry_basis_d1),
-            ("entry basis d2", self.entry_basis_d2),
-            ("entry basis d3", self.entry_basis_d3),
-            ("exit basis", self.exit_basis),
-            ("exit basis d1", self.exit_basis_d1),
-            ("exit basis d2", self.exit_basis_d2),
-            ("exit basis d3", self.exit_basis_d3),
-        ] {
-            if values.len() != dimension {
-                return Err(format!(
-                    "survival location-scale ALO {warp} {label} has {} entries; beta has {dimension}",
-                    values.len()
-                ));
+        for (end, basis) in [("entry", &self.entry), ("exit", &self.exit)] {
+            for (order, basis) in basis.iter().enumerate() {
+                if basis.len() != dimension {
+                    return Err(format!(
+                        "survival location-scale ALO {wiggle}: derivative {order} of the {end} \
+                         basis has {} entries, the wiggle {dimension} coefficients",
+                        basis.len()
+                    ));
+                }
             }
         }
-        Ok(dimension)
+        Ok(())
+    }
+
+    /// `B·β` and its first three derivatives, at entry and at exit.
+    fn moves(&self) -> [[f64; 4]; 2] {
+        [&self.entry, &self.exit].map(|basis| {
+            basis.map(|basis| self.beta.iter().zip(basis).map(|(beta, value)| beta * value).sum())
+        })
     }
 }
 
@@ -1585,16 +996,11 @@ pub fn survival_location_scale_alo_row_geometry(
             input.prior_weight
         ));
     }
-    let time_wiggle_dimension = match input.time_wiggle.as_ref() {
-        Some(wiggle) => wiggle.dimension("time-wiggle")?,
-        None => 0,
-    };
-    let link_wiggle_dimension = match input.link_wiggle.as_ref() {
-        Some(wiggle) => wiggle.dimension("link-wiggle")?,
-        None => 0,
-    };
-    let dimension = SLS_ROW_K + time_wiggle_dimension + link_wiggle_dimension;
-    let mut coordinate_values = vec![
+    let wiggles = [
+        ("time wiggle", TIME_WIGGLE, input.time_wiggle.as_ref()),
+        ("link wiggle", LINK_WIGGLE, input.link_wiggle.as_ref()),
+    ];
+    let plain = [
         input.h_entry,
         input.h_exit,
         input.hdot_exit,
@@ -1605,13 +1011,15 @@ pub fn survival_location_scale_alo_row_geometry(
         input.eta_log_sigma_entry,
         input.eta_log_sigma_derivative_exit,
     ];
-    if let Some(wiggle) = input.time_wiggle.as_ref() {
-        coordinate_values.extend_from_slice(wiggle.beta);
-    }
-    if let Some(wiggle) = input.link_wiggle.as_ref() {
-        coordinate_values.extend_from_slice(wiggle.beta);
+    let mut coordinate_values = plain.to_vec();
+    for (name, _, wiggle) in &wiggles {
+        if let Some(wiggle) = wiggle {
+            wiggle.validate(name)?;
+            coordinate_values.extend_from_slice(wiggle.beta);
+        }
     }
     let coordinate_values = Array1::from_vec(coordinate_values);
+    let dimension = coordinate_values.len();
     if input.prior_weight == 0.0 {
         return Ok(AloRowGeometry {
             nll_score: Array1::zeros(dimension),
@@ -1626,51 +1034,26 @@ pub fn survival_location_scale_alo_row_geometry(
         ));
     }
 
-    let (h_entry, h_exit, hdot_exit) = match input.time_wiggle.as_ref() {
-        Some(wiggle) => {
-            let mut h_entry = input.h_entry;
-            let mut h_exit = input.h_exit;
-            let mut derivative_multiplier = 1.0;
-            for coefficient in 0..time_wiggle_dimension {
-                let beta = wiggle.beta[coefficient];
-                h_entry += beta * wiggle.entry_basis[coefficient];
-                h_exit += beta * wiggle.exit_basis[coefficient];
-                derivative_multiplier += beta * wiggle.exit_basis_d1[coefficient];
-            }
-            (h_entry, h_exit, derivative_multiplier * input.hdot_exit)
-        }
-        None => (input.h_entry, input.h_exit, input.hdot_exit),
-    };
+    let [time, link] = wiggles
+        .map(|(_, _, wiggle)| wiggle.map_or([[0.0; 4]; 2], |wiggle| wiggle.moves()));
+    let mut primary = plain;
+    primary[0] += time[0][0];
+    primary[1] += time[1][0];
+    let [h_entry, h_exit, ..] = primary;
+    let hdot_exit = (1.0 + time[1][1]) * input.hdot_exit;
     let inv_sigma_entry = exp_sigma_inverse_from_eta_scalar(input.eta_log_sigma_entry);
     let inv_sigma_exit = exp_sigma_inverse_from_eta_scalar(input.eta_log_sigma_exit);
-    let q_base_entry = -input.eta_threshold_entry * inv_sigma_entry;
-    let q_base_exit = -input.eta_threshold_exit * inv_sigma_exit;
     let qdot_base_exit = input.eta_threshold_exit * input.eta_log_sigma_derivative_exit
         - input.eta_threshold_derivative_exit;
-    let (q_entry, q_exit, qdot_exit) = match input.link_wiggle.as_ref() {
-        Some(wiggle) => {
-            let mut q_entry = q_base_entry;
-            let mut q_exit = q_base_exit;
-            let mut derivative_multiplier = 1.0;
-            for coefficient in 0..link_wiggle_dimension {
-                let beta = wiggle.beta[coefficient];
-                q_entry += beta * wiggle.entry_basis[coefficient];
-                q_exit += beta * wiggle.exit_basis[coefficient];
-                derivative_multiplier += beta * wiggle.exit_basis_d1[coefficient];
-            }
-            (q_entry, q_exit, derivative_multiplier * qdot_base_exit)
-        }
-        None => (q_base_entry, q_base_exit, qdot_base_exit),
-    };
     // The scale divides the time transform too (#2695): `u = h·e^{−η_ls} + q`
     // and `du1/dt = e^{−η_ls}·g` with `g = (hdot − h·η_ls') + qdot`.
     let state = survival_predictor_state(
         h_entry * inv_sigma_entry,
         h_exit * inv_sigma_exit,
         hdot_exit - h_exit * input.eta_log_sigma_derivative_exit,
-        q_entry,
-        q_exit,
-        qdot_exit,
+        -input.eta_threshold_entry * inv_sigma_entry + link[0][0],
+        -input.eta_threshold_exit * inv_sigma_exit + link[1][0],
+        (1.0 + link[1][1]) * qdot_base_exit,
         -input.eta_log_sigma_exit,
         input.entry_active,
     );
@@ -1681,122 +1064,43 @@ pub fn survival_location_scale_alo_row_geometry(
         input.event,
         0,
         state,
-        0.0,
     )?
     .expect("positive-weight ALO row produces an exact kernel");
 
-    let (score, hessian) = match (input.time_wiggle.as_ref(), input.link_wiggle.as_ref()) {
-        (None, None) => {
-            let primary: [f64; SLS_ROW_K] = coordinate_values
-                .as_slice()
-                .expect("owned ALO coordinates are contiguous")
-                .try_into()
-                .expect("non-wiggle coordinate count is nine");
-            let (_, score, hessian) = sls_row_vgh_generated(&primary, &kernel);
-            (
-                Array1::from_vec(score.to_vec()),
-                Array2::from_shape_vec(
-                    (SLS_ROW_K, SLS_ROW_K),
-                    hessian.into_iter().flatten().collect(),
-                )
-                .expect("fixed survival location-scale Hessian shape"),
-            )
-        }
-        (time_wiggle, link_wiggle) => {
-            let arena = DynamicJetArena::new();
-            let variables = arena.alloc_slice_fill_with(dimension, |axis| {
-                DynamicOrder2::variable(coordinate_values[axis], axis, dimension, &arena)
-            });
-            let (time_entry, time_exit, time_derivative) = match time_wiggle {
-                None => (
-                    variables[0].clone(),
-                    variables[1].clone(),
-                    variables[2].clone(),
-                ),
-                Some(wiggle) => {
-                    let mut entry = variables[0].clone();
-                    let mut exit = variables[1].clone();
-                    let mut derivative_multiplier = variables[0].constant_like(1.0);
-                    for coefficient in 0..time_wiggle_dimension {
-                        let beta = &variables[SLS_ROW_K + coefficient];
-                        entry = entry.add(&beta.mul(&variables[0].compose_unary([
-                            wiggle.entry_basis[coefficient],
-                            wiggle.entry_basis_d1[coefficient],
-                            wiggle.entry_basis_d2[coefficient],
-                            wiggle.entry_basis_d3[coefficient],
-                            0.0,
-                        ])));
-                        exit = exit.add(&beta.mul(&variables[1].compose_unary([
-                            wiggle.exit_basis[coefficient],
-                            wiggle.exit_basis_d1[coefficient],
-                            wiggle.exit_basis_d2[coefficient],
-                            wiggle.exit_basis_d3[coefficient],
-                            0.0,
-                        ])));
-                        derivative_multiplier =
-                            derivative_multiplier.add(&beta.mul(&variables[1].compose_unary([
-                                wiggle.exit_basis_d1[coefficient],
-                                wiggle.exit_basis_d2[coefficient],
-                                wiggle.exit_basis_d3[coefficient],
-                                0.0,
-                                0.0,
-                            ])));
-                    }
-                    (entry, exit, derivative_multiplier.mul(&variables[2]))
-                }
-            };
-            let mut likelihood_variables = Vec::with_capacity(SLS_ROW_K + link_wiggle_dimension);
-            likelihood_variables.push(time_entry);
-            likelihood_variables.push(time_exit);
-            likelihood_variables.push(time_derivative);
-            likelihood_variables.extend(variables[3..SLS_ROW_K].iter().cloned());
-            likelihood_variables.extend(
-                variables[SLS_ROW_K + time_wiggle_dimension..]
-                    .iter()
-                    .cloned(),
-            );
-            let empty: &[f64] = &[];
-            let basis = match link_wiggle {
-                None => SlsWiggleRowBasis {
-                    b_u0: [empty, empty, empty, empty, empty],
-                    b_u1: [empty, empty, empty, empty, empty, empty],
-                },
-                // The ALO lowering is an ORDER-2 jet, so `compose_unary` reads
-                // slots 0..=2 only and the top slots are inert. They are filled
-                // with the third derivative the ALO input carries rather than
-                // with a fresh literal, so this site states no fourth or fifth
-                // derivative it does not have (gam#2695).
-                Some(wiggle) => SlsWiggleRowBasis {
-                    b_u0: [
-                        wiggle.entry_basis,
-                        wiggle.entry_basis_d1,
-                        wiggle.entry_basis_d2,
-                        wiggle.entry_basis_d3,
-                        wiggle.entry_basis_d3,
-                    ],
-                    b_u1: [
-                        wiggle.exit_basis,
-                        wiggle.exit_basis_d1,
-                        wiggle.exit_basis_d2,
-                        wiggle.exit_basis_d3,
-                        wiggle.exit_basis_d3,
-                        wiggle.exit_basis_d3,
-                    ],
-                },
-            };
-            let result = sls_row_nll_wiggle(
-                &likelihood_variables,
-                &kernel,
-                link_wiggle_dimension,
-                &basis,
-            );
-            (
-                Array1::from_vec(result.g().to_vec()),
-                Array2::from_shape_vec((dimension, dimension), result.h().to_vec())
-                    .expect("dynamic survival location-scale Hessian shape"),
-            )
-        }
+    // A Hessian reads a bend up to its third derivative.
+    let bend = |[entry, exit]: [[f64; 4]; 2]| Bend {
+        exit: [1.0 + exit[1], exit[2], exit[3], 0.0, 0.0],
+        entry: [1.0 + entry[1], entry[2], entry[3], 0.0],
     };
+    let row = SurvivalLsWiggleRow {
+        likelihood: Some((primary, kernel)),
+        time: bend(time),
+        link: bend(link),
+        tied: Tied::NONE,
+    };
+    let (gradient, hessian) = ChannelRow::<SLS_WIGGLE_K>::gradient_hessian(&row);
+
+    // The channels in the coordinates: a primary is one, and a wiggle's coefficient moves the
+    // Taylor coefficients by the derivatives of its basis.
+    let mut jacobian = Array2::<f64>::zeros((SLS_WIGGLE_K, dimension));
+    for primary in 0..SLS_ROW_K {
+        let wiggles_before = if primary < TIME_WIGGLE { 0 } else { LOCATION - TIME_WIGGLE };
+        jacobian[[primary + wiggles_before, primary]] = 1.0;
+    }
+    let mut column = SLS_ROW_K;
+    for (_, first, wiggle) in wiggles {
+        let Some(wiggle) = wiggle else { continue };
+        let columns = column..column + wiggle.beta.len();
+        for (start, basis) in [(first, wiggle.exit), (first + EXIT_ORDERS, wiggle.entry)] {
+            for (order, basis) in basis.into_iter().enumerate() {
+                let mut channel = jacobian.slice_mut(s![start + order, columns.clone()]);
+                channel.assign(&ArrayView1::from(basis));
+            }
+        }
+        column = columns.end;
+    }
+    let score = jacobian.t().dot(&ndarray::arr1(&gradient));
+    let hessian = symmetrize(&jacobian.t().dot(&ndarray::arr2(&hessian).dot(&jacobian)));
     if score.iter().any(|value| !value.is_finite())
         || hessian.iter().any(|value| !value.is_finite())
         || coordinate_values.iter().any(|value| !value.is_finite())
@@ -1810,332 +1114,6 @@ pub fn survival_location_scale_alo_row_geometry(
         observed_hessian: hessian,
         coordinate_values,
     })
-}
-
-/// #932 link-wiggle joint-Hessian production kernel: the survival-LS joint
-/// Hessian, its directional derivatives and the ψ terms for link-wiggle rows, from
-/// the per-row schedule in `wiggle_row_schedule` ([`sls_wiggle_row_order2`],
-/// [`sls_wiggle_row_third`], [`sls_wiggle_row_fourth`]). Those derive the §13 warp
-/// row NLL [`sls_row_nll_wiggle`], whose packed jets are their test oracle and ran
-/// 7–30× slower (#3319). The base 9 channels reuse the existing
-/// [`SurvivalLsRowKernel`] designs; the βw amplitudes are an IDENTITY map into a
-/// wiggle coefficient block appended last. `KW = SLS_ROW_K + pw`.
-pub(crate) struct SurvivalLsWiggleRowKernel<'a> {
-    pub(crate) base: SurvivalLsRowKernel<'a>,
-    pw: usize,
-    wiggle_off: usize,
-    pub(crate) betaw: Vec<f64>,
-    /// Derivatives of the wiggle basis from its value on, at the entry index and
-    /// at the exit index ([`SlsWiggleRowBasis`]).
-    pub(crate) b_u0: [Array2<f64>; 5],
-    pub(crate) b_u1: [Array2<f64>; 6],
-}
-
-/// The derivatives of a row of non-positive weight. It carries no likelihood term, and every
-/// consumer reads it as a structural zero, not as an error (#4278).
-fn set_to_zeros(derivatives: &mut Vec<f64>, len: usize) {
-    derivatives.clear();
-    derivatives.resize(len, 0.0);
-}
-
-/// One parallel fold's accumulator and its reusable row-schedule buffers.
-struct SurvivalLsWiggleFold<S> {
-    matrix: Array2<f64>,
-    scratch: S,
-}
-
-impl<'a> SurvivalLsWiggleRowKernel<'a> {
-    pub(crate) fn new(
-        family: &'a SurvivalLocationScaleFamily,
-        dynamic: &'a SurvivalDynamicGeometry,
-        deriv_log_scale: f64,
-    ) -> Result<Self, String> {
-        let base = SurvivalLsRowKernel {
-            family,
-            dynamic,
-            deriv_log_scale,
-            offsets: family.joint_block_offsets(),
-        };
-        let knots = family
-            .wiggle_knots
-            .as_ref()
-            .ok_or("link-wiggle kernel: missing wiggle knots")?;
-        let degree = family
-            .wiggle_degree
-            .ok_or("link-wiggle kernel: missing wiggle degree")?;
-        // The link warp is defined on the unwarped AFT index
-        // `q = q0 + Σ βw_j B_j(q0)`, then the scaled time transform is added:
-        // `u = h·e^{−η_ls} + q`. `dynamic.q_*` already contains the warp, so
-        // composing at either that value or `u` would apply βB a second time. The base
-        // indices persisted by `build_dynamic_geometry` are the unique centers
-        // shared by fit, prediction, and this derivative program.
-        let b_u0 = survival_wiggle_derivatives(dynamic.q_base_entry.view(), knots, degree)?;
-        let b_u1 = survival_wiggle_derivatives(dynamic.q_base_exit.view(), knots, degree)?;
-        let pw = b_u1[0].ncols();
-        let design_pw = family
-            .x_link_wiggle
-            .as_ref()
-            .ok_or("link-wiggle kernel: missing wiggle design")?
-            .ncols();
-        if pw == 0 {
-            return Err("link-wiggle kernel: wiggle basis has zero columns".to_string());
-        }
-        if pw != design_pw {
-            return Err(format!(
-                "link-wiggle kernel: basis width {pw} does not match design width {design_pw}"
-            ));
-        }
-        // joint_block_offsets() appends the wiggle block last, so its start is
-        // the second-to-last offset (offsets = [0, time, +thr, +ls, +wiggle]).
-        let wiggle_off = base.offsets[base.offsets.len() - 2];
-        // βw is carried on the dynamic geometry (populated from the wiggle block
-        // in `build_dynamic_geometry`), so this kernel needs no `block_states` —
-        // letting the workspace `_from_parts` directional entry points build it.
-        let betaw = dynamic
-            .wiggle_beta
-            .as_ref()
-            .map(|b| b.to_vec())
-            .ok_or("link-wiggle kernel: missing wiggle_beta on dynamic geometry")?;
-        if betaw.len() != pw {
-            return Err(format!(
-                "link-wiggle kernel: coefficient width {} does not match basis width {pw}",
-                betaw.len()
-            ));
-        }
-        Ok(Self {
-            base,
-            pw,
-            wiggle_off,
-            betaw,
-            b_u0,
-            b_u1,
-        })
-    }
-
-    #[inline]
-    fn primary_dimension(&self) -> usize {
-        SLS_ROW_K + self.pw
-    }
-
-    /// The row's composed-warp basis stacks at the base entry and exit indices.
-    fn row_basis(&self, row: usize) -> SlsWiggleRowBasis<'_> {
-        fn slice(basis: &Array2<f64>, row: usize) -> &[f64] {
-            basis.row(row).to_slice().expect("a basis row is contiguous")
-        }
-        SlsWiggleRowBasis {
-            b_u0: self.b_u0.each_ref().map(|basis| slice(basis, row)),
-            b_u1: self.b_u1.each_ref().map(|basis| slice(basis, row)),
-        }
-    }
-
-    /// Per-(channel, row) coefficient-block + dense design row, length KW.
-    /// Base channels delegate to [`SurvivalLsRowKernel`]; βw channels map to the
-    /// wiggle block with a unit (identity) row `e_b`.
-    fn jrow(&self, ch: usize, row: usize) -> Option<(usize, Array1<f64>)> {
-        if ch < SLS_ROW_K {
-            let blk = self.base.channel_block(ch)?;
-            let r = self.base.channel_row(ch, row)?;
-            Some((self.base.offsets[blk], r))
-        } else {
-            let b = ch - SLS_ROW_K;
-            let mut e = Array1::<f64>::zeros(self.pw);
-            e[b] = 1.0;
-            Some((self.wiggle_off, e))
-        }
-    }
-
-    fn n_rows(&self) -> usize {
-        self.base.family.n
-    }
-
-    fn n_coefficients(&self) -> usize {
-        self.wiggle_off + self.pw
-    }
-
-    fn jacobian_action(&self, row: usize, d_beta: &[f64]) -> Vec<f64> {
-        let base = crate::row_kernel::RowKernel::jacobian_action(
-            &self.base,
-            row,
-            &d_beta[..self.wiggle_off],
-        );
-        base.into_iter()
-            .chain((0..self.pw).map(|b| d_beta[self.wiggle_off + b]))
-            .collect()
-    }
-
-    fn add_pullback_hessian(&self, row: usize, h: &[f64], target: &mut Array2<f64>) {
-        let dimension = self.primary_dimension();
-        assert_eq!(h.len(), dimension * dimension);
-        let channels = (0..dimension).map(|ch| self.jrow(ch, row)).collect::<Vec<_>>();
-        add_channel_pullback(&channels, |a, b| h[a * dimension + b], target);
-    }
-
-    /// The row's gradient and Hessian over the `KW` primaries, into
-    /// `scratch.gradient` / `scratch.hessian` ([`sls_wiggle_row_order2`]).
-    pub(crate) fn row_order2(
-        &self,
-        row: usize,
-        scratch: &mut SlsWiggleOrder2Scratch,
-    ) -> Result<(), String> {
-        let Some((primaries, kernel)) = self.base.row_nll_inputs_opt(row)? else {
-            let kw = self.primary_dimension();
-            set_to_zeros(&mut scratch.gradient, kw);
-            set_to_zeros(&mut scratch.hessian, kw * kw);
-            return Ok(());
-        };
-        let basis = self.row_basis(row);
-        sls_wiggle_row_order2(&primaries, &self.betaw, &kernel, &basis, scratch);
-        Ok(())
-    }
-
-    /// The row's third derivative contracted with the primary direction `dir`,
-    /// into `scratch.third` ([`sls_wiggle_row_third`]).
-    fn row_third_contracted(
-        &self,
-        row: usize,
-        dir: &[f64],
-        scratch: &mut SlsWiggleThirdScratch,
-    ) -> Result<(), String> {
-        assert_eq!(dir.len(), self.primary_dimension());
-        let Some((primaries, kernel)) = self.base.row_nll_inputs_opt(row)? else {
-            let kw = self.primary_dimension();
-            set_to_zeros(&mut scratch.third, kw * kw);
-            return Ok(());
-        };
-        let basis = self.row_basis(row);
-        sls_wiggle_row_third(&primaries, &self.betaw, &kernel, &basis, dir, scratch);
-        Ok(())
-    }
-
-    /// The row's fourth derivative contracted with the primary directions `dir_u`
-    /// and `dir_v`, into `scratch.fourth` ([`sls_wiggle_row_fourth`]).
-    fn row_fourth_contracted(
-        &self,
-        row: usize,
-        dir_u: &[f64],
-        dir_v: &[f64],
-        scratch: &mut SlsWiggleFourthScratch,
-    ) -> Result<(), String> {
-        assert_eq!(dir_u.len(), self.primary_dimension());
-        assert_eq!(dir_v.len(), self.primary_dimension());
-        let Some((primaries, kernel)) = self.base.row_nll_inputs_opt(row)? else {
-            let kw = self.primary_dimension();
-            set_to_zeros(&mut scratch.fourth, kw * kw);
-            return Ok(());
-        };
-        let basis = self.row_basis(row);
-        sls_wiggle_row_fourth(
-            &primaries, &self.betaw, &kernel, &basis, dir_u, dir_v, scratch,
-        );
-        Ok(())
-    }
-
-    /// `Σ_i J_iᵀ M_i J_i`, with `M_i` the `KW × KW` matrix that `row_matrix`
-    /// leaves in the scratch buffers.
-    fn pullback_sum<S: Send>(
-        &self,
-        scratch: impl Fn() -> S + Send + Sync,
-        row_matrix: impl for<'s> Fn(usize, &'s mut S) -> Result<&'s [f64], String> + Send + Sync,
-    ) -> Result<Array2<f64>, String> {
-        let p = self.n_coefficients();
-        let mut fold = par_try_reduce_rows(
-            self.n_rows(),
-            || SurvivalLsWiggleFold {
-                matrix: Array2::zeros((p, p)),
-                scratch: scratch(),
-            },
-            |mut acc, row| {
-                let matrix = row_matrix(row, &mut acc.scratch)?;
-                self.add_pullback_hessian(row, matrix, &mut acc.matrix);
-                Ok::<_, String>(acc)
-            },
-            |mut a, b| {
-                a.matrix += &b.matrix;
-                Ok(a)
-            },
-        )?;
-        // Each triangle has its own accumulation, so the sum is symmetric only up to rounding, and
-        // the consumer that eigendecomposes it declares `Mirrored`, whose band is zero (gam#1561).
-        mirror_pullback_in_place(&mut fold.matrix);
-        Ok(fold.matrix)
-    }
-
-    fn hessian_dense(&self) -> Result<Array2<f64>, String> {
-        self.pullback_sum(SlsWiggleOrder2Scratch::new, |row, scratch| {
-            self.row_order2(row, scratch)?;
-            Ok(scratch.hessian.as_slice())
-        })
-    }
-
-    fn directional_derivative_dense(
-        &self,
-        d_beta: &[f64],
-    ) -> Result<Array2<f64>, String> {
-        assert_eq!(d_beta.len(), self.n_coefficients());
-        self.pullback_sum(SlsWiggleThirdScratch::new, |row, scratch| {
-            self.row_third_contracted(row, &self.jacobian_action(row, d_beta), scratch)?;
-            Ok(scratch.third.as_slice())
-        })
-    }
-
-    fn second_directional_derivative_dense(
-        &self,
-        d_beta_u: &[f64],
-        d_beta_v: &[f64],
-    ) -> Result<Array2<f64>, String> {
-        assert_eq!(d_beta_u.len(), self.n_coefficients());
-        assert_eq!(d_beta_v.len(), self.n_coefficients());
-        self.pullback_sum(SlsWiggleFourthScratch::new, |row, scratch| {
-            let direction_u = self.jacobian_action(row, d_beta_u);
-            let direction_v = self.jacobian_action(row, d_beta_v);
-            self.row_fourth_contracted(row, &direction_u, &direction_v, scratch)?;
-            Ok(scratch.fourth.as_slice())
-        })
-    }
-}
-
-/// Assemble the link-wiggle joint Hessian from the runtime-width row schedule
-/// ([`sls_wiggle_row_order2`]). The primary dimension is exactly `SLS_ROW_K + pw`;
-/// no arity dispatch is involved.
-pub(crate) fn survival_ls_wiggle_joint_hessian_dense(
-    family: &SurvivalLocationScaleFamily,
-    dynamic: &SurvivalDynamicGeometry,
-    deriv_log_scale: f64,
-) -> Result<Array2<f64>, String> {
-    let kernel = SurvivalLsWiggleRowKernel::new(family, dynamic, deriv_log_scale)?;
-    kernel.hessian_dense()
-}
-
-/// Assemble the single-source link-wiggle FIRST directional derivative
-/// `Σ_c ℓ_{abc} dir_c =
-/// (D_dir H)[a][b]` of the §13 warp row NLL ([`sls_wiggle_row_third`], held to the
-/// jet oracle over [`sls_row_nll_wiggle`]), pulled back into coefficient space by
-/// the SAME `JᵀHJ` the joint-Hessian path uses. The convention matches the
-/// non-wiggle base path, which routes its directional through the identical
-/// `row_kernel_directional_derivative` free function.
-pub(crate) fn survival_ls_wiggle_directional_derivative_dense(
-    family: &SurvivalLocationScaleFamily,
-    dynamic: &SurvivalDynamicGeometry,
-    deriv_log_scale: f64,
-    d_beta: &[f64],
-) -> Result<Array2<f64>, String> {
-    let kernel = SurvivalLsWiggleRowKernel::new(family, dynamic, deriv_log_scale)?;
-    kernel.directional_derivative_dense(d_beta)
-}
-
-/// Assemble the single-source link-wiggle SECOND directional derivative
-/// `Σ_cd ℓ_{abcd} u_c
-/// v_d` of the §13 warp row NLL ([`sls_wiggle_row_fourth`], held to the jet oracle
-/// over [`sls_row_nll_wiggle`]), pulled back by the same `JᵀHJ`.
-pub(crate) fn survival_ls_wiggle_second_directional_derivative_dense(
-    family: &SurvivalLocationScaleFamily,
-    dynamic: &SurvivalDynamicGeometry,
-    deriv_log_scale: f64,
-    d_beta_u: &[f64],
-    d_beta_v: &[f64],
-) -> Result<Array2<f64>, String> {
-    let kernel = SurvivalLsWiggleRowKernel::new(family, dynamic, deriv_log_scale)?;
-    kernel.second_directional_derivative_dense(d_beta_u, d_beta_v)
 }
 
 /// `J·e_a` for the unit vector at coefficient `a`, read from the row's channel rows: the same bits as
@@ -2155,25 +1133,6 @@ fn axis_direction_from_channel_cache(
         }
     }
     dir
-}
-
-/// Make a pullback's two triangles ONE rounded value per off-diagonal pair, as
-/// [`gam_linalg::roundoff::SymmetricAssembly::Mirrored`] requires of the matrix
-/// that declares it (gam#1561, gam#3090).
-///
-/// `add_pullback_hessian` accumulates entry `(i, j)` and entry `(j, i)` in separate passes of its
-/// channel loop: the same products, associated and ordered differently, so wherever two channels
-/// share a coefficient block the two triangles differ in their last bits. Both get their average,
-/// which is at least as close to the exact value as the worse of them.
-pub(crate) fn mirror_pullback_in_place(matrix: &mut Array2<f64>) {
-    let p = matrix.nrows();
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let averaged = (matrix[[i, j]] + matrix[[j, i]]) * 0.5;
-            matrix[[i, j]] = averaged;
-            matrix[[j, i]] = averaged;
-        }
-    }
 }
 
 /// Adds `Jᵀ h J` of one row to `target`: `Σ_{a,b} h(a, b)·(row_a ⊗ row_b)` over the row's channels.
@@ -2226,7 +1185,7 @@ impl gam_math::jet_tower::RowProgram<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
 
     fn eval<S: JetScalar<SLS_ROW_K>>(&self, row: usize, p: &[S; SLS_ROW_K]) -> Result<S, String> {
         match self.row_nll_inputs_opt(row)? {
-            Some((_, kernel)) => sls_row_nll(p, &kernel),
+            Some((_, kernel)) => Ok(sls_row_nll(p, &kernel)),
             None => Ok(S::constant(0.0)),
         }
     }
@@ -2241,12 +1200,6 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         &self,
         row: usize,
     ) -> Result<(f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]), String> {
-        // #932: value, gradient and Hessian consume the SAME scalar `u0/u1/g`
-        // index expressions and outer derivative plan as `sls_row_nll`,
-        // through the build-time symbolic order-2 lowering emitted from the
-        // canonical [`sls_row_program`] declaration. The release cell races the
-        // generated full V/G/H tuple against the retired strongest-hand fused
-        // schedule after exact and NaN-poisoned endpoint parity.
         match self.row_nll_inputs_opt(row)? {
             Some((p, kernel)) => Ok(sls_row_vgh_generated(&p, &kernel)),
             None => Ok((0.0, [0.0; SLS_ROW_K], [[0.0; SLS_ROW_K]; SLS_ROW_K])),
@@ -2370,31 +1323,6 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         add_channel_pullback(&self.cached_channel_rows(row), |a, b| h[a][b], target);
     }
 
-    fn add_diagonal_quadratic(
-        &self,
-        row: usize,
-        h: &[[f64; SLS_ROW_K]; SLS_ROW_K],
-        diag: &mut [f64],
-    ) {
-        // diag[c] += Σ_{a,b ∈ block(c)} h[a][b]·row_a[c]·row_b[c]: only channel
-        // pairs of one block touch a coefficient's diagonal slot.
-        let channels = self.cached_channel_rows(row);
-        for a in 0..SLS_ROW_K {
-            for b in 0..SLS_ROW_K {
-                let hab = h[a][b];
-                if hab == 0.0 || self.channel_block(a) != self.channel_block(b) {
-                    continue;
-                }
-                let (Some((offset, row_a)), Some((_, row_b))) = (&channels[a], &channels[b]) else {
-                    continue;
-                };
-                for (k, (&va, &vb)) in row_a.iter().zip(row_b.iter()).enumerate() {
-                    diag[offset + k] += hab * va * vb;
-                }
-            }
-        }
-    }
-
     /// `{∂H/∂β[e_a]}` for every axis `a`, the generated third contraction per axis.
     fn directional_derivative_all_axes_dense_override(
         &self,
@@ -2409,7 +1337,7 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         }
         Some(self.pullback_every_axis(
             |_| (),
-            |primary, plan, (), axis| sls_row_third_generated_with_plan(primary, plan, axis),
+            |primary, kernel, (), axis| sls_row_third_generated(primary, kernel, axis),
         ))
     }
 
@@ -2428,8 +1356,8 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         }
         Some(self.pullback_every_axis(
             |row| self.jacobian_action(row, d_beta_u),
-            |primary, plan, direction_u, axis| {
-                sls_row_fourth_generated_with_plan(primary, plan, direction_u, axis)
+            |primary, kernel, direction_u, axis| {
+                sls_row_fourth_generated(primary, kernel, direction_u, axis)
             },
         ))
     }
@@ -2442,14 +1370,13 @@ impl crate::row_kernel::RowKernelFifth<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         direction_u: &[f64; SLS_ROW_K],
         direction_v: &[f64; SLS_ROW_K],
     ) -> Result<[[[f64; SLS_ROW_K]; SLS_ROW_K]; SLS_ROW_K], String> {
-        match self.row_nll_fifth_inputs_opt(row)? {
-            Some((primary, kernel, fifth)) => Ok(std::array::from_fn(|axis| {
+        match self.row_nll_inputs_opt(row)? {
+            Some((primary, kernel)) => Ok(std::array::from_fn(|axis| {
                 let mut direction_w = [0.0; SLS_ROW_K];
                 direction_w[axis] = 1.0;
                 sls_row_fifth_generated(
                     &primary,
                     &kernel,
-                    &fifth,
                     direction_u,
                     direction_v,
                     &direction_w,
@@ -2458,21 +1385,6 @@ impl crate::row_kernel::RowKernelFifth<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
             None => Ok([[[0.0; SLS_ROW_K]; SLS_ROW_K]; SLS_ROW_K]),
         }
     }
-}
-
-fn require_fitted_block_geometry(
-    block_states: &[ParameterBlockState],
-    context: &'static str,
-) -> Result<(), SurvivalLocationScaleError> {
-    if block_states.is_empty() {
-        return Err(SurvivalLocationScaleError::InternalInvariant {
-            reason: format!(
-                "{context}: fitted block state is missing; likelihood residuals and curvature \
-                 are undefined without the converged per-block mode"
-            ),
-        });
-    }
-    Ok(())
 }
 
 /// The three coefficient-space views lowered from the same packed survival-LS
@@ -2603,12 +1515,10 @@ impl SurvivalLocationScaleFamily {
     pub(crate) const BLOCK_LINK_WIGGLE: usize = 3;
     pub(crate) const EVALUATE_PARALLEL_ROW_THRESHOLD: usize = 1024;
 
-    /// Whether [`SurvivalLsRowKernel`] carries this family's directional derivatives.
-    #[inline]
-    pub(crate) fn row_kernel_directional_supported(&self) -> bool {
-        // The link wiggle's Jacobian depends on β and has a runtime width; its rows belong to
-        // [`SurvivalLsWiggleRowKernel`].
-        self.x_link_wiggle.is_none()
+    /// Whether a wiggle bends the time transform or the location's index. The rows are then
+    /// [`SurvivalLsWiggleRow`]s, else those of [`SurvivalLsRowKernel`].
+    pub(crate) fn has_wiggle(&self) -> bool {
+        self.x_link_wiggle.is_some() || self.time_wiggle_ncols > 0
     }
 
     pub(crate) fn survival_ls_row_kernel_rescaled<'a>(
@@ -2680,7 +1590,7 @@ impl SurvivalLocationScaleFamily {
     ) -> Result<SlsCoefficientHessian, String> {
         use crate::row_kernel::RowKernel;
 
-        if self.x_link_wiggle.is_some() {
+        if self.has_wiggle() {
             return Err(SurvivalLocationScaleError::InternalInvariant {
                 reason: "the packed 24-pair survival-LS plan requires fixed non-wiggle geometry"
                     .to_string(),
@@ -2688,24 +1598,24 @@ impl SurvivalLocationScaleFamily {
             .into());
         }
 
-        let threshold_exit = self.x_threshold.to_dense_cow();
+        let threshold_exit = self.x_threshold.to_dense_arc();
         let threshold_entry = self
             .x_threshold_entry
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
+            .map(DesignMatrix::to_dense_arc);
         let threshold_deriv = self
             .x_threshold_deriv
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
-        let log_sigma_exit = self.x_log_sigma.to_dense_cow();
+            .map(DesignMatrix::to_dense_arc);
+        let log_sigma_exit = self.x_log_sigma.to_dense_arc();
         let log_sigma_entry = self
             .x_log_sigma_entry
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
+            .map(DesignMatrix::to_dense_arc);
         let log_sigma_deriv = self
             .x_log_sigma_deriv
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
+            .map(DesignMatrix::to_dense_arc);
 
         let designs: [Option<&Array2<f64>>; SLS_ROW_K] = [
             Some(&dynamic.time_jac_entry),
@@ -2797,65 +1707,27 @@ impl SurvivalLocationScaleFamily {
             }
         };
 
-        // #2342: per-row stable paired index-derivative sums S1, S2 for the
-        // far-tail rows whose entry/exit hazard channels are each ~1e300 and
-        // (near-)opposite. The compiled 24-pair Hessian merges them onto a
-        // shared coefficient (H[6][6]+H[7][7] for log-sigma, H[3][3]+H[4][4] for
-        // threshold) and cancels catastrophically — A''(u0) rounds to exactly
-        // 1.0, losing ρ'(u0) = −1/u0², which the ∂²q/∂η_ls² ≈ q ~ 1e150 chain
-        // amplifies back to a moderate O(1e149) information. The merged
-        // coefficient is recomputed cancellation-free in the per-row loop below;
-        // every non-far-tail row keeps the naive fold (moderate-regime bitwise).
-        // Weighted by the family weight only: the row set's weight multiplies the
-        // finished coefficient below.
-        let mut paired_s1 = Array1::<f64>::zeros(self.n);
-        let mut paired_s2 = Array1::<f64>::zeros(self.n);
-        let mut use_paired = vec![false; self.n];
-        for row in 0..self.n {
-            let u0 = dynamic.hs_entry[row] + dynamic.q_entry[row];
-            if channel_directions.is_none()
-                && self.w[row] > 0.0
-                && self.entry_active[row]
-                && paired_stacks::paired_contraction_needs_regroup(&self.inverse_link, u0)
-            {
-                let u1 = dynamic.hs_exit[row] + dynamic.q_exit[row];
-                let delta_u = (dynamic.hs_exit[row] - dynamic.hs_entry[row])
-                    + (dynamic.q_exit[row] - dynamic.q_entry[row]);
-                if let Some(sums) = paired_stacks::weighted_paired_index_sums(
-                    &self.inverse_link,
-                    u0,
-                    u1,
-                    delta_u,
-                    self.y[row],
-                    self.w[row],
-                ) {
-                    paired_s1[row] = sums[0];
-                    paired_s2[row] = sums[1];
-                    use_paired[row] = true;
-                }
-            }
-        }
-
         let mut slots = Array2::<f64>::zeros((groups.len(), self.n));
         slots
             .axis_iter_mut(Axis(1))
             .into_par_iter()
             .enumerate()
             .try_for_each(|(row, mut row_slots)| -> Result<(), String> {
-                let (coefficients, entry_stack) = match channel_directions.as_ref() {
+                let (coefficients, entry_part, far_tail) = match channel_directions.as_ref() {
                     None => match kernel.row_nll_inputs_opt(row)? {
                         Some((primary, exact)) => (
                             sls_row_hessian_pairs_compiled(&primary, &exact),
-                            sls_outer_plan::<5>(&exact).u0,
+                            exact.u0,
+                            self.far_tail_index_sums(dynamic, row),
                         ),
-                        None => ([0.0; SLS_HESSIAN_PAIRS.len()], [0.0; 5]),
+                        None => ([0.0; SLS_HESSIAN_PAIRS.len()], [0.0; 6], None),
                     },
                     Some(directions) => {
                         let direction = std::array::from_fn(|channel| {
                             directions[channel].as_ref().map_or(0.0, |d| d[row])
                         });
                         let third = kernel.row_third_contracted(row, &direction)?;
-                        (SLS_HESSIAN_PAIRS.map(|(left, right)| third[left][right]), [0.0; 5])
+                        (SLS_HESSIAN_PAIRS.map(|(left, right)| third[left][right]), [0.0; 6], None)
                     }
                 };
                 for (slot, group) in groups.iter().enumerate() {
@@ -2865,12 +1737,13 @@ impl SurvivalLocationScaleFamily {
                         .fold(0.0, |sum, &pair_slot| sum + coefficients[pair_slot]);
                     // #2342: on far-tail rows, replace the cancelling merged
                     // (entry+exit) block-diagonal coefficient with the stable
-                    // paired form −(S1·D2 + S2·D²), D=∂q/∂η, D2=∂²q/∂η² (entry ==
-                    // exit for a time-invariant channel). The merged group's
+                    // form −(S1·D2 + S2·D²), with S1 and S2 the row's
+                    // `far_tail_index_sums`, D=∂q/∂η and D2=∂²q/∂η² (entry == exit
+                    // for a time-invariant channel). The merged group's
                     // representative pair is the diagonal (6,6)/(3,3), so the
                     // block contraction adds it once (no transpose doubling); the
                     // dropped shared-axis event-rate term is ~1e-150 relative.
-                    if use_paired[row]
+                    if let Some([first, second]) = far_tail
                         && group.left_design == group.right_design
                         && group.left_channel / 3 == group.right_channel / 3
                     {
@@ -2891,14 +1764,13 @@ impl SurvivalLocationScaleFamily {
                                 (dynamic.dq_ls_entry[row] - dynamic.dq_ls_exit[row]) - hs_gap;
                             let d2_gap =
                                 (dynamic.d2q_ls_entry[row] - dynamic.d2q_ls_exit[row]) + hs_gap;
-                            coefficient = -(paired_s1[row] * d2_exit
-                                + paired_s2[row] * d1_exit * d1_exit)
-                                + entry_stack[1] * d2_gap
-                                + entry_stack[2] * d1_gap * (d1_entry + d1_exit);
+                            coefficient = -(first * d2_exit + second * d1_exit * d1_exit)
+                                + entry_part[1] * d2_gap
+                                + entry_part[2] * d1_gap * (d1_entry + d1_exit);
                         } else if block == 1 && self.x_threshold_entry.is_none() {
                             // Threshold index is LINEAR in η_t (∂²u/∂η_t² = 0).
                             let d1 = dynamic.dq_t_exit[row];
-                            coefficient = -(paired_s2[row] * d1 * d1);
+                            coefficient = -(second * d1 * d1);
                         }
                     }
                     row_slots[slot] = coefficient;
@@ -3117,8 +1989,7 @@ impl SurvivalLocationScaleFamily {
         let (Some(knots), Some(degree)) = (self.wiggle_knots.as_ref(), self.wiggle_degree) else {
             return Ok(None);
         };
-        let [basis, basis_d1, basis_d2, basis_d3] =
-            survival_wiggle_derivatives(q0, knots, degree)?;
+        let [basis, basis_d1, basis_d2] = survival_wiggle_derivatives(q0, knots, degree)?;
         if basis.ncols() != beta_w.len() {
             return Err(SurvivalLocationScaleError::DimensionMismatch {
                 reason: format!(
@@ -3131,15 +2002,7 @@ impl SurvivalLocationScaleFamily {
         }
         let dq_dq0 = fast_av(&basis_d1, &beta_w) + 1.0;
         let d2q_dq02 = fast_av(&basis_d2, &beta_w);
-        let d3q_dq03 = fast_av(&basis_d3, &beta_w);
-        Ok(Some(SurvivalWiggleGeometry {
-            basis,
-            basis_d1,
-            basis_d2,
-            dq_dq0,
-            d2q_dq02,
-            d3q_dq03,
-        }))
+        Ok(Some(SurvivalWiggleGeometry { basis, basis_d1, dq_dq0, d2q_dq02 }))
     }
 
     pub(crate) fn time_wiggle_geometry(
@@ -3161,14 +2024,11 @@ impl SurvivalLocationScaleFamily {
         )?;
         let dq = fast_av(&stack.d1, &beta_w) + 1.0;
         let d2 = fast_av(&stack.d2, &beta_w);
-        let d3 = fast_av(&stack.d3, &beta_w);
         Ok(Some(SurvivalWiggleGeometry {
             basis: stack.value,
             basis_d1: stack.d1,
-            basis_d2: stack.d2,
             dq_dq0: dq,
             d2q_dq02: d2,
-            d3q_dq03: d3,
         }))
     }
 
@@ -3320,173 +2180,18 @@ impl SurvivalLocationScaleFamily {
         ))
     }
 
-    /// Exact data-fit gradient `Σ_i ∂ℓ_i/∂θ_link` of the unpenalized
-    /// log-likelihood with respect to the inverse-link parameters θ_link
-    /// (SAS `(ε, log δ)`, BetaLogistic `(ε, log δ)`, or Mixture `ρ`), holding
-    /// the fitted β and λ fixed.
-    ///
-    /// The per-row log-likelihood is
-    ///   ℓ_i = w_i·( event_mix(d_i, logφ(u1_i) + log g_i, log S(u1_i)) − log S(u0_i) ),
-    /// where `u0 = hs0 + q0` and `u1 = hs1 + q1` (`hs = h·e^{−eta_ls}`) are the standardized residuals
-    /// the inverse link evaluates (entry/exit), `log g` is the time-derivative
-    /// Jacobian (link-independent), and the link enters ONLY through the scalar
-    /// `log S(u) = log(1 − μ(u;θ))` and `log φ(u) = log d1(u;θ)` terms. Hence
-    ///   ∂(log S)/∂θ = −(∂μ/∂θ)/S,   ∂(log φ)/∂θ = (∂d1/∂θ)/d1,
-    /// with `S` the stable survival complement of `μ = jet.mu` that the row kernel's
-    /// generic arm uses, `d1 = jet.d1`, and the parameter partials
-    /// `∂μ/∂θ`, `∂d1/∂θ` supplied analytically by
-    /// [`InverseLinkKernel::param_partials`]. The higher-order ratio/pdf
-    /// derivatives (r, dr, …, fppp) carry the inner-Newton curvature only and do
-    /// NOT appear in the scalar ℓ, so the data-fit θ-gradient needs only the
-    /// `(μ, d1)` jet components and their param partials — all exact.
-    ///
-    /// At the converged β̂ the envelope theorem makes this the exact θ-gradient
-    /// of the profile penalized NLL `−ℓ + ½βᵀSβ` (β profiled out; the penalty
-    /// has no θ_link dependence). Returns a length-`n_link_params` vector
-    /// (`∂(−ℓ)/∂θ` so it matches the profile-cost sign), or `None` when the
-    /// inverse link carries no free parameters.
-    pub(crate) fn link_param_data_fit_gradient(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array1<f64>>, SurvivalLocationScaleError> {
-        use gam_solve::mixture_link::{InverseLinkKernel, LinkParamPartials};
-        let n = self.n;
-        require_fitted_block_geometry(
-            block_states,
-            "SurvivalLocationScaleFamily::link_param_data_fit_gradient",
-        )?;
-        // ∂(log S)/∂θ and ∂(log φ)/∂θ contributions per row are accumulated
-        // into a θ-length vector. Probe the parameter count from the link's
-        // partials at a finite argument; `None` ⇒ no free link parameters.
-        let probe = self
-            .inverse_link
-            .param_partials(0.0)
-            .map_err(|e| format!("inverse-link param partials probe failed: {e}"))?;
-        let n_theta = match &probe {
-            None => return Ok(None),
-            Some(LinkParamPartials::Sas(_)) => 2,
-            Some(LinkParamPartials::Mixture(m)) => m.djet_drho.len(),
-        };
-        if n_theta == 0 {
+    /// How many shape parameters the inverse link has, when `axis` can be a hyper axis of
+    /// the joint fit; `None` when it has none.
+    fn link_shape_axes(&self, axis: usize) -> Result<Option<usize>, String> {
+        let axes = self.link_param_axis_count()?;
+        if axes == 0 {
             return Ok(None);
         }
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        // ∂(log S)/∂θ = −(∂μ/∂θ)/S at argument u (S the stable complement of μ);
-        // ∂(log φ)/∂θ = (∂d1/∂θ)/d1 at argument u.
-        let dlog_survival_dtheta = |u: f64| -> Result<Vec<f64>, String> {
-            let partials = self
-                .inverse_link
-                .param_partials(u)
-                .map_err(|e| format!("inverse-link survival param partials failed: {e}"))?
-                .ok_or_else(|| "inverse-link reported no param partials".to_string())?;
-            // The complement the value path takes, not `1 − μ` floored: in the far
-            // tail `1 − μ` rounds to zero while `S` stays representable.
-            let s = inverse_link_survival_probvalue(&self.inverse_link, u);
-            if !(s.is_finite() && s > 0.0 && s <= 1.0) {
-                return Err(format!(
-                    "inverse-link survival probability must lie in (0,1] for the θ-gradient, \
-                     got {s} at u={u}"
-                ));
-            }
-            let map = |dmu: f64| -dmu / s;
-            Ok(match partials {
-                LinkParamPartials::Sas(p) => {
-                    vec![map(p.djet_depsilon.mu), map(p.djet_dlog_delta.mu)]
-                }
-                LinkParamPartials::Mixture(p) => p.djet_drho.iter().map(|j| map(j.mu)).collect(),
-            })
-        };
-        let dlog_pdf_dtheta = |u: f64| -> Result<Vec<f64>, String> {
-            let partials = self
-                .inverse_link
-                .param_partials(u)
-                .map_err(|e| format!("inverse-link pdf param partials failed: {e}"))?
-                .ok_or_else(|| "inverse-link reported no param partials".to_string())?;
-            let jet = self
-                .inverse_link
-                .jet(u)
-                .map_err(|e| format!("inverse-link jet failed at u={u}: {e}"))?;
-            let f = jet.d1;
-            if !(f.is_finite() && f > 0.0) {
-                return Err(format!(
-                    "inverse-link pdf (d1) must be finite positive for θ-gradient, got {f} at u={u}"
-                ));
-            }
-            let map = |dd1: f64| dd1 / f;
-            Ok(match partials {
-                LinkParamPartials::Sas(p) => {
-                    vec![map(p.djet_depsilon.d1), map(p.djet_dlog_delta.d1)]
-                }
-                LinkParamPartials::Mixture(p) => p.djet_drho.iter().map(|j| map(j.d1)).collect(),
-            })
-        };
-        // Accumulate ∂(−ℓ)/∂θ = −Σ_i w_i·( event_mix(d, ∂logφ(u1), ∂logS(u1))
-        //                                    − ∂logS(u0) ).
-        let mut grad = Array1::<f64>::zeros(n_theta);
-        for i in 0..n {
-            let w = self.w[i];
-            if w <= 0.0 {
-                continue;
-            }
-            let d = self.validated_event_target(i)?;
-            let u0 = dynamic.hs_entry[i] + dynamic.q_entry[i];
-            let u1 = dynamic.hs_exit[i] + dynamic.q_exit[i];
-            let dls_u0 = dlog_survival_dtheta(u0)?;
-            // Entry channel always contributes (left-truncation term −log S(u0)).
-            for k in 0..n_theta {
-                grad[k] += w * dls_u0[k];
-            }
-            if d <= 0.0 {
-                // Censored: +log S(u1).
-                let dls_u1 = dlog_survival_dtheta(u1)?;
-                for k in 0..n_theta {
-                    grad[k] -= w * dls_u1[k];
-                }
-            } else if d >= 1.0 {
-                // Event: +log φ(u1) (log g is link-independent).
-                let dlp_u1 = dlog_pdf_dtheta(u1)?;
-                for k in 0..n_theta {
-                    grad[k] -= w * dlp_u1[k];
-                }
-            } else {
-                // Fractional event weight: mix both branches.
-                let dls_u1 = dlog_survival_dtheta(u1)?;
-                let dlp_u1 = dlog_pdf_dtheta(u1)?;
-                for k in 0..n_theta {
-                    grad[k] -= w * (d * dlp_u1[k] + (1.0 - d) * dls_u1[k]);
-                }
-            }
-        }
-        Ok(Some(grad))
-    }
-
-    /// First-order terms of inverse-link shape axis `axis` as a family-owned
-    /// hyper axis (#2904): `objective_psi = ∂(−ℓ)/∂θ`, `score_psi = ∂θ ∇_β(−ℓ)`
-    /// and `hessian_psi = ∂θ ∇²_β(−ℓ)`, at fixed β.
-    ///
-    /// The link enters the row NLL only through the residual-distribution
-    /// stacks `sls_row_program` composes, and a supplied compose is linear in
-    /// its stack: value `s₀`, gradient `s₁·u_a`, Hessian `s₁·u_ab + s₂·u_a·u_b`.
-    /// So the row gradient's and Hessian's θ-partials are the same order-2
-    /// program evaluated on the θ-partials of each stack's first two derivative
-    /// entries, pulled back through the row Jacobian. The value slots and the
-    /// link-independent `log g` stack are zero in that evaluation, and the
-    /// objective partial is [`Self::link_param_data_fit_gradient`]. `None` when
-    /// the link has no free parameters.
-    pub(crate) fn link_param_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        axis: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        let Some(objective) = self.link_param_data_fit_gradient(block_states)? else {
-            return Ok(None);
-        };
-        if axis >= objective.len() {
+        if axis >= axes {
             return Err(SurvivalLocationScaleError::DimensionMismatch {
                 reason: format!(
-                    "inverse-link shape axis {axis} is out of range for a link with {} free \
-                     parameters",
-                    objective.len()
+                    "inverse-link shape axis {axis} is out of range for a link with {axes} free \
+                     parameters"
                 ),
             }
             .into());
@@ -3498,46 +2203,50 @@ impl SurvivalLocationScaleFamily {
             }
             .into());
         }
+        Ok(Some(axes))
+    }
+
+    /// Every row's partial along inverse-link shape axis `axis` of `axes`.
+    fn link_shape_partials(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        axis: usize,
+        axes: usize,
+    ) -> Result<Vec<SurvivalExactRowKernel>, String> {
+        let rows = (0..self.n).into_par_iter();
+        rows.map(|row| Ok(self.link_shape_partial_rows(dynamic, row, axes)?[axis])).collect()
+    }
+
+    /// First-order terms of inverse-link shape axis `axis` as a family-owned
+    /// hyper axis (#2904): `objective_psi = ∂(−ℓ)/∂θ`, `score_psi = ∂θ ∇_β(−ℓ)`
+    /// and `hessian_psi = ∂θ ∇²_β(−ℓ)`, at fixed β: the score and the Hessian of the row's
+    /// partial ([`Self::link_shape_partial_rows`]). `None` when the link has no free
+    /// parameters.
+    pub(crate) fn link_param_joint_psi_terms(
+        &self,
+        block_states: &[ParameterBlockState],
+        axis: usize,
+    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
+        let Some(axes) = self.link_shape_axes(axis)? else {
+            return Ok(None);
+        };
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        // Shape parameters exist only for links whose derivative log-rescale is
-        // the identity; it departs from zero for CLogLog alone.
-        let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        let p_total = *kernel
-            .offsets
-            .last()
-            .ok_or_else(|| "missing joint block offsets".to_string())?;
-        let mut score_psi = Array1::<f64>::zeros(p_total);
-        let mut hessian_psi = Array2::<f64>::zeros((p_total, p_total));
-        for row in 0..self.n {
-            let Some((primary, row_kernel)) = kernel.row_nll_inputs_opt(row)? else {
-                continue;
-            };
-            let partial_kernel = self.link_param_partial_row_kernel(
-                &row_kernel,
-                dynamic.hs_entry[row] + dynamic.q_entry[row],
-                dynamic.hs_exit[row] + dynamic.q_exit[row],
-                axis,
-            )?;
-            let (_, gradient, hessian) = sls_row_vgh_generated(&primary, &partial_kernel);
-            crate::row_kernel::RowKernel::<SLS_ROW_K>::jacobian_transpose_action(
-                &kernel,
-                row,
-                &gradient,
-                score_psi
-                    .as_slice_mut()
-                    .ok_or_else(|| "link-shape score accumulator is not contiguous".to_string())?,
-            );
-            crate::row_kernel::RowKernel::<SLS_ROW_K>::add_pullback_hessian(
-                &kernel,
-                row,
-                &hessian,
-                &mut hessian_psi,
-            );
-        }
+        let partials = self.link_shape_partials(&dynamic, axis, axes)?;
+        let parts = |row: usize| Ok(Some(partials[row]));
+        let (score_psi, hessian_psi) = if self.has_wiggle() {
+            let (channels, rows) = self.wiggle_channels_of(&dynamic, parts)?;
+            (
+                channels.gradient::<SLS_WIGGLE_K, _>(&rows)?,
+                channels.hessian::<SLS_WIGGLE_K, _>(&rows)?,
+            )
+        } else {
+            let (channels, rows) = self.plain_channels_of(&dynamic, parts)?;
+            (channels.gradient::<SLS_ROW_K, _>(&rows)?, channels.hessian::<SLS_ROW_K, _>(&rows)?)
+        };
         Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi: objective[axis],
+            objective_psi: partials.iter().map(|partial| partial.u0[0] + partial.u1[0]).sum(),
             score_psi,
-            hessian_psi,
+            hessian_psi: hessian_psi.to_dense(),
             hessian_psi_operator: None,
         }))
     }
@@ -3546,546 +2255,25 @@ impl SurvivalLocationScaleFamily {
     /// inverse-link shape axis `axis` (#2904): the β-directional
     /// derivative of `link_param_joint_psi_terms`' `hessian_psi`, which the
     /// explicit-ψ Jeffreys score correction and curvature drift read along every
-    /// coefficient axis. The row program's contracted third derivative on the
-    /// θ-partial row kernel is pulled back through the same row Jacobian that
-    /// `row_kernel_directional_derivative` uses. `None` when the link has no free
-    /// parameters.
+    /// coefficient axis. `None` when the link has no free parameters.
     pub(crate) fn link_param_joint_psihessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
         axis: usize,
-        d_beta_flat: &[f64],
+        d: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let axis_count = self.link_param_axis_count()?;
-        if axis_count == 0 {
+        let Some(axes) = self.link_shape_axes(axis)? else {
             return Ok(None);
-        }
-        if axis >= axis_count {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "inverse-link shape axis {axis} is out of range for a link with {axis_count} \
-                     free parameters"
-                ),
-            }
-            .into());
-        }
-        if self.x_link_wiggle.is_some() {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: "inverse-link shape hyper axes are not available with a link wiggle block"
-                    .to_string(),
-            }
-            .into());
-        }
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        let p_total = *kernel
-            .offsets
-            .last()
-            .ok_or_else(|| "missing joint block offsets".to_string())?;
-        if d_beta_flat.len() != p_total {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "inverse-link shape drift direction has length {}, expected {p_total}",
-                    d_beta_flat.len()
-                ),
-            }
-            .into());
-        }
-        let drift = par_try_reduce_rows(
-            self.n,
-            || Array2::<f64>::zeros((p_total, p_total)),
-            |mut acc, row| -> Result<Array2<f64>, String> {
-                let Some((primary, row_kernel)) = kernel.row_nll_inputs_opt(row)? else {
-                    return Ok(acc);
-                };
-                let partial_kernel = self.link_param_partial_row_kernel(
-                    &row_kernel,
-                    dynamic.hs_entry[row] + dynamic.q_entry[row],
-                    dynamic.hs_exit[row] + dynamic.q_exit[row],
-                    axis,
-                )?;
-                let direction = crate::row_kernel::RowKernel::<SLS_ROW_K>::jacobian_action(
-                    &kernel,
-                    row,
-                    d_beta_flat,
-                );
-                let third = sls_row_third_generated(&primary, &partial_kernel, &direction);
-                crate::row_kernel::RowKernel::<SLS_ROW_K>::add_pullback_hessian(
-                    &kernel,
-                    row,
-                    &third,
-                    &mut acc,
-                );
-                Ok(acc)
-            },
-            |left, right| Ok(left + right),
-        )?;
-        Ok(Some(drift))
-    }
-
-    /// The θ-partial of one row's residual-distribution stacks along shape axis
-    /// `axis`, as a row kernel carrying that row's weight and event target
-    /// (#2904). A supplied compose is linear in its stack at every order, so the
-    /// row program run on this kernel returns the θ-partials of the row gradient,
-    /// Hessian and contracted third derivative. The value slots, the stable pair
-    /// values and the link-independent `log g` stack are zero, and no program
-    /// below fourth order reads the fourth entries.
-    fn link_param_partial_row_kernel(
-        &self,
-        row_kernel: &SurvivalExactRowKernel,
-        entry_index: f64,
-        exit_index: f64,
-        axis: usize,
-    ) -> Result<SurvivalExactRowKernel, String> {
-        let (entry_survival, _) = self.link_param_stack_partials(entry_index, axis)?;
-        let (exit_survival, exit_log_pdf) = self.link_param_stack_partials(exit_index, axis)?;
-        Ok(SurvivalExactRowKernel {
-            w: row_kernel.w,
-            d: row_kernel.d,
-            log_s0: 0.0,
-            r0: entry_survival[0],
-            dr0: entry_survival[1],
-            ddr0: entry_survival[2],
-            dddr0: 0.0,
-            log_s1: 0.0,
-            r1: exit_survival[0],
-            dr1: exit_survival[1],
-            ddr1: exit_survival[2],
-            dddr1: 0.0,
-            logphi1: 0.0,
-            dlogphi1: exit_log_pdf[0],
-            d2logphi1: exit_log_pdf[1],
-            d3logphi1: exit_log_pdf[2],
-            d4logphi1: 0.0,
-            log_pdf1_minus_log_s0: 0.0,
-            log_s1_minus_log_s0: 0.0,
-            log_g: 0.0,
-            d_log_g: 0.0,
-            d2_log_g: 0.0,
-            d3_log_g: 0.0,
-            d4_log_g: 0.0,
-        })
-    }
-
-    /// θ-partials of the first three derivative entries of the survival stack
-    /// (`r = −(ln S)′`, `dr = −(ln S)″`, `ddr = −(ln S)‴`) and of the log-density
-    /// stack (`(ln f)′`, `(ln f)″`, `(ln f)‴`) at index `u`, for one inverse-link
-    /// shape axis (#2904), in that order. Both stacks are `ln` composed on a jet
-    /// `(v, x′, x″, x‴)`: `(S, −f, −f′, −f″)` and `(f, f′, f″, f‴)` with `f = F′`,
-    /// whose θ-partials `(dv, dx′, dx″, dx‴)` are `(−∂θF, −∂θf, −∂θf′, −∂θf″)` and
-    /// `(∂θf, ∂θf′, ∂θf″, ∂θf‴)`. `S` is the stable complement the kernel's generic
-    /// arm uses.
-    fn link_param_stack_partials(
-        &self,
-        u: f64,
-        axis: usize,
-    ) -> Result<([f64; 3], [f64; 3]), String> {
-        use gam_solve::mixture_link::{InverseLinkKernel, LinkParamPartials};
-        let jet = inverse_link_jet_for_inverse_link(&self.inverse_link, u)
-            .map_err(|e| format!("inverse link evaluation failed at eta={u}: {e}"))?;
-        let survival = inverse_link_survival_probvalue(&self.inverse_link, u);
-        if !(survival.is_finite() && survival > 0.0 && survival <= 1.0) {
-            return Err(SurvivalLocationScaleError::NumericalFailure {
-                reason: format!(
-                    "inverse-link survival probability must lie in (0,1], got {survival} at eta={u}"
-                ),
-            }
-            .into());
-        }
-        let pdf = jet.d1;
-        if !(pdf.is_finite() && pdf > 0.0) {
-            return Err(SurvivalLocationScaleError::NumericalFailure {
-                reason: format!("inverse-link pdf must be finite and positive, got {pdf} at eta={u}"),
-            }
-            .into());
-        }
-        let partials = self
-            .inverse_link
-            .param_partials(u)
-            .map_err(|e| format!("inverse-link param partials failed at eta={u}: {e}"))?
-            .ok_or_else(|| "inverse-link reported no param partials".to_string())?;
-        let djet = match partials {
-            LinkParamPartials::Sas(p) => match axis {
-                0 => p.djet_depsilon,
-                1 => p.djet_dlog_delta,
-                _ => {
-                    return Err(format!(
-                        "an SAS-family link has two shape axes, got axis {axis}"
-                    ));
-                }
-            },
-            LinkParamPartials::Mixture(p) => *p.djet_drho.get(axis).ok_or_else(|| {
-                format!(
-                    "a mixture link has {} shape axes, got axis {axis}",
-                    p.djet_drho.len()
-                )
-            })?,
         };
-        let pdf_third = inverse_link_pdfthird_derivative_for_inverse_link(&self.inverse_link, u)
-            .map_err(|e| format!("inverse-link pdf third derivative failed at eta={u}: {e}"))?;
-        let pdf_third_partial =
-            gam_solve::mixture_link::inverse_link_pdfthird_derivative_param_partials(
-                &self.inverse_link,
-                u,
-            )
-            .map_err(|e| {
-                format!("inverse-link pdf third derivative partials failed at eta={u}: {e}")
-            })?
-            .and_then(|third_partials| third_partials.get(axis).copied())
-            .ok_or_else(|| {
-                format!("inverse link has no pdf third derivative partial on shape axis {axis}")
-            })?;
-        let survival_partials = Self::log_jet_theta_partials(
-            survival,
-            [-pdf, -jet.d2, -jet.d3],
-            -djet.mu,
-            [-djet.d1, -djet.d2, -djet.d3],
-        );
-        let log_pdf_partials = Self::log_jet_theta_partials(
-            pdf,
-            [jet.d2, jet.d3, pdf_third],
-            djet.d1,
-            [djet.d2, djet.d3, pdf_third_partial],
-        );
-        Ok((survival_partials.map(|value| -value), log_pdf_partials))
-    }
-
-    /// θ-partials of the first three entries of `ln x` for a one-variable jet
-    /// `(v, x′, x″, x‴)` whose θ-partial jet is `(dv, dx′, dx″, dx‴)` (#2904). With
-    /// `ρₖ = xₖ/v`: `(ln x)′ = ρ₁`, `(ln x)″ = ρ₂ − ρ₁²`, `(ln x)‴ = ρ₃ − 3ρ₁ρ₂ + 2ρ₁³`,
-    /// and `∂θρₖ = (dxₖ − ρₖ·dv)/v`.
-    #[inline]
-    fn log_jet_theta_partials(v: f64, x: [f64; 3], dv: f64, dx: [f64; 3]) -> [f64; 3] {
-        let ratio = x.map(|value| value / v);
-        let d_ratio = [
-            (dx[0] - ratio[0] * dv) / v,
-            (dx[1] - ratio[1] * dv) / v,
-            (dx[2] - ratio[2] * dv) / v,
-        ];
-        [
-            d_ratio[0],
-            d_ratio[1] - 2.0 * ratio[0] * d_ratio[0],
-            d_ratio[2] - 3.0 * (d_ratio[0] * ratio[1] + ratio[0] * d_ratio[1])
-                + 6.0 * ratio[0] * ratio[0] * d_ratio[0],
-        ]
-    }
-
-    /// The `(ln S, r, r', r'', r''')` stack of the negative log-survival
-    /// `-ln S(η)` from the survival value `S` and the pdf jet
-    /// `f = -S', f', f'', f'''`, for any inverse link.
-    ///
-    /// This is a one-variable composition, so it comes from the jet algebra:
-    /// `S` as a `Tower4<1>` (its derivatives are the negated pdf jet) composed
-    /// with the `ln` unary stack, negated. The hand quotient-rule chain it
-    /// replaces (`r = f/S`, `r' = r² + f'/S`, `r'' = 2rr' + f''/S + f'f/S²`,
-    /// and a third derivative whose own derivation comment contained the word
-    /// "wait") served every non-closed-form link — LogLog, Cauchit, SAS,
-    /// beta-logistic, mixture — with no independent witness: exactly the
-    /// desync genus of #736/#932. Combinatorics belongs to the algebra;
-    /// humans own the primitive stacks (`logwith_derivatives_positive`).
-    #[inline]
-    pub(crate) fn neglog_survival_stack_from_pdf_jet(
-        s: f64,
-        f: f64,
-        fp: f64,
-        fpp: f64,
-        fppp: f64,
-    ) -> (f64, f64, f64, f64, f64) {
-        let (log_s, d1, d2, d3, d4) = Self::log_stack_from_jet(s, -f, -fp, -fpp, -fppp);
-        (log_s, -d1, -d2, -d3, -d4)
-    }
-
-    /// The `(ln x, (ln x)', (ln x)'', (ln x)''', (ln x)'''')` stack of the
-    /// logarithm of a positive one-variable jet `x = (v, x', x'', x''', x'''')`:
-    /// the jet composed with the `ln` unary stack at `v`. Both generic-link
-    /// scalar stacks of this kernel (`-ln S`, `ln f`) are this composition and
-    /// share it, so their fourth-order towers are never spelled by hand.
-    #[inline]
-    pub(crate) fn log_stack_from_jet(
-        v: f64,
-        d1: f64,
-        d2: f64,
-        d3: f64,
-        d4: f64,
-    ) -> (f64, f64, f64, f64, f64) {
-        let mut argument = gam_math::jet_tower::Tower4::<1>::zero();
-        argument.v = v;
-        argument.g[0] = d1;
-        argument.h[0][0] = d2;
-        argument.t3[0][0][0] = d3;
-        argument.t4[0][0][0][0] = d4;
-        let (log_v, l1, l2, l3, l4) = Self::logwith_derivatives_positive(v);
-        let log_argument = argument.compose_unary([log_v, l1, l2, l3, l4]);
-        (
-            log_argument.v,
-            log_argument.g[0],
-            log_argument.h[0][0],
-            log_argument.t3[0][0][0],
-            log_argument.t4[0][0][0][0],
-        )
-    }
-
-    /// Like [`Self::exact_log_pdf_derivatives_rescaled`] but with a log-scale shift
-    /// on the derivative magnitudes.  For CLogLog the `exp(eta)` terms in
-    /// the derivatives become `exp(eta - deriv_log_scale)`, and the constant
-    /// term in `d/deta log f = 1 - exp(eta)` is scaled by the same factor.
-    /// The function value is returned unshifted.
-    pub(crate) fn exact_log_pdf_derivatives_rescaled(
-        inverse_link: &InverseLink,
-        eta: f64,
-        deriv_log_scale: f64,
-    ) -> Result<(f64, f64, f64, f64, f64), String> {
-        match inverse_link {
-            InverseLink::Standard(StandardLink::Probit) => Ok((
-                -0.5 * eta * eta - 0.5 * (2.0 * std::f64::consts::PI).ln(),
-                -eta,
-                -1.0,
-                0.0,
-                0.0,
-            )),
-            InverseLink::Standard(StandardLink::Logit) => {
-                let mu = gam_solve::mixture_link::component_inverse_link_jet(
-                    gam_problem::LinkComponent::Logit,
-                    eta,
-                )
-                .mu;
-                let w = mu * (1.0 - mu);
-                Ok((
-                    -softplus(eta) - softplus(-eta),
-                    1.0 - 2.0 * mu,
-                    -2.0 * w,
-                    -2.0 * w * (1.0 - 2.0 * mu),
-                    -2.0 * w * (1.0 - 6.0 * w),
-                ))
-            }
-            InverseLink::Standard(StandardLink::CLogLog) => {
-                let t_val = eta.exp(); // for function value (may be Inf)
-                let t_deriv = (eta - deriv_log_scale).exp(); // for derivatives
-                let deriv_scale = (-deriv_log_scale).exp();
-                Ok((
-                    eta - t_val,
-                    deriv_scale - t_deriv,
-                    -t_deriv,
-                    -t_deriv,
-                    -t_deriv,
-                ))
-            }
-            InverseLink::Standard(StandardLink::Identity) => Ok((0.0, 0.0, 0.0, 0.0, 0.0)),
-            _ => {
-                let jet = inverse_link_jet_for_inverse_link(inverse_link, eta)
-                    .map_err(|e| format!("inverse link evaluation failed at eta={eta}: {e}"))?;
-                let f = jet.d1;
-                if !(f.is_finite() && f > 0.0) {
-                    return Err(SurvivalLocationScaleError::NumericalFailure {
-                        reason: format!(
-                            "inverse-link pdf must be finite and positive, got {f} at eta={eta}"
-                        ),
-                    }
-                    .into());
-                }
-                let fp = jet.d2;
-                let fpp = jet.d3;
-                let fppp = inverse_link_pdfthird_derivative_for_inverse_link(inverse_link, eta)
-                    .map_err(|e| {
-                        format!("inverse link third-derivative evaluation failed at eta={eta}: {e}")
-                    })?;
-                let fpppp = inverse_link_pdffourth_derivative_for_inverse_link(inverse_link, eta)
-                    .map_err(|e| {
-                        format!("inverse link fourth-derivative evaluation failed at eta={eta}: {e}")
-                    })?;
-                // `ln f` composed on the pdf jet; the hand Bell-polynomial
-                // expansion this replaces was the same tower spelled out.
-                Ok(Self::log_stack_from_jet(f, fp, fpp, fppp, fpppp))
-            }
-        }
-    }
-
-    /// Survival log value and ratio derivatives, with the same log-scale shift
-    /// on the derivative magnitudes as [`Self::exact_log_pdf_derivatives_rescaled`].
-    /// For CLogLog the ratio derivatives are all `exp(eta)`, which enter the
-    /// joint Hessian side-by-side with the pdf stack's `exp(eta − L)` terms:
-    /// scaling one stack but not the other breaks the documented
-    /// `H_scaled = exp(−L)·H_exact` contract on every censored or
-    /// left-truncated row (their curvature would carry an extra `exp(L)`),
-    /// corrupting the `logdet(H_exact) = logdet(H_scaled) + p·L` correction —
-    /// and lets an unscaled `exp(eta)` overflow drop censored rows the pdf
-    /// path would have kept.  The function value (`-exp(eta)` = `log S`) is
-    /// returned unshifted, exactly like the pdf value channel.
-    /// `deriv_log_scale` is only ever nonzero for CLogLog
-    /// (see `hessian_deriv_log_rescale`), so the other links ignore it,
-    /// mirroring the pdf evaluator.
-    pub(crate) fn exact_survival_neglog_derivatives_fourth_rescaled(
-        inverse_link: &InverseLink,
-        eta: f64,
-        deriv_log_scale: f64,
-    ) -> Result<(f64, f64, f64, f64, f64), String> {
-        match inverse_link {
-            InverseLink::Standard(StandardLink::Probit) => {
-                let (log_s, r, dr, ddr, dddr) = probit_log_survival_and_ratio_derivatives(eta);
-                Ok((log_s, r, dr, ddr, dddr))
-            }
-            InverseLink::Standard(StandardLink::Logit) => {
-                let mu = gam_solve::mixture_link::component_inverse_link_jet(
-                    gam_problem::LinkComponent::Logit,
-                    eta,
-                )
-                .mu;
-                let w = mu * (1.0 - mu);
-                Ok((
-                    -softplus(eta),
-                    mu,
-                    w,
-                    w * (1.0 - 2.0 * mu),
-                    w * (1.0 - 6.0 * w),
-                ))
-            }
-            InverseLink::Standard(StandardLink::CLogLog) => {
-                let t_val = eta.exp(); // for function value (may be Inf)
-                let t_deriv = (eta - deriv_log_scale).exp(); // for derivatives
-                Ok((-t_val, t_deriv, t_deriv, t_deriv, t_deriv))
-            }
-            InverseLink::Standard(StandardLink::Identity) => {
-                let s = 1.0 - eta;
-                if !(s.is_finite() && s > 0.0) {
-                    return Err(SurvivalLocationScaleError::NumericalFailure {
-                        reason: format!("identity-link survival invalid at eta={eta}: S={s}"),
-                    }
-                    .into());
-                }
-                let inv = s.recip();
-                Ok((s.ln(), inv, inv * inv, 2.0 * inv.powi(3), 6.0 * inv.powi(4)))
-            }
-            _ => {
-                let jet = inverse_link_jet_for_inverse_link(inverse_link, eta)
-                    .map_err(|e| format!("inverse link evaluation failed at eta={eta}: {e}"))?;
-                let s = inverse_link_survival_probvalue(inverse_link, eta);
-                if !(s.is_finite() && s > 0.0 && s <= 1.0) {
-                    return Err(SurvivalLocationScaleError::NumericalFailure { reason: format!(
-                        "inverse-link survival probability must lie in (0,1], got {s} at eta={eta}"
-                    ) }.into());
-                }
-                let fppp = inverse_link_pdfthird_derivative_for_inverse_link(inverse_link, eta)
-                    .map_err(|e| {
-                        format!("inverse link third-derivative evaluation failed at eta={eta}: {e}")
-                    })?;
-                Ok(Self::neglog_survival_stack_from_pdf_jet(
-                    s, jet.d1, jet.d2, jet.d3, fppp,
-                ))
-            }
-        }
-    }
-
-    /// Fused CLogLog evaluator for the exit-row pair: returns the
-    /// `(log_s, r, dr, ddr, dddr)` survival tuple and the
-    /// `(logphi, d1, d2, d3, d4)` log-pdf tuple while computing the two
-    /// expensive `exp` calls once.  This duplicates the CLogLog branches of
-    /// `exact_survival_neglog_derivatives_fourth_rescaled` and
-    /// `exact_log_pdf_derivatives_rescaled` to share their work.
-    #[inline]
-    pub(crate) fn clglog_exit_pair(
-        u1: f64,
-        deriv_log_scale: f64,
-    ) -> ((f64, f64, f64, f64, f64), (f64, f64, f64, f64, f64)) {
-        let t_val = u1.exp();
-        let t_deriv = (u1 - deriv_log_scale).exp();
-        let deriv_scale = (-deriv_log_scale).exp();
-        // Survival ratio derivatives share the same rescale as the pdf stack so
-        // event and censored rows stay on one uniform exp(-L) Hessian scaling.
-        let surv = (-t_val, t_deriv, t_deriv, t_deriv, t_deriv);
-        let logpdf = (
-            u1 - t_val,
-            deriv_scale - t_deriv,
-            -t_deriv,
-            -t_deriv,
-            -t_deriv,
-        );
-        (surv, logpdf)
-    }
-
-    /// Exact `log(x)` value and first four derivatives on the positive domain.
-    pub(crate) fn logwith_derivatives_positive(x: f64) -> (f64, f64, f64, f64, f64) {
-        assert!(
-            x.is_finite() && x > 0.0,
-            "log derivative kernel requires finite positive x: x={x}"
-        );
-        let inv = 1.0 / x;
-        (
-            x.ln(),
-            inv,
-            -inv * inv,
-            2.0 * inv * inv * inv,
-            -6.0 * inv * inv * inv * inv,
-        )
-    }
-
-    /// `log g` continued below the modelling floor by its own Taylor series.
-    ///
-    /// The event Jacobian `g = dη/dt` must be positive for the model to be a
-    /// model at all, and `log g` is neither bounded nor resolved as `g → 0`:
-    /// `g` is reconstructed by a compensated difference `d_raw + qdot` whose
-    /// own resolution is `roundoff_slack`. `derivative_guard` is the declared
-    /// modelling floor for that quantity — the same constant
-    /// `build_time_derivative_guard_constraints` uses as the right-hand side of
-    /// the time block's linear feasibility cone — so it is the natural knot.
-    ///
-    /// Before gam#2695 the floor was applied to `g` and the whole derivative
-    /// tower was then read at the FLOORED value, so on a floored row `log g`
-    /// was constant in β while `d_log_g = 1/guard` reported a slope of `1e6`
-    /// and `d2_log_g = -1/guard²` a curvature of `-1e12`. That is a value on
-    /// one surface and a derivative on another: a trust-region model built on
-    /// it cannot have `actual/(rhs·δ) → 1` at any step size, which is the
-    /// fault class gam#2714 established and gam#2695 measures. The sibling
-    /// Royston–Parmar arm states the same contract explicitly —
-    /// `survival/base.rs`'s `stabilized_structural_derivative` returns the
-    /// clamp's own slope and says "every consumer that differentiates through
-    /// the structural derivative MUST scale its derivative-channel terms by
-    /// `slope`" — and resolves it with a zero-slope clamp.
-    ///
-    /// A continuation is that same contract with a differentiable branch:
-    ///
-    /// ```text
-    ///     Λ(g) = ln g                                          for g ≥ guard
-    ///     Λ(g) = ln(guard) + x − x²/2 + x³/3 − x⁴/4            for g < guard
-    ///     x    = (g − guard)/guard   (so x ≤ 0 on that branch)
-    /// ```
-    ///
-    /// with the returned tower being that polynomial's own derivatives. Four
-    /// properties make it the right object here, and none of them needs a
-    /// tolerance:
-    ///
-    /// * **Exact on the modelled feasible set.** `Λ ≡ ln` for `g ≥ guard`,
-    ///   bit-identical, so no fit that never reaches the floor changes at all.
-    /// * **Continuous to fourth order at the knot.** The polynomial is the
-    ///   degree-4 Taylor expansion of `ln` about `guard`, so all five returned
-    ///   quantities agree with `logwith_derivatives_positive(guard)` exactly.
-    /// * **Strictly increasing and strictly concave below it.**
-    ///   `Λ' = (1/guard)(1 − x + x² − x³) ≥ 1/guard > 0` and
-    ///   `Λ'' = (1/guard²)(−1 + 2x − 3x²) ≤ −1/guard² < 0` for every `x ≤ 0`
-    ///   (the quadratic has no real roots), so the Newton model stays a
-    ///   descent model on a concave branch.
-    /// * **It keeps pushing back.** A flat clamp makes the likelihood at
-    ///   `g = 0` equal to its value at the guard, i.e. it PAYS the fit to sit
-    ///   outside the feasible region; the continuation falls away from the knot
-    ///   and the gradient there is the barrier's own.
-    pub(crate) fn log_with_derivatives_guarded(
-        g: f64,
-        guard: f64,
-    ) -> (f64, f64, f64, f64, f64) {
-        if g >= guard {
-            return Self::logwith_derivatives_positive(g);
-        }
-        let inv = 1.0 / guard;
-        let x = (g - guard) * inv;
-        let x2 = x * x;
-        let x3 = x2 * x;
-        let inv2 = inv * inv;
-        (
-            guard.ln() + x - 0.5 * x2 + x3 / 3.0 - 0.25 * x3 * x,
-            inv * (1.0 - x + x2 - x3),
-            inv2 * (-1.0 + 2.0 * x - 3.0 * x2),
-            inv2 * inv * (2.0 - 6.0 * x),
-            inv2 * inv2 * (-6.0),
-        )
+        let dynamic = self.build_dynamic_geometry(block_states)?;
+        let partials = self.link_shape_partials(&dynamic, axis, axes)?;
+        let parts = |row: usize| Ok(Some(partials[row]));
+        let drift = if self.has_wiggle() {
+            hessian_along::<SLS_WIGGLE_K, _>(&self.wiggle_channels_of(&dynamic, parts)?, d)
+        } else {
+            hessian_along::<SLS_ROW_K, _>(&self.plain_channels_of(&dynamic, parts)?, d)
+        };
+        drift.map(Some)
     }
 
     /// The predictor state of `row` in `dynamic`: the one construction every
@@ -4108,491 +2296,6 @@ impl SurvivalLocationScaleFamily {
             self.entry_active[row],
         )
     }
-
-    #[inline]
-    pub(crate) fn validated_event_target(&self, row: usize) -> Result<f64, String> {
-        let d = self.y[row];
-        if !(d.is_finite() && (0.0..=1.0).contains(&d)) {
-            return Err(SurvivalLocationScaleError::ConstraintViolation {
-                reason: format!(
-                    "survival location-scale event target must lie in [0,1] at row {row}, got {d}"
-                ),
-            }
-            .into());
-        }
-        Ok(d)
-    }
-
-    pub(crate) fn exact_row_kernel(
-        &self,
-        row: usize,
-        state: SurvivalPredictorState,
-    ) -> Result<Option<SurvivalExactRowKernel>, String> {
-        self.exact_row_kernel_rescaled(row, state, 0.0)
-    }
-
-    /// Like [`Self::exact_row_kernel`] but with a log-scale shift on the
-    /// derivative magnitudes, propagated to the survival/pdf derivative
-    /// functions.  Used by the logdet Hessian path to avoid overflow.
-    pub(crate) fn exact_row_kernel_rescaled(
-        &self,
-        row: usize,
-        state: SurvivalPredictorState,
-        deriv_log_scale: f64,
-    ) -> Result<Option<SurvivalExactRowKernel>, String> {
-        Self::exact_row_kernel_from_parts(
-            &self.inverse_link,
-            self.derivative_guard,
-            self.w[row],
-            self.y[row],
-            row,
-            state,
-            deriv_log_scale,
-        )
-    }
-
-    /// Cancellation-free `(log f(u1) − log S(u0), log S(u1) − log S(u0))`.
-    ///
-    /// In the far tail the two log stacks are each astronomically large while
-    /// their true difference is moderate — for a left-truncated event row with
-    /// entry == exit the exact value is `log hazard(u0)` — so the naked
-    /// difference of the rounded stacks is pure roundoff (observed ~1e285
-    /// noise at |log S| ~ 6.7e300, #2335). Pair the terms analytically:
-    /// `log f(u1) − log S(u0) = ln r(u0) + [log φ(u1) − log φ(u0)]` with the
-    /// pdf-log increment in closed form per link, and `δu = u1 − u0` supplied
-    /// from the channel differences so identical entry/exit channels give an
-    /// exact zero. When `r(u0)` underflows, `log S(u0)` is itself ≈ 0 and the
-    /// naked difference is cancellation-free, so it is used directly; the
-    /// same holds for every link without a closed-form increment (their
-    /// survival values are bounded into (0,1], keeping both logs moderate).
-    /// Assumes the monotone contract `u1 ≥ u0` (exit index at or after the
-    /// entry index) the row kernel's monotonicity guard enforces.
-    fn stable_exit_entry_log_pairs(
-        inverse_link: &InverseLink,
-        u0: f64,
-        u1: f64,
-        delta_u: f64,
-        log_s0: f64,
-        log_s1: f64,
-        logphi1: f64,
-        r0: f64,
-        r1: f64,
-    ) -> (f64, f64) {
-        if matches!(inverse_link, InverseLink::Standard(StandardLink::CLogLog)) {
-            // log S = −e^u, log f = u − e^u: fully closed forms in the
-            // indices. (The r stacks carry the CLogLog `exp(−L)` derivative
-            // rescale, so they must not enter the value channel here.)
-            let growth = if delta_u == 0.0 {
-                0.0
-            } else {
-                u0.exp() * delta_u.exp_m1()
-            };
-            return (u1 - growth, -growth);
-        }
-        let dlogphi = match inverse_link {
-            InverseLink::Standard(StandardLink::Probit) => {
-                if delta_u == 0.0 {
-                    // Guard 0·(u0 + u1): the sum may round to ±inf.
-                    Some(0.0)
-                } else {
-                    // log φ(u1) − log φ(u0) = −(u1² − u0²)/2.
-                    Some(-(0.5 * delta_u) * (u0 + u1))
-                }
-            }
-            InverseLink::Standard(StandardLink::Logit) => {
-                // log φ(u) = −softplus(u) − softplus(−u).
-                Some(softplus_diff(u0, u1) + softplus_diff(-u0, -u1))
-            }
-            // Identity-link pdf is constant 1: log φ ≡ 0.
-            InverseLink::Standard(StandardLink::Identity) => Some(0.0),
-            _ => None,
-        };
-        match dlogphi {
-            Some(dphi) => {
-                let r0_ok = r0.is_finite() && r0 >= f64::MIN_POSITIVE;
-                let r1_ok = r1.is_finite() && r1 >= f64::MIN_POSITIVE;
-                let event = if r0_ok {
-                    r0.ln() + dphi
-                } else {
-                    logphi1 - log_s0
-                };
-                let censor = if r0_ok && r1_ok {
-                    (r0.ln() - r1.ln()) + dphi
-                } else {
-                    log_s1 - log_s0
-                };
-                (event, censor)
-            }
-            None => (logphi1 - log_s0, log_s1 - log_s0),
-        }
-    }
-
-    /// Whether every residual-distribution stack of this link has the closed
-    /// form [`Self::exact_row_kernel_fifth_from_parts`] extends through the
-    /// fifth derivative. The parameterized links served by the generic pdf-jet
-    /// dispatch have no certified fifth pdf derivative.
-    pub(crate) fn inverse_link_has_fifth_derivative_stacks(inverse_link: &InverseLink) -> bool {
-        matches!(
-            inverse_link,
-            InverseLink::Standard(
-                StandardLink::Probit
-                    | StandardLink::Logit
-                    | StandardLink::CLogLog
-                    | StandardLink::LogLog
-                    | StandardLink::Cauchit
-                    | StandardLink::Identity
-            )
-        )
-    }
-
-    /// The fifth derivative of each residual-distribution stack at the indices
-    /// [`Self::exact_row_kernel_from_parts`] evaluates through the fourth, under
-    /// the same derivative log-rescale: `−(log S)⁽⁵⁾` at `u0` and `u1`, the
-    /// log-density's fifth derivative at `u1`, and the fifth derivative of the
-    /// guarded `log g`. `None` for a link without closed-form fifth stacks.
-    ///
-    /// Per link, continuing each fourth-order tower one step:
-    /// probit `ddddr = d⁵ log Φ(−u)`, `(log φ)⁽⁵⁾ = 0`; logit
-    /// `ddddr = w(1 − 2μ)(1 − 12w)`, `(log φ)⁽⁵⁾ = −2w(1 − 2μ)(1 − 12w)`;
-    /// cloglog `ddddr = e^{u − L}`, `(log f)⁽⁵⁾ = −e^{u − L}`; identity
-    /// `ddddr = 24/(1 − u)⁵`, `(log φ)⁽⁵⁾ = 0`; loglog and cauchit
-    /// `ddddr = −(log(1 − F))⁽⁵⁾` from the Bernoulli tail kernels, with
-    /// `(log f)⁽⁵⁾ = e^{−u}` and `−48u(u⁴ − 10u² + 5)/(1 + u²)⁵` (#2903). The guarded `log g` continues
-    /// `ln` above the guard (`24/g⁵`) and a quartic below it (`0`).
-    pub(crate) fn exact_row_kernel_fifth_from_parts(
-        inverse_link: &InverseLink,
-        derivative_guard: f64,
-        state: &SurvivalPredictorState,
-        deriv_log_scale: f64,
-    ) -> Option<SlsFifthEntries> {
-        let u0 = state.h0 + state.q0;
-        let u1 = state.h1 + state.q1;
-        let (ddddr0, ddddr1, d5logphi1) = match inverse_link {
-            InverseLink::Standard(StandardLink::Probit) => (
-                gam_math::probability::normal_logcdf_derivatives_through_fifth(-u0)[5],
-                gam_math::probability::normal_logcdf_derivatives_through_fifth(-u1)[5],
-                0.0,
-            ),
-            InverseLink::Standard(StandardLink::Logit) => {
-                let fifth = |eta: f64| {
-                    let mu = gam_solve::mixture_link::component_inverse_link_jet(
-                        gam_problem::LinkComponent::Logit,
-                        eta,
-                    )
-                    .mu;
-                    let w = mu * (1.0 - mu);
-                    w * (1.0 - 2.0 * mu) * (1.0 - 12.0 * w)
-                };
-                let exit = fifth(u1);
-                (fifth(u0), exit, -2.0 * exit)
-            }
-            InverseLink::Standard(StandardLink::CLogLog) => {
-                let exit = (u1 - deriv_log_scale).exp();
-                ((u0 - deriv_log_scale).exp(), exit, -exit)
-            }
-            InverseLink::Standard(StandardLink::Identity) => {
-                let fifth = |eta: f64| {
-                    let inv = (1.0 - eta).recip();
-                    24.0 * inv.powi(5)
-                };
-                (fifth(u0), fifth(u1), 0.0)
-            }
-            InverseLink::Standard(link @ (StandardLink::LogLog | StandardLink::Cauchit)) => {
-                // `(−log S)⁽⁵⁾ = −(log(1 − F))⁽⁵⁾`, the fifth derivative of a Bernoulli
-                // failure's log-probability.
-                let neglog_survival_fifth = |eta: f64| {
-                    use gam_solve::mixture_link::{
-                        BernoulliSide, bernoulli_log_jet6_for_inverse_link,
-                    };
-                    bernoulli_log_jet6_for_inverse_link(inverse_link, eta, BernoulliSide::Failure)
-                        .ok()
-                        .map(|log_survival| -log_survival[4])
-                };
-                let d5logphi1 = if matches!(link, StandardLink::LogLog) {
-                    // log f = −u − e^{−u}.
-                    (-u1).exp()
-                } else {
-                    // log f = −ln π − ln(1 + u²), written in the tail-stable ratios
-                    // u/(1 + u²) and 1/(1 + u²).
-                    let (ratio, inv) = if u1.abs() <= 1.0 {
-                        let inv = (1.0 + u1 * u1).recip();
-                        (u1 * inv, inv)
-                    } else {
-                        let r = u1.recip();
-                        ((u1 + r).recip(), r * r / (1.0 + r * r))
-                    };
-                    let ratio_sq = ratio * ratio;
-                    let inv_sq = inv * inv;
-                    -48.0 * ratio * (ratio_sq * ratio_sq - 10.0 * ratio_sq * inv_sq + 5.0 * inv_sq * inv_sq)
-                };
-                (neglog_survival_fifth(u0)?, neglog_survival_fifth(u1)?, d5logphi1)
-            }
-            _ => return None,
-        };
-        // The same infinite-rate clamp the fourth-order builder applies before
-        // its guarded logarithm.
-        let g = if state.g == f64::INFINITY {
-            f64::MAX
-        } else if state.g == f64::NEG_INFINITY {
-            f64::MIN
-        } else {
-            state.g
-        };
-        let d5_log_g = if g >= derivative_guard {
-            let inv = g.recip();
-            24.0 * inv * inv * inv * inv * inv
-        } else {
-            0.0
-        };
-        Some(SlsFifthEntries {
-            ddddr0: if state.entry_active { ddddr0 } else { 0.0 },
-            ddddr1,
-            d5logphi1,
-            d5_log_g,
-        })
-    }
-
-    fn exact_row_kernel_from_parts(
-        inverse_link: &InverseLink,
-        derivative_guard: f64,
-        w: f64,
-        d: f64,
-        row: usize,
-        state: SurvivalPredictorState,
-        deriv_log_scale: f64,
-    ) -> Result<Option<SurvivalExactRowKernel>, String> {
-        if w <= 0.0 {
-            return Ok(None);
-        }
-        if !(d.is_finite() && (0.0..=1.0).contains(&d)) {
-            return Err(SurvivalLocationScaleError::ConstraintViolation {
-                reason: format!(
-                    "survival location-scale event target must lie in [0,1] at row {row}, got {d}"
-                ),
-            }
-            .into());
-        }
-        let u0 = state.h0 + state.q0;
-        let u1 = state.h1 + state.q1;
-
-        // A row entering at the origin has no `S(entry)` factor: its entry stack
-        // is the exact zero every consumer skips (#2695).
-        let (log_s0, r0, dr0, ddr0, dddr0) = if state.entry_active {
-            Self::exact_survival_neglog_derivatives_fourth_rescaled(
-                inverse_link,
-                u0,
-                deriv_log_scale,
-            )
-            .map_err(|e| {
-                format!("inverse-link survival evaluation failed at row {row} entry: {e}")
-            })?
-        } else {
-            (0.0, 0.0, 0.0, 0.0, 0.0)
-        };
-
-        // Fast path: for CLogLog the survival and log-pdf evaluators both need
-        // `exp(u1)`, and the PDF derivatives also need
-        // `exp(u1 - deriv_log_scale)`. Share that work when both are called
-        // back-to-back on the exit row.
-        let ((log_s1, r1, dr1, ddr1, dddr1), (logphi1, dlogphi1, d2logphi1, d3logphi1, d4logphi1)) =
-            if matches!(inverse_link, InverseLink::Standard(StandardLink::CLogLog)) {
-                Self::clglog_exit_pair(u1, deriv_log_scale)
-            } else {
-                let surv = Self::exact_survival_neglog_derivatives_fourth_rescaled(
-                    inverse_link,
-                    u1,
-                    deriv_log_scale,
-                )
-                .map_err(|e| {
-                    format!("inverse-link survival evaluation failed at row {row} exit: {e}")
-                })?;
-
-                let pdf =
-                    Self::exact_log_pdf_derivatives_rescaled(inverse_link, u1, deriv_log_scale)
-                        .map_err(|e| {
-                            format!("inverse-link log-pdf evaluation failed at row {row} exit: {e}")
-                        })?;
-                (surv, pdf)
-            };
-
-        // A positive-weight row must contribute its exact likelihood
-        // geometry. If a hazard/pdf derivative is not representable in f64
-        // (for example after survival underflow), silently excluding the row
-        // would change both the fitted objective and the outer gradient.
-        if !(r0.is_finite()
-            && dr0.is_finite()
-            && ddr0.is_finite()
-            && dddr0.is_finite()
-            && r1.is_finite()
-            && dr1.is_finite()
-            && ddr1.is_finite()
-            && dddr1.is_finite()
-            && dlogphi1.is_finite()
-            && d2logphi1.is_finite()
-            && d3logphi1.is_finite()
-            && d4logphi1.is_finite())
-        {
-            return Err(SurvivalLocationScaleError::NumericalFailure {
-                reason: format!(
-                    "survival location-scale derivatives are non-finite at positive-weight \
-                     row {row} (weight={w}, u0={u0:.6e}, u1={u1:.6e}); exact row geometry \
-                     is required"
-                ),
-            }
-            .into());
-        }
-
-        if !(derivative_guard.is_finite() && derivative_guard > 0.0) {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: format!(
-                    "survival location-scale derivative guard must be finite and positive, got {derivative_guard}"
-                ),
-            }
-            .into());
-        }
-        let guard = derivative_guard;
-        let mut g = state.g;
-        // Layer 4: NaN is a hard error (genuinely bad data or upstream logic
-        // bug).  ±inf is clamped to finite extremes so the guarded logarithm
-        // below has a finite argument; `-MAX` then trips the monotonicity
-        // refusal, which is the right verdict for an infinitely decreasing
-        // event Jacobian.
-        if g.is_nan() {
-            return Err(SurvivalLocationScaleError::NumericalFailure { reason: format!(
-                "survival location-scale time derivative is non-finite at row {row}: d_eta/dt={g}"
-            ) }.into());
-        }
-        if g == f64::INFINITY {
-            g = f64::MAX;
-        } else if g == f64::NEG_INFINITY {
-            g = f64::MIN;
-        }
-        // Adaptive roundoff slack for the monotonicity guard.
-        //
-        // `g` is now formed with a compensated subtraction, so the low-part
-        // residual from that subtraction is the primary estimate of how much
-        // rounding error the d_eta/dt reconstruction may have accumulated.
-        // The older state-scale heuristic remains as a floor for moderate
-        // inputs.
-        let legacy_slack = MONOTONICITY_GUARD_SLACK_REL
-            * (1.0
-                + state
-                    .h0
-                    .abs()
-                    .max(state.h1.abs())
-                    .max(state.q0.abs())
-                    .max(state.q1.abs()));
-        let roundoff_slack = state.g_roundoff_slack.max(legacy_slack);
-        // Monotonicity refusal. `d_raw` is structurally constrained, but the
-        // full event Jacobian is `g = d_raw + qdot` and the additive `qdot`
-        // channel from the threshold/log-σ time transform is unconstrained, so
-        // `g` is a near-cancellation whose own resolution is `roundoff_slack`.
-        // A `g` more negative than the modelling guard PLUS that resolution is
-        // a genuinely non-monotone state and cannot be confused with the
-        // feasible boundary the optimizer converged to; anything inside it is
-        // handled by the guarded logarithm below rather than by a substitution.
-        //
-        // The predicate is exactly the one in force before gam#2695: the three
-        // floors this replaces ran first and lifted every `g` above
-        // `-(guard + roundoff_slack)` to `guard`, so `g <= 0` fired here iff
-        // `g < -(guard + roundoff_slack)`. No state that was accepted becomes a
-        // refusal, and none that was refused becomes accepted.
-        let cancellation_floor = guard + roundoff_slack;
-        if g < -cancellation_floor {
-            return Err(SurvivalLocationScaleError::ConstraintViolation {
-                reason: format!(
-                    "survival location-scale monotonicity violated at row {row}: \
-                 d_eta/dt={g:.3e} <= 0 (lower_bound={guard:.3e}) \
-                 (operand_scale={:.3e}, roundoff_slack={roundoff_slack:.3e})",
-                    state.g_operand_scale
-                ),
-            }
-            .into());
-        }
-        let (log_g, d_log_g, d2_log_g, d3_log_g, d4_log_g) =
-            Self::log_with_derivatives_guarded(g, guard);
-
-        // δu from the channel differences, not from the rounded u's: identical
-        // entry/exit channels (a truncation-instant event) give an exact zero
-        // where `u1 − u0` at far-tail magnitudes cannot even represent the
-        // physical difference.
-        let delta_u = (state.h1 - state.h0) + (state.q1 - state.q0);
-        let (log_pdf1_minus_log_s0, log_s1_minus_log_s0) = if state.entry_active {
-            Self::stable_exit_entry_log_pairs(
-                inverse_link,
-                u0,
-                u1,
-                delta_u,
-                log_s0,
-                log_s1,
-                logphi1,
-                r0,
-                r1,
-            )
-        } else {
-            (logphi1, log_s1)
-        };
-
-        Ok(Some(SurvivalExactRowKernel {
-            w,
-            d,
-            log_s0,
-            r0,
-            dr0,
-            ddr0,
-            dddr0,
-            log_s1,
-            r1,
-            dr1,
-            ddr1,
-            dddr1,
-            logphi1,
-            dlogphi1,
-            d2logphi1,
-            d3logphi1,
-            d4logphi1,
-            log_pdf1_minus_log_s0,
-            log_s1_minus_log_s0,
-            log_g,
-            d_log_g,
-            d2_log_g,
-            d3_log_g,
-            d4_log_g,
-        }))
-    }
-
-    pub(crate) fn row_derivatives(
-        &self,
-        row: usize,
-        state: SurvivalPredictorState,
-    ) -> Result<Option<SurvivalRowDerivatives>, String> {
-        self.row_derivatives_rescaled(row, state, 0.0)
-    }
-
-    pub(crate) fn row_derivatives_rescaled(
-        &self,
-        row: usize,
-        state: SurvivalPredictorState,
-        deriv_log_scale: f64,
-    ) -> Result<Option<SurvivalRowDerivatives>, String> {
-        let Some(kernel) = self.exact_row_kernel_rescaled(row, state, deriv_log_scale)? else {
-            return Ok(None);
-        };
-        let channels = sls_outer_plan::<5>(&kernel).lower_index_derivative_channels();
-        let [nll_d1_q0, nll_d1_q1, nll_d1_qdot1] = channels.gradient;
-        let d1_q0 = -nll_d1_q0;
-        let d1_q1 = -nll_d1_q1;
-        let d1_qdot1 = -nll_d1_qdot1;
-        Ok(Some(SurvivalRowDerivatives {
-            ll: kernel.log_likelihood_at(&state),
-            d1_q0,
-            d1_q1,
-            d1_qdot1,
-            grad_time_eta_h0: d1_q0,
-            grad_time_eta_h1: d1_q1,
-            grad_time_eta_d: d1_qdot1,
-        }))
-    }
 }
 
 /// Scalar chain-rule derivatives of
@@ -4608,41 +2311,6 @@ pub(crate) fn q_chain_derivs_scalar(eta_t: f64, eta_ls: f64) -> (f64, f64, f64, 
 }
 
 #[cfg(test)]
-mod wiggle_jet_oracle_tests {
-    use super::*;
-
-    impl SurvivalLsWiggleRowKernel<'_> {
-        /// The jet oracle's order-two row program over [`sls_row_nll_wiggle`] at
-        /// this row's primaries and βw. Test-only: production reads the row
-        /// schedule ([`sls_wiggle_row_order2`]).
-        pub(crate) fn row_jet_order2<'arena>(
-            &self,
-            row: usize,
-            arena: &'arena DynamicJetArena,
-        ) -> Result<DynamicOrder2<'arena>, String> {
-            // The oracle is handed a row it is meant to differentiate, so a row
-            // with no exact kernel is a test-setup error here, not the
-            // structural zero production returns.
-            let (primaries, kernel) = self
-                .base
-                .row_nll_inputs_opt(row)?
-                .ok_or_else(|| format!("survival location-scale row {row} has no exact kernel"))?;
-            let dimension = self.primary_dimension();
-            let vars = arena.alloc_slice_fill_with(dimension, |a| {
-                let x = if a < SLS_ROW_K {
-                    primaries[a]
-                } else {
-                    self.betaw[a - SLS_ROW_K]
-                };
-                DynamicOrder2::variable(x, a, dimension, arena)
-            });
-            let basis = self.row_basis(row);
-            Ok(sls_row_nll_wiggle(vars, &kernel, self.pw, &basis))
-        }
-    }
-}
-
-#[cfg(test)]
 mod fifth_order_lowering_tests {
     use super::*;
 
@@ -4654,50 +2322,26 @@ mod fifth_order_lowering_tests {
     const C: f64 = 0.15;
     const W: f64 = 1.27;
 
-    fn kernel_at(point: &[f64; SLS_ROW_K], d: f64) -> (SurvivalExactRowKernel, SlsFifthEntries) {
+    fn kernel_at(point: &[f64; SLS_ROW_K], d: f64) -> SurvivalExactRowKernel {
         let [h0, h1, hdot, eta_t_exit, eta_t_entry, eta_t_deriv, eta_ls_exit, eta_ls_entry, eta_ls_deriv] =
             *point;
         let u0 = (h0 - eta_t_entry) * (-eta_ls_entry).exp();
-        let inv_sigma_exit = (-eta_ls_exit).exp();
-        let u1 = (h1 - eta_t_exit) * inv_sigma_exit;
+        let u1 = (h1 - eta_t_exit) * (-eta_ls_exit).exp();
         let g = hdot - eta_t_deriv - (h1 - eta_t_exit) * eta_ls_deriv;
-        let entry = (A * u0).exp();
-        let exit = (A * u1).exp();
-        let density = (B * u1).exp();
-        let inv_g = g.recip();
-        let kernel = SurvivalExactRowKernel {
-            w: W,
-            d,
-            log_s0: -entry,
-            r0: A * entry,
-            dr0: A.powi(2) * entry,
-            ddr0: A.powi(3) * entry,
-            dddr0: A.powi(4) * entry,
-            log_s1: -exit,
-            r1: A * exit,
-            dr1: A.powi(2) * exit,
-            ddr1: A.powi(3) * exit,
-            dddr1: A.powi(4) * exit,
-            logphi1: -density - C * u1 * u1,
-            dlogphi1: -B * density - 2.0 * C * u1,
-            d2logphi1: -B.powi(2) * density - 2.0 * C,
-            d3logphi1: -B.powi(3) * density,
-            d4logphi1: -B.powi(4) * density,
-            log_pdf1_minus_log_s0: -density - C * u1 * u1 + entry,
-            log_s1_minus_log_s0: -exit + entry,
-            log_g: g.ln(),
-            d_log_g: inv_g,
-            d2_log_g: -inv_g.powi(2),
-            d3_log_g: 2.0 * inv_g.powi(3),
-            d4_log_g: -6.0 * inv_g.powi(4),
+        let exponential = |rate: f64, u: f64| -> [f64; 6] {
+            std::array::from_fn(|order| rate.powi(order as i32) * (rate * u).exp())
         };
-        let fifth = SlsFifthEntries {
-            ddddr0: A.powi(5) * entry,
-            ddddr1: A.powi(5) * exit,
-            d5logphi1: -B.powi(5) * density,
-            d5_log_g: 24.0 * inv_g.powi(5),
-        };
-        (kernel, fifth)
+        let (entry, exit, density) = (exponential(A, u0), exponential(A, u1), exponential(B, u1));
+        let square = [C * u1 * u1, 2.0 * C * u1, 2.0 * C, 0.0, 0.0, 0.0];
+        SurvivalExactRowKernel {
+            u0: entry.map(|value| -W * value),
+            u1: std::array::from_fn(|order| {
+                W * (1.0 - d) * exit[order] + W * d * (density[order] + square[order])
+            }),
+            g: guarded_log_jet(g, f64::MIN_POSITIVE).map(|value| -W * d * value),
+            log_scale: W * d,
+            log_likelihood: 0.0,
+        }
     }
 
     /// #2677: the generated fifth order is the directional derivative of the
@@ -4712,13 +2356,12 @@ mod fifth_order_lowering_tests {
         let dir_v: [f64; SLS_ROW_K] = [-0.4, 0.6, 1.1, -0.2, 0.8, -0.7, 0.5, -0.9, 0.1];
         let dir_w: [f64; SLS_ROW_K] = [0.3, 0.5, -0.6, -0.9, 0.2, 0.4, 0.8, -0.5, -0.3];
         for d in [0.0, 1.0, 0.37] {
-            let (kernel, fifth) = kernel_at(&point, d);
-            let exact = sls_row_fifth_generated(&point, &kernel, &fifth, &dir_u, &dir_v, &dir_w);
+            let kernel = kernel_at(&point, d);
+            let exact = sls_row_fifth_generated(&point, &kernel, &dir_u, &dir_v, &dir_w);
             let fourth_at = |t: f64| {
                 let moved: [f64; SLS_ROW_K] =
                     std::array::from_fn(|axis| point[axis] + t * dir_w[axis]);
-                let (moved_kernel, _) = kernel_at(&moved, d);
-                sls_row_fourth_generated(&moved, &moved_kernel, &dir_u, &dir_v)
+                sls_row_fourth_generated(&moved, &kernel_at(&moved, d), &dir_u, &dir_v)
             };
             let h = 1.0e-3;
             let (plus2, plus, minus, minus2) =
@@ -4743,7 +2386,7 @@ mod fifth_order_lowering_tests {
                 "d={d}: the fifth contraction is too small ({largest:.3e}) for the agreement \
                  to say anything"
             );
-            let rotated = sls_row_fifth_generated(&point, &kernel, &fifth, &dir_w, &dir_u, &dir_v);
+            let rotated = sls_row_fifth_generated(&point, &kernel, &dir_w, &dir_u, &dir_v);
             for a in 0..SLS_ROW_K {
                 for b in 0..SLS_ROW_K {
                     let band = 1.0e-11 * exact[a][b].abs().max(1.0);
@@ -4760,1419 +2403,216 @@ mod fifth_order_lowering_tests {
 }
 
 #[cfg(test)]
-mod index_derivative_lowering_tests {
+mod row_lowering_tests {
     use super::*;
-
-    const U0: f64 = -0.37;
-    const U1: f64 = 0.41;
-    const G: f64 = 1.31;
-    const W: f64 = 1.27;
-
-    fn log_survival(u: f64) -> f64 {
-        -(0.7 * u).exp()
-    }
-
-    fn log_density(u: f64) -> f64 {
-        -(0.4 * u).exp() - 0.15 * u * u
-    }
-
-    fn analytic_kernel(d: f64) -> SurvivalExactRowKernel {
-        let exp0 = (0.7 * U0).exp();
-        let exp1 = (0.7 * U1).exp();
-        let density_exp = (0.4 * U1).exp();
-        SurvivalExactRowKernel {
-            w: W,
-            d,
-            log_s0: -exp0,
-            r0: 0.7 * exp0,
-            dr0: 0.49 * exp0,
-            ddr0: 0.343 * exp0,
-            dddr0: 0.2401 * exp0,
-            log_s1: -exp1,
-            r1: 0.7 * exp1,
-            dr1: 0.49 * exp1,
-            ddr1: 0.343 * exp1,
-            dddr1: 0.2401 * exp1,
-            logphi1: log_density(U1),
-            dlogphi1: -0.4 * density_exp - 0.3 * U1,
-            d2logphi1: -0.16 * density_exp - 0.3,
-            d3logphi1: -0.064 * density_exp,
-            d4logphi1: -0.0256 * density_exp,
-            log_pdf1_minus_log_s0: log_density(U1) - (-exp0),
-            log_s1_minus_log_s0: -exp1 - (-exp0),
-            log_g: G.ln(),
-            d_log_g: G.recip(),
-            d2_log_g: -G.recip().powi(2),
-            d3_log_g: 2.0 * G.recip().powi(3),
-            d4_log_g: -6.0 * G.recip().powi(4),
-        }
-    }
-
-    fn analytic_index_nll(point: [f64; 3], d: f64) -> f64 {
-        W * (log_survival(point[0])
-            - (1.0 - d) * log_survival(point[1])
-            - d * (log_density(point[1]) + point[2].ln()))
-    }
-
-    fn sample_shifted(point: [f64; 3], axis: usize, shift: f64, d: f64) -> f64 {
-        let mut shifted = point;
-        shifted[axis] += shift;
-        analytic_index_nll(shifted, d)
-    }
-
-    fn finite_difference_first(point: [f64; 3], axis: usize, d: f64) -> f64 {
-        let h = 1.0e-4;
-        (-sample_shifted(point, axis, 2.0 * h, d) + 8.0 * sample_shifted(point, axis, h, d)
-            - 8.0 * sample_shifted(point, axis, -h, d)
-            + sample_shifted(point, axis, -2.0 * h, d))
-            / (12.0 * h)
-    }
-
-    fn assert_fd_close(d: f64, order: usize, axis: usize, exact: f64, fd: f64) {
-        let tolerance = 2.0e-7;
-        let error = (exact - fd).abs();
-        assert!(
-            error <= tolerance * exact.abs().max(1.0),
-            "d={d} order={order} axis={axis}: exact={exact:.16e} fd={fd:.16e} error={error:.3e}"
-        );
-    }
-
-    #[test]
-    fn sls_index_sparse_lowering_matches_independent_fd_all_branches_932() {
-        let point = [U0, U1, G];
-        for d in [0.0, 1.0, 0.37] {
-            let channels =
-                sls_outer_plan::<5>(&analytic_kernel(d)).lower_index_derivative_channels();
-            for axis in 0..3 {
-                assert_fd_close(
-                    d,
-                    1,
-                    axis,
-                    channels.gradient[axis],
-                    finite_difference_first(point, axis, d),
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod row_order2_perf_tests {
-    /// MOVED here from the crate body by the ban rule: `#[cfg(test)]` on a
-    /// bare `fn` under `src/` is a dead_code-lint escape hatch and aborts the ROOT
-    /// build.rs, which fails EVERY root-crate target. Its only caller is `hand_fused`
-    /// below, so it belongs inside this already-`#[cfg(test)]` module.
-    /// Retired strongest-hand V/G/H schedule for the location-scale row. It remains
-    /// test-only as the non-abstracted performance opponent for the generated
-    /// whole-row [`sls_row_program_order2`] lowering.
-    #[inline(always)]
-    fn sls_row_vgh_fused(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]) {
-        let entry_exp = (-p[7]).exp();
-        let exit_exp = (-p[6]).exp();
-
-        let u0_value = kernel.w * kernel.log_s0;
-        let u0_first = -kernel.w * kernel.r0;
-        let u0_second = -kernel.w * kernel.dr0;
-
-        let censored_weight = kernel.w * (1.0 - kernel.d);
-        let event_weight = kernel.w * kernel.d;
-
-        // THE SAME CONTRACT AS PRODUCTION, which is what makes this a race and
-        // not a comparison of two different jobs. `sls_row_nll` — and the
-        // program emitted from it — gates each term on the term's OWN
-        // coefficient stack (`stack_is_exactly_zero`), never on the row weight.
-        // The two predicates differ on a real row: a censored row whose exit
-        // residual channels are all zero carries a nonzero weight and an
-        // exactly zero stack, and applying the chain rule to that zero stack
-        // against a far-tail index jet forms `0 * inf`. Gating on the weight
-        // there returns NaN where production and the generic tower both return
-        // a finite zero, so a weight-gated schedule is not one production could
-        // ship and its saving is the guard it is missing
-        // (`the_hand_carries_productions_activity_contract_932`).
-        //
-        // The ENTRY term is on that contract too, and was the one term still
-        // composed unconditionally: an UNTRUNCATED row carries an exactly zero
-        // `u0` stack with a nonzero weight, and its entry index jet overflows
-        // whenever `exp(-eta_ls_entry)` does. Production skips the term; a hand
-        // that composes it forms the same `0 * inf`
-        // (`every_inactive_sls_term_skips_overflowing_index_channels_932`).
-        let u0_active = u0_value != 0.0 || u0_first != 0.0 || u0_second != 0.0;
-        let mut value = 0.0;
-        if u0_active {
-            value += u0_value;
-        }
-
-        let mut u1_value = 0.0;
-        let mut u1_first = 0.0;
-        let mut u1_second = 0.0;
-        if censored_weight != 0.0 {
-            u1_value -= censored_weight * kernel.log_s1;
-            u1_first += censored_weight * kernel.r1;
-            u1_second += censored_weight * kernel.dr1;
-        }
-
-        let mut g_value = 0.0;
-        let mut g_first = 0.0;
-        let mut g_second = 0.0;
-        if event_weight != 0.0 {
-            u1_value -= event_weight * kernel.logphi1;
-            u1_first -= event_weight * kernel.dlogphi1;
-            u1_second -= event_weight * kernel.d2logphi1;
-            g_value = -event_weight * kernel.log_g;
-            g_first = -event_weight * kernel.d_log_g;
-            g_second = -event_weight * kernel.d2_log_g;
-        }
-        let u1_active = u1_value != 0.0 || u1_first != 0.0 || u1_second != 0.0;
-        let g_active = g_value != 0.0 || g_first != 0.0 || g_second != 0.0;
-        if u1_active {
-            value += u1_value;
-        }
-        if g_active {
-            value += g_value;
-        }
-
-        // The scale divides the whole residual (#2695): `u = (h − eta_t)·e^{−eta_ls}`
-        // and `du1/dt = e^{−eta_ls}·g` with `g = hdot − eta_t' − (h1 − eta_t)·eta_ls'`,
-        // whose `−eta_ls` enters the event log-density linearly.
-        let u0_value_index = (p[0] - p[4]) * entry_exp;
-        let u0_g0 = entry_exp;
-        let u0_g4 = -entry_exp;
-        let u0_g7 = -u0_value_index;
-        let residual_exit = p[1] - p[3];
-        let u1_value_index = residual_exit * exit_exp;
-        let u1_g1 = exit_exp;
-        let u1_g3 = -exit_exp;
-        let u1_g6 = -u1_value_index;
-        let g1 = -p[8];
-        let g3 = p[8];
-        let g8 = -residual_exit;
-        if g_active {
-            value += event_weight * p[6];
-        }
-
-        let mut gradient = [0.0; SLS_ROW_K];
-        if u0_active {
-            gradient[0] = u0_first * u0_g0;
-            gradient[4] = u0_first * u0_g4;
-            gradient[7] = u0_first * u0_g7;
-        }
-        if u1_active {
-            gradient[1] += u1_first * u1_g1;
-            gradient[3] += u1_first * u1_g3;
-            gradient[6] += u1_first * u1_g6;
-        }
-        if g_active {
-            gradient[1] += g_first * g1;
-            gradient[2] += g_first;
-            gradient[3] += g_first * g3;
-            gradient[5] -= g_first;
-            gradient[8] += g_first * g8;
-            gradient[6] += event_weight;
-        }
-
-        let mut hessian = [[0.0; SLS_ROW_K]; SLS_ROW_K];
-        macro_rules! symmetric {
-            ($i:expr, $j:expr, $value:expr) => {{
-                let channel = $value;
-                hessian[$i][$j] += channel;
-                if $i != $j {
-                    hessian[$j][$i] += channel;
-                }
-            }};
-        }
-
-        if u0_active {
-            symmetric!(0, 0, u0_second * u0_g0 * u0_g0);
-            symmetric!(0, 4, u0_second * u0_g0 * u0_g4);
-            symmetric!(0, 7, u0_second * u0_g0 * u0_g7 - u0_first * entry_exp);
-            symmetric!(4, 4, u0_second * u0_g4 * u0_g4);
-            symmetric!(4, 7, u0_second * u0_g4 * u0_g7 + u0_first * entry_exp);
-            symmetric!(7, 7, u0_second * u0_g7 * u0_g7 + u0_first * u0_value_index);
-        }
-
-        if u1_active {
-            symmetric!(1, 1, u1_second * u1_g1 * u1_g1);
-            symmetric!(1, 3, u1_second * u1_g1 * u1_g3);
-            symmetric!(1, 6, u1_second * u1_g1 * u1_g6 - u1_first * exit_exp);
-            symmetric!(3, 3, u1_second * u1_g3 * u1_g3);
-            symmetric!(3, 6, u1_second * u1_g3 * u1_g6 + u1_first * exit_exp);
-            symmetric!(6, 6, u1_second * u1_g6 * u1_g6 + u1_first * u1_value_index);
-        }
-
-        if g_active {
-            symmetric!(1, 1, g_second * g1 * g1);
-            symmetric!(1, 2, g_second * g1);
-            symmetric!(1, 3, g_second * g1 * g3);
-            symmetric!(1, 5, -g_second * g1);
-            symmetric!(1, 8, g_second * g1 * g8 - g_first);
-            symmetric!(2, 2, g_second);
-            symmetric!(2, 3, g_second * g3);
-            symmetric!(2, 5, -g_second);
-            symmetric!(2, 8, g_second * g8);
-            symmetric!(3, 3, g_second * g3 * g3);
-            symmetric!(3, 5, -g_second * g3);
-            symmetric!(3, 8, g_second * g3 * g8 + g_first);
-            symmetric!(5, 5, g_second);
-            symmetric!(5, 8, -g_second * g8);
-            symmetric!(8, 8, g_second * g8 * g8);
-        }
-
-        (value, gradient, hessian)
-    }
-    use super::*;
-    use gam_math::jet_scalar::{DynamicOneSeed, DynamicTwoSeed};
-
-    /// Test-local axis-mapped order-two scatter: the exact Faà di Bruno
-    /// composition `g[a_i] += f' q_i`, `H[a_i,a_j] += f' q_ij + f'' q_i q_j` of one
-    /// low-dimensional atom into the global `K` channels. [`sls_row_vgh_compiled`]
-    /// lowers through this copy, not through the production Hessian-pair scatter,
-    /// so its comparison against `dense` stays independent of production.
-    #[derive(Clone, Copy, Debug)]
-    struct MappedOrder2Accumulator<const K: usize> {
-        value: f64,
-        gradient: [f64; K],
-        hessian: [[f64; K]; K],
-    }
-
-    impl<const K: usize> MappedOrder2Accumulator<K> {
-        fn zero() -> Self {
-            Self {
-                value: 0.0,
-                gradient: [0.0; K],
-                hessian: [[0.0; K]; K],
-            }
-        }
-
-        /// Scatter `f(atom)` through an injective local-to-global axis map.
-        #[inline(always)]
-        fn add_composed<const N: usize, const H: usize, A: Order2AtomChannels<N>>(
-            &mut self,
-            atom: &A,
-            axes: [usize; N],
-            derivatives: [f64; 3],
-            value_add: bool,
-            gradient_add: [bool; N],
-            hessian_add: [bool; H],
-        ) {
-            assert!(H == N * (N + 1) / 2, "invalid mapped Hessian write shape");
-            assert!(N <= 128 && H <= 128, "mapped atom sparsity mask overflow");
-            assert!(
-                axes.iter().all(|&axis| axis < K),
-                "mapped atom axis must be within the global primary dimension"
-            );
-            assert!(
-                axes.iter()
-                    .enumerate()
-                    .all(|(i, axis)| !axes[..i].contains(axis)),
-                "mapped atom axes must be injective"
-            );
-
-            if value_add {
-                self.value += derivatives[0];
-            } else {
-                self.value = derivatives[0];
-            }
-            let mut packed = 0;
-            for local_i in 0..N {
-                let global_i = axes[local_i];
-                if A::GRADIENT_BITS & (1u128 << local_i) != 0 {
-                    let channel = derivatives[1] * atom.gradient_at(local_i);
-                    if gradient_add[local_i] {
-                        self.gradient[global_i] += channel;
-                    } else {
-                        self.gradient[global_i] = channel;
-                    }
-                }
-                for local_j in local_i..N {
-                    let global_j = axes[local_j];
-                    let inner_live = A::HESSIAN_BITS & (1u128 << packed) != 0;
-                    let outer_live = A::GRADIENT_BITS & (1u128 << local_i) != 0
-                        && A::GRADIENT_BITS & (1u128 << local_j) != 0;
-                    let channel = if inner_live {
-                        let inner = derivatives[1] * atom.hessian_at(local_i, local_j);
-                        if outer_live {
-                            inner
-                                + derivatives[2]
-                                    * atom.gradient_at(local_i)
-                                    * atom.gradient_at(local_j)
-                        } else {
-                            inner
-                        }
-                    } else if outer_live {
-                        derivatives[2] * atom.gradient_at(local_i) * atom.gradient_at(local_j)
-                    } else {
-                        packed += 1;
-                        continue;
-                    };
-                    if hessian_add[packed] {
-                        self.hessian[global_i][global_j] += channel;
-                        if global_i != global_j {
-                            self.hessian[global_j][global_i] += channel;
-                        }
-                    } else {
-                        self.hessian[global_i][global_j] = channel;
-                        if global_i != global_j {
-                            self.hessian[global_j][global_i] = channel;
-                        }
-                    }
-                    packed += 1;
-                }
-            }
-        }
-
-        fn into_channels(self) -> (f64, [f64; K], [[f64; K]; K]) {
-            (self.value, self.gradient, self.hessian)
-        }
-    }
-
-    // Ahead-of-time sparse jet lowering of `sls_row_nll` for the V/G/H
-    // channels — a mechanical oracle the release cell checks production
-    // against, not a production consumer (production is the whole-row
-    // generated program [`sls_row_vgh_generated`]). Lives in the test module
-    // that consumes it so no `#[cfg(test)]` sits on a src-level item (#780).
-    /// Ahead-of-time sparse jet lowering of [`sls_row_nll`] for the V/G/H
-    /// channels. The scalar index expressions and outer derivative plan above are
-    /// shared with every higher-order jet; only the execution representation
-    /// changes. Production runs the whole-row generated program
-    /// [`sls_row_vgh_generated`]; this lowering is a mechanical exactness
-    /// oracle, not a production consumer — hence test-gated.
-    #[inline(always)]
-    fn sls_row_vgh_compiled(
-        primary: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]) {
-        // These static atoms are symbolically differentiated and CSE'd at build
-        // time from the exact same `row_atom!` expressions used by the generic
-        // high-order jets. Only final live channels exist at runtime.
-        let u0 = sls_index_order2(
-            primary[SLS_U0_AXES[0]],
-            primary[SLS_U0_AXES[1]],
-            primary[SLS_U0_AXES[2]],
-        );
-        let u1 = sls_index_order2(
-            primary[SLS_U1_AXES[0]],
-            primary[SLS_U1_AXES[1]],
-            primary[SLS_U1_AXES[2]],
-        );
-        let g = sls_event_rate_order2(
-            primary[SLS_G_AXES[0]],
-            primary[SLS_G_AXES[1]],
-            primary[SLS_G_AXES[2]],
-            primary[SLS_G_AXES[3]],
-            primary[SLS_G_AXES[4]],
-        );
-        let plan = sls_outer_plan::<5>(kernel);
-        let truncate = |stack: [f64; 5]| [stack[0], stack[1], stack[2]];
-        let mut output = MappedOrder2Accumulator::zero();
-        output.add_composed(
-            &u0,
-            SLS_U0_AXES,
-            truncate(plan.u0),
-            false,
-            [false; 3],
-            [false; 6],
-        );
-        if let Some(stack) = plan.u1 {
-            output.add_composed(
-                &u1,
-                SLS_U1_AXES,
-                truncate(stack),
-                true,
-                [false; 3],
-                [false; 6],
-            );
-        }
-        if let Some(stack) = plan.g {
-            output.add_composed(
-                &g,
-                SLS_G_AXES,
-                truncate(stack),
-                true,
-                [true, false, true, false, false],
-                [
-                    true, false, true, false, false, false, false, false, false, true, false, false,
-                    false, false, false,
-                ],
-            );
-        }
-        // The event log-density's linear `−eta_ls` (#2695).
-        if plan.g_log_scale != 0.0 {
-            output.value += plan.g_log_scale * primary[6];
-            output.gradient[6] += plan.g_log_scale;
-        }
-        output.into_channels()
-    }
-
     use gam_math::jet_scalar::Order2;
-    use gam_math::nested_dual::JetField;
-
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
-    /// A censored FAR-TAIL row whose `u1` coefficient stack is EXACTLY zero
-    /// while its weight is not: `w > 0`, `d = 0`, the exit residual channels all
-    /// zero, and the exit log-scale far enough out that `exp(-eta_ls_exit)`
-    /// overflows. The batched lowering's own documentation names this row shape
-    /// — "a row's `u1` stack can be all-zero even though the row weight is
-    /// nonzero" — and it is the whole reason the program gates on the stack.
-    fn far_tail_zero_u1_stack_row() -> ([f64; SLS_ROW_K], SurvivalExactRowKernel) {
-        let (mut p, mut kernel) = fixture();
-        p[6] = -1000.0;
-        kernel.d = 0.0;
-        kernel.log_s1 = 0.0;
-        kernel.r1 = 0.0;
-        kernel.dr1 = 0.0;
-        kernel.ddr1 = 0.0;
-        kernel.dddr1 = 0.0;
-        (p, kernel)
-    }
+    type Channels = (f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]);
 
-    /// THE OPPONENT IS ON PRODUCTION'S CONTRACT, and this is the row that says
-    /// so. The timed cell below asserts production beats the strongest hand
-    /// schedule *of the same contract*; a hand that gated on the row weight
-    /// instead of the term's coefficient stack was not on that contract, and
-    /// the difference is not academic — on this row it applies the chain rule
-    /// to a zero stack against an overflowed index jet and returns `NaN` in
-    /// `gradient[3]` and `gradient[6]` where production and the independent
-    /// generic tower both return a finite zero. Measured before the fix:
-    ///
-    /// ```text
-    /// production g[1]=+0e0 g[3]=+0e0 g[6]=+0e0
-    /// hand       g[1]=+0e0 g[3]=NaN  g[6]=NaN
-    /// tower      g[1]=+0e0 g[3]=+0e0 g[6]=+0e0
-    /// ```
-    ///
-    /// So this pin is what keeps the race honest: if the opponent ever drops
-    /// the guard again to look faster, it fails here rather than winning a cell.
-    #[test]
-    fn the_hand_carries_productions_activity_contract_932() {
-        let (p, kernel) = far_tail_zero_u1_stack_row();
-        let production = sls_row_vgh_generated(&p, &kernel);
-        let opponent = hand_fused(&p, &kernel);
-        let tower = dense(&p, &kernel);
-        let all_finite = |channels: &(f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K])| {
-            channels.0.is_finite()
-                && channels.1.iter().all(|channel| channel.is_finite())
-                && channels.2.iter().flatten().all(|channel| channel.is_finite())
+    /// A row of weight 1.3 with made-up parts, for the event indicator `d`.
+    fn fixture(d: f64) -> ([f64; SLS_ROW_K], SurvivalExactRowKernel) {
+        let survival = [-1.1, -0.9, 0.4, -0.18, 0.08, -0.03];
+        let density = [-1.4, -0.6, -1.0, 0.0, 0.0, 0.0];
+        let kernel = SurvivalExactRowKernel {
+            u0: [-0.8, -0.7, 0.3, -0.12, 0.05, -0.02].map(|value| 1.3 * value),
+            u1: std::array::from_fn(|k| -1.3 * ((1.0 - d) * survival[k] + d * density[k])),
+            g: [-0.2, 1.4, -1.96, 5.488, -23.0496, 129.07776].map(|value| -1.3 * d * value),
+            log_scale: 1.3 * d,
+            log_likelihood: 0.0,
         };
-
-        // NON-VACUITY: the row must actually reach the regime the pin is about,
-        // or every assertion below is about an ordinary row.
-        assert!(
-            (-p[6]).exp().is_infinite(),
-            "the fixture must overflow the exit scale, or the 0*inf it guards cannot form"
-        );
-        assert!(
-            kernel.w * (1.0 - kernel.d) != 0.0,
-            "the row's censoring weight must be nonzero, or the two predicates agree here"
-        );
-
-        assert!(
-            all_finite(&production),
-            "production must not form 0*inf on a zero stack: {production:?}"
-        );
-        assert!(
-            all_finite(&tower),
-            "the generic tower is the independent oracle and must agree: {tower:?}"
-        );
-        assert!(
-            all_finite(&opponent),
-            "the timed opponent must carry production's activity contract, or the cell \
-             is racing two different jobs: {opponent:?}"
-        );
-        for axis in 0..SLS_ROW_K {
-            assert_eq!(
-                opponent.1[axis].to_bits(),
-                production.1[axis].to_bits(),
-                "opponent gradient[{axis}] {} vs production {}",
-                opponent.1[axis],
-                production.1[axis]
-            );
-        }
+        ([0.4, -0.7, 0.2, 0.8, -0.35, 0.11, -0.25, 0.31, -0.17], kernel)
     }
 
-    fn fixture() -> ([f64; SLS_ROW_K], SurvivalExactRowKernel) {
-        (
-            [0.4, -0.7, 0.2, 0.8, -0.35, 0.11, -0.25, 0.31, -0.17],
-            SurvivalExactRowKernel {
-                w: 1.3,
-                d: 1.0,
-                log_s0: -0.8,
-                r0: 0.7,
-                dr0: -0.3,
-                ddr0: 0.12,
-                dddr0: -0.05,
-                log_s1: -1.1,
-                r1: 0.9,
-                dr1: -0.4,
-                ddr1: 0.18,
-                dddr1: -0.08,
-                logphi1: -1.4,
-                dlogphi1: -0.6,
-                d2logphi1: -1.0,
-                d3logphi1: 0.0,
-                d4logphi1: 0.0,
-                log_pdf1_minus_log_s0: -1.4 - (-0.8),
-                log_s1_minus_log_s0: -1.1 - (-0.8),
-                log_g: -0.2,
-                d_log_g: 1.4,
-                d2_log_g: -1.96,
-                d3_log_g: 5.488,
-                d4_log_g: -23.0496,
-            },
-        )
-    }
-
-    fn dense(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
+    /// The row program over the generic dense tower.
+    fn dense(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
         let vars: [Order2<SLS_ROW_K>; SLS_ROW_K] =
             std::array::from_fn(|axis| Order2::variable(p[axis], axis));
-        let out = sls_row_nll(&vars, kernel).expect("dense row NLL");
-        out.into_channels()
+        sls_row_nll(&vars, kernel).into_channels()
+    }
+
+    fn assert_close(actual: f64, expected: f64, what: &str) {
+        let band = 1e-12 * actual.abs().max(expected.abs()).max(1.0);
+        assert!((actual - expected).abs() <= band, "{what}: {actual:+.16e} against {expected:+.16e}");
+    }
+
+    /// The generated value, gradient and Hessian and the packed Hessian pairs at `p`
+    /// against `expected`.
+    fn assert_lowerings(
+        p: &[f64; SLS_ROW_K],
+        kernel: &SurvivalExactRowKernel,
+        expected: &Channels,
+        what: &str,
+    ) {
+        let (value, gradient, hessian) = sls_row_vgh_generated(p, kernel);
+        assert_close(value, expected.0, &format!("{what}: value"));
+        for i in 0..SLS_ROW_K {
+            assert_close(gradient[i], expected.1[i], &format!("{what}: gradient[{i}]"));
+            for j in 0..SLS_ROW_K {
+                assert_close(hessian[i][j], expected.2[i][j], &format!("{what}: Hessian[{i},{j}]"));
+            }
+        }
+        let pairs = sls_row_hessian_pairs_compiled(p, kernel);
+        for (pair, (i, j)) in pairs.into_iter().zip(SLS_HESSIAN_PAIRS) {
+            assert_close(pair, expected.2[i][j], &format!("{what}: pair ({i},{j})"));
+        }
     }
 
     #[test]
-    fn every_inactive_sls_term_skips_overflowing_index_channels_932() {
-        for term in ["entry", "exit", "event"] {
-            let (mut p, mut kernel) = fixture();
-            assert!(kernel.w > 0.0);
-            match term {
-                "entry" => {
-                    kernel.log_s0 = 0.0;
-                    kernel.r0 = 0.0;
-                    kernel.dr0 = 0.0;
-                    kernel.ddr0 = 0.0;
-                    kernel.dddr0 = 0.0;
-                    p[4] = p[0].abs() + p[4].abs() + 1.0;
-                    p[7] = -1000.0;
-                    assert!((-p[7]).exp().is_infinite());
-                    assert_eq!((p[0] - p[4]) * (-p[7]).exp(), f64::NEG_INFINITY);
-                }
-                "exit" => {
-                    kernel.d = 0.0;
-                    kernel.log_s1 = 0.0;
-                    kernel.r1 = 0.0;
-                    kernel.dr1 = 0.0;
-                    kernel.ddr1 = 0.0;
-                    kernel.dddr1 = 0.0;
-                    p[6] = -1000.0;
-                    assert!((-p[6]).exp().is_infinite());
-                    assert!(sls_outer_plan::<3>(&kernel).u1.is_some());
-                }
-                "event" => {
-                    kernel.log_g = 0.0;
-                    kernel.d_log_g = 0.0;
-                    kernel.d2_log_g = 0.0;
-                    kernel.d3_log_g = 0.0;
-                    kernel.d4_log_g = 0.0;
-                    p[8] = f64::INFINITY;
-                    assert!(sls_outer_plan::<3>(&kernel).g.is_some());
-                }
-                _ => unreachable!(),
-            }
-            let expected = dense(&fixture().0, &kernel);
-            for (name, actual) in [
-                ("generated", sls_row_vgh_generated(&p, &kernel)),
-                ("hand", sls_row_vgh_fused(&p, &kernel)),
-                ("tower", dense(&p, &kernel)),
-            ] {
-                let check = |actual: f64, expected: f64, channel: &str| {
-                    let tolerance = 32.0 * f64::EPSILON * expected.abs().max(1.0);
-                    assert!(
-                        actual.is_finite() && (actual - expected).abs() <= tolerance,
-                        "{term} {name} {channel}: {actual} != {expected}"
-                    );
-                };
-                check(actual.0, expected.0, "value");
-                for i in 0..SLS_ROW_K {
-                    check(actual.1[i], expected.1[i], &format!("gradient[{i}]"));
-                    for j in 0..SLS_ROW_K {
-                        check(
-                            actual.2[i][j],
-                            expected.2[i][j],
-                            &format!("hessian[{i}][{j}]"),
-                        );
-                    }
-                }
-            }
+    fn the_generated_row_is_the_dense_towers_932() {
+        for d in [0.0, 0.37, 1.0] {
+            let (p, kernel) = fixture(d);
+            assert_lowerings(&p, &kernel, &dense(&p, &kernel), &format!("d={d}"));
         }
     }
 
-    fn compiled(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-        sls_row_vgh_compiled(p, kernel)
-    }
-
-    /// Direct sparse chain-rule schedule used only as the performance baseline.
-    /// This deliberately duplicates the calculus in test code so the generic
-    /// backend is compared with the strongest plausible hand implementation.
-    fn hand(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-        struct Index {
-            gradient: [f64; 9],
-            hessian: [[f64; 9]; 9],
-        }
-
-        // u0 = (h0 − eta_t_entry)·e^{−eta_ls_entry} (#2695).
-        let inv_entry = (-p[7]).exp();
-        let u0_value = (p[0] - p[4]) * inv_entry;
-        let mut u0 = Index {
-            gradient: [0.0; 9],
-            hessian: [[0.0; 9]; 9],
-        };
-        u0.gradient[0] = inv_entry;
-        u0.gradient[4] = -inv_entry;
-        u0.gradient[7] = -u0_value;
-        for (i, j, value) in [(0, 7, -inv_entry), (4, 7, inv_entry), (7, 7, u0_value)] {
-            u0.hessian[i][j] = value;
-            u0.hessian[j][i] = value;
-        }
-
-        // u1 = (h1 − eta_t_exit)·e^{−eta_ls_exit}.
-        let inv_exit = (-p[6]).exp();
-        let residual_exit = p[1] - p[3];
-        let u1_value = residual_exit * inv_exit;
-        let mut u1 = Index {
-            gradient: [0.0; 9],
-            hessian: [[0.0; 9]; 9],
-        };
-        u1.gradient[1] = inv_exit;
-        u1.gradient[3] = -inv_exit;
-        u1.gradient[6] = -u1_value;
-        for (i, j, value) in [(1, 6, -inv_exit), (3, 6, inv_exit), (6, 6, u1_value)] {
-            u1.hessian[i][j] = value;
-            u1.hessian[j][i] = value;
-        }
-
-        // du1/dt = e^{−eta_ls_exit}·g, g = hdot − eta_t' − (h1 − eta_t_exit)·eta_ls';
-        // the scale's −eta_ls_exit enters the event log-density linearly.
-        let mut g = Index {
-            gradient: [0.0; 9],
-            hessian: [[0.0; 9]; 9],
-        };
-        g.gradient[1] = -p[8];
-        g.gradient[2] = 1.0;
-        g.gradient[3] = p[8];
-        g.gradient[5] = -1.0;
-        g.gradient[8] = -residual_exit;
-        for (i, j, value) in [(1, 8, -1.0), (3, 8, 1.0)] {
-            g.hessian[i][j] = value;
-            g.hessian[j][i] = value;
-        }
-
+    /// The value, gradient and Hessian of `sls_row_program` as one would write them by hand.
+    /// The time transform and the location enter every index with opposite signs, so one
+    /// product serves both. A part that the row doesn't have is skipped, as in the program.
+    #[inline(always)]
+    fn by_hand(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
         let mut value = 0.0;
-        let mut gradient = [0.0; 9];
-        let mut hessian = [[0.0; 9]; 9];
-        let mut add = |index: &Index, stack: [f64; 3], scale: f64| {
-            value += stack[0] * scale;
-            let first = stack[1] * scale;
-            let second = stack[2] * scale;
-            for i in 0..9 {
-                gradient[i] += first * index.gradient[i];
-            }
-            for &(i, j) in &SLS_HESSIAN_PAIRS {
-                let channel =
-                    second * index.gradient[i] * index.gradient[j] + first * index.hessian[i][j];
-                hessian[i][j] += channel;
-                if i != j {
-                    hessian[j][i] += channel;
-                }
-            }
+        let mut gradient = [0.0; SLS_ROW_K];
+        let mut hessian = [[0.0; SLS_ROW_K]; SLS_ROW_K];
+        let mut set = |i: usize, j: usize, entry: f64| {
+            hessian[i][j] = entry;
+            hessian[j][i] = entry;
         };
-        add(&u0, [kernel.log_s0, -kernel.r0, -kernel.dr0], kernel.w);
-        let censored_weight = kernel.w * (1.0 - kernel.d);
-        if censored_weight != 0.0 {
-            add(
-                &u1,
-                [kernel.log_s1, -kernel.r1, -kernel.dr1],
-                -censored_weight,
-            );
+        let [part, first, second, ..] = kernel.u0;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let inv_sigma = (-p[7]).exp();
+            let index = (p[0] - p[4]) * inv_sigma;
+            let (slope, bend) = (first * inv_sigma, second * index + first);
+            let (square, mixed) = (second * inv_sigma * inv_sigma, bend * inv_sigma);
+            value += part;
+            gradient[0] = slope;
+            gradient[4] = -slope;
+            gradient[7] = -first * index;
+            set(0, 0, square);
+            set(0, 4, -square);
+            set(4, 4, square);
+            set(0, 7, -mixed);
+            set(4, 7, mixed);
+            set(7, 7, bend * index);
         }
-        let event_weight = kernel.w * kernel.d;
-        if event_weight != 0.0 {
-            add(
-                &u1,
-                [kernel.logphi1, kernel.dlogphi1, kernel.d2logphi1],
-                -event_weight,
-            );
-            let rate = [kernel.log_g, kernel.d_log_g, kernel.d2_log_g];
-            add(&g, rate, -event_weight);
-            if rate.iter().any(|value| *value != 0.0) {
-                value += event_weight * p[6];
-                gradient[6] += event_weight;
-            }
+        let residual = p[1] - p[3];
+        let (mut slope, mut square) = (0.0, 0.0);
+        let [part, first, second, ..] = kernel.u1;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let inv_sigma = (-p[6]).exp();
+            let index = residual * inv_sigma;
+            let bend = second * index + first;
+            let mixed = bend * inv_sigma;
+            value += part;
+            slope = first * inv_sigma;
+            square = second * inv_sigma * inv_sigma;
+            gradient[6] = -first * index;
+            set(1, 6, -mixed);
+            set(3, 6, mixed);
+            set(6, 6, bend * index);
+        }
+        let [part, first, second, ..] = kernel.g;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let rate = p[8];
+            let (by_rate, by_residual) = (second * rate, second * residual);
+            let mixed = by_rate * residual - first;
+            value += part;
+            slope -= first * rate;
+            square += by_rate * rate;
+            gradient[2] = first;
+            gradient[5] = -first;
+            gradient[8] = -first * residual;
+            set(1, 2, -by_rate);
+            set(2, 3, by_rate);
+            set(1, 5, by_rate);
+            set(3, 5, -by_rate);
+            set(1, 8, mixed);
+            set(3, 8, -mixed);
+            set(2, 2, second);
+            set(2, 5, -second);
+            set(5, 5, second);
+            set(2, 8, -by_residual);
+            set(5, 8, by_residual);
+            set(8, 8, by_residual * residual);
+        }
+        gradient[1] = slope;
+        gradient[3] = -slope;
+        set(1, 1, square);
+        set(1, 3, -square);
+        set(3, 3, square);
+        if kernel.log_scale != 0.0 {
+            value += kernel.log_scale * p[6];
+            gradient[6] += kernel.log_scale;
         }
         (value, gradient, hessian)
     }
 
-    /// Retired strongest-hand fused schedule, retained only as the
-    /// non-abstracted exactness and performance opponent.
-    fn hand_fused(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-        sls_row_vgh_fused(p, kernel)
-    }
-
-    /// #932 release speed gate for the location-scale row. Production is the
-    /// complete build-time symbolic lowering emitted from [`sls_row_program`];
-    /// the opponents are the retired strongest manually fused schedule and the
-    /// dense generic tower the lowering specialises. Both consume the same
-    /// frozen kernel. SPEC line 1 admits exact forward-mode AD "verified to
-    /// match or surpass hand-derived speed", so the hand cell is a
-    /// `not_slower` contract (a tie inside the paired resolution is a match;
-    /// #3319 measured 0.9945 at resolution 0.030). The dense tower is the
-    /// generic program the lowering exists to beat, so that cell is `faster`.
+    /// SPEC.md allows generated derivatives in the product where they are at least as fast
+    /// as hand-written ones: this row against [`by_hand`], timed in a release build.
     #[test]
-    fn release_measure_sls_compiled_vs_strongest_hand_932() {
-        let (p, kernel) = fixture();
-        let want = dense(&p, &kernel);
-        let compiled_result = compiled(&p, &kernel);
-        let generated_full_result = sls_row_vgh_generated(&p, &kernel);
-        let hand_result = hand(&p, &kernel);
-        let hand_fused_result = hand_fused(&p, &kernel);
-        let close = |a: f64, b: f64, label: &str| {
-            let tolerance = 1e-12 * a.abs().max(b.abs()).max(1.0);
-            assert!(
-                (a - b).abs() <= tolerance,
-                "{label}: {a:+.16e} vs {b:+.16e}"
-            );
-        };
-        close(compiled_result.0, want.0, "compiled value");
-        close(generated_full_result.0, want.0, "generated-full value");
-        close(hand_result.0, want.0, "hand value");
-        close(hand_fused_result.0, want.0, "fused-hand value");
-        for i in 0..SLS_ROW_K {
-            close(
-                compiled_result.1[i],
-                want.1[i],
-                &format!("compiled gradient[{i}]"),
-            );
-            close(
-                generated_full_result.1[i],
-                want.1[i],
-                &format!("generated-full gradient[{i}]"),
-            );
-            close(hand_result.1[i], want.1[i], &format!("hand gradient[{i}]"));
-            close(
-                hand_fused_result.1[i],
-                want.1[i],
-                &format!("fused-hand gradient[{i}]"),
-            );
-            for j in 0..SLS_ROW_K {
-                close(
-                    compiled_result.2[i][j],
-                    want.2[i][j],
-                    &format!("compiled Hessian[{i},{j}]"),
-                );
-                close(
-                    generated_full_result.2[i][j],
-                    want.2[i][j],
-                    &format!("generated-full Hessian[{i},{j}]"),
-                );
-                close(
-                    hand_result.2[i][j],
-                    want.2[i][j],
-                    &format!("hand Hessian[{i},{j}]"),
-                );
-                close(
-                    hand_fused_result.2[i][j],
-                    want.2[i][j],
-                    &format!("fused-hand Hessian[{i},{j}]"),
-                );
-            }
+    fn the_generated_row_is_as_fast_as_the_hand_written_one_932() {
+        for d in [0.0, 0.37, 1.0] {
+            let (p, kernel) = fixture(d);
+            assert_lowerings(&p, &kernel, &by_hand(&p, &kernel), &format!("by hand, d={d}"));
         }
-
-        // Exact event/censor endpoints are semantically active branches, not
-        // merely convenient benchmark inputs: the inactive derivative stack
-        // may be non-finite, so a fused schedule must never manufacture
-        // `0 * Inf`. Pin both endpoints to the generic program separately.
-        for d in [0.0, 1.0] {
-            let mut endpoint_kernel = kernel;
-            endpoint_kernel.d = d;
-            if d == 0.0 {
-                endpoint_kernel.logphi1 = f64::NAN;
-                endpoint_kernel.dlogphi1 = f64::NAN;
-                endpoint_kernel.d2logphi1 = f64::NAN;
-                endpoint_kernel.log_g = f64::NAN;
-                endpoint_kernel.d_log_g = f64::NAN;
-                endpoint_kernel.d2_log_g = f64::NAN;
-            } else {
-                endpoint_kernel.log_s1 = f64::NAN;
-                endpoint_kernel.r1 = f64::NAN;
-                endpoint_kernel.dr1 = f64::NAN;
-            }
-            let endpoint_want = dense(&p, &endpoint_kernel);
-            let endpoint_got = hand_fused(&p, &endpoint_kernel);
-            let endpoint_compiled = compiled(&p, &endpoint_kernel);
-            let endpoint_generated_full = sls_row_vgh_generated(&p, &endpoint_kernel);
-            close(endpoint_got.0, endpoint_want.0, "fused-hand endpoint value");
-            close(
-                endpoint_compiled.0,
-                endpoint_want.0,
-                "compiled endpoint value",
-            );
-            close(
-                endpoint_generated_full.0,
-                endpoint_want.0,
-                "generated-full endpoint value",
-            );
-            for i in 0..SLS_ROW_K {
-                close(
-                    endpoint_got.1[i],
-                    endpoint_want.1[i],
-                    &format!("fused-hand endpoint gradient d={d} [{i}]"),
-                );
-                close(
-                    endpoint_compiled.1[i],
-                    endpoint_want.1[i],
-                    &format!("compiled endpoint gradient d={d} [{i}]"),
-                );
-                close(
-                    endpoint_generated_full.1[i],
-                    endpoint_want.1[i],
-                    &format!("generated-full endpoint gradient d={d} [{i}]"),
-                );
-                for j in 0..SLS_ROW_K {
-                    close(
-                        endpoint_got.2[i][j],
-                        endpoint_want.2[i][j],
-                        &format!("fused-hand endpoint Hessian d={d} [{i},{j}]"),
-                    );
-                    close(
-                        endpoint_compiled.2[i][j],
-                        endpoint_want.2[i][j],
-                        &format!("compiled endpoint Hessian d={d} [{i},{j}]"),
-                    );
-                    close(
-                        endpoint_generated_full.2[i][j],
-                        endpoint_want.2[i][j],
-                        &format!("generated-full endpoint Hessian d={d} [{i},{j}]"),
-                    );
-                }
-            }
-        }
-
-        // Speed contract, release profile only (`SpeedGate::open` documents
-        // why). One arm call evaluates a batch of independent rows through
-        // `paired_timing::batched`: a single SLS row is ~40 ns, and the
-        // harness's per-call cost must stay far below the arm; the rows are
-        // independent, as production's are, so the batch measures throughput
-        // (a fold-chained batch measured the latency of one input's path and
-        // inverted verdicts). Each row perturbs entry log-scale `p[7]` by its
-        // own nudge and folds channels that depend on it, so no row is hoisted
-        // or merged. Both arms are outlined so they cross the same ABI.
-        // Production must match or surpass the strongest fused hand schedule
-        // it replaced (SPEC line 1), and beat the dense generic tower it
-        // specialises.
         if cfg!(debug_assertions) {
             return;
         }
-        let mut gate = SpeedGate::open("SLS-ROW-VGH-932");
-        const ROWS_PER_ARM: usize = 64;
+        // Outlined, so that both sides are called in the same way.
         #[inline(never)]
-        fn production_arm(
-            p: &[f64; SLS_ROW_K],
-            kernel: &SurvivalExactRowKernel,
-        ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
+        fn generated(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
             sls_row_vgh_generated(p, kernel)
         }
         #[inline(never)]
-        fn fused_arm(
-            p: &[f64; SLS_ROW_K],
-            kernel: &SurvivalExactRowKernel,
-        ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-            hand_fused(p, kernel)
+        fn written(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
+            by_hand(p, kernel)
         }
-        #[inline(never)]
-        fn dense_arm(
-            p: &[f64; SLS_ROW_K],
-            kernel: &SurvivalExactRowKernel,
-        ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-            dense(p, kernel)
+        type Row = fn(&[f64; SLS_ROW_K], &SurvivalExactRowKernel) -> Channels;
+        const ROWS_PER_CALL: usize = 64;
+        let mut gate = SpeedGate::open("SLS-ROW-VGH-932");
+        for (seed, d) in [(0x9320_5150, 0.0), (0x9320_5151, 1.0)] {
+            let (p, kernel) = fixture(d);
+            // Every row has an entry scale of its own, and the sum reads what depends on it.
+            let rows = |row: Row| {
+                batched(ROWS_PER_CALL, move |nudge: f64| {
+                    let mut p = p;
+                    p[7] += nudge;
+                    let (value, gradient, hessian) = row(&p, &kernel);
+                    value + gradient[4] + hessian[4][4] + hessian[4][7]
+                })
+            };
+            let timing = paired_interleaved(15, 5_000, seed, rows(generated), rows(written));
+            let what = format!("rows_per_call={ROWS_PER_CALL} event={d}");
+            gate.not_slower(&what, &timing, "generated", "written by hand");
         }
-        let batch = |evaluate: fn(&[f64; SLS_ROW_K], &SurvivalExactRowKernel) -> (f64, [f64; 9], [[f64; 9]; 9])| {
-            batched(ROWS_PER_ARM, move |nudge: f64| {
-                let mut perturbed = p;
-                perturbed[7] += nudge;
-                let (value, gradient, hessian) = evaluate(&perturbed, &kernel);
-                value + gradient[4] + hessian[4][4] + hessian[4][7]
-            })
-        };
-        let hand = paired_interleaved(
-            15,
-            5_000,
-            0x9320_5150,
-            batch(production_arm),
-            batch(fused_arm),
-        );
-        gate.not_slower(
-            &format!("rows_per_call={ROWS_PER_ARM} opponent=strongest_hand_fused"),
-            &hand,
-            "production",
-            "strongest_hand_fused",
-        );
-        let generic = paired_interleaved(
-            15,
-            5_000,
-            0x9320_5151,
-            batch(production_arm),
-            batch(dense_arm),
-        );
-        gate.faster(
-            &format!("rows_per_call={ROWS_PER_ARM} opponent=dense_tower"),
-            &generic,
-            "production",
-            "dense_tower",
-        );
         gate.finish();
     }
 
-    /// Assert that a warm reused arena does no allocator work. After one warm row
-    /// and a `reset`, the arena's reserved size must not change at any later
-    /// `reset` or over any of 64 later rows. The arena grows only by adding a
-    /// chunk, its only allocator call, and the compaction in
-    /// `DynamicJetArena::reset` fires once, on the first reset.
-    fn assert_warm_arena_does_no_allocator_work(
-        order: usize,
-        row: impl Fn(&DynamicJetArena, f64) -> f64,
-    ) {
-        let mut arena = DynamicJetArena::new();
-        let mut checksum = row(&arena, 0.0);
-        arena.reset();
-        checksum += row(&arena, 1e-18);
-        let warm = arena.allocated_bytes();
-        assert!(warm > 0, "order {order}: the warm arena reserved nothing");
-        for index in 0..64usize {
-            arena.reset();
-            assert_eq!(
-                arena.allocated_bytes(),
-                warm,
-                "order {order}: allocator work at reset, the warm arena's reserved size changed \
-                 before row {index}"
-            );
-            checksum += row(&arena, (index + 2) as f64 * 1e-18);
-            assert_eq!(
-                arena.allocated_bytes(),
-                warm,
-                "order {order}: allocator work in row {index} of a warm arena"
-            );
-        }
-        assert!(checksum.is_finite(), "order {order}: non-finite checksum");
-    }
-
-    /// Positive control for `assert_warm_arena_does_no_allocator_work`: a row
-    /// whose allocation doubles on every call must be refused, so a passing count
-    /// means the warm arena really did no allocator work.
+    /// A part that the row doesn't have must not meet its index, whose value and
+    /// derivatives overflow in the far tail (#2342).
     #[test]
-    #[should_panic(expected = "allocator work")]
-    fn warm_arena_count_refuses_a_row_that_grows_the_arena_932() {
-        let calls = std::cell::Cell::new(0u32);
-        assert_warm_arena_does_no_allocator_work(0, |arena, nudge| {
-            let len = 4096usize << calls.get();
-            calls.set(calls.get() + 1);
-            let slots = arena.alloc_slice_fill_with(len, |index| index as f64 + nudge);
-            slots[len - 1]
-        });
-    }
-
-    /// #932 release speed gate for the runtime-width SLS link/time-wiggle kernel
-    /// ([`SurvivalLsWiggleRowKernel`], primary width `KW = SLS_ROW_K + pw`). The
-    /// three ungated production lowerings over `sls_row_nll_wiggle` — the order-2
-    /// joint Hessian (`DynamicOrder2`, consumed by `hessian_dense`), the
-    /// directional third (`DynamicOneSeed`, consumed by
-    /// `directional_derivative_dense`), and the second-directional fourth
-    /// (`DynamicTwoSeed`, consumed by `second_directional_derivative_dense`) —
-    /// all run at RUNTIME width and reuse one arena across the row fold
-    /// (`acc.arena.reset()` per row).
-    ///
-    /// RACER CHOICE (documented per the #932 release-cell contract). The wiggle
-    /// family width is `pw`-runtime, so production STRUCTURALLY cannot lower into
-    /// a compile-time tower — that impossibility is the very premise of the
-    /// runtime packed jet. A padded fixed-width tower is only realizable here by
-    /// pinning `pw`, and racing `static_ns / dynamic_ns` would certify a
-    /// monomorphization production can never take (and whose inequality direction
-    /// is not a production property). The genuine engineering win the runtime
-    /// lowering carries over a naive dynamic implementation is arena
-    /// AMORTIZATION: `DynamicJetArena::reset` retains a single high-water chunk
-    /// so equal-or-smaller later rows need zero allocator traffic, whereas a
-    /// straightforward implementation allocates a fresh multi-chunk order-2 tape
-    /// every row. The `fresh_arena_over_reused = fresh_ns / reused_ns`
-    /// diagnostic isolates the value of arena reuse. It is deliberately not a
-    /// strongest-hand comparison or closure gate.
-    ///
-    /// The padded fixed-width tower is NOT discarded — it is the PARITY ORACLE.
-    /// `FixedRuntimeJet<Order2/OneSeed/TwoSeed<KW>, KW>` instantiates the SAME
-    /// generic `sls_row_nll_wiggle` at compile-time width `KW`, and the runtime
-    /// packed jet (production) must reproduce it channel-for-channel to `1e-11`
-    /// relative — proving the runtime-width lowering is numerically exact before
-    /// its speed is certified.
-    #[test]
-    fn release_measure_sls_wiggle_dynamic_jets_vs_padded_static_tower_932() {
-        use gam_math::jet_scalar::{FixedRuntimeJet, OneSeed, TwoSeed};
-
-        // Small runtime wiggle width so the padded static parity tower is a
-        // clean fixed `KW`; production runs this same expression at runtime `pw`.
-        const PW: usize = 3;
-        const KW: usize = SLS_ROW_K + PW;
-
-        let (p9, kernel) = fixture();
-        let betaw = [0.13_f64, -0.21, 0.07];
-        let mut p: [f64; KW] = [0.0; KW];
-        p[..SLS_ROW_K].copy_from_slice(&p9);
-        p[SLS_ROW_K..].copy_from_slice(&betaw);
-
-        // Per-row warp basis stacks `[B, B', B'', B''', B'''']` at the base entry
-        // (`b_u0`) and `[B, …, B''''']` at the exit (`b_u1`) index, one entry per
-        // wiggle column. Synthetic but finite; the parity oracle certifies the
-        // lowering, not these numbers.
-        let b_u0_0 = [0.20_f64, -0.15, 0.09];
-        let b_u0_1 = [-0.11_f64, 0.22, -0.07];
-        let b_u0_2 = [0.05_f64, -0.03, 0.14];
-        let b_u0_3 = [-0.08_f64, 0.06, -0.02];
-        let b_u0_4 = [0.03_f64, -0.05, 0.11];
-        let b_u1_0 = [0.17_f64, 0.12, -0.19];
-        let b_u1_1 = [-0.09_f64, 0.04, 0.13];
-        let b_u1_2 = [0.06_f64, -0.11, 0.03];
-        let b_u1_3 = [-0.04_f64, 0.08, -0.05];
-        // The fourth- and fifth-derivative slots carry real, DISTINCT values
-        // rather than a repeat or a zero: this oracle certifies that the dynamic
-        // and the padded static lowering agree on the WHOLE tower, so a slot
-        // holding the same number as its neighbour could hide a lowering reading
-        // the wrong one (gam#2695, which put the true fourth derivative where a
-        // literal was, and then the true fifth where `m₁`'s top slot was `0.0`).
-        let b_u1_4 = [0.07_f64, -0.02, 0.10];
-        let b_u1_5 = [-0.06_f64, 0.09, -0.03];
-        let basis = SlsWiggleRowBasis {
-            b_u0: [&b_u0_0, &b_u0_1, &b_u0_2, &b_u0_3, &b_u0_4],
-            b_u1: [&b_u1_0, &b_u1_1, &b_u1_2, &b_u1_3, &b_u1_4, &b_u1_5],
-        };
-
-        let dir_u: [f64; KW] = [
-            0.7, -1.3, 0.4, 0.6, -0.5, 0.9, -0.2, 0.3, -0.8, 0.5, -0.6, 0.2,
-        ];
-        let dir_v: [f64; KW] = [
-            -0.4, 0.6, 1.1, -0.2, 0.8, -0.7, 0.5, -0.9, 0.1, -0.3, 0.4, -0.5,
-        ];
-
-        let band = |a: f64, b: f64| 1e-11 * a.abs().max(b.abs()).max(1.0);
-
-        // --- Parity oracle, order 2: runtime packed Hessian == padded static. ---
-        let arena2 = DynamicJetArena::new();
-        let dyn2_vars =
-            arena2.alloc_slice_fill_with(KW, |a| DynamicOrder2::variable(p[a], a, KW, &arena2));
-        let dyn2 = sls_row_nll_wiggle(dyn2_vars, &kernel, PW, &basis);
-        let fix2_vars: Vec<FixedRuntimeJet<Order2<KW>, KW>> = (0..KW)
-            .map(|a| FixedRuntimeJet::from_inner(Order2::variable(p[a], a)))
-            .collect();
-        let fix2 = sls_row_nll_wiggle(&fix2_vars, &kernel, PW, &basis).into_inner();
-        assert!(
-            (dyn2.value() - fix2.value()).abs() <= band(dyn2.value(), fix2.value()),
-            "wiggle order-2 value: dynamic {:+.15e} vs padded-static {:+.15e}",
-            dyn2.value(),
-            fix2.value(),
-        );
-        for a in 0..KW {
-            for b in 0..KW {
-                let d = dyn2.h()[a * KW + b];
-                let s = fix2.h()[a][b];
-                assert!(
-                    (d - s).abs() <= band(d, s),
-                    "wiggle order-2 H[{a}][{b}]: dynamic {d:+.15e} vs padded-static {s:+.15e}"
-                );
+    fn every_inactive_sls_term_skips_overflowing_index_channels_932() {
+        let (rest, whole) = fixture(1.0);
+        let absent = [0.0; 6];
+        let no_event = SurvivalExactRowKernel { g: absent, log_scale: 0.0, ..whole };
+        let only_entry = SurvivalExactRowKernel { u1: absent, ..no_event };
+        let no_entry = SurvivalExactRowKernel { u0: absent, ..whole };
+        for (what, kernel, moved) in [
+            ("no entry", no_entry, vec![(4, 2.0), (7, -1000.0)]),
+            ("no exit", only_entry, vec![(6, -1000.0)]),
+            ("no event", no_event, vec![(8, f64::INFINITY)]),
+        ] {
+            let mut p = rest;
+            for (axis, value) in moved {
+                p[axis] = value;
             }
-        }
-
-        // --- Parity oracle, order 3: directional third contraction. ---
-        let arena3 = DynamicJetArena::new();
-        let dyn3_vars = arena3.alloc_slice_fill_with(KW, |a| {
-            DynamicOneSeed::seed_direction(p[a], a, dir_u[a], KW, &arena3)
-        });
-        let dyn3 = sls_row_nll_wiggle(dyn3_vars, &kernel, PW, &basis);
-        let dyn3_third = dyn3.contracted_third();
-        let fix3_vars: Vec<FixedRuntimeJet<OneSeed<KW>, KW>> = (0..KW)
-            .map(|a| FixedRuntimeJet::from_inner(OneSeed::seed_direction(p[a], a, dir_u[a])))
-            .collect();
-        let fix3_third = sls_row_nll_wiggle(&fix3_vars, &kernel, PW, &basis)
-            .into_inner()
-            .contracted_third();
-        for a in 0..KW {
-            for b in 0..KW {
-                let d = dyn3_third[a * KW + b];
-                let s = fix3_third[a][b];
-                assert!(
-                    (d - s).abs() <= band(d, s),
-                    "wiggle order-3 T[{a}][{b}]: dynamic {d:+.15e} vs padded-static {s:+.15e}"
-                );
+            let expected = dense(&rest, &kernel);
+            assert_lowerings(&p, &kernel, &expected, what);
+            let tower = dense(&p, &kernel);
+            assert_close(tower.0, expected.0, &format!("{what}: tower value"));
+            for (actual, expected) in tower.1.into_iter().zip(expected.1) {
+                assert_close(actual, expected, &format!("{what}: tower gradient"));
             }
-        }
-
-        // --- Parity oracle, order 4: second-directional fourth contraction. ---
-        let arena4 = DynamicJetArena::new();
-        let dyn4_vars = arena4.alloc_slice_fill_with(KW, |a| {
-            DynamicTwoSeed::seed(p[a], a, dir_u[a], dir_v[a], KW, &arena4)
-        });
-        let dyn4 = sls_row_nll_wiggle(dyn4_vars, &kernel, PW, &basis);
-        let dyn4_fourth = dyn4.contracted_fourth();
-        let fix4_vars: Vec<FixedRuntimeJet<TwoSeed<KW>, KW>> = (0..KW)
-            .map(|a| FixedRuntimeJet::from_inner(TwoSeed::seed(p[a], a, dir_u[a], dir_v[a])))
-            .collect();
-        let fix4_fourth = sls_row_nll_wiggle(&fix4_vars, &kernel, PW, &basis)
-            .into_inner()
-            .contracted_fourth();
-        for a in 0..KW {
-            for b in 0..KW {
-                let d = dyn4_fourth[a * KW + b];
-                let s = fix4_fourth[a][b];
-                assert!(
-                    (d - s).abs() <= band(d, s),
-                    "wiggle order-4 F[{a}][{b}]: dynamic {d:+.15e} vs padded-static {s:+.15e}"
-                );
-            }
-        }
-
-        // Arena reuse at orders 3 and 4 is asserted as an allocation count, in
-        // every profile, not timed. Timed, each order was a coin flip decided by
-        // per-process placement (the reused arena's one chunk lands at one
-        // address per process, the fresh arm's chunks wherever malloc places them
-        // each row), a larger effect than the saving itself: across fourteen runs
-        // the order-4 reused arm ranged 0.978–1.047 against a fresh arena per row
-        // with `wins` unanimous in both directions, and order 3 read 0.988, 1.005
-        // and 1.021 on three Speed Gates hosts.
-        assert_warm_arena_does_no_allocator_work(3, |arena, nudge| {
-            let mut pp = p;
-            pp[0] += nudge;
-            let vars = arena.alloc_slice_fill_with(KW, |a| {
-                DynamicOneSeed::seed_direction(pp[a], a, dir_u[a], KW, arena)
-            });
-            let out = sls_row_nll_wiggle(vars, &kernel, PW, &basis);
-            out.value() + out.contracted_third()[0]
-        });
-        assert_warm_arena_does_no_allocator_work(4, |arena, nudge| {
-            let mut pp = p;
-            pp[0] += nudge;
-            let vars = arena.alloc_slice_fill_with(KW, |a| {
-                DynamicTwoSeed::seed(pp[a], a, dir_u[a], dir_v[a], KW, arena)
-            });
-            let out = sls_row_nll_wiggle(vars, &kernel, PW, &basis);
-            out.value() + out.contracted_fourth()[0]
-        });
-
-        // Speed contract, release profile only (`SpeedGate::open` documents
-        // why): at order 2 the amortised reused arena (production) must beat a
-        // fresh arena per row, where the instrument resolves the saving. The
-        // nudge perturbs the first primary.
-        if cfg!(debug_assertions) {
-            return;
-        }
-        let mut gate = SpeedGate::open("SLS-WIGGLE-DYN-932");
-        let iterations = 5_000usize;
-
-        let mut prod_arena2 = DynamicJetArena::new();
-        let order2 = paired_interleaved(
-            15,
-            iterations,
-            0x9320_D1_02,
-            |nudge| {
-                let mut pp = p;
-                pp[0] += nudge;
-                prod_arena2.reset();
-                let vars = prod_arena2
-                    .alloc_slice_fill_with(KW, |a| DynamicOrder2::variable(pp[a], a, KW, &prod_arena2));
-                let out = sls_row_nll_wiggle(vars, &kernel, PW, &basis);
-                out.value() + out.g()[0] + out.h()[0]
-            },
-            |nudge| {
-                let mut pp = p;
-                pp[0] += nudge;
-                let fresh = DynamicJetArena::new();
-                let vars =
-                    fresh.alloc_slice_fill_with(KW, |a| DynamicOrder2::variable(pp[a], a, KW, &fresh));
-                let out = sls_row_nll_wiggle(vars, &kernel, PW, &basis);
-                out.value() + out.g()[0] + out.h()[0]
-            },
-        );
-        gate.faster("order=2", &order2, "reused_arena", "fresh_arena");
-        gate.finish();
-    }
-}
-#[cfg(test)]
-mod all_axes_third_tests {
-    use super::*;
-
-    #[test]
-    fn missing_fitted_state_is_a_typed_geometry_error() {
-        let error = require_fitted_block_geometry(&[], "offset geometry")
-            .expect_err("missing fitted state must not become zero geometry");
-        match error {
-            SurvivalLocationScaleError::InternalInvariant { reason } => {
-                assert!(reason.contains("fitted block state is missing"));
-            }
-            other => panic!("missing fitted state must be an internal invariant, got {other:?}"),
-        }
-    }
-}
-
-/// gam#2695 — the event Jacobian's floor and its derivative tower must be ONE
-/// function of `g = dη/dt`.
-///
-/// `exact_row_kernel_from_parts` floors `g` to `derivative_guard` on three
-/// branches and then reads `(log_g, d_log_g, d2_log_g, …)` from
-/// [`SurvivalLocationScaleFamily::logwith_derivatives_positive`] at the FLOORED
-/// `g`. Inside the floored band the row's log-likelihood is therefore CONSTANT
-/// in `qdot1` while the tower reports a slope of `1/guard` — a value on one
-/// surface and a derivative on another, of exactly the class #2714 established.
-///
-/// The consequence is #2695's headline: the joint-Newton RHS carries that slope
-/// into `predicted_reduction`, the accept test measures the flat value, and
-/// `actual/(rhs·δ)` cannot approach 1 under refinement no matter how small the
-/// step is (0 of 75 linear-dominated attempts within 50% of 1). The refutation
-/// this thread needed is a finite difference of the row's own value against the
-/// row's own analytic derivative at a state INSIDE the band — which no
-/// synthetic fixture built away from the boundary can reach.
-#[cfg(test)]
-mod event_jacobian_floor_consistency_2695_tests {
-    use super::*;
-
-    /// The production floor on this fixture's family (`gam-cli survival
-    /// --survival-likelihood location-scale` prints
-    /// "derivative floor 1.000e-6").
-    const GUARD: f64 = 1.0e-6;
-
-    /// One event row (`d = 1`), so the `log g` Jacobian term is live, with
-    /// `d_raw = 0` so `g` IS the `qdot1` coordinate and the finite difference
-    /// moves exactly the channel whose derivative is under test.
-    fn kernel_at(g: f64) -> SurvivalExactRowKernel {
-        let state = survival_predictor_state(-0.4, 0.3, 0.0, -0.2, 0.15, g, 0.0, true);
-        SurvivalLocationScaleFamily::exact_row_kernel_from_parts(
-            &InverseLink::Standard(StandardLink::Probit),
-            GUARD,
-            1.0,
-            1.0,
-            0,
-            state,
-            0.0,
-        )
-        .expect("probit row kernel builds at a finite interior state")
-        .expect("a positive-weight row yields a kernel")
-    }
-
-    /// `∂ℓ/∂qdot1` as the solver reads it: the third gradient channel of the
-    /// lowered row program, sign-flipped out of the NLL convention exactly as
-    /// [`SurvivalLocationScaleFamily::row_derivatives_rescaled`] does.
-    fn analytic_dll_dg(g: f64) -> f64 {
-        let kernel = kernel_at(g);
-        -sls_outer_plan::<5>(&kernel)
-            .lower_index_derivative_channels()
-            .gradient[2]
-    }
-
-    fn central_difference_dll_dg(g: f64, h: f64) -> f64 {
-        (kernel_at(g + h).log_likelihood() - kernel_at(g - h).log_likelihood()) / (2.0 * h)
-    }
-
-    /// The defect. `g = 0.4·guard` is strictly inside the second floor branch
-    /// (`0 < g < guard`), five orders above the compensated-difference
-    /// roundoff slack, so the band is entered on its own terms rather than on
-    /// a rounding accident.
-    #[test]
-    fn inside_the_floored_band_the_row_gradient_differentiates_the_row_value() {
-        let g = 0.4 * GUARD;
-        // The step is `eps^(1/3)` of the BAND's own scale (`guard`), not of a
-        // unit scale. The channel's third derivative there is `O(1/guard^3)`,
-        // so a unit-scaled step carries `h^2/6 * f'''` of pure truncation —
-        // measured at 0.1% of the derivative under test, which reads as a
-        // defect and is not one.
-        let cbrt_eps = f64::EPSILON.cbrt();
-        let h = cbrt_eps * GUARD;
-        let analytic = analytic_dll_dg(g);
-        let fd = central_difference_dll_dg(g, h);
-        // The matching central-difference floor: truncation plus roundoff at
-        // that step, scaled by the analytic magnitude.
-        let tol = 64.0 * cbrt_eps * cbrt_eps * (1.0 + analytic.abs());
-        assert!(
-            (fd - analytic).abs() <= tol,
-            "floored row: the value moves by {fd:.9e} per unit qdot1 while the \
-             derivative tower asserts {analytic:.9e} — a first-order \
-             disagreement of {:.3e}x that no step size can refine away",
-            if fd == 0.0 {
-                f64::INFINITY
-            } else {
-                analytic / fd
-            }
-        );
-    }
-}
-
-/// gam#2695 — the guarded logarithm's own contract.
-///
-/// [`SurvivalLocationScaleFamily::log_with_derivatives_guarded`] is the single
-/// source for the event-Jacobian log channel: the row value
-/// (`kernel.log_likelihood`), the block gradients
-/// (`evaluate_log_likelihood_and_block_gradients`) and the joint Hessian
-/// (`sls_row_nll_wiggle`, which composes the same five-entry stack) all read
-/// this one tower, so a defect here cannot be repaired at any one of them.
-/// These tests pin the four properties the derivation rests on.
-#[cfg(test)]
-mod guarded_log_channel_2695_tests {
-    use super::*;
-
-    const GUARD: f64 = 1.0e-6;
-
-    fn guarded(g: f64) -> (f64, f64, f64, f64, f64) {
-        SurvivalLocationScaleFamily::log_with_derivatives_guarded(g, GUARD)
-    }
-
-    /// Every entry of the tower is the derivative of the entry above it, on
-    /// the continued branch. This is the property whose absence IS #2695.
-    #[test]
-    fn the_tower_differentiates_itself_below_the_guard() {
-        let h = 1.0e-4 * GUARD;
-        for g in [0.9 * GUARD, 0.5 * GUARD, 0.1 * GUARD, 0.0, -0.5 * GUARD] {
-            let plus = guarded(g + h);
-            let minus = guarded(g - h);
-            let here = guarded(g);
-            let entries = [
-                ((plus.0 - minus.0) / (2.0 * h), here.1, "d/dg of value"),
-                ((plus.1 - minus.1) / (2.0 * h), here.2, "d/dg of d1"),
-                ((plus.2 - minus.2) / (2.0 * h), here.3, "d/dg of d2"),
-                ((plus.3 - minus.3) / (2.0 * h), here.4, "d/dg of d3"),
-            ];
-            for (fd, analytic, what) in entries {
-                assert!(
-                    (fd - analytic).abs() <= 1.0e-6 * (1.0 + analytic.abs()),
-                    "g={g:.3e}: {what} is {analytic:.9e} but a central difference gives \
-                     {fd:.9e}"
-                );
-            }
-        }
-    }
-
-    /// Strictly increasing and strictly concave below the knot, so the Newton
-    /// model on that branch is still a concave-descent model.
-    #[test]
-    fn the_continued_branch_is_increasing_and_concave() {
-        let mut previous = f64::NEG_INFINITY;
-        // Walk `g` UPWARD, from well below zero to the knot, so "increasing"
-        // is asserted in the direction it is claimed in.
-        for step in (0..=40).rev() {
-            let g = GUARD * (1.0 - 0.05 * f64::from(step));
-            let (value, d1, d2, _, _) = guarded(g);
-            assert!(
-                value > previous,
-                "the channel must increase with g; g={g:.3e} gave {value} after {previous}"
-            );
-            previous = value;
-            assert!(d1 > 0.0, "d1 must be positive at g={g:.3e}, got {d1:.6e}");
-            assert!(d2 < 0.0, "d2 must be negative at g={g:.3e}, got {d2:.6e}");
         }
     }
 }

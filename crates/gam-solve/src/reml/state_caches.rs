@@ -119,7 +119,7 @@ pub(crate) struct CriterionCorrection {
 
 /// Family-dependent derivative context shared by all assembly builders.
 pub(crate) struct DerivativeContext {
-    pub(crate) deriv_provider: Box<dyn super::reml_outer_engine::HessianDerivativeProvider>,
+    pub(crate) deriv_provider: Arc<dyn super::reml_outer_engine::HessianDerivativeProvider>,
     pub(crate) dispersion: super::reml_outer_engine::DispersionHandling,
     pub(crate) log_likelihood: f64,
 }

@@ -29,7 +29,7 @@ pub use crate::model_types::{Dispersion, EstimationError, PenaltySpec};
 use crate::pirls::{self, PirlsResult};
 use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::utils::row_mismatch_message;
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodScaleMetadata,
     LikelihoodSpec, LinkFunction, LogLikelihoodNormalization, LogSmoothingParamsView,

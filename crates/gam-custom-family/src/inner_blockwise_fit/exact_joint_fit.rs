@@ -728,7 +728,6 @@ struct Problem<'a, F> {
     ranges: Vec<(usize, usize)>,
     total_p: usize,
     total_n: usize,
-    use_workspace: bool,
     jeffreys_basis: Option<Array2<f64>>,
     /// Whether the Jeffreys information is the observed Hessian, so that one matrix serves both.
     shares_hessian: bool,
@@ -745,6 +744,37 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         PenalizedObjective::new(log_likelihood, self.total_n, penalty, phi)
     }
 
+    /// What the family computes once at `states` for all that is read there, if it does.
+    fn workspace(
+        &self,
+        states: &[ParameterBlockState],
+    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, CustomFamilyError> {
+        Ok(self.family.exact_newton_joint_hessian_workspace(states, self.specs)?)
+    }
+
+    /// The log-likelihood of a trial, with the workspace it was read off, where the step is
+    /// expected to be taken and will read its gradient there too. Any other trial is refused as
+    /// soon as its log-likelihood is certain to stay below `−highest`.
+    fn trial_log_likelihood(
+        &self,
+        states: &[ParameterBlockState],
+        highest: f64,
+        expected: bool,
+    ) -> Result<(f64, Option<Arc<dyn ExactNewtonJointHessianWorkspace>>), CustomFamilyError> {
+        let workspace = if expected { self.workspace(states)? } else { None };
+        if let Some(workspace) = workspace.as_ref()
+            && let Some(log_likelihood) = workspace.joint_log_likelihood_evaluation()?
+        {
+            return Ok((log_likelihood, Some(Arc::clone(workspace))));
+        }
+        let options =
+            BlockwiseFitOptions { early_exit_threshold: Some(highest), ..self.options.clone() };
+        self.family
+            .log_likelihood_only_with_options(states, &options)
+            .map(|log_likelihood| (log_likelihood, workspace))
+            .map_err(CustomFamilyError::trial_point)
+    }
+
     /// The iterate at `states`, with the `workspace` and Jeffreys `information` already built there.
     fn iterate(
         &self,
@@ -752,14 +782,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
         information: Option<JeffreysInformation>,
     ) -> Result<Iterate, CustomFamilyError> {
-        let (log_likelihood, gradient, eval, workspace) = load_joint_gradient_evaluation(
-            self.family,
-            self.specs,
-            self.options,
-            &states,
-            self.use_workspace,
-            workspace,
-        )?;
+        let workspace = match workspace {
+            Some(workspace) => Some(workspace),
+            None => self.workspace(&states)?,
+        };
+        let JointScore { log_likelihood, gradient, eval } =
+            JointScore::at(self.family, self.specs, &states, workspace.as_ref())?;
         let penalty = self.roots.value(&states);
         let shared = information.as_ref().filter(|_| self.shares_hessian);
         let hessian = shared.map(|information| information.matrix.clone());
@@ -799,18 +827,15 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         Ok(at)
     }
 
-    /// The likelihood curvature at `at`. The exact-Newton working sets of a separable
-    /// likelihood already hold it, so such a family is not evaluated again.
+    /// The likelihood curvature at `at`, from its workspace where that holds it. The exact-Newton
+    /// working sets of a separable likelihood hold it too, so such a family is not evaluated again.
     fn hessian(&self, at: &Iterate) -> Result<Array2<f64>, CustomFamilyError> {
         let context = "joint Newton Hessian source";
-        if let Some(workspace) = at.workspace.as_ref() {
-            return exact_newton_joint_hessian_from_workspace(workspace, self.total_p, context)?
-                .ok_or_else(|| {
-                    CustomFamilyError::from(
-                        "joint Newton exact Hessian workspace supplied no inner-solve curvature source"
-                            .to_string(),
-                    )
-                });
+        if let Some(workspace) = at.workspace.as_ref()
+            && let Some(hessian) =
+                exact_newton_joint_hessian_from_workspace(workspace, self.total_p, context)?
+        {
+            return Ok(hessian);
         }
         let separable = self.specs.len() == 1 || self.family.likelihood_blocks_uncoupled();
         let blocks = at.eval.as_ref().filter(|_| separable).and_then(|eval| {
@@ -933,24 +958,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
                 search.resolution.measured(),
             )
             .max(at.objective.accumulation_with(&level).roundoff_ceiling());
-        let fused = if first && self.use_workspace {
-            joint_line_search_log_likelihood_with_workspace(
-                self.family,
-                self.options,
-                self.specs,
-                &states,
-            )
-        } else {
-            Ok(None)
-        };
-        let evaluated = fused.and_then(|fused| match fused {
-            Some((value, workspace)) => Ok((value, Some(workspace))),
-            None => joint_line_search_log_likelihood(
-                self.family,
-                &coefficient_line_search_options(self.options, highest - without_likelihood.value),
-                &states,
-            ),
-        });
+        let evaluated =
+            self.trial_log_likelihood(&states, highest - without_likelihood.value, first);
         let refuse = |error: CustomFamilyError| {
             log::debug!("[joint-newton] trial refused: {error}");
             Ok(Err(Refusal::Likelihood))
@@ -1164,7 +1173,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         ranges,
         total_p,
         total_n,
-        use_workspace: family.inner_coefficient_hessian_hvp_available(specs),
         jeffreys_basis: if family.joint_jeffreys_term_required() {
             build_joint_jeffreys_subspace(family, specs)?
         } else {

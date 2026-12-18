@@ -683,12 +683,6 @@ impl DenseDesignOperator for BandedRowsDesign {
         self.fill(rows, out);
         Ok(())
     }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.data.len(), self.ncols()));
-        self.fill(0..self.data.len(), out.view_mut());
-        out
-    }
 }
 
 #[cfg(test)]

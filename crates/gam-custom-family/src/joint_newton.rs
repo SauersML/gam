@@ -74,30 +74,17 @@ pub(crate) fn joint_hessian_finite_check(hessian: &Array2<f64>) -> Result<(), Cu
     }
 }
 
-/// The joint Hessian of a workspace, or `None` where it offers none: its own dense build, or one
-/// batched product with the identity, which sweeps the rows once for all columns.
+/// The joint Hessian of a workspace, or `None` where it offers none.
 pub fn exact_newton_joint_hessian_from_workspace(
     workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>,
     total: usize,
     context: &str,
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
     ensure_exact_joint_hessian_dense_budget(total, context)?;
-    let matrix = match workspace.hessian_dense()? {
-        Some(matrix) => matrix,
-        None if workspace.hessian_matvec_available() => {
-            let mut matrix = Array2::<f64>::zeros((total, total));
-            if !workspace.hessian_apply_mat(&Array2::eye(total), &mut matrix)? {
-                return Err(CustomFamilyError::UnsupportedConfiguration {
-                    reason: format!(
-                        "{context}: the workspace announced Hessian products and served none"
-                    ),
-                });
-            }
-            matrix
-        }
-        None => return Ok(None),
-    };
-    symmetrized_square_matrix(matrix, total, context).map(Some)
+    workspace
+        .hessian_dense()?
+        .map(|matrix| symmetrized_square_matrix(matrix, total, context))
+        .transpose()
 }
 
 pub(crate) fn symmetrized_square_matrix(
@@ -181,16 +168,11 @@ impl ModeCurvature {
         family: &F,
         inner: &BlockwiseInnerResult,
         specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
     ) -> Result<Self, CustomFamilyError> {
         let beta = flatten_state_betas(&inner.block_states, specs);
         let workspace = match inner.joint_workspace.clone() {
             Some(workspace) => Some(workspace),
-            None => family.exact_newton_joint_hessian_workspace_with_options(
-                &inner.block_states,
-                specs,
-                options,
-            )?,
+            None => family.exact_newton_joint_hessian_workspace(&inner.block_states, specs)?,
         };
         Ok(Self {
             beta,
@@ -232,7 +214,7 @@ impl ModeCurvature {
 /// [`JointDerivProvider`] owns the sign of the mode response.
 ///
 /// A family whose curvature moves with β and that publishes no second derivative of it has no
-/// outer Hessian. It says so in `outer_hyper_hessian_dense_available`.
+/// outer Hessian. It says so in `outer_hessian_available`.
 pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &Arc<Vec<ParameterBlockState>>,
@@ -277,7 +259,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
                     reason: "the outer Hessian needs the second derivative of the family's \
                              curvature: implement \
                              `exact_newton_joint_hessiansecond_directional_derivative`, or \
-                             return false from `outer_hyper_hessian_dense_available` to search on \
+                             return false from `outer_hessian_available` to search on \
                              the gradient"
                         .to_string(),
                 });
@@ -339,7 +321,7 @@ fn second_correction_traces(
     workspace: Arc<dyn ExactNewtonJointHessianWorkspace>,
 ) -> SecondCorrectionTracesFn {
     Arc::new(
-        move |factor: &Array2<f64>, triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)]| {
+        move |factor: &Array2<f64>, triples: &[PairResponse]| {
             let total = factor.nrows();
             let mut second_modes = Array2::<f64>::zeros((total, triples.len()));
             let mut distinct: Vec<&Array1<f64>> = Vec::new();
@@ -766,124 +748,49 @@ pub(crate) fn compute_joint_feasibility_alpha<F: CustomFamily + ?Sized>(
     Ok((joint_alpha, limiting_block))
 }
 
-pub(crate) fn joint_line_search_log_likelihood<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    line_search_options: &BlockwiseFitOptions,
-    states: &[ParameterBlockState],
-) -> Result<(f64, Option<Arc<dyn ExactNewtonJointHessianWorkspace>>), CustomFamilyError> {
-    family
-        .log_likelihood_only_with_options(states, line_search_options)
-        .map(|log_likelihood| (log_likelihood, None))
-        .map_err(CustomFamilyError::trial_point)
+/// The log-likelihood and its gradient at one point, with the working sets where the family gives
+/// its gradient only through them.
+pub(crate) struct JointScore {
+    pub(crate) log_likelihood: f64,
+    pub(crate) gradient: Array1<f64>,
+    pub(crate) eval: Option<FamilyEvaluation>,
 }
 
-/// The trial's likelihood read off a new workspace, which an accepted step then reads its
-/// gradient from, so it streams the rows once instead of twice (gam#979). `None` where the
-/// family's workspaces give no likelihood.
-///
-/// It has no early exit, so it suits only the first trial of a cycle, which is usually accepted.
-pub(crate) fn joint_line_search_log_likelihood_with_workspace<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    options: &BlockwiseFitOptions,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-) -> Result<Option<(f64, Arc<dyn ExactNewtonJointHessianWorkspace>)>, CustomFamilyError> {
-    if !family.inner_joint_workspace_log_likelihood_available(specs) {
-        return Ok(None);
-    }
-    let workspace = family
-        .exact_newton_joint_hessian_workspace_with_options(states, specs, options)?
-        .ok_or_else(|| {
-            "family advertises inner joint workspace log-likelihoods, but returned no workspace"
-                .to_string()
-        })?;
-    let log_likelihood = workspace
-        .joint_log_likelihood_evaluation()?
-        .ok_or_else(|| {
-            "family advertises inner joint workspace log-likelihoods, but its workspace returned no log-likelihood"
-                .to_string()
-        })?;
-    Ok(Some((log_likelihood, workspace)))
-}
-
-pub(crate) fn coefficient_line_search_options(
-    options: &BlockwiseFitOptions,
-    early_exit_threshold: f64,
-) -> BlockwiseFitOptions {
-    let mut line_search_options = options.clone();
-    line_search_options.early_exit_threshold = Some(early_exit_threshold);
-    line_search_options
-}
-
-pub(crate) type JointGradientLoad = (
-    f64,
-    Array1<f64>,
-    Option<FamilyEvaluation>,
-    Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-);
-
-pub(crate) fn load_joint_gradient_evaluation<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    states: &[ParameterBlockState],
-    prefer_workspace: bool,
-    preferred_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-) -> Result<JointGradientLoad, CustomFamilyError> {
-    let workspace = match preferred_workspace {
-        Some(workspace) => Some(workspace),
-        None if prefer_workspace => Some(
-            family
-                .exact_newton_joint_hessian_workspace_with_options(states, specs, options)?
-                .ok_or_else(|| {
-                    "joint Newton requested an exact Hessian workspace, but the family returned none"
-                        .to_string()
-                })?,
-        ),
-        None => None,
-    };
-    let total_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    let sized = |gradient: Array1<f64>| {
-        if gradient.len() == total_p {
-            Ok(gradient)
-        } else {
-            Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "the joint gradient has length {} for {total_p} coefficients",
-                    gradient.len()
-                ),
-            })
+impl JointScore {
+    /// Read off the `workspace` built at `states` where it holds the gradient, else asked of the
+    /// family.
+    pub(crate) fn at<F: CustomFamily + ?Sized>(
+        family: &F,
+        specs: &[ParameterBlockSpec],
+        states: &[ParameterBlockState],
+        workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
+    ) -> Result<Self, CustomFamilyError> {
+        let mut joint = match workspace {
+            Some(workspace) => workspace.joint_gradient_evaluation()?,
+            None => None,
+        };
+        if joint.is_none() {
+            joint = family.exact_newton_joint_gradient_evaluation(states, specs)?;
         }
-    };
-    if family.inner_joint_workspace_gradient_available(specs) {
-        let workspace_ref = workspace.as_ref().ok_or_else(|| {
-            "family advertises inner joint workspace gradients, but no workspace was retained"
-                .to_string()
-        })?;
-        let joint_eval = workspace_ref.joint_gradient_evaluation()?.ok_or_else(|| {
-            "family advertises inner joint workspace gradients, but its workspace returned none"
-                .to_string()
-        })?;
-        return Ok((
-            joint_eval.log_likelihood,
-            sized(joint_eval.gradient)?,
-            None,
-            workspace,
-        ));
+        let score = if let Some(joint) = joint {
+            Self { log_likelihood: joint.log_likelihood, gradient: joint.gradient, eval: None }
+        } else {
+            let eval = family.evaluate(states)?;
+            let gradient =
+                exact_newton_joint_gradient_from_eval(&eval.blockworking_sets, specs, states)?;
+            Self { log_likelihood: eval.log_likelihood, gradient, eval: Some(eval) }
+        };
+        let total: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+        if score.gradient.len() != total {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "the joint gradient has length {} for {total} coefficients",
+                    score.gradient.len()
+                ),
+            });
+        }
+        Ok(score)
     }
-    if let Some(joint_eval) = family.exact_newton_joint_gradient_evaluation(states, specs)? {
-        return Ok((
-            joint_eval.log_likelihood,
-            sized(joint_eval.gradient)?,
-            None,
-            workspace,
-        ));
-    }
-    let eval = family.evaluate(states)?;
-    let gradient = exact_newton_joint_gradient_from_eval(&eval.blockworking_sets, specs, states)?;
-    Ok((eval.log_likelihood, gradient, Some(eval), workspace))
 }
 
 #[cfg(test)]

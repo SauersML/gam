@@ -26,6 +26,7 @@ use super::*;
 use smallvec::SmallVec;
 use std::ops::{Add, Mul, Sub};
 
+pub(crate) mod scores;
 pub(crate) mod trace;
 
 /// A row's Hessian integrates `φ(z)·φ(η)` times a polynomial in `z` of at most this degree:
@@ -647,6 +648,8 @@ struct TimepointJets<T> {
     chi: Jet<T>,
     /// `∂F/∂a` over the target.
     density: Option<Jet<T>>,
+    /// The intercept's gradient.
+    root: Vec<T>,
 }
 
 impl Timepoint {
@@ -685,7 +688,7 @@ impl Timepoint {
         }
         let [eta, chi] = self.observed.index(&position).map(|jet| jet.on_primaries(&root, g));
         let density = density.map(|jet| jet.on_primaries(&root, g));
-        TimepointJets { eta, chi, density }
+        TimepointJets { eta, chi, density, root: root.gradient }
     }
 }
 

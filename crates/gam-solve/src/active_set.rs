@@ -6,7 +6,7 @@ use gam_linalg::faer_ndarray::{
 use gam_linalg::gram_schmidt::ReorthogonalizedRowBasis;
 use gam_linalg::roundoff::{factor_singular_band, resolved_singular_count};
 use gam_linalg::utils::array_is_finite;
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 use gam_problem::{ConstraintSet, LinearInequalityConstraints};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use serde::{Deserialize, Serialize};

@@ -347,30 +347,6 @@ pub enum EstimationError {
     #[error("{}", hessian_not_positive_definite_message(*min_eigenvalue))]
     HessianNotPositiveDefinite { min_eigenvalue: f64 },
 
-    /// A posterior-predictive spread was requested from a fit whose objective has a term beyond
-    /// the penalized likelihood, and near the published mode that term's second-order model is
-    /// no proper posterior (#1082).
-    ///
-    /// `Q = T − XᵀW(β̂)X`, the curvature at the mode of all that the objective has beyond the
-    /// likelihood, has an eigenvalue that is negative or within its rounding band of zero. The
-    /// likelihood is bounded above, so along a negative direction of `Q` the second-order
-    /// posterior grows without bound and has no spread. Point predictions do not read `Q` and
-    /// are published.
-    #[error(
-        "posterior predictive intervals declined: the fitted posterior's curvature beyond the \
-         likelihood has inertia ({positive} positive, {negative} negative, {unresolved} within \
-         its rounding band {rounding_band:e}; lowest eigenvalue {lowest_eigenvalue:e}), so its \
-         second-order model is not a proper posterior and has no spread to publish. Point \
-         predictions are unaffected."
-    )]
-    PredictiveIntervalsDeclined {
-        positive: usize,
-        negative: usize,
-        unresolved: usize,
-        lowest_eigenvalue: f64,
-        rounding_band: f64,
-    },
-
     /// The identified rank of the penalized Hessian at the fitted smoothing parameters is not
     /// certified constant over the outer certificate's Newton step (#2901).
     ///
@@ -871,7 +847,6 @@ impl EstimationError {
             | Self::HessianNotPositiveDefinite { .. }
             | Self::IdentifiedRankNotLocallyConstant { .. }
             | Self::EdfTraceOutsideRank { .. }
-            | Self::PredictiveIntervalsDeclined { .. }
             | Self::RemlOptimizationFailed { .. }
             | Self::StartupSeedsRefused { .. }
             | Self::OuterObjectiveEvaluationFailed { .. }
@@ -1019,7 +994,6 @@ impl EstimationError {
             | Self::PrefitUnpenalizedSpaceExceedsObservations { .. }
             | Self::PrefitRankDeficientDesignDetected { .. }
             | Self::MultinomialSeparationDetected { .. }
-            | Self::PredictiveIntervalsDeclined { .. }
             | Self::ModelIsUnidentified { .. }
             | Self::InvalidInput(_)
             | Self::ProfiledResidualUnresolved { .. }
@@ -1100,9 +1074,6 @@ impl EstimationError {
             }
             Self::HessianNotPositiveDefinite { .. } => {
                 "EstimationError::HessianNotPositiveDefinite"
-            }
-            Self::PredictiveIntervalsDeclined { .. } => {
-                "EstimationError::PredictiveIntervalsDeclined"
             }
             Self::IdentifiedRankNotLocallyConstant { .. } => {
                 "EstimationError::IdentifiedRankNotLocallyConstant"

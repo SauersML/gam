@@ -4,7 +4,7 @@ use gam_linalg::faer_ndarray::{
     rrqr_nullspace_basis_with_cutoff, rrqr_with_permutation,
 };
 
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 
 use crate::chunked_kernel_design::ChunkedKernelDesignOperator;
 use gam_linalg::matrix::{

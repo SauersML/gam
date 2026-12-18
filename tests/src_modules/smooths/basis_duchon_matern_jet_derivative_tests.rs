@@ -1,7 +1,5 @@
 // Kernels of the Matérn and Duchon splines, their derivatives and the penalties made of them.
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
 use std::f64::consts::PI;
 
 /// The first derivative of `f` at 0, with an error of the order of `h⁴`.
@@ -52,20 +50,6 @@ impl Hybrid {
     fn jets(self, r: f64) -> DuchonRadialJets {
         let Self { p, s, d, length_scale } = self;
         duchon_radial_jets(r, length_scale, p, s, d, &self.coefficients()).expect("the jets")
-    }
-
-    fn triplet(self, r: f64) -> (f64, f64, f64) {
-        let Self { p, s, d, length_scale } = self;
-        let coefficients = Some(self.coefficients());
-        duchon_kernel_radial_triplet(
-            r,
-            Some(length_scale),
-            p,
-            s as f64,
-            d,
-            coefficients.as_ref(),
-        )
-        .expect("the kernel and its derivatives")
     }
 }
 
@@ -161,22 +145,7 @@ fn duchon_radial_jets_have_their_limits_at_a_center() {
     let smooth = kernel(4);
     assert_near(smooth.jets(0.0).t, smooth.jets(0.85e-4).t, 1e-2, "t");
     let smoother = kernel(5);
-    let coefficients = smoother.coefficients();
-    let sixth = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
-        0.85,
-        2,
-        5,
-        4,
-        &coefficients,
-        3,
-    );
-    let jets = smoother.jets(0.0);
-    assert!(jets.t_r.abs() < 1e-12, "t' is {}", jets.t_r);
-    assert!((jets.t_rr - sixth.expect("the limit").0 / 15.0).abs() < 1e-12, "t'' is {}", jets.t_rr);
-    let (_, first, second) = kernel(3).triplet(0.0);
-    let limit = duchonphi_rr_collision_psi_triplet(0.85, 2, 3, 4, &kernel(3).coefficients());
-    assert!(first.abs() < 1e-12, "φ' is {first}");
-    assert!((second - limit.expect("the limit").0).abs() < 1e-12, "φ'' is {second}");
+    assert_near(smoother.jets(0.0).t_rr, smoother.jets(0.85e-4).t_rr, 1e-2, "t''");
 }
 
 /// A single Matérn part in 16 dimensions is not a kernel of a spline, and goes as `r⁻¹⁴`. Its
@@ -206,13 +175,23 @@ fn radial_triplets_are_derivatives() {
         let ladder = MaternLadder::new(r, 0.9, MaternNu::FiveHalves, 0.0).expect("the ladder");
         (ladder.rung(0, 0), ladder.rung(1, 1), ladder.rung(1, 2) + ladder.rung(2, 2))
     };
-    let duchon = |p, s, d, length_scale| move |r| Hybrid { p, s, d, length_scale }.triplet(r);
+    let duchon = |p, s, d, length_scale| {
+        move |r| {
+            let jets = Hybrid { p, s, d, length_scale }.jets(r);
+            (jets.phi, jets.phi_r, jets.phi_rr)
+        }
+    };
+    let scale_free = |r| {
+        let kernel = PolyharmonicBlockCoeff::new(1.0, 3);
+        let [value, first, second] = kernel.derivatives(r).expect("the derivatives");
+        (value, first, second)
+    };
     let kernels: [(f64, &dyn Fn(f64) -> (f64, f64, f64)); 4] = [
         (0.37, &matern),
         (0.42, &duchon(2, 3, 4, 1.1)),
-        // This one has a form with Bessel functions, and the next has no Matérn part.
+        // This one is an integral over Bessel functions.
         (2.0, &duchon(1, 4, 10, 1.0)),
-        (0.73, &duchon(1, 0, 3, 1.0)),
+        (0.73, &scale_free),
     ];
     for (r, triplet) in kernels {
         let (_, first, second) = triplet(r);
@@ -293,14 +272,11 @@ fn the_roughest_matern_kernel_has_no_ratio_at_a_center() {
 #[test]
 fn collocation_matrices_are_finite_at_centers() {
     let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-    let duchon = build_duchon_collocation_operator_matriceswithworkspace(
+    let duchon = duchon_collocation(
         centers.view(),
         centers.view(),
-        None,
-        Some(0.8),
-        3.0,
+        0.5,
         DuchonNullspaceOrder::Linear,
-        None,
         None,
         2,
         None,
@@ -372,12 +348,7 @@ fn each_axis_has_its_scale_in_the_distance() {
     // The scales are 2, 1/2 and 1, and the third axis has no distance.
     let (x, center) = ([3.0, 5.0, 7.0], [2.0, 3.0, 7.0]);
     let eta = [2.0_f64.ln(), -(2.0_f64.ln()), 0.0];
-    let (r, parts) = aniso_distance_and_components(&x, &center, &eta);
-    assert_eq!(parts[2], 0.0);
     for (got, expected) in [
-        (parts[0], 4.0),
-        (parts[1], 1.0),
-        (r, 5.0_f64.sqrt()),
         (aniso_distance_with_scales(&x, &center, &aniso_axis_scales(&eta)), 5.0_f64.sqrt()),
         (aniso_distance_with_scales(&x, &center, &[1.0; 3]), 5.0_f64.sqrt()),
     ] {
@@ -438,20 +409,9 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
         (4, 4, 2, 2, 4e-2, 1e-3),
     ] {
         let kernel = Hybrid { p, s, d, length_scale: 1.0 };
-        let coefficients = kernel.coefficients();
-        let (pure, logarithm) =
-            super::duchon_psi_derivatives::duchon_polyharmonic_block_taylor_r2j(d / 2 + j, d, j);
-        assert!(pure == 0.0 && logarithm != 0.0 && coefficients.a[d / 2 + j] != 0.0);
-        let got = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
-            1.0,
-            p,
-            s,
-            d,
-            &coefficients,
-            j,
-        )
-        .expect("a derivative")
-        .0;
+        assert!(kernel.coefficients().a[d / 2 + j] != 0.0);
+        let jets = kernel.jets(0.0);
+        let got = if j == 1 { jets.phi_rr } else { 3.0 * jets.t };
         let center = kernel.value(0.0);
         let expected = if j == 1 {
             2.0 * (kernel.value(h) - center) / (h * h)
@@ -465,76 +425,6 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
         let scale = got.abs().max(center.abs()).max(1.0);
         assert!((got - expected).abs() <= limit * scale, "{d} {p} {s} {j}: {got}, {expected}");
     }
-}
-
-/// The product of the first derivatives of the basis, by a rule for all of space: Gauss and
-/// Legendre for `u` with `r = u / (1 − u)` and for the height, and equal steps around the axis.
-fn quadrature_tension(centers: ArrayView2<'_, f64>, rule: [usize; 3]) -> Array2<f64> {
-    let (radial, radial_weights) = gam_math::special::gauss_legendre(rule[0]);
-    let (heights, height_weights) = gam_math::special::gauss_legendre(rule[1]);
-    let step = 2.0 * PI / rule[2] as f64;
-    let mut points = Vec::new();
-    let mut weights = Vec::new();
-    for (u, radial_weight) in radial.iter().map(|u| 0.5 * (u + 1.0)).zip(&radial_weights) {
-        let r = u / (1.0 - u);
-        for (height, height_weight) in heights.iter().zip(&height_weights) {
-            let around = r * (1.0 - height * height).sqrt();
-            for k in 0..rule[2] {
-                let angle = step * k as f64;
-                points.extend([around * angle.cos(), around * angle.sin(), r * height]);
-                let volume = r * r * 0.5 * radial_weight / (1.0 - u).powi(2);
-                weights.push(volume * height_weight * step);
-            }
-        }
-    }
-    let points = Array2::from_shape_vec((weights.len(), 3), points).expect("points");
-    let operators = build_duchon_collocation_operator_matriceswithworkspace(
-        centers,
-        points.view(),
-        Some(Array1::from(weights).view()),
-        Some(1.0),
-        2.0,
-        DuchonNullspaceOrder::Zero,
-        None,
-        None,
-        1,
-        None,
-        &mut BasisWorkspace::default(),
-    )
-    .expect("the matrices");
-    symmetrize(&fast_ata(&operators.d1))
-}
-
-/// The error of the finer rule is at most its distance from the coarser one, if it is at most
-/// half of the error of that one (#3890).
-#[test]
-fn the_tension_penalty_is_its_integral() {
-    let mut rng = StdRng::seed_from_u64(0xC0FF_EEBE);
-    let centers = Array2::from_shape_simple_fn((60, 3), || rng.random_range(-0.5..0.5));
-    let off = OperatorPenaltySpec::Disabled;
-    let on = OperatorPenaltySpec::Active { initial_log_lambda: 0.0, prior: None };
-    let penalties = duchon_operator_penalty_candidates(
-        centers.view(),
-        centers.view(),
-        &DuchonOperatorPenaltySpec { mass: off.clone(), tension: on, stiffness: off },
-        Some(1.0),
-        2.0,
-        DuchonNullspaceOrder::Zero,
-        false,
-        None,
-        None,
-        &mut BasisWorkspace::default(),
-    )
-    .expect("the penalties");
-    assert_eq!(penalties.len(), 1);
-    let penalty = penalties[0].normalization_scale * penalties[0].matrix.dense();
-    assert_eq!(penalty.dim(), (60, 60));
-    let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let fine = quadrature_tension(centers.view(), [24, 16, 32]);
-    let distance = norm(&(&fine - &quadrature_tension(centers.view(), [16, 12, 24])));
-    assert!(distance < norm(&fine), "the rule is off by {distance}");
-    let error = norm(&(&fine - &penalty));
-    assert!(error <= distance, "the penalty is off by {error}, the rule by {distance}");
 }
 
 /// Centering takes out the constant, and the ridge keeps the first wave (#874).

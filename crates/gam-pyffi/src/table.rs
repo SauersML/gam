@@ -266,9 +266,8 @@ fn encoded_table_from_arrow(
             reason: format!("failed to import Arrow C stream: {error}"),
         })
     })?;
-    let dataset =
-        gam::data::encode_arrow_record_batch_reader_with_inferred_schema(&mut reader, headers)
-            .map_err(data_error_to_pyerr)?;
+    let dataset = gam::data::encode_arrow_table(&mut reader, headers, &Default::default())
+        .map_err(data_error_to_pyerr)?;
     Ok(PyEncodedTable { dataset })
 }
 

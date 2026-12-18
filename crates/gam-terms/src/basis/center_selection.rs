@@ -27,26 +27,6 @@ pub(crate) fn count_unique_coordinate_rows(values: ArrayView2<'_, f64>, cols: &[
     unique
 }
 
-/// The derivatives of a Duchon smooth's basis functions at points, one matrix for each order.
-#[derive(Debug, Clone)]
-pub struct CollocationOperatorMatrices {
-    pub d0: Array2<f64>,
-    pub d1: Array2<f64>,
-    pub d2: Array2<f64>,
-    /// The transform `Z` that keeps the kernel's coefficients orthogonal to the polynomials. The
-    /// kernel columns carry it.
-    pub kernel_nullspace_transform: Array2<f64>,
-    /// The columns of the polynomials, after those of the kernel.
-    pub polynomial_block_cols: usize,
-    /// The kernel chart amplitude `α` the collocation blocks carry (gam#979).
-    ///
-    /// The shipped Duchon design is `α·K` (`duchon_kernel_chart`), so the
-    /// operator quadratures of that basis are `α·D_q`; the closed-form Grams
-    /// that replace a quadrature must be scaled by `α²` to sit in the same
-    /// chart. `1.0` for an un-amplified kernel.
-    pub kernel_amplification: f64,
-}
-
 pub(crate) fn validate_center_count(num_centers: usize) -> Result<(), BasisError> {
     if num_centers == 0 {
         crate::bail_invalid_basis!("center count must be positive");

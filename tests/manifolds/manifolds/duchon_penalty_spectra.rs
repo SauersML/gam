@@ -5,8 +5,8 @@
 
 use crate::common::spectrum;
 use gam::terms::basis::{
-    CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, MaternLengthScale, PenaltySource,
-    SpatialIdentifiability, build_duchon_basis,
+    CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
+    MaternLengthScale, PenaltySource, SpatialIdentifiability, build_duchon_basis,
 };
 use ndarray::{Array2, ArrayView2, s};
 
@@ -75,6 +75,7 @@ fn high_dim_hybrid_duchon_matern_penalty_is_psd_1424() {
     let spec = DuchonBasisSpec {
         length_scale: Some(MaternLengthScale::auto_resolved(0.75)),
         power: 3.0,
+        operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
         ..spec(None, DuchonNullspaceOrder::Zero)
     };
     assert_positive_semidefinite("six dimensions", &points, spec);

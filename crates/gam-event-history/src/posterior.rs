@@ -24,10 +24,12 @@
 //! are drawn. A pair is seeded by its number: a forecast is reproducible, and
 //! forecasts of different subjects are averaged over the same coefficients.
 //!
-//! A standard deviation read from pairs alone needs `tolerance⁻²/2` of them.
-//! Most of a forecast's variance is that of its linear part, which one pair
-//! along each direction of the posterior gives without any sampling, so the
-//! draws only have to supply the remainder ([`Average`]).
+//! Most of a forecast's spread is what each direction of the posterior does alone,
+//! and two pairs along a direction give that without any sampling
+//! ([`along_axes`]). The draws then only have to supply what the directions do
+//! together. For the standard deviation this decides: the rate of a mark with hardly
+//! an event behind it is so skewed that draws alone would need far more than
+//! `tolerance⁻²` pairs.
 
 use super::chain::GaussHermite;
 use super::cohort::EventHistoryError;
@@ -41,6 +43,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, StandardNormal};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -52,8 +55,25 @@ const FIRST_PAIRS: usize = 16;
 /// Pairs a mean rate is summed over at once.
 const BATCH: usize = 64;
 
-/// Which points `u` a pair of states is at: one unit along each direction of the
-/// posterior, or independent normal draws.
+/// Pairs along each direction of the posterior ([`axis_rule`]).
+const AXIS_PAIRS: usize = 2;
+
+/// The positive points of the five-point Gauss-Hermite rule for a standard normal
+/// variable, with their weights. The rule integrates polynomials of degree nine, and a
+/// mark's rate is one of degree three along a direction of its own ([`MarkSkew`]).
+fn axis_rule() -> [(f64, f64); AXIS_PAIRS] {
+    let root = 10.0_f64.sqrt();
+    [((5.0 - root).sqrt(), (7.0 + 2.0 * root) / 60.0), ((5.0 + root).sqrt(), (7.0 - 2.0 * root) / 60.0)]
+}
+
+/// The Hermite polynomials of degree one to three: under a standard normal `u` each has
+/// mean zero and variance one, and no two of them are correlated.
+fn hermite(u: f64) -> [f64; 3] {
+    [u, (u * u - 1.0) * FRAC_1_SQRT_2, u * (u * u - 3.0) / 6.0_f64.sqrt()]
+}
+
+/// Which points `u` a pair of states is at: [`AXIS_PAIRS`] along each direction of the
+/// posterior in turn, or independent normal draws.
 #[derive(Clone, Copy)]
 enum Points {
     Axes,
@@ -95,9 +115,10 @@ const MOST_BEND: f64 = 0.9;
 /// ([`MarkSkew`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CoefficientPosterior {
-    /// `√λ_k D v_k` per eigenvalue `λ_k` of the posterior correlation matrix
-    /// the decomposition resolves, as columns, with `D` the coefficients'
-    /// posterior standard deviations.
+    /// `D C^{1/2}` as columns, with `C` the coefficients' posterior correlations and `D`
+    /// their standard deviations. The symmetric root gives coefficients that hardly
+    /// depend on each other a direction each, so that little is left for the directions
+    /// to do together. A coefficient without variance has no direction.
     pub(crate) steps: Array2<f64>,
     /// One per mark, whose blocks come first among the coefficients.
     marks: Vec<MarkSkew>,
@@ -127,26 +148,19 @@ struct MarkSkew {
     third: Array3<f64>,
 }
 
-/// The columns `√λ_k D v_k` of a covariance `D C D` with the eigenpairs `λ_k`, `v_k`
-/// of its correlations `C`, and the rows `v_kᵀ D⁻¹/√λ_k` that undo them. The
-/// correlations are decomposed, not the covariances: which directions are resolved
-/// must not depend on the units of the covariates.
-fn whitened(covariance: &Array2<f64>) -> Result<(Array2<f64>, Array2<f64>), EventHistoryError> {
+/// The scales `D` of a covariance `D C D`, as one column, the roots `√λ_k` of the
+/// eigenvalues of its correlations `C` that the decomposition resolves, and their
+/// eigenvectors `v_k`, as columns. The correlations are decomposed, not the covariances:
+/// which directions are resolved must not depend on the units of the covariates.
+fn resolved_modes(covariance: &Array2<f64>) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>), EventHistoryError> {
     let scales = covariance.diag().mapv(|variance| if variance > 0.0 { variance.sqrt() } else { 1.0 });
     let correlation = Array2::from_shape_fn(covariance.dim(), |(i, j)| covariance[[i, j]] / (scales[i] * scales[j]));
     let (values, vectors) = eigenmodes(&correlation, SymmetricAssembly::Mirrored)?;
     // The eigensolver's backward error; the values are descending.
     let floor = values.len() as f64 * f64::EPSILON * values.first().copied().unwrap_or(0.0);
     let resolved = values.iter().take_while(|value| **value > floor).count();
-    let mut root = vectors.slice_move(s![.., ..resolved]);
-    let mut inverse = root.t().to_owned();
-    for ((mut column, mut row), value) in root.columns_mut().into_iter().zip(inverse.rows_mut()).zip(&values) {
-        column *= value.sqrt();
-        column *= &scales;
-        row /= value.sqrt();
-        row /= &scales;
-    }
-    Ok((root, inverse))
+    let roots = values.slice(s![..resolved]).mapv(f64::sqrt);
+    Ok((scales.insert_axis(Axis(1)), roots, vectors.slice_move(s![.., ..resolved])))
 }
 
 /// The standard normal point of a pair of draws.
@@ -189,7 +203,9 @@ impl CoefficientPosterior {
         widths: &[usize],
         third: impl Fn(usize) -> Result<Array2<f64>, EventHistoryError>,
     ) -> Result<Self, EventHistoryError> {
-        let (steps, _) = whitened(covariance)?;
+        let (scales, roots, vectors) = resolved_modes(covariance)?;
+        let moving: Vec<usize> = (0..covariance.nrows()).filter(|&k| covariance[[k, k]] > 0.0).collect();
+        let steps = ((&vectors * &roots).dot(&vectors.t()) * &scales).select(Axis(1), &moving);
         let mut end = 0;
         let blocks: Vec<Range<usize>> = widths
             .iter()
@@ -200,7 +216,9 @@ impl CoefficientPosterior {
             .collect();
         let mut marks = Vec::with_capacity(blocks.len());
         for block in &blocks {
-            let (root, inverse) = whitened(&covariance.slice(s![block.clone(), block.clone()]).to_owned())?;
+            let (scales, roots, vectors) = resolved_modes(&covariance.slice(s![block.clone(), block.clone()]).to_owned())?;
+            let root = &vectors * &roots * &scales;
+            let inverse = (vectors / &roots / &scales).reversed_axes();
             let width = root.ncols();
             marks.push(MarkSkew { root, inverse, third: Array3::zeros((width, width, width)) });
         }
@@ -307,7 +325,11 @@ impl EventHistoryPredictor {
                 .into_par_iter()
                 .map(|pair| {
                     let point = match points {
-                        Points::Axes => Array1::from_shape_fn(directions, |k| f64::from(k == pair)),
+                        Points::Axes => {
+                            let mut point = Array1::zeros(directions);
+                            point[pair / AXIS_PAIRS] = axis_rule()[pair % AXIS_PAIRS].0;
+                            point
+                        }
                         Points::Drawn => drawn(pair, directions),
                     };
                     let at = |u: &Array1<f64>| -> Result<ParameterState, EventHistoryError> {
@@ -349,7 +371,7 @@ impl EventHistoryPredictor {
         let directions = self.document.posterior.steps.ncols();
         let tolerance = self.quadrature_tolerance();
         // The mean of a pair varies no more than one draw, so all of them
-        // resolve every mean, and about half as many a standard deviation.
+        // resolve every mean.
         let most = self.document.posterior.pairs(tolerance);
         let first = FIRST_PAIRS.min(most);
         let mut refinement = 0;
@@ -389,20 +411,21 @@ impl EventHistoryPredictor {
                 gh.order
             );
             if mesh.max(rule) <= 1.0 {
-                let mut slopes = Vec::new();
+                let mut alone = Vec::new();
                 loop {
-                    let deviation = average.excess(&average.sd_error, tolerance);
-                    if pairs.len() >= most || deviation.max(average.excess(&average.standard_error, tolerance)) <= 1.0 {
+                    let excess = average.excess(&average.sd_error, tolerance).max(average.excess(&average.standard_error, tolerance));
+                    if pairs.len() >= most || excess <= 1.0 {
                         break;
                     }
-                    if deviation > 1.0 && slopes.is_empty() && directions < most / 2 {
-                        let axes = self.table_pairs(&window, gh, Points::Axes, 0..directions)?;
-                        slopes = axes.into_iter().map(|pair| pair.odd).collect();
+                    // An error falls with the root of the number of draws.
+                    let needed = (pairs.len() as f64 * excess * excess).min(most as f64);
+                    if alone.is_empty() && (pairs.len() + AXIS_PAIRS * directions) as f64 <= needed {
+                        alone = along_axes(&self.table_pairs(&window, gh, Points::Axes, 0..AXIS_PAIRS * directions)?, &fitted);
                     } else {
                         let next = pairs.len()..(2 * pairs.len()).min(most);
                         pairs.extend(self.table_pairs(&window, gh, Points::Drawn, next)?);
                     }
-                    average = Average::of(&pairs, &slopes, &fitted);
+                    average = Average::of(&pairs, &alone, &fitted);
                 }
                 let error = Zip::from(&(mesh_gap + rule_gap))
                     .and(&average.standard_error)
@@ -431,6 +454,23 @@ fn finest(value: f64) -> f64 {
     f64::EPSILON.sqrt() * value.abs()
 }
 
+/// The coefficients of the [`hermite`] polynomials in a window's values along every
+/// direction alone, from their pairs on the axes and their values `fitted` in the middle.
+fn along_axes(axes: &[TablePair], fitted: &Array2<f64>) -> Vec<[Array2<f64>; 3]> {
+    axes.chunks_exact(AXIS_PAIRS)
+        .map(|pairs| {
+            let mut terms = [(); 3].map(|()| Array2::<f64>::zeros(fitted.dim()));
+            for (pair, (point, weight)) in pairs.iter().zip(axis_rule()) {
+                let [first, second, third] = hermite(point);
+                terms[0].scaled_add(2.0 * weight * first, &pair.odd);
+                terms[1].scaled_add(2.0 * weight * second, &(&pair.even - fitted));
+                terms[2].scaled_add(2.0 * weight * third, &pair.odd);
+            }
+            terms
+        })
+        .collect()
+}
+
 /// The posterior mean and standard deviation of a window's values, and the
 /// standard errors of both.
 struct Average {
@@ -445,37 +485,52 @@ impl Average {
     /// posterior spreads along no direction.
     ///
     /// With `e` and `o` a pair's even and odd part, its mean is `e` and its mean
-    /// squared deviation from `m` is `(e − m)² + o²`. Given the `slopes` `c` of the odd
-    /// part along the directions of the posterior, the variance `|c|²` of `c · u` is known, so
-    /// `(c · u)² − |c|²` is taken off: its mean is zero, whatever the slopes, and
-    /// what is left to sample is small where the forecast is nearly linear.
-    fn of(pairs: &[TablePair], slopes: &[Array2<f64>], fitted: &Array2<f64>) -> Self {
+    /// squared deviation from `m` is `(e − m)² + o²`. What the directions do `alone`
+    /// ([`along_axes`]) has an even part `a` of mean zero and an odd part `b`, and the
+    /// mean of `a² + b²` is the sum of its squared coefficients. So `a`, and `a² + b²`
+    /// less that sum, tell how far these very draws are off, and are taken from them as
+    /// far as the draws follow them.
+    fn of(pairs: &[TablePair], alone: &[[Array2<f64>; 3]], fitted: &Array2<f64>) -> Self {
         let zero = || Array2::<f64>::zeros(fitted.dim());
         if pairs.is_empty() {
             return Self { mean: fitted.clone(), sd: zero(), standard_error: zero(), sd_error: zero() };
         }
         let count = pairs.len() as f64;
-        let average = |of: &dyn Fn(&TablePair) -> Array2<f64>| -> [Array2<f64>; 2] {
-            let mut mean = zero();
-            for pair in pairs {
-                mean.scaled_add(1.0 / count, &of(pair));
-            }
-            let mut square = zero();
-            for pair in pairs {
-                square += &(of(pair) - &mean).mapv(|x| x * x / (count * (count - 1.0)));
-            }
-            [mean, square.mapv(f64::sqrt)]
+        let freedom = count - if alone.is_empty() { 1.0 } else { 2.0 };
+        // The mean of the draws and its standard error, given beside each a number of mean zero.
+        let average = |draws: &[Array2<f64>], beside: &[Array2<f64>]| -> [Array2<f64>; 2] {
+            let mean = |values: &[Array2<f64>]| values.iter().fold(zero(), |sum, value| sum + value) / count;
+            let (centre, off) = (mean(draws), mean(beside));
+            let products = |a: &[Array2<f64>], at: &Array2<f64>, b: &[Array2<f64>], bt: &Array2<f64>| {
+                a.iter().zip(b).fold(zero(), |sum, (a, b)| sum + (a - at) * (b - bt))
+            };
+            let spread = products(beside, &off, beside, &off);
+            let share = products(draws, &centre, beside, &off) / spread.mapv(|spread| if spread > 0.0 { spread } else { 1.0 });
+            let left = products(draws, &centre, draws, &centre) - &share * &share * &spread;
+            [centre - share * off, left.mapv(|left| (left.max(0.0) / (count * freedom)).sqrt())]
         };
-        let [mean, standard_error] = average(&|pair| pair.even.clone());
-        let known = slopes.iter().fold(zero(), |sum, slope| sum + slope * slope);
-        let [variance, variance_error] = average(&|pair| {
-            let mut linear = zero();
-            for (u, slope) in pair.point.iter().zip(slopes) {
-                linear.scaled_add(*u, slope);
-            }
-            let curved = &pair.even - &mean;
-            &curved * &curved + &pair.odd * &pair.odd - &linear * &linear + &known
-        });
+        let (evens, odds): (Vec<_>, Vec<_>) = pairs
+            .iter()
+            .map(|pair| {
+                let (mut even, mut odd) = (zero(), zero());
+                for (u, [first, second, third]) in pair.point.iter().zip(alone) {
+                    let at = hermite(*u);
+                    odd.scaled_add(at[0], first);
+                    even.scaled_add(at[1], second);
+                    odd.scaled_add(at[2], third);
+                }
+                (even, odd)
+            })
+            .unzip();
+        let known = alone.iter().flatten().fold(zero(), |sum, term| sum + term * term);
+        let draws: Vec<_> = pairs.iter().map(|pair| pair.even.clone()).collect();
+        let [mean, standard_error] = average(&draws, &evens);
+        let squares: Vec<_> = pairs
+            .iter()
+            .map(|pair| (&pair.even - &mean).mapv(|x| x * x) + &pair.odd * &pair.odd)
+            .collect();
+        let beside: Vec<_> = evens.iter().zip(&odds).map(|(even, odd)| even * even + odd * odd - &known).collect();
+        let [variance, variance_error] = average(&squares, &beside);
         let sd = variance.mapv(|variance| variance.max(0.0).sqrt());
         let sd_error = Zip::from(&variance_error)
             .and(&sd)
@@ -490,5 +545,37 @@ impl Average {
         Zip::from(error).and(&self.sd).and(&self.mean).fold(0.0, |worst: f64, error, sd, mean| {
             if *error == 0.0 { worst } else { worst.max(error / (tolerance * sd).max(finest(*mean))) }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    /// Values that are cubic along each direction, with nothing the directions do
+    /// together, have their exact mean and standard deviation from the first draws.
+    #[test]
+    fn what_a_direction_does_alone_is_not_left_to_the_draws() {
+        let value = |u: &Array1<f64>| array![[3.0 + u[0] + 0.7 * u[0] * u[0] - 0.5 * u[1] * u[1] + 0.2 * u[1].powi(3)]];
+        let pair = |point: Array1<f64>| {
+            let (plus, minus) = (value(&point), value(&-&point));
+            TablePair { point, even: 0.5 * (&plus + &minus), odd: 0.5 * (plus - minus) }
+        };
+        let fitted = value(&array![0.0, 0.0]);
+        let on_axis = |index: usize| {
+            let mut point = Array1::zeros(2);
+            point[index / AXIS_PAIRS] = axis_rule()[index % AXIS_PAIRS].0;
+            pair(point)
+        };
+        let axes: Vec<_> = (0..2 * AXIS_PAIRS).map(on_axis).collect();
+        let draws: Vec<_> = (0..FIRST_PAIRS).map(|index| pair(drawn(index, 2))).collect();
+        let average = Average::of(&draws, &along_axes(&axes, &fitted), &fitted);
+        // `E u² = 1`, `Var(u + 0.7 u²) = 1 + 2·0.49`, `Var(0.2 u³ − 0.5 u²) = 15·0.04 + 2·0.25`.
+        let (mean, variance) = (average.mean[[0, 0]], average.sd[[0, 0]].powi(2));
+        assert!((mean - 3.2).abs() < 1e-12, "mean {mean}");
+        assert!((variance - 3.08).abs() < 1e-11, "variance {variance}");
+        // What is left of the draws is rounding, and its root is what the errors read.
+        assert!(average.standard_error[[0, 0]].max(average.sd_error[[0, 0]]) < 1e-6);
     }
 }

@@ -167,10 +167,7 @@ fn encode_single_arrow_array(array: ArrayRef) -> Result<EncodedDataset, DataErro
     let batch = RecordBatch::try_new(schema.clone(), vec![array]).expect("record batch");
     let batches: Vec<Result<RecordBatch, ArrowError>> = vec![Ok(batch)];
     let mut reader = RecordBatchIterator::new(batches, schema);
-    encode_arrow_record_batch_reader_with_inferred_schema(
-        &mut reader,
-        vec!["normalized".to_string()],
-    )
+    encode_arrow_table(&mut reader, vec!["normalized".to_string()], &HashSet::new())
 }
 
 /// A missing or impossible code names no level; the refusal names the row and the column.
@@ -431,9 +428,8 @@ fn arrow_reader_streams_typed_columns_in_supplied_order() {
     .map(str::to_string)
     .to_vec();
 
-    let dataset =
-        encode_arrow_record_batch_reader_with_inferred_schema(&mut reader, headers.clone())
-            .expect("Arrow stream should encode");
+    let dataset = encode_arrow_table(&mut reader, headers.clone(), &HashSet::new())
+        .expect("Arrow stream should encode");
 
     assert_eq!(dataset.headers, headers);
     assert_eq!(
@@ -480,18 +476,20 @@ fn arrow_reader_rejects_duplicate_and_mismatched_headers() {
             Field::new("b", arrow::datatypes::DataType::Int32, false),
         ])),
     );
-    let duplicate = encode_arrow_record_batch_reader_with_inferred_schema(
+    let duplicate = encode_arrow_table(
         &mut duplicate_reader,
         vec!["x".to_string(), "x".to_string()],
+        &HashSet::new(),
     )
     .expect_err("duplicate header should fail");
     assert_eq!(String::from(duplicate), "column 'x' has a duplicate name");
 
     let mut mismatch_reader =
         RecordBatchIterator::new(Vec::<Result<RecordBatch, ArrowError>>::new(), schema);
-    let mismatch = encode_arrow_record_batch_reader_with_inferred_schema(
+    let mismatch = encode_arrow_table(
         &mut mismatch_reader,
         vec!["x".to_string(), "y".to_string()],
+        &HashSet::new(),
     )
     .expect_err("header count mismatch should fail");
     assert!(matches!(mismatch, DataError::SchemaMismatch { .. }));
@@ -719,10 +717,10 @@ fn numeric_valued_dictionary_column_classifies_and_decodes_as_numeric() {
     }
 }
 
-/// Two IDs that are one number in `f64` are two people, as in the same table written as CSV.
-/// Equal numbers are one level, also `-0.0` and `0.0`.
+/// Two IDs that are one number in `f64` are two people, in a Parquet file, in an Arrow stream and in
+/// the same table written as CSV. Equal numbers are one level, also `-0.0` and `0.0`.
 #[test]
-fn a_parquet_factor_keeps_whole_numbers_apart_that_f64_would_merge() {
+fn a_typed_factor_keeps_whole_numbers_apart_that_f64_would_merge() {
     use arrow::array::{Float64Array, Int64Array};
 
     let ids = [9_007_199_254_740_993_i64, 9_007_199_254_740_992, 7, 9_007_199_254_740_993];
@@ -738,6 +736,13 @@ fn a_parquet_factor_keeps_whole_numbers_apart_that_f64_would_merge() {
     assert_eq!(read.values.column(0).to_vec(), vec![2.0, 1.0, 0.0, 2.0]);
     assert_eq!(read.schema.columns[1].levels, ["0", "1.5"]);
     assert_eq!(read.values.column(1).to_vec(), vec![0.0, 0.0, 1.0, 0.0]);
+
+    let schema = batch.schema();
+    let mut stream = RecordBatchIterator::new([Ok::<_, ArrowError>(batch)], schema);
+    let headers = vec!["id".to_string(), "sign".to_string()];
+    let streamed = encode_arrow_table(&mut stream, headers, &roles).expect("Arrow stream");
+    assert_eq!(streamed.values, read.values);
+    assert_eq!(streamed.schema.columns[0].levels, read.schema.columns[0].levels);
 
     let csv = dir.path().join("ids.csv");
     let rows: String = ids.iter().map(|id| format!("{id}\n")).collect();

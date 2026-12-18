@@ -153,14 +153,20 @@ fn encode_batch(
     Ok(block)
 }
 
-/// Infer and encode an Arrow record-batch stream.
+/// Encode an Arrow record-batch stream.
 ///
 /// `headers` are the normalized public names in the order of the columns. Arrow's schema supplies
-/// only the types: integer, floating-point, decimal and boolean columns are numeric, and `Utf8`,
-/// `LargeUtf8`, `Utf8View` (Polars' strings) and dictionaries of strings are categorical.
-pub fn encode_arrow_record_batch_reader_with_inferred_schema(
+/// only the types: `Utf8`, `LargeUtf8`, `Utf8View` (Polars' strings) and dictionaries of strings are
+/// categorical, and integer, floating-point, decimal and boolean columns are numeric.
+///
+/// A numeric column named in `factors` is read as a factor, so that whole numbers which are one
+/// number in `f64` stay two levels. These are the factors of the formula, or for a prediction the
+/// categorical columns of the model's schema. A name without a column is ignored here; the formula
+/// reports it.
+pub fn encode_arrow_table(
     reader: &mut dyn RecordBatchReader,
     headers: Vec<String>,
+    factors: &HashSet<&str>,
 ) -> Result<EncodedDataset, DataError> {
     check_names(&headers)?;
     let schema = reader.schema();
@@ -173,8 +179,12 @@ pub fn encode_arrow_record_batch_reader_with_inferred_schema(
             ),
         });
     }
-    let reads: Vec<_> =
-        schema.fields().iter().map(|field| reads_of(field.data_type(), false)).collect();
+    let reads: Vec<_> = schema
+        .fields()
+        .iter()
+        .zip(&headers)
+        .map(|(field, name)| reads_of(field.data_type(), factors.contains(name.as_str())))
+        .collect();
 
     let mut table = TableBuilder::new(headers.len());
     let wave_rows = 4 * BLOCK_ROWS * gam_runtime::parallel::num_threads();

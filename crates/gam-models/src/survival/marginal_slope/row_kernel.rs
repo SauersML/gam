@@ -654,59 +654,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
         }))
     }
 
-    fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; P]; P], diag: &mut [f64]) {
-        let designs: [(usize, &DesignMatrix); 3] = [
-            (PRIMARY_Q0, &self.family.design_entry),
-            (PRIMARY_Q1, &self.family.design_exit),
-            (PRIMARY_QD1, &self.family.design_derivative_exit),
-        ];
-        for &(pi, des) in &designs {
-            {
-                let mut td = ndarray::ArrayViewMut1::from(&mut diag[self.slices.time.clone()]);
-                des.squared_axpy_row_into(row, h[pi][pi], &mut td)
-                    .expect("time squared_axpy dim mismatch");
-            }
-            for &(pj, des_j) in &designs {
-                if pj <= pi {
-                    continue;
-                }
-                let mut td = ndarray::ArrayViewMut1::from(&mut diag[self.slices.time.clone()]);
-                des.crossdiag_axpy_row_into(row, des_j, 2.0 * h[pi][pj], &mut td)
-                    .expect("time crossdiag dim mismatch");
-            }
-        }
-        {
-            let alpha =
-                h[PRIMARY_Q0][PRIMARY_Q0] + 2.0 * h[PRIMARY_Q0][PRIMARY_Q1] + h[PRIMARY_Q1][PRIMARY_Q1];
-            let mut md = ndarray::ArrayViewMut1::from(&mut diag[self.slices.marginal.clone()]);
-            self.family
-                .marginal_design
-                .squared_axpy_row_into(row, alpha, &mut md)
-                .expect("marginal squared_axpy dim mismatch");
-        }
-        {
-            let channels = self.slope_channels();
-            let slope_designs = channels.as_slice();
-            for (index, &(primary, design)) in slope_designs.iter().enumerate() {
-                let mut gd =
-                    ndarray::ArrayViewMut1::from(&mut diag[self.slices.slope.clone()]);
-                design
-                    .squared_axpy_row_into(row, h[primary][primary], &mut gd)
-                    .expect("slope squared_axpy dim mismatch");
-                for &(other_primary, other_design) in &slope_designs[index + 1..] {
-                    design
-                        .crossdiag_axpy_row_into(
-                            row,
-                            other_design,
-                            2.0 * h[primary][other_primary],
-                            &mut gd,
-                        )
-                        .expect("slope crossdiag dim mismatch");
-                }
-            }
-        }
-    }
-
     /// The directional derivatives of the joint Hessian along every coefficient
     /// axis, from one list of third derivatives per row (gam#979).
     fn directional_derivative_all_axes_dense_override(

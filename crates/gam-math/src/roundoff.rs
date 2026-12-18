@@ -28,6 +28,37 @@ pub fn inflated(value: f64, operations: usize) -> f64 {
     value * (1.0 + accumulation_growth(operations + 3))
 }
 
+/// A sum with the rounding error of every addition carried beside it, so its own error has no factor
+/// of the number of terms. The error is Knuth's TwoSum: exact in whichever order the magnitudes
+/// come, and without a branch, so that a loop over rows compiles to packed instructions.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CompensatedSum {
+    sum: f64,
+    lost: f64,
+}
+
+impl CompensatedSum {
+    #[inline(always)]
+    pub fn add(&mut self, term: f64) {
+        let sum = self.sum + term;
+        let added = sum - self.sum;
+        self.lost += (self.sum - (sum - added)) + (term - added);
+        self.sum = sum;
+    }
+
+    /// Add everything `other` has summed.
+    #[inline(always)]
+    pub fn merge(&mut self, other: Self) {
+        self.add(other.sum);
+        self.lost += other.lost;
+    }
+
+    #[inline(always)]
+    pub fn value(self) -> f64 {
+        self.sum + self.lost
+    }
+}
+
 /// Rounding band on `|‖x̂‖² − 1|` for a length-`dim` vector normalized in f64, `x̂ = x/‖x‖`, and
 /// then measured in f64. A larger defect was not normalized in f64.
 ///
@@ -80,4 +111,23 @@ pub fn gram_schmidt_residual_band(passes: usize, directions: usize, dim: usize, 
 /// of one of `A + E`, whose signs the factorization counts.
 pub fn symmetric_inertia_band(dim: usize, matrix_norm: f64, factor_magnitude: f64) -> f64 {
     dim as f64 * f64::EPSILON * (matrix_norm + factor_magnitude)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompensatedSum;
+
+    /// A term larger than the running sum doesn't lose the sum's low bits, and the last
+    /// cancellation keeps the small term.
+    #[test]
+    fn a_compensated_sum_keeps_what_its_additions_round_away() {
+        let tiny = 2.0_f64.powi(-60);
+        for (terms, exact) in [(vec![1.0, 1e100, 1.0, -1e100], 2.0), (vec![1.0, tiny, -1.0], tiny)] {
+            let mut sum = CompensatedSum::default();
+            for term in terms {
+                sum.add(term);
+            }
+            assert_eq!(sum.value(), exact);
+        }
+    }
 }

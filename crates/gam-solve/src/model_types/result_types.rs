@@ -1281,11 +1281,9 @@ pub enum CovarianceDeclined {
     ///
     /// Same contract as the variant above and for the same reason: the naive
     /// covariance treats the generated regressor `zeta` as known, so it omits
-    /// the first-stage uncertainty and is too narrow. The two shapes that reach
-    /// this are a score-warp / link-deviation block (the latent score enters the
-    /// row a second time through a basis evaluated at it, so the rigid mixed
-    /// derivative is not the row's) and `K > 1` (the shared-slope kernel sees
-    /// only `z_sum`, so a per-coordinate sensitivity is not separable).
+    /// the first-stage uncertainty and is too narrow. What reaches this is `K > 1`
+    /// (the shared-slope kernel sees only `z_sum`, so a per-coordinate sensitivity
+    /// is not separable) and a law of the scores without a derivative in them.
     ///
     /// Point estimation is unaffected and IS published.
     SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
@@ -4487,6 +4485,11 @@ impl UnifiedFitResult {
     ///
     /// It is additive across terms and sums to `edf_total = p − Σ_all tr_kk` (#1219, #1277).
     ///
+    /// The traces give it wherever each of the `p` coefficients counts: the columns of a smooth
+    /// kernel are nearly dependent, and there the diagonal of `F` is large numbers that cancel to
+    /// nothing but rounding. A binding constraint and a direction that the data do not identify
+    /// take coefficients away, and only `F` says from which term.
+    ///
     /// `penalty_cursor` is the index of the term's first penalty block in the flat `lambdas` /
     /// `penalty_block_trace` / `edf_by_block` layout, and `k` is the number of penalty blocks
     /// the term owns (`0` for an unpenalised term). `0.0` when the fit carries no inference
@@ -4498,20 +4501,22 @@ impl UnifiedFitResult {
         k: usize,
     ) -> f64 {
         let dim = coeff_range.len() as f64;
-        if let Some(f) = self.coefficient_influence()
-            && coeff_range.end <= f.nrows()
-            && coeff_range.end <= f.ncols()
-        {
-            let tr = coeff_range.clone().map(|j| f[[j, j]]).sum::<f64>();
-            return tr.clamp(0.0, dim);
-        }
-        if k == 0 {
-            return dim;
-        }
-        // A large model never materialises `F`; the recorded traces give the same number.
-        self.penalty_block_trace()
-            .get(penalty_cursor..penalty_cursor + k)
-            .map_or(0.0, |block| (dim - block.iter().sum::<f64>()).clamp(0.0, dim))
+        let traces = self.penalty_block_trace();
+        let counted = self.edf_total().map(|total| total + traces.iter().sum::<f64>());
+        let every_one_counts = counted.is_some_and(|p| p > self.beta.len() as f64 - 0.5);
+        let own = traces.get(penalty_cursor..penalty_cursor + k);
+        let influence = self
+            .coefficient_influence()
+            .filter(|f| coeff_range.end <= f.nrows().min(f.ncols()));
+        let edf = match (own, influence) {
+            (Some(own), influence) if every_one_counts || influence.is_none() => {
+                dim - own.iter().sum::<f64>()
+            }
+            (_, Some(f)) => coeff_range.map(|j| f[[j, j]]).sum(),
+            (_, None) if k == 0 => dim,
+            (_, None) => 0.0,
+        };
+        edf.clamp(0.0, dim)
     }
 
     /// Find a block by role.

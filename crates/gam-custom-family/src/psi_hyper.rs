@@ -169,19 +169,13 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         hyper_layout.as_ref(),
         &inner,
     )?;
-    let solved = ModeCurvature::at(family, &inner, specs, options)?;
+    let solved = ModeCurvature::at(family, &inner, specs)?;
     // gam#2748: from here on `family` and `mode` have the curvature the criterion reads.
     let criterion_family = family.criterion_curvature_family();
     let (stationarity, mode) = match criterion_family.as_ref() {
         Some(criterion) => {
-            let (remainder, mode) = StationarityRemainder::between(
-                family,
-                criterion,
-                &solved,
-                specs,
-                &hyper_layout,
-                options,
-            )?;
+            let (remainder, mode) =
+                StationarityRemainder::between(family, criterion, &solved, specs, &hyper_layout)?;
             (Some(remainder), mode)
         }
         None => (None, solved),
@@ -207,7 +201,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             family,
             &mode.states,
             specs,
-            options,
             &hyper_layout,
             &inner.penalties,
             jeffreys

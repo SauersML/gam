@@ -14,63 +14,6 @@
 
 use super::*;
 
-/// `θ_n = (2n − 1)·θ_{n−1} + a²·θ_{n−2}`, by powers of `a`.
-const REVERSE_BESSEL: [&[f64]; 5] = [
-    &[1.0],
-    &[1.0, 1.0],
-    &[3.0, 3.0, 1.0],
-    &[15.0, 15.0, 6.0, 1.0],
-    &[105.0, 105.0, 45.0, 10.0, 1.0],
-];
-
-/// The functions `φ_0 = φ`, `φ_{k+1} = φ_k'(r)/r` of a Matérn kernel at one distance, each times
-/// `exp(decay)`.
-pub(crate) struct MaternLadder {
-    n: usize,
-    s: f64,
-    a: f64,
-    /// `exp((decay − a)/2)`. One half is multiplied before the polynomial and one behind it, so a
-    /// result is zero only when it is too small for `f64` itself.
-    half: f64,
-}
-
-impl MaternLadder {
-    /// With a `decay` other than zero ([`nearest_decay`]), `r` must be positive.
-    pub(crate) fn new(
-        r: f64,
-        length_scale: f64,
-        nu: MaternNu,
-        decay: f64,
-    ) -> Result<Self, BasisError> {
-        validate_matern_inputs(r, length_scale)?;
-        let s = (2.0 * nu.half_integer_value()).sqrt() / length_scale;
-        let a = s * r;
-        let n = nu.half_integer_value() as usize;
-        Ok(Self { n, s, a, half: (0.5 * (decay - a)).exp() })
-    }
-
-    /// `r^(2k−m)·φ_k`, which is `s^m` times a function of `a` alone. Infinite at `r = 0` where it
-    /// has no limit.
-    ///
-    /// `φ_k = (−s²)^k·e^{−a}·θ_{n−k}(a)/θ_n(0)`, where `θ_{−j}(a) = θ_{j−1}(a)/a^{2j−1}`.
-    pub(crate) fn rung(&self, k: usize, m: usize) -> f64 {
-        if self.half == 0.0 {
-            // The polynomial can be infinite here.
-            return 0.0;
-        }
-        let n = self.n;
-        let (theta, power) = if k <= n {
-            (REVERSE_BESSEL[n - k], 2 * k as i32 - m as i32)
-        } else {
-            (REVERSE_BESSEL[k - n - 1], 2 * n as i32 + 1 - m as i32)
-        };
-        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-        let size = sign * self.s.powi(m as i32) * self.a.powi(power) / REVERSE_BESSEL[n][0];
-        let polynomial = theta.iter().rev().fold(0.0_f64, |sum, c| sum * self.a + c);
-        size * self.half * polynomial * self.half
-    }
-}
-
 /// What a kernel derivative is differentiated in: nothing, `ψ = ln(1/ℓ)` once or twice, or the
 /// `ψ_e` of one or two axes, where the weight of the axis `e` is `e^{2ψ_e}`.
 #[derive(Clone, Copy, Debug)]

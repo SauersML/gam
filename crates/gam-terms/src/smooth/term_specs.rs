@@ -278,6 +278,42 @@ impl SmoothBasisSpec {
         }
     }
 
+    /// What a thin plate, a Matérn and a Duchon smooth have in common, `None` for the others.
+    pub(crate) fn radial(&self) -> Option<RadialTerm<'_>> {
+        let (feature_cols, input_scale, centers, length_scale, axis_log_scales) = match self {
+            Self::ThinPlate { feature_cols, spec, input_scale } => {
+                (feature_cols, input_scale, &spec.center_strategy, Some(spec.length_scale), None)
+            }
+            Self::Matern { feature_cols, spec, input_scale } => (
+                feature_cols,
+                input_scale,
+                &spec.center_strategy,
+                spec.length_scale.resolved(),
+                spec.aniso_log_scales.as_deref(),
+            ),
+            Self::Duchon { feature_cols, spec, input_scale } => (
+                feature_cols,
+                input_scale,
+                &spec.center_strategy,
+                spec.length_scale.and_then(|scale| scale.resolved()),
+                spec.aniso_log_scales.as_deref(),
+            ),
+            _ => return None,
+        };
+        let input_scale = *input_scale;
+        Some(RadialTerm { feature_cols, input_scale, centers, length_scale, axis_log_scales })
+    }
+
+    /// The centers of a [`Self::radial`] smooth.
+    fn centers_mut(&mut self) -> Option<&mut CenterStrategy> {
+        match self {
+            Self::ThinPlate { spec, .. } => Some(&mut spec.center_strategy),
+            Self::Matern { spec, .. } => Some(&mut spec.center_strategy),
+            Self::Duchon { spec, .. } => Some(&mut spec.center_strategy),
+            _ => None,
+        }
+    }
+
     /// The covariate columns of the smooth, without its `by=` or grouping
     /// column (see [`smooth_term_feature_cols`] for all of them).
     pub fn structural_feature_cols(&self) -> Vec<usize> {
@@ -294,6 +330,18 @@ impl SmoothBasisSpec {
             | Self::TensorBSpline { feature_cols, .. } => feature_cols.clone(),
         }
     }
+}
+
+/// A smooth on a kernel of the distance to centers, in columns that share one scale.
+pub(crate) struct RadialTerm<'a> {
+    pub(crate) feature_cols: &'a [usize],
+    /// The scale of the columns, once the smooth was built.
+    pub(crate) input_scale: Option<crate::IsotropicScale>,
+    pub(crate) centers: &'a CenterStrategy,
+    /// `None` for a kernel without one, and before an automatic one was found.
+    pub(crate) length_scale: Option<f64>,
+    /// The logarithm of each axis' own scale. A thin plate has none.
+    pub(crate) axis_log_scales: Option<&'a [f64]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2399,14 +2447,7 @@ pub fn set_spatial_length_scale(
 }
 
 pub fn get_spatial_length_scale(spec: &TermCollectionSpec, term_idx: usize) -> Option<f64> {
-    spec.smooth_terms
-        .get(term_idx)
-        .and_then(|term| match &term.basis {
-            SmoothBasisSpec::ThinPlate { spec, .. } => Some(spec.length_scale),
-            SmoothBasisSpec::Matern { spec, .. } => spec.length_scale.resolved(),
-            SmoothBasisSpec::Duchon { spec, .. } => spec.length_scale.and_then(|s| s.resolved()),
-            _ => None,
-        })
+    spec.smooth_terms.get(term_idx)?.basis.radial()?.length_scale
 }
 
 pub fn spatial_term_supports_hyper_optimization(
@@ -2629,46 +2670,23 @@ fn spatial_term_incumbent_psi(spec: &TermCollectionSpec, term_idx: usize) -> f64
 }
 
 fn spatial_term_stored_input_scale(term: &SmoothTermSpec) -> Option<crate::IsotropicScale> {
-    match &term.basis {
-        SmoothBasisSpec::ThinPlate { input_scale, .. }
-        | SmoothBasisSpec::Matern { input_scale, .. }
-        | SmoothBasisSpec::Duchon { input_scale, .. } => *input_scale,
-        _ => None,
-    }
+    term.basis.radial()?.input_scale
 }
 
 fn spatial_term_realized_input_scale(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
 ) -> Result<crate::IsotropicScale, BasisError> {
-    let (feature_cols, stored) = match &term.basis {
-        SmoothBasisSpec::ThinPlate {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Matern {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Duchon {
-            feature_cols,
-            input_scale,
-            ..
-        } => (feature_cols, input_scale),
-        _ => {
-            return Err(BasisError::InvalidInput(format!(
-                "term '{}' does not have an isotropic Euclidean input frame",
-                term.name
-            )));
-        }
+    let Some(radial) = term.basis.radial() else {
+        crate::bail_invalid_basis!(
+            "term '{}' does not have an isotropic Euclidean input frame",
+            term.name
+        );
     };
-    if let Some(scale) = stored {
-        return Ok(*scale);
+    match radial.input_scale {
+        Some(scale) => Ok(scale),
+        None => estimate_isotropic_scale(select_columns(data, radial.feature_cols)?.view()),
     }
-    let x = select_columns(data, feature_cols)?;
-    estimate_isotropic_scale(x.view())
 }
 
 /// The kernel ranges a term's point cloud can resolve, as ψ = ln κ bounds
@@ -2876,25 +2894,12 @@ pub fn get_spatial_aniso_log_scales(
     spec: &TermCollectionSpec,
     term_idx: usize,
 ) -> Option<Vec<f64>> {
-    spec.smooth_terms
-        .get(term_idx)
-        .and_then(|term| match &term.basis {
-            SmoothBasisSpec::Matern { spec, .. } => spec.aniso_log_scales.clone(),
-            SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales.clone(),
-            _ => None,
-        })
+    Some(spec.smooth_terms.get(term_idx)?.basis.radial()?.axis_log_scales?.to_vec())
 }
 
 /// Get the number of feature columns (spatial dimensionality) for a spatial term.
 pub fn get_spatial_feature_dim(spec: &TermCollectionSpec, term_idx: usize) -> Option<usize> {
-    spec.smooth_terms
-        .get(term_idx)
-        .and_then(|term| match &term.basis {
-            SmoothBasisSpec::ThinPlate { feature_cols, .. } => Some(feature_cols.len()),
-            SmoothBasisSpec::Matern { feature_cols, .. } => Some(feature_cols.len()),
-            SmoothBasisSpec::Duchon { feature_cols, .. } => Some(feature_cols.len()),
-            _ => None,
-        })
+    Some(spec.smooth_terms.get(term_idx)?.basis.radial()?.feature_cols.len())
 }
 
 /// Set `aniso_log_scales` on a spatial term's basis spec.
@@ -3261,24 +3266,7 @@ pub fn spatial_term_min_center_count(term: &SmoothTermSpec) -> usize {
 }
 
 pub(crate) fn spatial_term_group_key(term: &SmoothTermSpec) -> Option<JointSpatialCenterGroupKey> {
-    let (feature_cols, strategy, input_scale) = match &term.basis {
-        SmoothBasisSpec::ThinPlate {
-            feature_cols,
-            spec,
-            input_scale,
-        } => (feature_cols, &spec.center_strategy, *input_scale),
-        SmoothBasisSpec::Matern {
-            feature_cols,
-            spec,
-            input_scale,
-        } => (feature_cols, &spec.center_strategy, *input_scale),
-        SmoothBasisSpec::Duchon {
-            feature_cols,
-            spec,
-            input_scale,
-        } => (feature_cols, &spec.center_strategy, *input_scale),
-        _ => return None,
-    };
+    let RadialTerm { feature_cols, centers: strategy, input_scale, .. } = term.basis.radial()?;
     let strategy_kind = center_strategy_kind(strategy);
     let strategy_aux = match strategy {
         CenterStrategy::Auto(inner) => match inner.as_ref() {
@@ -3291,7 +3279,7 @@ pub(crate) fn spatial_term_group_key(term: &SmoothTermSpec) -> Option<JointSpati
         _ => 0,
     };
     Some(JointSpatialCenterGroupKey {
-        feature_cols: feature_cols.clone(),
+        feature_cols: feature_cols.to_vec(),
         strategy_kind,
         strategy_aux,
         requested_num_centers: strategy.planned_num_centers(feature_cols.len()),
@@ -3300,64 +3288,30 @@ pub(crate) fn spatial_term_group_key(term: &SmoothTermSpec) -> Option<JointSpati
 }
 
 pub(crate) fn spatial_term_center_strategy(term: &SmoothTermSpec) -> Option<&CenterStrategy> {
-    match &term.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => Some(&spec.center_strategy),
-        SmoothBasisSpec::Matern { spec, .. } => Some(&spec.center_strategy),
-        SmoothBasisSpec::Duchon { spec, .. } => Some(&spec.center_strategy),
-        _ => None,
-    }
+    Some(term.basis.radial()?.centers)
 }
 
 pub(crate) fn set_spatial_term_centers(
     term: &mut SmoothTermSpec,
     centers: Array2<f64>,
 ) -> Result<(), BasisError> {
-    match &mut term.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers);
-            Ok(())
-        }
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers);
-            Ok(())
-        }
-        SmoothBasisSpec::Duchon { spec, .. } => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers);
-            Ok(())
-        }
-        _ => Err(BasisError::InvalidInput(format!(
-            "term '{}' does not support spatial center planning",
-            term.name
-        ))),
-    }
+    let Some(strategy) = term.basis.centers_mut() else {
+        crate::bail_invalid_basis!("term '{}' does not support spatial center planning", term.name);
+    };
+    *strategy = CenterStrategy::UserProvided(centers);
+    Ok(())
 }
 
 pub(crate) fn standardized_spatial_term_data(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
 ) -> Result<Array2<f64>, BasisError> {
-    let (feature_cols, input_scale) = match &term.basis {
-        SmoothBasisSpec::ThinPlate {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Matern {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Duchon {
-            feature_cols,
-            input_scale,
-            ..
-        } => (feature_cols, *input_scale),
-        _ => {
-            crate::bail_invalid_basis!("term '{}' is not a spatial smooth", term.name);
-        }
+    let Some(radial) = term.basis.radial() else {
+        crate::bail_invalid_basis!("term '{}' is not a spatial smooth", term.name);
     };
-    let mut x = select_columns(data, feature_cols)?;
-    input_scale
+    let mut x = select_columns(data, radial.feature_cols)?;
+    radial
+        .input_scale
         .map_or_else(|| estimate_isotropic_scale(x.view()), Ok)?
         .standardize(&mut x);
     Ok(x)
@@ -4587,16 +4541,8 @@ pub(crate) fn build_tensor_bspline_basis(
         Some(margins) => DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
             tensor_product_design_from_sparse_marginals(&margins)?,
         )),
-        None => {
-            let margins = marginal_designs
-                .iter()
-                .map(|margin| Arc::new(margin.to_dense()))
-                .collect();
-            let operator = TensorProductDesignOperator::new(margins).map_err(|e| {
-                BasisError::InvalidInput(format!("TensorProductDesignOperator build failed: {e}"))
-            })?;
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator)))
-        }
+        None => tensor_product_design(marginal_designs.clone())
+            .map_err(|error| BasisError::InvalidInput(format!("tensor product design: {error}")))?,
     };
     let mut candidates = Vec::<PenaltyCandidate>::new();
     if marginal_function_grams.len() != marginalnum_basis.len() {

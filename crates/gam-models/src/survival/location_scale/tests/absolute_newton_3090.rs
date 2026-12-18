@@ -94,23 +94,15 @@ fn absolute_newton_direction_refuses_gradient_along_flat_curvature_3090() {
     );
 }
 
-/// The gate this file's fixtures stand in front of, asserted from BOTH sides.
-///
-/// `symmetric_spectral` above keeps the fixtures inside the contract
-/// `aft_absolute_newton_direction` declares; production matrices reach it from
-/// the row-kernel pullback, whose `(a, b)` channel loop accumulates entry
-/// `(i, j)` and entry `(j, i)` separately and so leaves them free to differ in
-/// the last bit. `mirror_pullback_in_place` is what that route now applies. This
-/// shows the refusal is real on the asymmetric matrix and gone on the mirrored
-/// one, so the mirror is what the gate ACCEPTS rather than something it
-/// tolerates, and neither half of that claim rests on the other.
+/// The gate this file's fixtures stand in front of. `symmetric_spectral` above keeps
+/// them inside the contract that `aft_absolute_newton_direction` declares, and every
+/// Hessian assembly of the family has to write one value into both triangles.
 #[test]
-fn a_pullback_mirrored_in_place_is_what_the_strict_symmetry_gate_accepts_1561() {
-    use crate::survival::location_scale::row_kernel::mirror_pullback_in_place;
+fn the_strict_symmetry_gate_refuses_a_difference_in_the_last_bit_1561() {
     // The two values the survival census recorded on the production refusal:
     // one ulp apart, which is what two independent accumulations of one real
     // number differ by.
-    let mut h: ndarray::Array2<f64> =
+    let h: ndarray::Array2<f64> =
         array![[1.0, -0.024554355106785223], [-0.024554355106785226, 2.0]];
     assert_ne!(
         h[[0, 1]].to_bits(),
@@ -126,14 +118,6 @@ fn a_pullback_mirrored_in_place_is_what_the_strict_symmetry_gate_accepts_1561() 
         refusal.to_string().contains("not symmetric"),
         "the refusal must name the mechanism, got {refusal}"
     );
-    mirror_pullback_in_place(&mut h);
-    assert_eq!(
-        h[[0, 1]].to_bits(),
-        h[[1, 0]].to_bits(),
-        "a mirrored pullback writes ONE computed value into both triangles"
-    );
-    aft_absolute_newton_direction(&h, &g, 0)
-        .expect("the mirrored pullback satisfies the band its consumer declares");
 }
 
 /// End to end: start the location intercept three standard deviations off the

@@ -10,216 +10,123 @@ pub type ModeResponseRhsCorrectionFn = Arc<
         -> Result<Array1<f64>, String> + Send + Sync,
 >;
 
-/// [`HessianDerivativeProvider::hessian_second_derivative_corrections_applied`]
-/// by forming each correction once, however many loads it meets: batched when the
-/// provider batches them, else per triple across the pool.
-pub fn formed_second_derivative_corrections_applied<P: HessianDerivativeProvider + ?Sized>(
-    provider: &P,
-    triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    loads: &Array2<f64>,
-) -> Result<Vec<Option<Array2<f64>>>, String> {
-    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-    let applied = |correction: Option<DriftDerivResult>| {
-        correction.map(|drift| drift.apply_to_columns(loads))
-    };
-    if provider.has_batched_hessian_second_derivative_corrections() {
-        let corrections = provider.hessian_second_derivative_corrections_result(triples)?;
-        return Ok(corrections.into_iter().map(applied).collect());
-    }
-    triples
-        .par_iter()
-        .map(|(v_k, v_l, u_kl)| {
-            gam_problem::with_nested_parallel(|| {
-                provider
-                    .hessian_second_derivative_correction_result(v_k, v_l, u_kl)
-                    .map(applied)
-            })
-        })
-        .collect()
+/// How `C = M_stationarity − M_logdet` moves with the outer coordinates and the mode.
+pub enum ModeResponseMotion {
+    /// `C` is constant.
+    Constant,
+    /// What the motion adds to the second mode response's right-hand side.
+    Supplied(ModeResponseRhsCorrectionFn),
+    /// `C` moves and the family has no derivatives of it (gam#2765).
+    NotSupplied,
 }
 
-/// Provider of family-specific Hessian derivative information.
-///
-/// The REML/LAML gradient requires ∂H/∂ρₖ. For Gaussian, this is just Aₖ = λₖSₖ.
-/// For non-Gaussian GLMs, the working curvature W(η) depends on β̂, so
-/// ∂H/∂ρₖ = Aₖ − Xᵀ diag(c ⊙ Xvₖ) X where vₖ = −dβ̂/dρₖ.
-/// For block-coupled families (GAMLSS, survival), the correction is
-/// D_β H_L[−vₖ] using the joint likelihood Hessian.
-///
-/// This trait abstracts over all three cases.
-pub trait HessianDerivativeProvider: Send + Sync {
-    /// None means the difference of the two matrices is constant.
-    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
-        None
-    }
-
-    /// Whether [`Self::mode_response_rhs_correction`] can price the motion it names (gam#2765). A
-    /// provider whose stationarity operator carries a moving term without that term's derivatives
-    /// declares `false`, so a consumer that only records the motion says it is not supplied instead
-    /// of asking for derivatives that do not exist.
-    fn mode_response_rhs_correction_supplied(&self) -> bool {
-        true
-    }
-
-    /// Compute the third-derivative correction to Hₖ.
-    ///
-    /// Given the mode response vₖ = H⁻¹(Aₖβ̂), returns the correction matrix
-    /// such that Hₖ = Aₖ + correction.
-    ///
-    /// Returns `None` for Gaussian (c=d=0, no correction needed).
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String>;
-
-    /// Operator-capable version of `hessian_derivative_correction`.
-    ///
-    /// Implementations may override this to return matrix-free or composite
-    /// drifts without forcing dense materialization.
-    fn hessian_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        Ok(self
-            .hessian_derivative_correction(v_k)?
-            .map(DriftDerivResult::Dense))
-    }
-
-    /// Batched first-order correction hook for families whose
-    /// `D_beta H[u_k]` operators share row-local state across all smoothing
-    /// coordinates. The default preserves the single-direction semantics.
-    fn hessian_derivative_corrections_result(
-        &self,
-        v_ks: &[Array1<f64>],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        v_ks.iter()
-            .map(|v_k| self.hessian_derivative_correction_result(v_k))
-            .collect()
-    }
-
-    fn has_batched_hessian_derivative_corrections(&self) -> bool {
-        false
-    }
-
-    /// Compute the second-order correction to H_{k,l} for the outer Hessian.
-    ///
-    /// Returns `None` if not needed or not implemented.
-    fn hessian_second_derivative_correction(
-        &self,
-        arr: &Array1<f64>,
-        arr2: &Array1<f64>,
-        arr3: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        assert!(arr2.iter().all(|v| !v.is_nan()));
-        assert!(arr3.iter().all(|v| !v.is_nan()));
-        if self.has_corrections() {
-            Err(
-                "HessianDerivativeProvider reports first-order corrections but does not implement second-order correction"
-                    .to_string(),
-            )
-        } else {
-            Ok(None)
+impl ModeResponseMotion {
+    /// The motion, for a reader whose result is wrong without it.
+    pub(crate) fn required(self) -> Result<Option<ModeResponseRhsCorrectionFn>, String> {
+        match self {
+            Self::Constant => Ok(None),
+            Self::Supplied(motion) => Ok(Some(motion)),
+            Self::NotSupplied => Err("the second mode response needs the motion of a curvature \
+                                      whose derivatives the family does not supply"
+                .to_string()),
         }
     }
+}
 
-    /// Operator-capable version of `hessian_second_derivative_correction`.
-    fn hessian_second_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        Ok(self
-            .hessian_second_derivative_correction(v_k, v_l, u_kl)?
-            .map(DriftDerivResult::Dense))
-    }
+/// `(v_k, v_l, u_kl)`: the mode responses `v = H⁻¹(A β̂) = −dβ̂/dθ` of two outer coordinates and
+/// the second response `u_kl = d²β̂/dθ_k dθ_l`.
+pub type PairResponse = (Array1<f64>, Array1<f64>, Array1<f64>);
 
-    /// Batched second-order correction hook, for families whose
-    /// `D²H[v_k, v_l]` drifts share row-local state across pairs. The outer
-    /// Hessian uses it only where
-    /// `has_batched_hessian_second_derivative_corrections` says a family fuses
-    /// the per-row work.
-    fn hessian_second_derivative_corrections_result(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        triples
-            .iter()
-            .map(|(v_k, v_l, u_kl)| {
-                self.hessian_second_derivative_correction_result(v_k, v_l, u_kl)
-            })
-            .collect()
-    }
+/// The `β`-derivatives of the curvature `H` a criterion prices, contracted with the motion of the
+/// mode.
+///
+/// A Gaussian `H` does not move with `β`. A single-predictor GLM's moves through its working
+/// weights, and a multi-predictor family's is the joint likelihood Hessian. `None` in an answer
+/// means that direction moves nothing.
+pub trait HessianDerivativeProvider: Send + Sync {
+    /// Whether `H` moves with `β` at all.
+    fn has_corrections(&self) -> bool;
 
-    fn has_batched_hessian_second_derivative_corrections(&self) -> bool {
+    /// Whether many directions cost one pass over the rows, so a caller that can hold every
+    /// answer asks for all of them in one call. Otherwise it may ask from many threads.
+    fn batches(&self) -> bool {
         false
     }
 
-    /// The second-order corrections of
-    /// [`Self::hessian_second_derivative_corrections_result`], each applied to
-    /// every column of `loads`; `None` where that hook returns `None`.
+    /// `D_βH[−v]` for each mode response `v`.
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String>;
+
+    /// `D_βH[u_kl] + D²_βH[v_k, v_l]` for each pair.
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String>;
+
+    /// [`Self::second`], each applied to every column of `loads`.
     ///
-    /// The constrained Laplace term's outer Hessian reads every pair's
-    /// correction only as `C_kl·x` against its few loads, so a provider that
-    /// can form the products without the `K(K+1)/2` drifts overrides this. The
-    /// default is [`formed_second_derivative_corrections_applied`].
-    fn hessian_second_derivative_corrections_applied(
+    /// The constrained Laplace term reads every pair only against its few loads, so a provider
+    /// that has the products without the `K(K+1)/2` drifts overrides this.
+    fn second_applied(
         &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+        pairs: &[PairResponse],
         loads: &Array2<f64>,
     ) -> Result<Vec<Option<Array2<f64>>>, String> {
-        formed_second_derivative_corrections_applied(self, triples, loads)
+        second_formed_and_applied(self, pairs, loads)
     }
 
-    /// The second-order corrections' logdet traces, contracted in the family's
-    /// own row space (gam#2922).
-    ///
-    /// Entry `i` is `tr(Fᵀ·C_i·F)`, where `C_i` is the drift
-    /// [`Self::hessian_second_derivative_correction_result`] returns for
-    /// `triples[i]` and `F` is a factor with `tr(G·A) = tr(Fᵀ·A·F)` for the
-    /// logdet kernel `G`. The outer Hessian reads each correction only through
-    /// that trace, so a family whose row kernel contracts `F` itself never forms
-    /// the K(K+1)/2 drifts: per row it contracts the fourth derivative with
-    /// `F·Fᵀ` once and reads every pair off that one matrix. `None` means the
-    /// provider has no such kernel, and the caller forms and traces the drifts.
-    fn hessian_second_derivative_correction_traces(
+    /// `tr(Fᵀ·C·F)` of each drift `C` of [`Self::second`], where `tr(G·A) = tr(Fᵀ·A·F)` for the
+    /// log-determinant's kernel `G` (gam#2922). A row kernel contracts the fourth derivative with
+    /// `F·Fᵀ` once per row and reads every pair off it. `None` without such a kernel.
+    fn second_traces(
         &self,
         factor: &Array2<f64>,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+        pairs: &[PairResponse],
     ) -> Result<Option<Vec<f64>>, String> {
-        assert_eq!(
-            factor.nrows(),
-            triples
-                .first()
-                .map_or(factor.nrows(), |(v_k, _, _)| v_k.len()),
+        assert!(
+            pairs.iter().all(|(v_k, _, _)| v_k.len() == factor.nrows()),
             "correction traces need the factor in coefficient space"
         );
         Ok(None)
     }
 
-    /// Whether [`Self::hessian_second_derivative_correction_traces`] has a row
-    /// kernel, so the caller solves the pair stack for it only when it answers.
-    fn has_hessian_second_derivative_correction_traces(&self) -> bool {
-        false
+    /// How the mode response's operator moves beyond the criterion's.
+    fn mode_response_motion(&self) -> ModeResponseMotion {
+        ModeResponseMotion::Constant
     }
 
-    /// Whether this provider has non-trivial corrections.
-    /// False for Gaussian, true for GLMs and coupled families.
-    fn has_corrections(&self) -> bool;
-
-    /// Raw ingredients for the adjoint trace optimization.
-    ///
-    /// When available, the evaluator can use these to compute
-    /// tr(H⁻¹ C\[u\]) = uᵀ z_c  (O(p) dot product instead of O(p²) solve)
-    /// and fourth-derivative traces directly, without the trait having to
-    /// implement the optimization algorithm.
-    ///
-    /// Returns `None` for Gaussian (no corrections), multi-predictor,
-    /// and coupled families where the optimization doesn't apply.
+    /// The row weights of a single-predictor GLM, whose traces need no drift.
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
         None
     }
+}
+
+impl dyn HessianDerivativeProvider + '_ {
+    /// [`HessianDerivativeProvider::first`] of one mode response.
+    pub(crate) fn first_along(
+        &self,
+        response: &Array1<f64>,
+    ) -> Result<Option<DriftDerivResult>, String> {
+        Ok(self.first(std::slice::from_ref(response))?.pop().flatten())
+    }
+}
+
+/// [`HessianDerivativeProvider::second_applied`] by forming each drift once, however many loads it
+/// meets.
+pub fn second_formed_and_applied<P: HessianDerivativeProvider + ?Sized>(
+    provider: &P,
+    pairs: &[PairResponse],
+    loads: &Array2<f64>,
+) -> Result<Vec<Option<Array2<f64>>>, String> {
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+    let applied = |drift: Option<DriftDerivResult>| drift.map(|drift| drift.apply_to_columns(loads));
+    if provider.batches() {
+        return Ok(provider.second(pairs)?.into_iter().map(applied).collect());
+    }
+    pairs
+        .par_iter()
+        .map(|pair| {
+            gam_problem::with_nested_parallel(|| {
+                Ok(applied(provider.second(std::slice::from_ref(pair))?.pop().flatten()))
+            })
+        })
+        .collect()
 }
 
 /// Raw ingredients for the adjoint trace optimization in scalar GLMs.
@@ -244,15 +151,16 @@ pub struct ScalarGlmIngredients<'a> {
 pub(crate) struct GaussianDerivatives;
 
 impl HessianDerivativeProvider for GaussianDerivatives {
-    fn hessian_derivative_correction(
-        &self,
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(None)
-    }
     fn has_corrections(&self) -> bool {
         false
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        Ok(vec![None; responses.len()])
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        Ok(vec![None; pairs.len()])
     }
 }
 
@@ -293,27 +201,11 @@ pub(crate) struct SinglePredictorGlmDerivatives {
     pub mode_response_rhs: Option<ModeResponseRhsCorrectionFn>,
 }
 
-impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
-    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
-        self.mode_response_rhs.clone()
-    }
-
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let drift = self.hessian_derivative_correction_result(v_k)?;
-        Ok(drift.map(|drift| drift.into_operator().to_dense()))
-    }
-
-    /// `D_β(XᵀWX)[−vₖ] = −Xᵀ diag(c ⊙ Xvₖ) X`, since `vₖ = H⁻¹(Aₖβ̂) = −dβ̂/dρₖ`. It stays an
-    /// operator because the log-determinant's traces must not read it from a dense matrix: see
-    /// [`DesignDriftOperator`].
-    fn hessian_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        let x_v = self.x_transformed.matrixvectormultiply(v_k);
+impl SinglePredictorGlmDerivatives {
+    /// `D_β(XᵀWX)[−v] = −Xᵀ diag(c ⊙ Xv) X`. It stays an operator because the log-determinant's
+    /// traces must not read it from a dense matrix: see [`DesignDriftOperator`].
+    fn first_along(&self, response: &Array1<f64>) -> Result<Option<DriftDerivResult>, String> {
+        let x_v = self.x_transformed.matrixvectormultiply(response);
         let crate::pirls::DirectionalWorkingCurvature::Diagonal(mut neg_c_xv) =
             crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_v);
         neg_c_xv.mapv_inplace(|value| -value);
@@ -327,18 +219,12 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
         }))))
     }
 
-    fn hessian_second_derivative_correction(
+    /// `Xᵀ diag(c ⊙ X u_kl + d ⊙ (X v_k) ⊙ (X v_l)) X` through the design's own products, so a
+    /// large design is never densified.
+    fn second_along(
         &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // Second-order correction for the outer Hessian.
-        // H_{kl} includes contributions from both c (third) and d (fourth) derivatives:
-        //   Xᵀ diag(c ⊙ X u_{kl} + d ⊙ (X vₖ) ⊙ (X vₗ)) X
-        // Stays matrix-free via the design's `matrixvectormultiply` and
-        // `xt_diag_x_signed_op` so large-scale designs never densify the (n×p)
-        // block.
+        (v_k, v_l, u_kl): &PairResponse,
+    ) -> Result<Option<DriftDerivResult>, String> {
         let x_vk = self.x_transformed.matrixvectormultiply(v_k);
         let x_vl = self.x_transformed.matrixvectormultiply(v_l);
         let x_ukl = self.x_transformed.matrixvectormultiply(u_kl);
@@ -365,13 +251,29 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
         let result = self
             .x_transformed
             .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(&weights)?)
-            .map_err(|e| format!("hessian_second_derivative_correction xtwx: {e}"))?;
+            .map_err(|e| format!("second-order curvature drift XᵀWX: {e}"))?;
 
-        Ok(Some(result))
+        Ok(Some(DriftDerivResult::Dense(result)))
     }
+}
 
+impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
     fn has_corrections(&self) -> bool {
         true
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        responses.iter().map(|response| self.first_along(response)).collect()
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        pairs.iter().map(|pair| self.second_along(pair)).collect()
+    }
+
+    fn mode_response_motion(&self) -> ModeResponseMotion {
+        self.mode_response_rhs
+            .clone()
+            .map_or(ModeResponseMotion::Constant, ModeResponseMotion::Supplied)
     }
 
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
