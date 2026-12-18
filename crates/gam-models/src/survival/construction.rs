@@ -42,18 +42,7 @@ use rayon::prelude::*;
 // Typed error
 // ---------------------------------------------------------------------------
 
-/// Structured failure surface for survival-model construction helpers
-/// (`parse_*`, baseline-config builders, time-basis construction). Every
-/// variant carries a free-form `reason: String` payload; `Display` emits
-/// that payload verbatim, so converting to `String` via the `From` impl
-/// produces text byte-equivalent to the pre-refactor `Err(format!(...))`
-/// call sites that were the only producers in this module.
-///
-/// The public CLI-input parsers (`parse_survival_distribution`,
-/// `parse_survival_likelihood_mode`, `parse_survival_baseline_config`)
-/// keep their `Result<_, String>` signatures — string is the natural
-/// failure type for free-form user input — and route through this enum
-/// internally via `From<SurvivalConstructionError> for String`.
+/// Why a survival model could not be set up. `Display` gives the `reason` alone.
 #[derive(Clone, Debug)]
 pub enum SurvivalConstructionError {
     /// User-supplied configuration is malformed or out of range (knot
@@ -95,24 +84,13 @@ gam_linalg::impl_reason_error_boilerplate! {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurvivalBaselineTarget {
-    /// No additional parametric target:
-    /// eta_target(t) = 0, so regularized model defaults to linear log-cumulative
-    /// hazard from the existing time basis.
+    /// No parametric baseline: the time basis carries the whole log cumulative hazard.
     Linear,
-    /// Parametric target: Weibull baseline.
-    ///
-    /// Transformation/cloglog survival uses `eta_target(t) = log(H0(t))`;
-    /// marginal-slope probit survival uses `q(t) = -Phi^-1(exp(-H0(t)))`.
+    /// `H(t) = (t/scale)^shape`.
     Weibull,
-    /// Parametric target: Gompertz baseline.
-    ///
-    /// Transformation/cloglog survival uses `eta_target(t) = log(H0(t))`;
-    /// marginal-slope probit survival uses `q(t) = -Phi^-1(exp(-H0(t)))`.
+    /// `h(t) = rate·e^{shape·t}`.
     Gompertz,
-    /// Parametric target: Gompertz-Makeham baseline.
-    ///
-    /// Transformation/cloglog survival uses `eta_target(t) = log(H0(t))`;
-    /// marginal-slope probit survival uses `q(t) = -Phi^-1(exp(-H0(t)))`.
+    /// `h(t) = makeham + rate·e^{shape·t}`.
     GompertzMakeham,
 }
 
@@ -340,75 +318,37 @@ pub fn parse_survival_baseline_config(
         }
     };
 
-    match target {
-        SurvivalBaselineTarget::Linear => Ok(SurvivalBaselineConfig {
-            target,
-            scale: None,
-            shape: None,
-            rate: None,
-            makeham: None,
-        }),
-        SurvivalBaselineTarget::Weibull => {
-            let scale = scale.ok_or_else(|| {
-                "--baseline-target weibull requires --baseline-scale > 0".to_string()
-            })?;
-            let shape = shape.ok_or_else(|| {
-                "--baseline-target weibull requires --baseline-shape > 0".to_string()
-            })?;
-            if !scale.is_finite() || scale <= 0.0 || !shape.is_finite() || shape <= 0.0 {
-                return Err(
-                    "weibull baseline requires finite positive --baseline-scale and --baseline-shape"
-                        .to_string(),
-                );
-            }
-            Ok(SurvivalBaselineConfig {
-                target,
-                scale: Some(scale),
-                shape: Some(shape),
-                rate: None,
-                makeham: None,
-            })
-        }
-        SurvivalBaselineTarget::Gompertz => {
-            let rate = rate.unwrap_or(1.0);
-            let shape = shape.unwrap_or(GOMPERTZ_DEFAULT_SHAPE_SEED);
-            if !rate.is_finite() || rate <= 0.0 || !shape.is_finite() {
-                return Err(
-                    "gompertz baseline requires finite --baseline-shape and positive --baseline-rate"
-                        .to_string(),
-                );
-            }
-            Ok(SurvivalBaselineConfig {
-                target,
-                scale: None,
-                shape: Some(shape),
-                rate: Some(rate),
-                makeham: None,
-            })
-        }
-        SurvivalBaselineTarget::GompertzMakeham => {
-            let rate = rate.unwrap_or(0.5);
-            let shape = shape.unwrap_or(GOMPERTZ_DEFAULT_SHAPE_SEED);
-            let makeham = makeham.unwrap_or(0.5);
-            if !rate.is_finite()
-                || rate <= 0.0
-                || !shape.is_finite()
-                || !makeham.is_finite()
-                || makeham <= 0.0
-            {
-                return Err(
-                    "gompertz-makeham baseline requires finite --baseline-shape, positive --baseline-rate, and positive --baseline-makeham"
-                        .to_string(),
-                );
-            }
-            Ok(SurvivalBaselineConfig {
-                target,
-                scale: None,
-                shape: Some(shape),
-                rate: Some(rate),
-                makeham: Some(makeham),
-            })
-        }
+    let (scale, shape, rate, makeham) = match target {
+        SurvivalBaselineTarget::Linear => (None, None, None, None),
+        SurvivalBaselineTarget::Weibull => (scale, shape, None, None),
+        SurvivalBaselineTarget::Gompertz => (
+            None,
+            shape.or(Some(GOMPERTZ_DEFAULT_SHAPE_SEED)),
+            rate.or(Some(1.0)),
+            None,
+        ),
+        SurvivalBaselineTarget::GompertzMakeham => (
+            None,
+            shape.or(Some(GOMPERTZ_DEFAULT_SHAPE_SEED)),
+            rate.or(Some(0.5)),
+            makeham.or(Some(0.5)),
+        ),
+    };
+    SurvivalBaselineConfig {
+        target,
+        scale,
+        shape,
+        rate,
+        makeham,
+    }
+    .checked()
+}
+
+impl SurvivalBaselineConfig {
+    /// This baseline, if it has the parameters its target needs, each in its domain.
+    fn checked(self) -> Result<Self, String> {
+        BaselineHazard::of(&self)?;
+        Ok(self)
     }
 }
 
@@ -502,168 +442,128 @@ pub fn effective_link_to_standard(
 pub fn parse_survival_inverse_link(
     input: SurvivalInverseLinkInput<'_>,
 ) -> Result<InverseLink, String> {
-    if let Some(raw) = input.link {
-        let name = raw.trim().to_ascii_lowercase();
-        if name == "loglog" || name == "cauchit" {
-            // `loglog` and `cauchit` have no scalar `LinkFunction`/`StandardLink`
-            // representative, but the blended-link kernels implement their inverse
-            // link and derivative jets exactly (`LinkComponent::LogLog` /
-            // `LinkComponent::Cauchit`). Represent a survival `--link loglog` /
-            // `--link cauchit` as a single-component mixture: it carries weight 1.0
-            // with no free mixing logits, so it evaluates as exactly that link and
-            // flows end-to-end through the fully-wired `InverseLink::Mixture` survival
-            // path (prepare/construct/row-kernel/predict).
-            if input.sas_init.is_some() {
-                return Err("--sas-init requires --link sas".to_string());
-            }
-            if input.beta_logistic_init.is_some() {
-                return Err("--beta-logistic-init requires --link beta-logistic".to_string());
-            }
-            if input.mixture_rho.is_some() {
-                return Err(
-                    "--mixture-rho requires survival --link blended(...)/mixture(...)".to_string(),
-                );
-            }
-            let component = if name == "loglog" {
-                LinkComponent::LogLog
-            } else {
-                LinkComponent::Cauchit
-            };
-            return state_fromspec(&MixtureLinkSpec {
-                components: vec![component],
-                initial_rho: Array1::zeros(0),
-            })
-            .map(InverseLink::Mixture)
-            .map_err(|e| format!("invalid survival {name} link state: {e}"));
-        }
-    }
-    let choice = parse_link_choice(input.link).map_err(|err| {
-        let err = err.to_string();
-        if let Some(raw) = input.link {
-            let name = raw.trim().to_ascii_lowercase();
-            if err.starts_with("unsupported --link ") || err.starts_with("unsupported link type ") {
-                return format!(
-                    "unsupported survival --link '{name}'; {}",
-                    survival_link_usage()
-                );
-            }
-        }
-        err
-    })?;
-    if let Some(choice) = choice {
-        if let Some(components) = choice.mixture_components {
-            if input.sas_init.is_some() || input.beta_logistic_init.is_some() {
-                return Err(
-                    "survival blended(...) link does not accept --sas-init/--beta-logistic-init"
-                        .to_string(),
-                );
-            }
-            let expected = components.len().saturating_sub(1);
-            let initial_rho = if let Some(raw) = input.mixture_rho {
-                let vals = parse_comma_f64(raw, "--mixture-rho")?;
-                if vals.len() != expected {
-                    return Err(format!(
-                        "--mixture-rho expects {expected} values for blended({})",
-                        components
-                            .iter()
-                            .map(|component| component.name())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ));
-                }
-                Array1::from_vec(vals)
-            } else {
-                Array1::zeros(expected)
-            };
-            return state_fromspec(&MixtureLinkSpec {
-                components,
-                initial_rho,
-            })
-            .map(InverseLink::Mixture)
-            .map_err(|e| format!("invalid survival blended link state: {e}"));
-        }
+    let SurvivalInverseLinkInput {
+        link,
+        mixture_rho,
+        sas_init,
+        beta_logistic_init,
+        survival_distribution,
+    } = input;
+    // Each option starts one kind of link and is refused beside any other.
+    let refuse = |option: &str, given: Option<&str>, link: &str| match given {
+        Some(_) => Err(format!("{option} requires survival --link {link}")),
+        None => Ok(()),
+    };
+    let refuse_mixture = || refuse("--mixture-rho", mixture_rho, "blended(...)/mixture(...)");
+    let refuse_sas = || refuse("--sas-init", sas_init, "sas");
+    let refuse_beta_logistic =
+        || refuse("--beta-logistic-init", beta_logistic_init, "beta-logistic");
+    let mixture = |components: Vec<LinkComponent>, initial_rho: Array1<f64>, name: &str| {
+        state_fromspec(&MixtureLinkSpec {
+            components,
+            initial_rho,
+        })
+        .map(InverseLink::Mixture)
+        .map_err(|e| format!("invalid survival {name} link state: {e}"))
+    };
+    let name = link.map(|raw| raw.trim().to_ascii_lowercase());
 
-        if input.mixture_rho.is_some() {
-            return Err(
-                "--mixture-rho requires survival --link blended(...)/mixture(...)".to_string(),
-            );
+    // `loglog` and `cauchit` exist as components of a blended link only. A mixture of one component
+    // has weight one and no free logit, so it is exactly that link.
+    let single = match name.as_deref() {
+        Some("loglog") => Some(LinkComponent::LogLog),
+        Some("cauchit") => Some(LinkComponent::Cauchit),
+        _ => None,
+    };
+    if let (Some(component), Some(name)) = (single, &name) {
+        refuse_sas()?;
+        refuse_beta_logistic()?;
+        refuse_mixture()?;
+        return mixture(vec![component], Array1::zeros(0), name);
+    }
+
+    let choice = parse_link_choice(link).map_err(|err| {
+        let err = err.to_string();
+        match &name {
+            Some(name)
+                if err.starts_with("unsupported --link ")
+                    || err.starts_with("unsupported link type ") =>
+            {
+                format!("unsupported survival --link '{name}'; {}", survival_link_usage())
+            }
+            _ => err,
         }
-        match choice.link {
-            LinkFunction::Sas => {
-                if input.beta_logistic_init.is_some() {
-                    return Err("--beta-logistic-init requires --link beta-logistic".to_string());
-                }
-                let (epsilon, log_delta) = if let Some(raw) = input.sas_init {
-                    let vals = parse_comma_f64(raw, "--sas-init")?;
-                    if vals.len() != 2 {
-                        return Err(format!(
-                            "--sas-init expects two values: epsilon,log_delta (got {})",
-                            vals.len()
-                        ));
-                    }
-                    (vals[0], vals[1])
-                } else {
-                    (0.0, 0.0)
-                };
-                state_from_sasspec(SasLinkSpec {
-                    initial_epsilon: epsilon,
-                    initial_log_delta: log_delta,
-                })
-                .map(InverseLink::Sas)
-                .map_err(|e| format!("invalid survival SAS link state: {e}"))
-            }
-            LinkFunction::BetaLogistic => {
-                if input.sas_init.is_some() {
-                    return Err("--sas-init requires --link sas".to_string());
-                }
-                let (epsilon, delta) = if let Some(raw) = input.beta_logistic_init {
-                    let vals = parse_comma_f64(raw, "--beta-logistic-init")?;
-                    if vals.len() != 2 {
-                        return Err(format!(
-                            "--beta-logistic-init expects two values: epsilon,delta (got {})",
-                            vals.len()
-                        ));
-                    }
-                    (vals[0], vals[1])
-                } else {
-                    (0.0, 0.0)
-                };
-                state_from_beta_logisticspec(SasLinkSpec {
-                    initial_epsilon: epsilon,
-                    initial_log_delta: delta,
-                })
-                .map(InverseLink::BetaLogistic)
-                .map_err(|e| format!("invalid survival Beta-Logistic link state: {e}"))
-            }
-            LinkFunction::Log => Err(format!(
-                "unsupported survival --link 'log'; {}",
-                survival_link_usage()
+    })?;
+    let Some(choice) = choice else {
+        refuse_mixture()?;
+        refuse_sas()?;
+        refuse_beta_logistic()?;
+        return parse_survival_distribution(survival_distribution)
+            .map(residual_distribution_inverse_link);
+    };
+    if let Some(components) = choice.mixture_components {
+        refuse_sas()?;
+        refuse_beta_logistic()?;
+        let expected = components.len().saturating_sub(1);
+        let initial_rho = match mixture_rho {
+            Some(raw) => parse_comma_f64(raw, "--mixture-rho")?,
+            None => vec![0.0; expected],
+        };
+        if initial_rho.len() != expected {
+            let names: Vec<_> = components.iter().map(|component| component.name()).collect();
+            return Err(format!(
+                "--mixture-rho expects {expected} values for blended({})",
+                names.join(",")
+            ));
+        }
+        return mixture(components, Array1::from_vec(initial_rho), "blended");
+    }
+    refuse_mixture()?;
+
+    let initial_pair = |option: &str, raw: Option<&str>, names: &str| {
+        let Some(raw) = raw else {
+            return Ok((0.0, 0.0));
+        };
+        match parse_comma_f64(raw, option)?[..] {
+            [first, second] => Ok((first, second)),
+            ref values => Err(format!(
+                "{option} expects two values: {names} (got {})",
+                values.len()
             )),
-            other => {
-                if input.sas_init.is_some() {
-                    return Err("--sas-init requires --link sas".to_string());
-                }
-                if input.beta_logistic_init.is_some() {
-                    return Err("--beta-logistic-init requires --link beta-logistic".to_string());
-                }
-                Ok(InverseLink::Standard(effective_link_to_standard(
-                    other,
-                    "survival inverse link",
-                )?))
-            }
         }
-    } else {
-        if input.mixture_rho.is_some() {
-            return Err("--mixture-rho requires --link blended(...)/mixture(...)".to_string());
+    };
+    match choice.link {
+        LinkFunction::Sas => {
+            refuse_beta_logistic()?;
+            let (initial_epsilon, initial_log_delta) =
+                initial_pair("--sas-init", sas_init, "epsilon,log_delta")?;
+            state_from_sasspec(SasLinkSpec {
+                initial_epsilon,
+                initial_log_delta,
+            })
+            .map(InverseLink::Sas)
+            .map_err(|e| format!("invalid survival SAS link state: {e}"))
         }
-        if input.sas_init.is_some() {
-            return Err("--sas-init requires --link sas".to_string());
+        LinkFunction::BetaLogistic => {
+            refuse_sas()?;
+            let (initial_epsilon, initial_log_delta) =
+                initial_pair("--beta-logistic-init", beta_logistic_init, "epsilon,delta")?;
+            state_from_beta_logisticspec(SasLinkSpec {
+                initial_epsilon,
+                initial_log_delta,
+            })
+            .map(InverseLink::BetaLogistic)
+            .map_err(|e| format!("invalid survival Beta-Logistic link state: {e}"))
         }
-        if input.beta_logistic_init.is_some() {
-            return Err("--beta-logistic-init requires --link beta-logistic".to_string());
+        LinkFunction::Log => Err(format!(
+            "unsupported survival --link 'log'; {}",
+            survival_link_usage()
+        )),
+        other => {
+            refuse_sas()?;
+            refuse_beta_logistic()?;
+            effective_link_to_standard(other, "survival inverse link").map(InverseLink::Standard)
         }
-        let dist = parse_survival_distribution(input.survival_distribution)?;
-        Ok(residual_distribution_inverse_link(dist))
     }
 }
 
@@ -747,13 +647,7 @@ pub fn initial_survival_baseline_config_for_fit(
             makeham: Some(makeham.unwrap_or(0.5 / time_scale_seed)),
         },
     };
-    parse_survival_baseline_config(
-        survival_baseline_targetname(cfg.target),
-        cfg.scale,
-        cfg.shape,
-        cfg.rate,
-        cfg.makeham,
-    )
+    cfg.checked()
 }
 
 /// The range each baseline θ coordinate can move while the criterion still
@@ -1065,13 +959,7 @@ pub fn survival_baseline_config_from_theta(
             }
         }
     };
-    parse_survival_baseline_config(
-        survival_baseline_targetname(cfg.target),
-        cfg.scale,
-        cfg.shape,
-        cfg.rate,
-        cfg.makeham,
-    )
+    cfg.checked()
 }
 
 /// The Weibull scaffold as a direct summand of the monotone I-spline time
@@ -1878,9 +1766,14 @@ impl BaselineHazard {
                 "survival ages must be finite and positive for a parametric baseline, got {age}"
             ));
         }
+        Self::of(cfg)
+    }
+
+    /// The hazard of `cfg`; `None` for the linear baseline.
+    fn of(cfg: &SurvivalBaselineConfig) -> Result<Option<Self>, String> {
         let name = survival_baseline_targetname(cfg.target);
         let required = |value: Option<f64>, parameter: &str| {
-            value.ok_or_else(|| format!("{name} missing {parameter}"))
+            value.ok_or_else(|| format!("{name} baseline requires --baseline-{parameter}"))
         };
         let positive = |value: f64| value.is_finite() && value > 0.0;
         match cfg.target {
@@ -3194,10 +3087,6 @@ pub(crate) fn append_zero_tail_columns(
 }
 
 // ---------------------------------------------------------------------------
-// Resolved config (from build output back to config for serialization)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Time-varying covariate template
 // ---------------------------------------------------------------------------
 
@@ -3215,8 +3104,7 @@ pub(crate) enum TimeMarginAbscissa {
 }
 
 /// `ln t` for every exit or prediction time, refusing a time the log has no
-/// value for. Replaces the former `t.max(1e-12).ln()`, which accepted a
-/// non-positive time and evaluated the basis at a fabricated `−27.6` (#2469).
+/// value for.
 fn exit_log_times(
     times: ndarray::ArrayView1<'_, f64>,
     context: &str,
@@ -3310,52 +3198,12 @@ pub fn build_time_varying_survival_covariate_template(
             time_degree + 1
         ));
     }
-    let num_internal_knots = time_k - (time_degree + 1);
-
-    let log_exit = exit_log_times(age_exit.view(), block_name)?;
-
-    let time_spec = BSplineBasisSpec {
-        degree: time_degree,
-        penalty_order: 2,
-        knotspec: BSplineKnotSpec::Automatic {
-            num_internal_knots,
-            placement: gam_terms::basis::BSplineKnotPlacement::Quantile,
-            adaptive: false,
-        },
-        double_penalty: false,
-        identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
-        boundary_conditions: BSplineBoundaryConditions::default(),
+    let knots = BSplineKnotSpec::Automatic {
+        num_internal_knots: time_k - (time_degree + 1),
+        placement: gam_terms::basis::BSplineKnotPlacement::Quantile,
+        adaptive: false,
     };
-
-    let time_build = build_bspline_basis_1d(log_exit.view(), &time_spec)
-        .map_err(|e| format!("failed to build {block_name} time-margin B-spline basis: {e}"))?;
-    let time_design_exit = time_build.design.to_dense();
-
-    let knots = match &time_build.metadata {
-        BasisMetadata::BSpline1D { knots, .. } => knots.clone(),
-        _ => {
-            return Err(format!(
-                "{block_name} time-margin basis returned unexpected metadata type"
-            ));
-        }
-    };
-
-    let time_penalties = time_build
-        .active_penalties
-        .into_iter()
-        .map(|penalty| penalty.matrix)
-        .collect();
-
-    finish_time_varying_survival_covariate_template(
-        age_entry,
-        age_exit,
-        time_degree,
-        knots,
-        time_design_exit,
-        time_penalties,
-        block_name,
-    )
+    time_margin_template(age_entry, age_exit, time_degree, knots, block_name)
 }
 
 /// Replay a fit-time threshold/log-scale time margin from its resolved knots.
@@ -3367,36 +3215,8 @@ pub(crate) fn replay_time_varying_survival_covariate_template(
     time_basis: &SurvivalCovariateTimeBasis,
     block_name: &str,
 ) -> Result<SurvivalCovariateTermBlockTemplate, String> {
-    let log_exit = exit_log_times(age_exit.view(), block_name)?;
-    let knots = Array1::from_vec(time_basis.knots.clone());
-    let time_build = build_bspline_basis_1d(
-        log_exit.view(),
-        &BSplineBasisSpec {
-            degree: time_basis.degree,
-            penalty_order: 2,
-            knotspec: BSplineKnotSpec::Provided(knots.clone()),
-            double_penalty: false,
-            identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
-            boundary_conditions: BSplineBoundaryConditions::default(),
-        },
-    )
-    .map_err(|e| format!("failed to replay {block_name} time-margin B-spline basis: {e}"))?;
-    let time_design_exit = time_build.design.to_dense();
-    let time_penalties = time_build
-        .active_penalties
-        .into_iter()
-        .map(|penalty| penalty.matrix)
-        .collect();
-    finish_time_varying_survival_covariate_template(
-        age_entry,
-        age_exit,
-        time_basis.degree,
-        knots,
-        time_design_exit,
-        time_penalties,
-        block_name,
-    )
+    let knots = BSplineKnotSpec::Provided(Array1::from_vec(time_basis.knots.clone()));
+    time_margin_template(age_entry, age_exit, time_basis.degree, knots, block_name)
 }
 
 /// The slope block's follow-up margin evaluated at arbitrary times
@@ -3483,13 +3303,13 @@ pub fn replay_slope_follow_up_designs(
     })
 }
 
-fn finish_time_varying_survival_covariate_template(
+/// The follow-up margin of the block `block_name`: the B-splines in `log t` on `knots` at entry and
+/// exit, their time derivative at exit, and their penalties.
+fn time_margin_template(
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
     time_degree: usize,
-    knots: Array1<f64>,
-    time_design_exit: Array2<f64>,
-    mut time_penalties: Vec<Array2<f64>>,
+    knots: BSplineKnotSpec,
     block_name: &str,
 ) -> Result<SurvivalCovariateTermBlockTemplate, String> {
     if age_entry.len() != age_exit.len() {
@@ -3499,6 +3319,30 @@ fn finish_time_varying_survival_covariate_template(
             age_exit.len()
         ));
     }
+    let margin = build_bspline_basis_1d(
+        exit_log_times(age_exit.view(), block_name)?.view(),
+        &BSplineBasisSpec {
+            degree: time_degree,
+            penalty_order: 2,
+            knotspec: knots,
+            double_penalty: false,
+            identifiability: BSplineIdentifiability::None,
+            boundary: OneDimensionalBoundary::Open,
+            boundary_conditions: BSplineBoundaryConditions::default(),
+        },
+    )
+    .map_err(|e| format!("failed to build {block_name} time-margin B-spline basis: {e}"))?;
+    let BasisMetadata::BSpline1D { knots, .. } = margin.metadata else {
+        return Err(format!(
+            "{block_name} time-margin basis returned unexpected metadata type"
+        ));
+    };
+    let time_design_exit = margin.design.to_dense();
+    let mut time_penalties: Vec<_> = margin
+        .active_penalties
+        .into_iter()
+        .map(|penalty| penalty.matrix)
+        .collect();
     let log_entry = entry_log_times(age_entry.view());
     let log_exit = time_margin_log_times(age_exit.view(), TimeMarginAbscissa::Exit, block_name)?;
     let time_design_entry = time_margin_rows(
