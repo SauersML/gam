@@ -845,7 +845,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         let Some(information) = at.information.as_ref() else {
             return Ok(None);
         };
-        information.term(self.family, &at.states, self.specs, at.workspace.as_ref())
+        information.term(self.family, &at.states, self.specs)
     }
 
     /// The penalty as it acts at `beta`. The curvature of a volume beside the penalties moves with

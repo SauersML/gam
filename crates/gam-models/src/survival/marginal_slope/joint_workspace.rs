@@ -84,15 +84,6 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         Ok(terms.into_iter().map(operator).collect())
     }
 
-    fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if self.family.per_z_slope_active() {
-            return Ok(None);
-        }
-        self.family
-            .row_composition(&self.block_states)?
-            .sweep(&[])
-    }
-
     fn second_directional_derivative(
         &self,
         d_beta_u_flat: &Array1<f64>,
