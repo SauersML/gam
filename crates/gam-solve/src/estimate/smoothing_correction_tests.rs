@@ -73,6 +73,57 @@ fn the_correction_moves_with_the_square_of_the_response() {
     }
 }
 
+/// The correction beside a bound is that of the fit without it. The criterion solves with the bound:
+/// in other coordinates for a Gaussian response, and at another mode where the bound holds.
+#[test]
+fn the_coefficients_beside_a_bound_follow_the_strength_as_without_it() {
+    let n = 40;
+    let x = Array2::from_shape_fn((n, 3), |(row, column)| {
+        [1.0, (3.0 * row as f64).sin(), (0.2 * row as f64).cos()][column]
+    });
+    let counts =
+        LikelihoodSpec::new(ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log));
+    for (family, slope) in [(gaussian(), 0.25), (counts, -0.4)] {
+        let y = Array1::from_shape_fn(n, |row| {
+            let mean = 1.0 + slope * x[[row, 1]] + 0.3 * x[[row, 2]];
+            if family.is_gaussian_identity() {
+                mean + 0.3 * (1.7 * (row * row) as f64).sin()
+            } else {
+                mean.exp().round()
+            }
+        });
+        let ridge = BlockwisePenalty::new(1..3, array![[1.0, 0.0], [0.0, 4.0]]);
+        let free = CriterionFixture::new(x.clone(), y, vec![(ridge, 0)], family.clone());
+        let bound =
+            crate::pirls::LinearInequalityConstraints::new(array![[0.0, 1.0, 0.0]], array![0.0])
+                .expect("one bound on one coefficient");
+        let bounded = CriterionFixture { constraints: Some(bound), ..free.clone() };
+        let (alone, beside) = (free.state(), bounded.state());
+        let at = |rho: f64| alone.execute_pirls_stateless_for_test(&array![rho]).expect("a fit");
+        let coefficients = |rho: f64| {
+            let fit = at(rho);
+            let turned: &Array1<f64> = fit.beta_transformed.as_ref();
+            fit.reparam_result.qs.dot(turned)
+        };
+        let (rho, step) = (1.0, 1e-3);
+        let moved = (coefficients(rho + step) - coefficients(rho - step)) / (2.0 * step);
+        let correction = first_order_correction(
+            &beside,
+            &array![rho],
+            &array![rho.exp()],
+            at(rho).as_ref(),
+            &array![0.0],
+            Some(&array![[1.0]]),
+            &[],
+            &[],
+        )
+        .expect("a correction beside a bound");
+        let gap = &correction.slopes.column(0) - &moved;
+        let (gap, size) = (gap.dot(&gap).sqrt(), moved.dot(&moved).sqrt());
+        assert!(gap <= 1e-3 * size, "{family:?}: {} against {moved}", correction.slopes.column(0));
+    }
+}
+
 /// Ten smooths, some of them flat, with ten strengths. No number of strengths turns the correction
 /// off, and it reaches the smooths' own coefficients and not only those of a few.
 #[test]
