@@ -136,7 +136,7 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
         return run_summary_response_geometry(&args);
     }
     let model = load_formula_model(&args.model, "summary")?;
-    let summary = saved_model_summary(&model).map_err(|err| err.to_string())?;
+    let summary = saved_model_summary(&model)?;
     // `--json` prints the payload itself, the document gamfit's
     // `Model.summary()` reads; otherwise one renderer owns the text, and
     // gamfit prints the same string from the same payload.

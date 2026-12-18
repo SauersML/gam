@@ -8,7 +8,7 @@ use crate::predict::table::{PredictOptions, predict_table};
 use gam_data::EncodedDataset;
 use gam_linalg::roundoff::accumulation_growth;
 use gam_math::probability::{inverse_gaussian_cdf, standard_normal_quantile};
-use gam_models::fit_orchestration::is_binary_response;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError, is_binary_response};
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::inference::saved_summary::saved_model_report_input;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
@@ -35,7 +35,7 @@ pub fn saved_model_report(
     model: &FittedModel,
     label: String,
     table: Option<&EncodedDataset>,
-) -> Result<ReportInput, String> {
+) -> Result<ReportInput, WorkflowError> {
     let mut report = saved_model_report_input(model, label)?;
     let Some(table) = table else {
         let note = "No data provided: diagnostics and smooth plots are omitted.";
@@ -50,10 +50,8 @@ pub fn saved_model_report(
         }
     };
     let alo = saved_alo_input(model, table)
-        .and_then(|input| {
-            compute_saved_model_alo(model, &input, &observed).map_err(|error| error.to_string())
-        })
-        .and_then(alo_rows);
+        .and_then(|input| Ok(compute_saved_model_alo(model, &input, &observed)?))
+        .and_then(|alo| Ok(alo_rows(alo)?));
     match alo {
         Ok(alo) => report.alo = Some(alo),
         Err(error) => report.notes.push(format!("ALO diagnostics unavailable: {error}")),
@@ -83,7 +81,7 @@ pub fn saved_model_report(
     Ok(report)
 }
 
-fn alo_rows(alo: SavedModelAloDiagnostics) -> Result<AloData, String> {
+fn alo_rows(alo: SavedModelAloDiagnostics) -> Result<AloData, FitFailure> {
     let diagnostics = alo.diagnostics;
     let rows = (0..diagnostics.leverage.len())
         .map(|index| {
@@ -100,10 +98,10 @@ fn alo_rows(alo: SavedModelAloDiagnostics) -> Result<AloData, String> {
             {
                 Ok(row)
             } else {
-                Err(format!("row {index} has a nonfinite diagnostic"))
+                Err(FitFailure::numerical(format!("row {index} has a nonfinite diagnostic")))
             }
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<_, FitFailure>>()?;
     Ok(AloData {
         coordinate_names: alo.coordinate_names,
         rows,
@@ -118,7 +116,7 @@ fn add_residuals(
     table: &EncodedDataset,
     observed: &SavedAloObservations,
     response: &ResponseFamily,
-) -> Result<Option<ObservedRows>, String> {
+) -> Result<Option<ObservedRows>, WorkflowError> {
     let prediction = predict_table(model, table, &PredictOptions::default())?;
     let Some(mean) = prediction.column(model.prediction_point_column()) else {
         let note = "Residual diagnostics omitted: the model publishes no single mean.";
@@ -133,7 +131,8 @@ fn add_residuals(
         mean,
         &observed.prior_weights.to_vec(),
         leverage.as_deref(),
-    )?;
+    )
+    .map_err(FitFailure::input)?;
     let residuals = match family_residuals(response, &rows, report.edf_total) {
         Ok((values, label)) => {
             let mut sorted = values.clone();
@@ -141,7 +140,8 @@ fn add_residuals(
             let n = sorted.len() as f64;
             let theoretical_quantiles = (0..sorted.len())
                 .map(|i| standard_normal_quantile((i as f64 + 0.5) / n))
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, _>>()
+                .map_err(FitFailure::invariant)?;
             Some(ResidualDiagnostics {
                 values,
                 sorted,
@@ -451,7 +451,7 @@ fn tweedie_unit_deviance(y: f64, mu: f64, p: f64) -> f64 {
 
 /// R² on the weighted least-squares criterion a Gaussian fit minimised,
 /// `1 − Σw(y−μ)² / Σw(y−ȳ_w)²`; `None` for a response that does not vary.
-fn weighted_r_squared(rows: &ObservedRows) -> Result<Option<f64>, String> {
+fn weighted_r_squared(rows: &ObservedRows) -> Result<Option<f64>, FitFailure> {
     let (y, mu, w) = (&rows.y, &rows.mu, &rows.weights);
     let sum = |term: &dyn Fn(usize) -> f64| -> f64 { (0..y.len()).map(|i| w[i] * term(i)).sum() };
     let y_mean = sum(&|i| y[i]) / sum(&|_| 1.0);
@@ -470,7 +470,7 @@ fn weighted_r_squared(rows: &ObservedRows) -> Result<Option<f64>, String> {
             return Ok(Some(value));
         }
     }
-    Err("weighted R-squared arithmetic is not finite".to_string())
+    Err(FitFailure::numerical("weighted R-squared arithmetic is not finite"))
 }
 
 /// Equal-count calibration bins for a binary response: observations are
@@ -502,7 +502,7 @@ fn add_smooths(
     report: &mut ReportInput,
     model: &FittedModel,
     table: &EncodedDataset,
-) -> Result<(), String> {
+) -> Result<(), WorkflowError> {
     let fit = saved_fit_result(model)?;
     let spec = resolve_termspec_for_prediction(
         &model.resolved_termspec,
@@ -511,7 +511,9 @@ fn add_smooths(
         "resolved_termspec",
     )?;
     let design = build_term_collection_design(table.values.view(), &spec)
-        .map_err(|error| format!("failed to build the design of the report's rows: {error}"))?;
+        .map_err(|error| {
+            FitFailure::from(error).context("failed to build the design of the report's rows")
+        })?;
     for term in smooth_term_summary_rows(&design, fit, SummaryBlockOffset::default()) {
         let Some(order) = term.continuous_order.as_ref() else {
             continue;
@@ -550,7 +552,9 @@ fn add_smooths(
             let mut alone = spec.clone();
             alone.smooth_terms.retain(|term| term.name == name);
             effect += &build_term_collection_design(table.values.view(), &alone)
-                .map_err(|error| format!("failed to build the smooth {name}: {error}"))?
+                .map_err(|error| {
+                    FitFailure::from(error).context(format!("failed to build the smooth {name}"))
+                })?
                 .affine_offset;
         }
         let mut points: Vec<(f64, f64)> =

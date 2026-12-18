@@ -5,6 +5,7 @@
 //! front doors render [`saved_model_report_input`] with the diagnostics that
 //! `gam_inference::predict::model_report` adds for the rows they are given.
 
+use crate::fit_orchestration::{FitFailure, WorkflowError};
 use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{
     FittedFamily, FittedModel, GroupMetadata, PredictModelClass, SavedDeploymentExtension,
@@ -1462,11 +1463,8 @@ pub struct SummaryOuterCertificate {
 pub fn saved_model_report_input(
     model: &FittedModel,
     model_path: String,
-) -> Result<ReportInput, String> {
-    if let Some((feature_columns, fit)) = model
-        .saved_residual_cascade()
-        .map_err(|err| err.to_string())?
-    {
+) -> Result<ReportInput, WorkflowError> {
+    if let Some((feature_columns, fit)) = model.saved_residual_cascade()? {
         return Ok(residual_cascade_report_input(
             model,
             model_path,
@@ -1528,9 +1526,9 @@ pub fn saved_model_report_input(
         formula: model.payload().formula.clone(),
         n_obs: Some(fit.training_sample_size()),
         deviance: fit.deviance,
-        reml_score: fit
-            .comparable_reml_score()
-            .map_err(|err| format!("failed to compute comparable REML score: {err}"))?,
+        reml_score: fit.comparable_reml_score().map_err(|reason| {
+            FitFailure::input(format!("failed to compute comparable REML score: {reason}"))
+        })?,
         raw_reml_score: fit.reml_score(),
         iterations: fit.outer_iterations,
         convergence_status: fit
@@ -1584,26 +1582,6 @@ fn residual_cascade_report_input(
     feature_columns: &[String],
     fit: &gam_solve::residual_cascade::ResidualCascadeFit,
 ) -> ReportInput {
-    let lambda = fit.lambda();
-    let mut notes = vec![format!(
-        "Multiresolution residual cascade for s({features}): λ={lambda:.4e}, \
-         σ²={sigma2:.4e}, levels={levels}, centers={centers}, coeffs={coeffs}. \
-         Coefficients, log-determinant and posterior variance come from one exact \
-         sparse Cholesky factor. The coefficients weight nested bumps and have no \
-         reading one by one, so no coefficient table is shown.",
-        features = feature_columns.join(", "),
-        sigma2 = fit.sigma2,
-        levels = fit.num_levels(),
-        centers = fit.num_centers(),
-        coeffs = fit.num_coeffs(),
-    )];
-    if let Some(refinement) = fit.refinement.as_ref() {
-        notes.push(format!(
-            "Refinement stopped because one more level would improve the penalized objective by \
-             only {:.2e}, and it has to earn {:.2e}.",
-            refinement.gain, refinement.tolerance,
-        ));
-    }
     ReportInput {
         model_path,
         family_name: model.display_family_name(),
