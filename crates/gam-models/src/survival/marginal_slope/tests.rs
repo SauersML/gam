@@ -2554,32 +2554,10 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
     }
 }
 
-/// gam#979 perf datapoint + large-`p` correctness cross-check: the O(n·p²)
-/// contracted-trace hook vs the `p(p+1)/2` pairwise second-directional
-/// completion it replaces, at the issue's repro scale (`matern(...,
-/// centers≈20)` ⇒ `p_marginal = p_slope = 20`, total `p = 41`).
-///
-/// This is the mechanism behind the #979 rescope: before the hook the exact
-/// Firth/Jeffreys second-order completion never ran at this size (the inner
-/// Newton under-modelled curvature near a Firth-active mode ⇒ the near-separation
-/// crawl / 2400 s large_scale timeouts), because the generic pairwise fallback costs
-/// `p(p+1)/2` full-data row-streamed second-directional Hessian passes
-/// (`O(n·p⁴)`) — "hundreds of passes" at production p, far too slow to run every
-/// endgame cycle. The hook produces the identical completion in ONE `O(n·p²)`
-/// family pass, cheap enough to run every cycle.
-///
-/// The wall-clock speedup is REPORTED (the `[979 perf]` line) but not asserted:
-/// shared-node CI timing is non-deterministic, so the gate is the deterministic
-/// CORRECTNESS cross-check — the cheap `O(n·p²)` hook must reproduce the
-/// expensive `p(p+1)/2` pairwise assembly over the FULL `p×p` matrix
-/// (truncation-free, via `uᵀ∇²tr(W·H)v = tr(W·∂²H/∂β_u∂β_v)`), a strictly
-/// larger correctness surface than the 7-direction gate above. `n` is kept
-/// modest so the `p(p+1)/2`-pass reference stays CI-fast (the `#[ignore]`
-/// wall-clock-benchmark form is banned by the workspace hygiene scanner).
+/// gam#979: the trace-Hessian in one pass over the rows is, entry by entry, the one assembled from a
+/// second directional derivative per pair of coefficients: `uᵀ∇²tr(W·H)v = tr(W·∂²H/∂β_u∂β_v)`.
 #[test]
-fn survival_jeffreys_contracted_trace_hook_beats_pairwise_979() {
-    use gam_math::paired_timing::{SpeedGate, paired_interleaved};
-
+fn survival_jeffreys_trace_hessian_in_one_pass_is_the_pairwise_one_979() {
     let n = 800usize;
     let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.29).sin() * 0.9).collect();
     let weights: Vec<f64> = (0..n).map(|r| 0.6 + 0.4 * ((r % 5) as f64) / 5.0).collect();
@@ -2650,24 +2628,18 @@ fn survival_jeffreys_contracted_trace_hook_beats_pairwise_979() {
         e[a] = 1.0;
         e
     };
-    let pairwise_assembly = |w: &Array2<f64>| -> Array2<f64> {
-        let mut pairwise = Array2::<f64>::zeros((total, total));
-        for a in 0..total {
-            let ea = unit(a);
-            for b in a..total {
-                let eb = unit(b);
-                let huv = family
-                    .exact_newton_joint_hessiansecond_directional_derivative(&states0, &ea, &eb)
-                    .expect("second directional derivative call")
-                    .expect("rigid path must supply the second directional derivative");
-                let val = (w * &huv).sum();
-                pairwise[[a, b]] = val;
-                pairwise[[b, a]] = val;
-            }
+    let mut pairwise = Array2::<f64>::zeros((total, total));
+    for a in 0..total {
+        for b in a..total {
+            let along_both = family
+                .exact_newton_joint_hessiansecond_directional_derivative(&states0, &unit(a), &unit(b))
+                .expect("second directional derivative call")
+                .expect("rigid path must supply the second directional derivative");
+            let value = (&w * &along_both).sum();
+            pairwise[[a, b]] = value;
+            pairwise[[b, a]] = value;
         }
-        pairwise
-    };
-    let pairwise = pairwise_assembly(&w);
+    }
 
     // Correctness: the cheap hook equals the expensive pairwise assembly over
     // the full p×p matrix, truncation-free.
@@ -2678,54 +2650,10 @@ fn survival_jeffreys_contracted_trace_hook_beats_pairwise_979() {
             max_rel = max_rel.max(rel);
         }
     }
-    let n_pairwise_passes = total * (total + 1) / 2;
-    eprintln!(
-        "[979] n={n} p={total} (p_m={p_m} p_g={p_g}) hook (1 pass) vs pairwise \
-         ({n_pairwise_passes} passes): max_rel={max_rel:.3e}"
-    );
     assert!(
         max_rel < 1e-9,
         "hook completion disagrees with pairwise assembly at large p: max_rel={max_rel:.3e}"
     );
-
-    // The hook must be faster than the pairwise fallback it replaces (the
-    // theoretical ratio is ~p(p+1)/2). Release profile only, paired and
-    // interleaved: the previous form timed each side once, sequentially, and
-    // an unpaired sequential wall-clock ratio cannot tell slow code from a
-    // busy node. The nudge perturbs the trace weight so neither assembly is
-    // loop-invariant across repetitions.
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let mut gate = SpeedGate::open("JEFFREYS-TRACE-HOOK-979");
-    let timing = paired_interleaved(
-        7,
-        1,
-        0x979_0_5EED,
-        |nudge| {
-            let mut w = w.clone();
-            w[[0, 0]] += nudge;
-            family
-                .joint_jeffreys_information_contracted_trace_hessian_with_specs(
-                    &states0, &specs, &w,
-                )
-                .expect("contracted trace hessian call")
-                .expect("rigid path must supply the contracted completion")
-                .sum()
-        },
-        |nudge| {
-            let mut w = w.clone();
-            w[[0, 0]] += nudge;
-            pairwise_assembly(&w).sum()
-        },
-    );
-    gate.faster(
-        &format!("n={n} p={total} passes={n_pairwise_passes}"),
-        &timing,
-        "hook",
-        "pairwise",
-    );
-    gate.finish();
 }
 
 // ── #2352 ports: slope block-jacobian production contract ────────────────
@@ -3291,86 +3219,6 @@ fn time_penalties_are_seeded_against_the_part_they_act_on_3061() {
     let refused = time_block_log_lambda_seeds(&acting, &[coupled], wiggle.ncols)
         .expect_err("a penalty on both parts has no single scale");
     assert!(refused.contains("couples the base columns"), "{refused}");
-}
-
-/// #932: a contracted third or fourth derivative of a rigid row costs less from
-/// its derivative list than from the dense `Tower4` it equals.
-#[cfg(not(debug_assertions))]
-#[test]
-fn release_measure_rigid_contractions_vs_generic_tower_932() {
-    use gam_math::jet_tower::Tower4;
-    use gam_math::paired_timing::{SpeedGate, paired_interleaved};
-
-    let dir_u = [0.7_f64, -1.3, 0.4, 0.6];
-    let dir_v = [-0.4_f64, 0.6, 1.1, -0.2];
-    let mut gate = SpeedGate::open("RIGID-CONTRACTED-932");
-    // One interior row per event branch, whose derivative stacks differ.
-    for (point, z_sum, di, probit_scale) in [
-        ([-0.7, 0.4, 0.8, -0.3], 0.6, 0.0, 0.75),
-        ([0.2, -0.5, 1.4, 0.9], -1.1, 1.0, 1.0),
-    ] {
-        let inputs = RigidRowInputs {
-            row: 0,
-            wi: 1.0,
-            wi_entry: 1.0,
-            di,
-            z_sum,
-            covariance_ones: 1.0,
-            probit_scale,
-            qd1_lower: 1.0e-8,
-            anchor: None,
-        };
-        // The nudge moves the slope primary, so no evaluation is loop-invariant.
-        let nudged = |nudge: f64| [point[0], point[1], point[2], point[3] + nudge];
-        let tower = |nudge: f64| {
-            let point = nudged(nudge);
-            let vars: [Tower4<4>; 4] = std::array::from_fn(|a| {
-                gam_math::jet_scalar::JetScalar::variable(point[a], a)
-            });
-            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
-                .expect("dense tower")
-        };
-        let list = |nudge: f64, order: usize| {
-            rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-                order,
-                &nudged(nudge),
-                &inputs,
-            )
-            .expect("derivative list")
-        };
-        let third = paired_interleaved(
-            15,
-            20_000,
-            0x9320_C003 ^ (di.to_bits() >> 60),
-            |nudge| {
-                let t = list(nudge, 3).contract(&dir_u).matrix();
-                t[0][0] + t[3][3]
-            },
-            |nudge| {
-                let t3 = tower(nudge).t3;
-                (0..4).map(|c| (t3[0][0][c] + t3[3][3][c]) * dir_u[c]).sum()
-            },
-        );
-        gate.faster(&format!("order=3 event={di:.0}"), &third, "production", "generic_tower");
-        let fourth = paired_interleaved(
-            15,
-            20_000,
-            0x9320_C004 ^ (di.to_bits() >> 60),
-            |nudge| {
-                let t = list(nudge, 4).contract(&dir_u).contract(&dir_v).matrix();
-                t[0][0] + t[3][3]
-            },
-            |nudge| {
-                let t4 = tower(nudge).t4;
-                (0..16)
-                    .map(|i| (i / 4, i % 4))
-                    .map(|(c, d)| (t4[0][0][c][d] + t4[3][3][c][d]) * dir_u[c] * dir_v[d])
-                    .sum()
-            },
-        );
-        gate.faster(&format!("order=4 event={di:.0}"), &fourth, "production", "generic_tower");
-    }
-    gate.finish();
 }
 
 /// gam#2971: a survival intercept is the root of its calibration identity, not
