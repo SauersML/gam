@@ -64,7 +64,6 @@ fn age_smooth(feature_col: usize, name: &str) -> SmoothTermSpec {
                 double_penalty: false,
                 identifiability: Default::default(),
                 boundary_conditions: Default::default(),
-                boundary: gam::basis::OneDimensionalBoundary::Open,
             },
         },
         shape: ShapeConstraint::None.into(),

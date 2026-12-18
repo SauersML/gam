@@ -16,10 +16,10 @@
 
 use super::kernel_score::KernelSmooth;
 use super::{
-    LocalSmoothTermBuild, TermCollectionSpec, WorkingData, build_single_local_smooth_term,
+    TermCollectionSpec, WorkingData, build_single_local_smooth_term,
     plan_joint_spatial_centers_for_term_blocks, term_collection_has_global_intercept,
 };
-use crate::basis::{ActivePenalty, BasisError, BasisWorkspace, PenaltySource};
+use crate::basis::{ActivePenalty, BasisBuildResult, BasisError, PenaltySource};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use gam_linalg::matrix::{DesignMatrix, LinearOperator};
@@ -283,7 +283,7 @@ pub struct SmoothScore {
 /// The only smooth of a model, in the coefficients of its builder.
 #[derive(Clone)]
 pub struct LoneSmooth {
-    pub smooth: LocalSmoothTermBuild,
+    pub smooth: BasisBuildResult,
     /// Whether the model has a constant beside it.
     pub level: bool,
 }
@@ -296,9 +296,8 @@ impl LoneSmooth {
     ) -> Result<Self, BasisError> {
         let terms = std::slice::from_ref(&model.smooth_terms);
         let planned = plan_joint_spatial_centers_for_term_blocks(data, terms)?;
-        let mut workspace = BasisWorkspace::new();
         Ok(Self {
-            smooth: build_single_local_smooth_term(data, &planned[0][0], &mut workspace)?,
+            smooth: build_single_local_smooth_term(data, &planned[0][0])?,
             level: term_collection_has_global_intercept(model),
         })
     }

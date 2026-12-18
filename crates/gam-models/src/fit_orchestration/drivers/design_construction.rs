@@ -715,7 +715,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                 &spec_local,
                 centers.view(),
                 identifiability_transform.as_ref(),
-                &mut BasisWorkspace::default(),
             )
             .map_err(EstimationError::from)?
         }
@@ -966,7 +965,6 @@ mod refit_seed_2902_tests {
     };
     use gam_terms::basis::{
         BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-        OneDimensionalBoundary,
     };
     use std::sync::{Arc, Mutex};
 
@@ -1173,7 +1171,6 @@ mod refit_seed_2902_tests {
                         identifiability: BSplineIdentifiability::WeightedSumToZero {
                             weights: None,
                         },
-                        boundary: OneDimensionalBoundary::Open,
                         boundary_conditions: BSplineBoundaryConditions::default(),
                     },
                 },

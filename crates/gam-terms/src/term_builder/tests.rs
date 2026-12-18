@@ -1365,13 +1365,12 @@ fn factor_smooths_drawn_from_a_prior_are_exchangeable() {
 fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
     let levels = 4;
     let ds = continuous_x_factor_dataset(180, levels);
-    let mut workspace = crate::basis::BasisWorkspace::new();
-    let mut build = |options: &str| {
+    let build = |options: &str| {
         let spec = factor_smooth_spec_for(&format!("y ~ s(x, g, k=8, {options})"), &ds);
-        crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", &mut workspace, true)
+        crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", true)
             .unwrap_or_else(|error| panic!("{options}: {error}"))
     };
-    let curvature = |built: &crate::smooth::LocalSmoothTermBuild| {
+    let curvature = |built: &crate::basis::BasisBuildResult| {
         let sources = built.active_penalties.iter().map(|penalty| &penalty.info.source);
         let count = sources.clone().filter(|&source| *source == PenaltySource::Primary).count();
         let mut ridges = sources.skip(count);
@@ -1382,7 +1381,8 @@ fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
     let ridges = fs.active_penalties.len() - 1;
     assert!(ridges > 0);
     assert_eq!((curvature(&sz), sz.active_penalties.len()), (levels, levels + ridges));
-    assert_eq!(sz.dim * levels, fs.dim * (levels - 1), "the deviations sum to zero");
+    let (free, coded) = (fs.design.ncols(), sz.design.ncols());
+    assert_eq!(coded * levels, free * (levels - 1), "the deviations sum to zero");
     for (index, penalty) in sz.active_penalties.iter().enumerate() {
         let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD penalty");
         assert_eq!(penalty.info.original_index, index);
@@ -1515,13 +1515,11 @@ fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
             SmoothBasisSpec::ByVariable { by: ByVariableSpec::Level { .. }, .. }
         );
         assert!(level, "{:?}", term.basis);
-        let mut workspace = crate::basis::BasisWorkspace::new();
-        let built =
-            crate::smooth::build_single_local_smooth_term(ds.values.view(), term, &mut workspace)
-                .expect("build level-gated factor-by smooth");
+        let built = crate::smooth::build_single_local_smooth_term(ds.values.view(), term)
+            .expect("build level-gated factor-by smooth");
         for (idx, penalty) in built.active_penalties.iter().enumerate() {
             let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD block");
-            assert_eq!(analysis.rank + penalty.nullity, built.dim, "penalty {idx}");
+            assert_eq!(analysis.rank + penalty.nullity, built.design.ncols(), "penalty {idx}");
             assert_eq!(analysis.nullity, penalty.nullity, "penalty {idx}");
             assert_eq!(penalty.info.effective_rank, analysis.rank);
         }
@@ -2587,7 +2585,6 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
             let design_only = crate::smooth::build_single_local_smooth_term_for(
                 new_rows.view(),
                 term,
-                &mut crate::basis::BasisWorkspace::default(),
                 crate::smooth::SmoothPenaltyDemand::DesignOnly,
             )
             .unwrap_or_else(|error| panic!("{terms}, {}: {error}", term.name));
@@ -3028,7 +3025,11 @@ fn a_scalar_cyclic_basis_wraps_every_tensor_margin() {
         else {
             panic!("te() builds a tensor product");
         };
-        assert_eq!(spec.periods, vec![Some(6.0), Some(1.0)], "{bs}");
+        let lengths = spec.marginalspecs.iter().map(|margin| match margin.knotspec {
+            BSplineKnotSpec::PeriodicUniform { data_range: (start, end), .. } => end - start,
+            _ => panic!("{bs}: an open margin"),
+        });
+        assert_eq!(lengths.collect::<Vec<_>>(), [6.0, 1.0], "{bs}");
     }
 }
 

@@ -53,7 +53,7 @@ fn standardize_resolved_centers(
 mod tests {
     use super::*;
     use crate::basis::{
-        BSplineBoundaryConditions, BasisWorkspace, DuchonNullspaceOrder,
+        BSplineBoundaryConditions, DuchonNullspaceOrder,
         DuchonOperatorPenaltySpec, MaternIdentifiability, MaternNu,
         OneDimensionalBoundary,
     };
@@ -70,7 +70,6 @@ mod tests {
             ),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }
@@ -81,10 +80,6 @@ mod tests {
                 data_range: (-0.4 * scale, 1.6 * scale),
                 num_basis: 9,
                 adaptive: false,
-            },
-            boundary: OneDimensionalBoundary::Cyclic {
-                start: -0.4 * scale,
-                end: 1.6 * scale,
             },
             ..open_marginal(scale)
         }
@@ -181,7 +176,7 @@ mod tests {
         ]
     }
 
-    fn build(data: &Array2<f64>, basis: SmoothBasisSpec) -> LocalSmoothTermBuild {
+    fn build(data: &Array2<f64>, basis: SmoothBasisSpec) -> BasisBuildResult {
         build_single_local_smooth_term(
             data.view(),
             &SmoothTermSpec {
@@ -190,7 +185,6 @@ mod tests {
                 basis,
                 shape: ShapeConstraint::None.into(),
             },
-            &mut BasisWorkspace::new(),
         )
         .expect("fixture must build")
     }
@@ -306,7 +300,6 @@ mod tests {
                 &[0, 1],
                 &TensorBSplineSpec {
                     marginalspecs: vec![open_marginal(x_scale), open_marginal(y_scale)],
-                    periods: vec![None, None],
                     double_penalty: false,
                     identifiability: TensorBSplineIdentifiability::None,
                     penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,

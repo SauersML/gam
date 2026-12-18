@@ -1,5 +1,23 @@
 ## Unreleased
 
+- **A column of numbers in `group()` or `factor()` is a factor in the whole fit.** Beside `group(site)`,
+  `s(x, by=site)` and `fs(x, site)` give a curve per site and `x:site` a slope per site, from every kind of
+  table, as they did in the terminal. If another term needs the numbers, as in `s(year) + group(year)` or
+  `year + group(year)`, the column stays numeric, in the terminal too. `s(x, by=year)` or `x:year` beside
+  these could mean either and is refused; the message says how to write both. The classes of a multinomial
+  response may be numbers, and whole numbers above 2^53 keep their digits as levels.
+- **A survival prediction can be scored.** `model.predict(test).metrics(event_times, events)` gives the
+  concordance, the Brier score, by how much that beats a Kaplan-Meier curve, and the log loss.
+  `concordance()` stays.
+- **Errors of `gamfit.fit_event_history` name the table, the row and the column at fault.** A missing column
+  is a `DataError` and no longer a `KeyError`, and a fit that did not finish is a `ConvergenceError`.
+  `gam fit` ends with the matching exit code. The tables may be of every kind that `gamfit.fit` takes, and
+  date columns are refused as there.
+- **Explicit knots work for a covariate whose whole range is below 1e-12.** Every one of them was refused.
+- **Rust: a basis is described by less.** `BSplineBasisSpec` has no `boundary` and `TensorBSplineSpec` no
+  `periods`: a spline goes round when its knots are `PeriodicUniform`. Saved models still load.
+  `BasisWorkspace` is gone, with the `..._withworkspace` builders and the last argument of
+  `build_single_local_smooth_term` and of the derivatives of a Duchon spline by its length scale.
 - **Standard errors beside a bound no longer depend on the unit of the covariate.** The corrected error of a
   coefficient with a lower or upper limit adds what the uncertainty of the smoothing contributes. Where the
   data leave the coefficient near its limit, that part was computed with the curvature of another coefficient.

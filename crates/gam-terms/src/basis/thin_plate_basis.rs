@@ -65,19 +65,9 @@ pub fn build_thin_plate_basis(
     data: ArrayView2<'_, f64>,
     spec: &ThinPlateBasisSpec,
 ) -> Result<BasisBuildResult, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    build_thin_plate_basiswithworkspace(data, spec, &mut workspace)
-}
-
-pub(crate) fn build_thin_plate_basiswithworkspace(
-    data: ArrayView2<'_, f64>,
-    spec: &ThinPlateBasisSpec,
-    workspace: &mut BasisWorkspace,
-) -> Result<BasisBuildResult, BasisError> {
     let original_centers = select_centers_by_strategy(data, &spec.center_strategy)?;
     let centers = expand_periodic_centers(&original_centers, spec.periodic.as_deref())?;
-    let (order, internal_kernel_transform) =
-        thin_plate_side_conditions(centers.view(), &mut workspace.cache)?;
+    let (order, internal_kernel_transform) = thin_plate_side_conditions(centers.view())?;
     let kernel = order.kernel();
     let poly_cols = order.polynomials();
     let radial_reparam = if let Some(v) = spec.radial_reparam.as_ref() {
@@ -100,15 +90,14 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
     };
     let reduced_kernel_transform = fast_ab(&internal_kernel_transform, &radial_reparam);
     let base_cols = reduced_kernel_transform.ncols() + poly_cols;
-    let dense_bytes = dense_design_bytes(data.nrows(), base_cols);
-    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.dense_limit);
+    let use_lazy = exceeds_memory_budget(data.nrows(), base_cols);
     if use_lazy {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
             "thin-plate basis switching to lazy chunked design: n={} p={} ({:.1} MiB dense)",
             data.nrows(),
             base_cols,
-            dense_bytes as f64 / (1024.0 * 1024.0),
+            dense_design_bytes(data.nrows(), base_cols) as f64 / (1024.0 * 1024.0),
         );
     }
     let bending_order = kernel.exponent_and_log().0;
@@ -125,7 +114,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         let poly_block = order.polynomial_block(from_mean_of(centers.view(), data).view());
         let d = data.ncols();
         let length_scale_sq = spec.length_scale * spec.length_scale;
-        let shared_data = shared_owned_data_matrix(data, &workspace.cache);
+        let shared_data = Arc::new(data.to_owned());
         let kernel_fn = move |data_row: &[f64], center_row: &[f64]| -> f64 {
             let mut dist2 = 0.0;
             for axis in 0..d {
@@ -195,12 +184,11 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             Some(radial_reparam.clone()),
         )
     } else {
-        let tps = create_thin_plate_spline_basis_scaledwithworkspace(
+        let tps = create_thin_plate_spline_basis_scaled(
             data,
             centers.view(),
             spec.length_scale,
             spec.radial_reparam.as_ref(),
-            workspace,
         )?;
         if spec.radial_reparam.is_none() {
             // Realized data metric `(KZ)ᵀ(KZ)`, which squares the kernel's range.
@@ -380,10 +368,8 @@ mod thin_plate_function_metric_tests {
             [0.3, 0.6],
             [0.8, 0.25],
         ];
-        let mut workspace = BasisWorkspace::default();
         let (order, kernel_transform) =
-            thin_plate_side_conditions(centers.view(), &mut workspace.cache)
-                .expect("thin-plate constraint frame");
+            thin_plate_side_conditions(centers.view()).expect("thin-plate constraint frame");
         assert_eq!(order, ThinPlateOrder::full(2));
         let (_primary, ridge) =
             build_thin_plate_penalty_matrices(centers.view(), 1.0, order, &kernel_transform, true)

@@ -97,9 +97,8 @@ fn shift_raw_psi(spec: &DuchonBasisSpec, axis: usize, h: f64) -> DuchonBasisSpec
 }
 
 fn frozen_chart(centers: ArrayView2<'_, f64>, spec: &DuchonBasisSpec) -> Array2<f64> {
-    let mut workspace = BasisWorkspace::default();
     let order = spec.nullspace_order;
-    let mut z = kernel_constraint_nullspace(centers, order, &mut workspace.cache)
+    let mut z = duchon_side_conditions(centers, order)
         .expect("kernel constraint nullspace");
     if let Some(v) = spec.radial_reparam.as_ref() {
         z = z.dot(v);
@@ -196,13 +195,11 @@ fn duchon_native_penalty_axis_psi_matches_a_central_difference_of_the_value_2735
     let transform = frozen_transform(&spec);
     let z = frozen_chart(centers.view(), &spec);
     let order = spec.nullspace_order;
-    let mut workspace = BasisWorkspace::default();
 
     let analytic = build_duchon_native_penalty_psi_derivatives_in_directions(
         centers.view(),
         &spec,
         transform.as_ref(),
-        &mut workspace,
         &axis_directions(dim),
     )
     .expect("native per-axis derivatives");
@@ -251,27 +248,22 @@ fn duchon_native_penalty_axis_psi_second_matches_a_difference_of_the_first_2735(
     let centers = fixture_centers(&spec);
     let dim = centers.ncols();
     let transform = frozen_transform(&spec);
-    let mut workspace = BasisWorkspace::default();
     let directions = axis_directions(dim);
 
     let analytic = build_duchon_native_penalty_psi_derivatives_in_directions(
         centers.view(),
         &spec,
         transform.as_ref(),
-        &mut workspace,
         &directions,
     )
     .expect("native per-axis derivatives");
 
     let eps = 1e-5_f64;
     for axis in 0..dim {
-        let mut ws_plus = BasisWorkspace::default();
-        let mut ws_minus = BasisWorkspace::default();
         let plus = build_duchon_native_penalty_psi_derivatives_in_directions(
             centers.view(),
             &shift_raw_psi(&spec, axis, eps),
             transform.as_ref(),
-            &mut ws_plus,
             &[DuchonPsiDirection::Axis(axis)],
         )
         .expect("plus");
@@ -279,7 +271,6 @@ fn duchon_native_penalty_axis_psi_second_matches_a_difference_of_the_first_2735(
             centers.view(),
             &shift_raw_psi(&spec, axis, -eps),
             transform.as_ref(),
-            &mut ws_minus,
             &[DuchonPsiDirection::Axis(axis)],
         )
         .expect("minus");

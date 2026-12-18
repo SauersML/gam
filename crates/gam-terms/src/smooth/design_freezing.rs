@@ -237,8 +237,6 @@ fn freeze_smooth_basis_from_metadata(
             for (margin, functions) in s.marginalspecs.iter_mut().zip(margins) {
                 freeze_curve(margin, functions);
             }
-            // `s.periods` stays as requested. Margins whose knots are periodic have a period too, and
-            // in `s.periods` those would become Fourier margins.
             s.identifiability = match identifiability_transform.clone() {
                 Some(transform) => TensorBSplineIdentifiability::FrozenTransform { transform },
                 None => TensorBSplineIdentifiability::None,
