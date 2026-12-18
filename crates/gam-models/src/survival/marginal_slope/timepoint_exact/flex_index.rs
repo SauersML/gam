@@ -98,7 +98,7 @@ impl SurvivalMarginalSlopeFamily {
 /// The polynomial of every basis function of `deviation` at `x`.
 fn basis(deviation: Option<Deviation<'_>>, x: f64) -> Result<Vec<Span>, String> {
     let Some((runtime, _)) = deviation else { return Ok(Vec::new()) };
-    let mut spans = vec![Span { left: x, right: x, coefficients: [0.0; TERMS] }; runtime.basis_dim()];
+    let mut spans = vec![Span { left: x, coefficients: [0.0; TERMS] }; runtime.basis_dim()];
     runtime.for_each_basis_polynomial_at::<TERMS>(x, |j, span| {
         spans[j] = span;
         Ok(())
@@ -145,7 +145,7 @@ impl FlexIndex<'_> {
     pub(super) fn spans(&self, a: f64, z: f64) -> Result<(Span, Span), String> {
         let span = |deviation: Option<Deviation<'_>>, x: f64| match deviation {
             Some((runtime, beta)) => runtime.local_polynomial_at(beta.view(), x),
-            None => Ok(Span { left: x, right: x, coefficients: [0.0; TERMS] }),
+            None => Ok(Span { left: x, coefficients: [0.0; TERMS] }),
         };
         Ok((span(self.warp, z)?, span(self.link, a + self.slope * z)?))
     }

@@ -2,6 +2,7 @@ use super::exact_eval_cache::*;
 
 use super::family::*;
 use super::flex_index::{FlexIndex, ScoreLaw};
+use super::flex_row::TERMS;
 use super::flex_row_program::{
     BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
 };
@@ -83,7 +84,7 @@ fn shared_exact_cache_store() -> &'static Mutex<SharedExactCacheStore> {
 }
 
 /// The exact-cache store `family` reuses from: its own search's in a parallel
-/// multistart (gnomon#2359), else the process-wide one.
+/// multistart, else the process-wide one.
 fn exact_cache_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedExactCacheStore> {
     match family.search.as_deref() {
         Some(member) => &member.exact_caches,
@@ -571,52 +572,27 @@ impl BernoulliMarginalSlopeFamily {
         slope: f64,
         z: f64,
     ) -> Result<BmsFlexIndexProgram, String> {
-        let score_values = if let Some(range) = primary.h.as_ref() {
+        let mut score_values = vec![0.0; primary.h.as_ref().map_or(0, |range| range.len())];
+        if primary.h.is_some() {
             let runtime = self.score_warp.as_ref().ok_or_else(|| {
                 "empirical BMS score-warp primary range without runtime".to_string()
             })?;
-            let mut values = vec![0.0; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                z,
-                "empirical BMS score-warp plan",
-                |local, _, cubic| {
-                    values[local] = cubic.evaluate(z);
-                    Ok(())
-                },
-            )?;
-            values
-        } else {
-            Vec::new()
-        };
-
-        let link_stacks = if let Some(range) = primary.w.as_ref() {
+            runtime.for_each_basis_polynomial_at::<TERMS>(z, |basis, span| {
+                [score_values[basis]] = span.derivatives(z);
+                Ok(())
+            })?;
+        }
+        let mut link_stacks = vec![[0.0; 5]; primary.w.as_ref().map_or(0, |range| range.len())];
+        if primary.w.is_some() {
             let runtime = self.link_dev.as_ref().ok_or_else(|| {
                 "empirical BMS link-deviation primary range without runtime".to_string()
             })?;
             let u = intercept + slope * z;
-            let mut stacks = vec![[0.0; 5]; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                u,
-                "empirical BMS link-deviation plan",
-                |local, _, cubic| {
-                    stacks[local] = [
-                        cubic.evaluate(u),
-                        cubic.first_derivative(u),
-                        cubic.second_derivative(u),
-                        6.0 * cubic.c3,
-                        0.0,
-                    ];
-                    Ok(())
-                },
-            )?;
-            stacks
-        } else {
-            Vec::new()
-        };
+            runtime.for_each_basis_polynomial_at::<TERMS>(u, |basis, span| {
+                link_stacks[basis] = span.derivatives(u);
+                Ok(())
+            })?;
+        }
         Ok(BmsFlexIndexProgram {
             z,
             score_values,
@@ -1354,29 +1330,6 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         Ok(())
-    }
-
-    #[inline]
-    pub(super) fn for_each_deviation_basis_cubic_at<F>(
-        runtime: &DeviationRuntime,
-        primary_range: &std::ops::Range<usize>,
-        value: f64,
-        label: &str,
-        mut visit: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(usize, usize, exact_kernel::LocalSpanCubic) -> Result<(), String>,
-    {
-        if primary_range.len() != runtime.basis_dim() {
-            return Err(format!(
-                "{label} primary range length {} does not match deviation basis dimension {}",
-                primary_range.len(),
-                runtime.basis_dim()
-            ));
-        }
-        runtime.for_each_basis_cubic_at(value, |local_idx, basis_span| {
-            visit(local_idx, primary_range.start + local_idx, basis_span)
-        })
     }
 
     /// The moving-law certificate's `(ln P, ln(1 − P))` of the row's anchor at

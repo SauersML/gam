@@ -41,7 +41,7 @@ pub(crate) use crate::bms::{
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
 
-pub(crate) use crate::cubic_cell_kernel as exact_kernel;
+pub(crate) use crate::index_quadrature as exact_kernel;
 
 pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 
