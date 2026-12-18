@@ -5,7 +5,7 @@ use super::joint_rows::fold_rows;
 use super::*;
 use crate::fnv1a::Fnv1a;
 use crate::gamlss::SharedDesign;
-use crate::gamlss::channel_rows::{Channels, RowLoss};
+use crate::gamlss::channel_rows::{Channels, RowLoss, SecondOrderRow};
 use crate::gamlss::likelihood_rows::{PointRows, RowWorkspace};
 use std::sync::{Mutex, OnceLock};
 
@@ -77,37 +77,14 @@ fn rigid_tensor_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedRig
     }
 }
 
-/// The negative log-likelihood of an ordinary row in its two primaries, the marginal index and
-/// the slope, to second order.
-pub(super) struct RigidRow {
-    gradient: [f64; 2],
-    hessian: [[f64; 2]; 2],
-}
-
-impl RowLoss<2> for RigidRow {
-    const ORDERS: [i32; 2] = [0; 2];
-
-    fn gradient(&self) -> Result<[f64; 2], String> {
-        Ok(self.gradient)
-    }
-
-    fn curvature(&self, along: &[&[f64; 2]]) -> Result<[[f64; 2]; 2], String> {
-        match along {
-            [] => Ok(self.hessian),
-            _ => Err("a rigid row of second order has no higher derivative".to_string()),
-        }
-    }
-}
-
-/// The third derivatives of that row and, for two directions, the fourth.
+/// The third derivatives of an ordinary row's negative log-likelihood in its two primaries, the
+/// marginal index and the slope, and, for two directions, the fourth.
 pub(super) struct RigidRowTensors {
     third: [[[f64; 2]; 2]; 2],
     fourth: Option<[[[[f64; 2]; 2]; 2]; 2]>,
 }
 
 impl RowLoss<2> for RigidRowTensors {
-    const ORDERS: [i32; 2] = [0; 2];
-
     fn gradient(&self) -> Result<[f64; 2], String> {
         Err("the tensors of a rigid row do not hold its gradient".to_string())
     }
@@ -149,16 +126,16 @@ impl RigidRows {
     }
 
     /// The log-likelihood, and the rows of the loss to second order.
-    pub(super) fn to_second_order(&self) -> Result<(f64, PointRows<2, RigidRow>), String> {
+    pub(super) fn to_second_order(&self) -> Result<(f64, PointRows<2, SecondOrderRow<2>>), String> {
         let rows = (0..self.family.y.len()).into_par_iter().map(|row| {
             let marginal = self.family.marginal_link_map(self.block_states[0].eta[row])?;
             let slope = self.block_states[1].eta[row];
             let (value, gradient, hessian) =
                 self.family.rigid_row_kernel_eval(row, marginal, slope)?;
-            Ok((value, RigidRow { gradient, hessian }))
+            Ok((value, SecondOrderRow { gradient, hessian }))
         });
         let rows = rows.collect::<Result<Vec<_>, String>>()?;
-        let (values, rows): (Vec<f64>, Vec<RigidRow>) = rows.into_iter().unzip();
+        let (values, rows): (Vec<f64>, Vec<SecondOrderRow<2>>) = rows.into_iter().unzip();
         let log_likelihood = sum_row_log_likelihoods(values.len(), None, |row| Ok(-values[row]))?;
         Ok((log_likelihood, self.reading(rows)))
     }

@@ -25,8 +25,10 @@ type PairDerivative = [f64; MAX_ORDER + 1];
 const FACTORIAL: [f64; MAX_ORDER + 1] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0];
 
 /// Every derivative of one total order of a rigid row in its `P` primaries.
-pub(crate) trait RowDerivative<const P: usize>: Copy + Send + Sync {
+pub(crate) trait RowDerivative<const P: usize>: Copy + Send + Sync + 'static {
     fn zero(order: usize) -> Self;
+
+    fn order(&self) -> usize;
 
     /// The derivative taken `counts[axis]` times along each primary `axis`,
     /// with `counts` summing to the order.
@@ -40,6 +42,11 @@ pub(crate) trait RowDerivative<const P: usize>: Copy + Send + Sync {
 
     /// `self += scale·other`, both of one order.
     fn add_scaled(&mut self, scale: f64, other: &Self);
+
+    /// An order-one list as a vector.
+    fn vector(&self) -> [f64; P] {
+        std::array::from_fn(|a| self.entry(axis_counts([a])))
+    }
 
     /// An order-two list as a matrix.
     fn matrix(&self) -> [[f64; P]; P] {
@@ -102,6 +109,10 @@ pub(crate) struct TimeConstantDerivative {
 impl RowDerivative<STATIC_SLOPE_PRIMARIES> for TimeConstantDerivative {
     fn zero(order: usize) -> Self {
         Self { order, entry: [0.0; MAX_ORDER + 1], exit: [0.0; MAX_ORDER + 1], rate: 0.0 }
+    }
+
+    fn order(&self) -> usize {
+        self.order
     }
 
     fn entry(&self, [q0, q1, qd1, _]: [usize; STATIC_SLOPE_PRIMARIES]) -> f64 {
@@ -190,6 +201,10 @@ impl RowDerivative<DYNAMIC_SLOPE_PRIMARIES> for FollowUpDerivative {
         Self { order, entry: [0.0; MAX_ORDER + 1], exit: [0.0; EXIT_DERIVATIVES] }
     }
 
+    fn order(&self) -> usize {
+        self.order
+    }
+
     fn entry(&self, [q0, _, qd1, g0, g1, gd1]: [usize; DYNAMIC_SLOPE_PRIMARIES]) -> f64 {
         if q0 + g0 == self.order {
             self.entry[q0]
@@ -251,28 +266,6 @@ pub(crate) fn rigid_row_derivative<const P: usize, G: SlopeRowGeometry<P>>(
         )?;
     }
     Ok(derivative)
-}
-
-impl SurvivalMarginalSlopeFamily {
-    /// [`rigid_row_derivative`] of row `row` at the coefficients of `block_states`.
-    pub(crate) fn row_derivative<const P: usize, G: SlopeRowGeometry<P>>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        order: usize,
-    ) -> Result<G::Derivative, String> {
-        let context = "survival marginal-slope row derivatives";
-        let inputs = rigid_row_inputs(self, block_states, row, context)?;
-        let primaries = rigid_row_kernel_primaries::<P, G>(self, block_states, row)?;
-        rigid_row_derivative::<P, G>(order, &primaries, &inputs)
-    }
-}
-
-/// The primary direction along one axis.
-pub(super) fn unit_direction<const P: usize>(axis: usize) -> [f64; P] {
-    let mut direction = [0.0; P];
-    direction[axis] = 1.0;
-    direction
 }
 
 /// A primary direction in the frame of width `P`.
@@ -625,6 +618,13 @@ mod tests {
     use super::*;
     use crate::test_support::skewed_grid;
     use gam_math::jet_tower::Tower4;
+
+    /// The primary direction along one axis.
+    fn unit_direction<const P: usize>(axis: usize) -> [f64; P] {
+        let mut direction = [0.0; P];
+        direction[axis] = 1.0;
+        direction
+    }
 
     fn inputs<'a>(event: f64, wi_entry: f64, anchor: Option<AnchorRowContext<'a>>) -> RigidRowInputs<'a> {
         RigidRowInputs {

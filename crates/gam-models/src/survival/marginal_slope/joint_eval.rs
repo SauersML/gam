@@ -20,16 +20,8 @@ impl SurvivalMarginalSlopeFamily {
                 .row_composition(block_states)?
                 .joint();
         }
-        in_slope_frame!(self, P, Frame, {
-            let kernel =
-                SurvivalMarginalSlopeRowKernel::<P, Frame>::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel)?;
-            Ok((
-                row_kernel_log_likelihood(&cache),
-                -row_kernel_gradient(&kernel, &cache),
-                row_kernel_hessian_dense(&kernel, &cache)?,
-            ))
-        })
+        let (log_likelihood, loss) = self.rigid_second_order(block_states)?;
+        Ok((log_likelihood, -loss.gradient()?, loss.hessian()?))
     }
 
     pub(crate) fn evaluate_blockwise_exact_newton(

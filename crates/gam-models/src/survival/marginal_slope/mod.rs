@@ -3,8 +3,9 @@
 //! A row's negative log-likelihood is a function of a few primaries: the closed or anchored rigid
 //! row program (`slope_geometry`, `row_derivatives`) or the flexible one (`timepoint_exact`).
 //! `row_composition` composes it with the coefficients through the time wiggle's basis and the
-//! designs, and serves every derivative of the joint objective the solver reads; `row_kernel` is
-//! the batched form of that map for the rigid frames without a wiggle. The other modules hold the
+//! designs, and serves every derivative of the joint objective the solver reads; `row_kernel`
+//! holds the rigid frames without a wiggle, whose primaries are linear in the coefficients and go
+//! through the walks that all families' rows share. The other modules hold the
 //! term specification, the coefficient layout, the anchor of a declared latent law, feasibility, and
 //! the fit.
 
@@ -50,11 +51,6 @@ pub(crate) use crate::marginal_slope_shared::{
 };
 
 pub(crate) use crate::parameter_block::ParameterBlockInput;
-
-pub(crate) use crate::row_kernel::{
-    RowKernel, RowKernelHessianWorkspace, build_row_kernel_cache, row_kernel_gradient,
-    row_kernel_hessian_dense, row_kernel_log_likelihood,
-};
 
 pub(crate) use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 

@@ -1,6 +1,5 @@
-//! Information derivatives of the rigid rows beyond the second: the all-axes
-//! third derivative of the joint Hessian, the trace-contracted derivatives a
-//! Jeffreys completion reads, and both along a design hyperparameter.
+//! The trace-contracted information derivatives that a Jeffreys completion reads of the rigid
+//! rows, along whatever moves their primaries and along a design hyperparameter.
 //!
 //! A row's primaries are linear in the coefficients, so each of these is one
 //! symmetric derivative list of the row ([`RowDerivative`]), contracted in
@@ -36,43 +35,26 @@ fn traced<const P: usize>(list: &impl RowDerivative<P>, weight: &Array2<f64>) ->
     primary_matrix(list.trace(&weight).matrix())
 }
 
-impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
+impl<const P: usize, G: SlopeRowGeometry<P>> RigidRows<P, G> {
     fn check_request(
         &self,
         what: &str,
-        weight: Option<&Array2<f64>>,
-        directions: &[&[f64]],
+        weight: &Array2<f64>,
+        direction: Option<&Array1<f64>>,
     ) -> Result<(), String> {
         let p = self.slices.total;
-        let finite = |d: &&[f64]| d.len() == p && d.iter().all(|x| x.is_finite());
-        if weight.is_none_or(|weight| weight.dim() == (p, p))
-            && directions.iter().all(finite)
-        {
+        let finite = |d: &Array1<f64>| d.len() == p && d.iter().all(|x| x.is_finite());
+        if weight.dim() == (p, p) && direction.is_none_or(finite) {
             return Ok(());
         }
         Err(format!(
-            "survival {what} requires a ({p}, {p}) trace weight and finite directions of length {p}"
+            "survival {what} requires a ({p}, {p}) trace weight and a finite direction of length {p}"
         ))
-    }
-
-    pub(super) fn row_point(&self, row: usize) -> Result<([f64; P], RigidRowInputs<'_>), String> {
-        let context = "survival marginal-slope row derivatives";
-        let inputs = rigid_row_inputs(&self.family, &self.block_states, row, context)?;
-        let primaries = rigid_row_kernel_primaries::<P, G>(&self.family, &self.block_states, row)?;
-        Ok((primaries, inputs))
-    }
-
-    /// The likelihood derivatives of total order `order` of every row.
-    pub(super) fn row_derivatives(&self, order: usize) -> Result<Vec<G::Derivative>, String> {
-        (0..self.family.n)
-            .into_par_iter()
-            .map(|row| self.family.row_derivative::<P, G>(row, &self.block_states, order))
-            .collect()
     }
 
     /// `T⁽ᵏ⁺²⁾[x, y] + T⁽ᵏ⁺¹⁾[z]` of row `row` for `k = order`, with
     /// `(x, y)` the pair of `directions` and `z` its single one.
-    fn contracted_row_derivative(
+    pub(super) fn row_derivative_along(
         &self,
         row: usize,
         order: usize,
@@ -91,16 +73,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         Ok(out)
     }
 
-    /// `J`, the row's primaries by the joint coefficient width.
-    fn row_jacobian(&self, row: usize) -> Array2<f64> {
-        let mut jacobian = Array2::zeros((P, self.slices.total));
-        for (primary, mut line) in jacobian.rows_mut().into_iter().enumerate() {
-            let line = line.as_slice_mut().expect("a row of a fresh array is contiguous");
-            self.jacobian_transpose_action(row, &unit_direction(primary), line);
-        }
-        jacobian
-    }
-
     /// `J_ψ` of row `row`, for a design hyperparameter that moves `block`
     /// through the design rows of `map`.
     fn design_motion(
@@ -116,59 +88,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         Ok(motion)
     }
 
-    /// `{H³[u, v, e_a]}` along every coefficient axis `a`.
-    pub(crate) fn third_information_all_axes(
-        &self,
-        u: &[f64],
-        v: &[f64],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        self.check_request("third information derivative", None, &[u, v])?;
-        let tensors = (0..self.family.n)
-            .into_par_iter()
-            .map(|row| self.third_information_row_tensor(row, u, v))
-            .collect::<Result<Vec<_>, String>>()?;
-        self.all_axes_primary_tensor_pullback(&tensors)
-    }
-
-    /// One row of [`Self::third_information_all_axes`], out of line so that its frame is not part of
-    /// Rayon's split frame (gam#2967).
-    #[inline(never)]
-    fn third_information_row_tensor(
-        &self,
-        row: usize,
-        u: &[f64],
-        v: &[f64],
-    ) -> Result<[[[f64; P]; P]; P], String> {
-        let pair = (self.jacobian_action(row, u), self.jacobian_action(row, v));
-        let directions = RowDirections { pair: Some(pair), single: None };
-        Ok(self.contracted_row_derivative(row, 3, directions)?.tensor())
-    }
-
-    /// `∇²_β tr(W·H(β))` from every row's fourth derivatives at this kernel's
-    /// coefficients. Linear in `W`, and `fourth` does not depend on it, so the
-    /// trace weights taken at one snapshot share one list per row (gam#2979).
-    pub(crate) fn contracted_trace_hessian(
-        &self,
-        weight: &Array2<f64>,
-        fourth: &[G::Derivative],
-    ) -> Result<Array2<f64>, String> {
-        self.chunked_pullback_reduce(weight, |row, projected| Ok(fourth[row].trace(projected).matrix()))
-    }
-
-    /// `Σ_r Jᵀ⟨JWJᵀ, T⁶[x_r, y_r] + T⁵[z_r]⟩J`: the trace-contracted Hessian
-    /// derivative `⟨W, D H²[e_a, e_b]⟩` along whatever moves the primaries by the
-    /// given directions and leaves `J` fixed: coefficient directions (gam#2894) or
-    /// a baseline chart's offsets (gam#2930).
-    pub(crate) fn contracted_trace_hessian_along(
-        &self,
-        weight: &Array2<f64>,
-        directions: impl Fn(usize) -> Result<RowDirections<P>, String> + Sync,
-    ) -> Result<Array2<f64>, String> {
-        self.chunked_pullback_reduce(weight, |row, projected| {
-            Ok(self.contracted_row_derivative(row, 4, directions(row)?)?.trace(projected).matrix())
-        })
-    }
-
     /// `⟨W, ∂_ψ H²[e_a, e_b]⟩` for a design hyperparameter `ψ`, or
     /// `⟨W, ∂_ψ H³[u, e_a, e_b]⟩` with a coefficient direction `u` (gam#2930):
     /// `∂_ψ` of `Jᵀ⟨JWJᵀ, T⟩J`, with `T = T⁴` or `T⁵[Ju]`. `None` where the family
@@ -178,22 +97,22 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
         psi_index: usize,
         weight: &Array2<f64>,
-        u: Option<&[f64]>,
+        u: Option<&Array1<f64>>,
     ) -> Result<Option<Array2<f64>>, String> {
         let Some(axis) = self.family.design_psi_map(derivative_blocks, psi_index)? else {
             return Ok(None);
         };
         let what = "design ψ contracted trace Hessian derivative";
-        self.check_request(what, Some(weight), u.as_slice())?;
+        self.check_request(what, weight, u)?;
         let beta = flat_beta(&self.block_states)?;
-        let u = u.map(ArrayView1::from);
         self.row_sum(|row| {
             let (primaries, inputs) = self.row_point(row)?;
             let list = |order| rigid_row_derivative::<P, G>(order, &primaries, &inputs);
-            let (jacobian, motion) = (self.row_jacobian(row), self.design_motion(&axis, row)?);
+            let jacobian = self.channels.jacobian::<P>(row);
+            let motion = self.design_motion(&axis, row)?;
             let shift = primary_direction(motion.dot(&beta).view())?;
             let fifth = list(5)?;
-            let (still, moved) = match &u {
+            let (still, moved) = match u {
                 None => (list(4)?, fifth.contract(&shift)),
                 Some(u) => {
                     let along = primary_direction(jacobian.dot(u).view())?;
@@ -228,13 +147,13 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
             return Ok(None);
         };
         let what = "design ψ-pair contracted trace Hessian derivative";
-        self.check_request(what, Some(weight), &[])?;
+        self.check_request(what, weight, None)?;
         let beta = flat_beta(&self.block_states)?;
         self.row_sum(|row| {
             let (primaries, inputs) = self.row_point(row)?;
             let list = |order| rigid_row_derivative::<P, G>(order, &primaries, &inputs);
             let (fourth, fifth) = (list(4)?, list(5)?);
-            let jacobian = self.row_jacobian(row);
+            let jacobian = self.channels.jacobian::<P>(row);
             let (motion_i, motion_j) =
                 (self.design_motion(&axis_i, row)?, self.design_motion(&axis_j, row)?);
             let motion_ij = match &axis_ij {

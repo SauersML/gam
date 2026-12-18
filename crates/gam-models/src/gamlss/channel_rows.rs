@@ -89,6 +89,48 @@ pub(crate) trait RowLoss<const K: usize> {
     /// What the matrices take from the row: the Hessian, or its derivative along each of `along`,
     /// three at most.
     fn curvature(&self, along: &[&[f64; K]]) -> Result<[[f64; K]; K], String>;
+
+    /// `⟨G, D_a H⟩` for a symmetric `G` and each primary `a` of `along`, zero at the others.
+    fn slope_against(&self, gram: &[[f64; K]; K], along: &[usize]) -> Result<[f64; K], String> {
+        let mut slope = [0.0; K];
+        for &a in along {
+            slope[a] = against(gram, &self.curvature(&[&unit(a)])?);
+        }
+        Ok(slope)
+    }
+
+    /// `⟨G, D_a D_b H⟩` for the same `G` and each pair of primaries of `along`, zero at the others.
+    fn curvature_against(
+        &self,
+        gram: &[[f64; K]; K],
+        along: &[(usize, usize)],
+    ) -> Result<[[f64; K]; K], String> {
+        let mut curvature = [[0.0; K]; K];
+        for &(a, b) in along {
+            curvature[a][b] = against(gram, &self.curvature(&[&unit(a), &unit(b)])?);
+            curvature[b][a] = curvature[a][b];
+        }
+        Ok(curvature)
+    }
+}
+
+/// A row's loss to second order, for the walks that take no derivative of the Hessian.
+pub(crate) struct SecondOrderRow<const K: usize> {
+    pub(crate) gradient: [f64; K],
+    pub(crate) hessian: [[f64; K]; K],
+}
+
+impl<const K: usize> RowLoss<K> for SecondOrderRow<K> {
+    fn gradient(&self) -> Result<[f64; K], String> {
+        Ok(self.gradient)
+    }
+
+    fn curvature(&self, along: &[&[f64; K]]) -> Result<[[f64; K]; K], String> {
+        match along {
+            [] => Ok(self.hessian),
+            _ => Err("a row of second order has no higher derivative".to_string()),
+        }
+    }
 }
 
 impl<const K: usize, R: ChannelRow<K>> RowLoss<K> for R {
@@ -195,8 +237,28 @@ impl Channels {
             .collect())
     }
 
+    /// `J u` of every row, with `J` its Jacobian.
+    pub(crate) fn steps<const K: usize>(&self, u: &Array1<f64>) -> Result<Vec<[f64; K]>, String> {
+        let parts = self.along(u)?;
+        let rows = self.designs[0].matrix().nrows();
+        Ok((0..rows).map(|row| self.at(&parts, row)).collect())
+    }
+
+    /// `J` of row `row`, its primaries by the coefficients.
+    pub(crate) fn jacobian<const K: usize>(&self, row: usize) -> Array2<f64> {
+        let mut jacobian = Array2::<f64>::zeros((K, self.coefficient_count()));
+        let designs = self.design_rows(&(row..row + 1));
+        for ((design, range), moved) in designs.iter().zip(&self.ranges).zip(&self.moved) {
+            for &a in moved {
+                let mut line = jacobian.slice_mut(s![a, range.clone()]);
+                line += &design.row(0);
+            }
+        }
+        jacobian
+    }
+
     /// The rows `rows` of every design.
-    fn design_rows(&self, rows: &Range<usize>) -> Vec<CowArray<'_, f64, Ix2>> {
+    pub(crate) fn design_rows(&self, rows: &Range<usize>) -> Vec<CowArray<'_, f64, Ix2>> {
         self.designs.iter().map(|design| design.rows(rows.clone())).collect()
     }
 
@@ -209,7 +271,7 @@ impl Channels {
     }
 
     /// `J F` for every primary, on the rows that `designs` holds.
-    fn at_primaries(
+    pub(crate) fn at_primaries(
         &self,
         designs: &[CowArray<'_, f64, Ix2>],
         factor: &Array2<f64>,
@@ -1132,13 +1194,8 @@ impl Channels {
         // The two slots that `G` fills supply at most one derivative in `q0` each.
         let mut primaries = self.moving_primaries();
         primaries.retain(|&a| R::ORDERS[a] <= 2);
-        let slopes = rows.par_iter().zip(grams).map(|(row, gram)| {
-            let mut slope = [0.0; K];
-            for &a in &primaries {
-                slope[a] = against(gram, &row.curvature(&[&unit(a)])?);
-            }
-            Ok(slope)
-        });
+        let slopes =
+            rows.par_iter().zip(grams).map(|(row, gram)| row.slope_against(gram, &primaries));
         self.pulled_back(&slopes.collect::<Result<Vec<[f64; K]>, String>>()?)
     }
 
@@ -1150,14 +1207,7 @@ impl Channels {
         rows: &[R],
     ) -> Result<RowCoeffOperator, String> {
         let pairs = self.primary_pairs::<K, R>(2);
-        self.congruence::<K, R>(2, |i| {
-            let mut curvature = [[0.0; K]; K];
-            for &(a, b) in &pairs {
-                curvature[a][b] = against(&grams[i], &rows[i].curvature(&[&unit(a), &unit(b)])?);
-                curvature[b][a] = curvature[a][b];
-            }
-            Ok(curvature)
-        })
+        self.congruence::<K, R>(2, |i| rows[i].curvature_against(&grams[i], &pairs))
     }
 
     /// The second derivative of `tr(W H)` in the coefficients, for a fixed symmetric `W`.
