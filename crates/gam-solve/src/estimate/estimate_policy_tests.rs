@@ -7,7 +7,6 @@ use super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor;
 use super::prefit::{
     arm_jeffreys_on_prefit_binomial_separation, reject_prefit_binomial_separation,
     reject_prefit_unidentifiable_unpenalized_space, reject_prefit_unpenalized_rank_deficiency,
-    reject_rank_deficient_columns,
 };
 use super::*;
 use crate::model_types::{
@@ -351,7 +350,8 @@ fn unpenalized_columns_are_refused_where_they_lose_a_rank() {
         }
     }
     let alias = DesignMatrix::from(near(0.0));
-    reject_rank_deficient_columns(ones.view(), &alias, &[true, true, false])
+    let third = penalties(3, vec![(Array2::eye(1), 2..3)]);
+    reject_prefit_unpenalized_rank_deficiency(ones.view(), &alias, None, &third)
         .expect("a penalty holds the third column");
 }
 

@@ -255,11 +255,6 @@ pub enum BSplineIdentifiability {
     WeightedSumToZero { weights: Option<Array1<f64>> },
     /// Without its constant and its straight line, found from the Greville abscissae.
     RemoveLinearTrend,
-    /// `(B·Z)ᵀ·W·C = 0` for the given columns `C`.
-    OrthogonalToDesignColumns {
-        columns: Array2<f64>,
-        weights: Option<Array1<f64>>,
-    },
     /// The `Z` of a fitted model. A prediction must not compute one from its own rows.
     FrozenTransform { transform: Array2<f64> },
 }
@@ -292,10 +287,6 @@ pub enum CenterStrategy {
     FarthestPoint {
         num_centers: usize,
     },
-    KMeans {
-        num_centers: usize,
-        max_iter: usize,
-    },
     UniformGrid {
         points_per_dim: usize,
     },
@@ -311,8 +302,7 @@ impl CenterStrategy {
             Self::UserProvided(centers) => centers.nrows(),
             Self::EqualMass { num_centers }
             | Self::EqualMassCovarRepresentative { num_centers }
-            | Self::FarthestPoint { num_centers }
-            | Self::KMeans { num_centers, .. } => *num_centers,
+            | Self::FarthestPoint { num_centers } => *num_centers,
             Self::UniformGrid { points_per_dim } => {
                 points_per_dim.saturating_pow(d.clamp(1, u32::MAX as usize) as u32)
             }
@@ -326,8 +316,7 @@ impl CenterStrategy {
             Self::Auto(plan) | Self::DuchonSpectral { knots: plan, .. } => plan.count_mut(d),
             Self::EqualMass { num_centers }
             | Self::EqualMassCovarRepresentative { num_centers }
-            | Self::FarthestPoint { num_centers }
-            | Self::KMeans { num_centers, .. } => Some(num_centers),
+            | Self::FarthestPoint { num_centers } => Some(num_centers),
             Self::UniformGrid { points_per_dim } if d == 1 => Some(points_per_dim),
             Self::UserProvided(_) | Self::UniformGrid { .. } => None,
         }

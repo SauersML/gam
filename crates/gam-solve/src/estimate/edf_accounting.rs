@@ -19,10 +19,14 @@
 //! carries an [`EdfRankBound`], and only a certified one is admitted against `[0, rank_k]` and
 //! clamped to it.
 
+use super::EstimationError;
 use gam_linalg::faer_ndarray::{FaerLblt, SymmetricInertia};
+use gam_linalg::roundoff::UNIT_ROUNDOFF;
 use gam_runtime::resource::MemoryGovernor;
 use ndarray::ArrayView2;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Why a penalty block's trace is confined to `[0, rank_k]` (#2901).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,58 +77,103 @@ impl EdfRankBound {
 /// Bunch–Kaufman factor's copy of its lower triangle, and the factorization's workspace.
 const EDF_RANK_CERTIFICATE_COPIES: usize = 3;
 
-/// Certify `H ⪰ λ_k S̃_k` for one block from the inertia of `H − λ_k S̃_k` shifted by
-/// its rounding band, factored by [`FaerLblt`] (#2901).
+/// Where no direction is free there is nothing to factor. The pivots of an empty factor have no
+/// smallest one, and the infinity that stands for it could be saved but not read back.
+const NO_DIRECTION: EdfRankBound =
+    EdfRankBound::Certified(EdfRankCertificate::Numerical { smallest_pivot: 0.0, band: 0.0 });
+
+fn failed(reason: impl std::fmt::Display) -> EstimationError {
+    EstimationError::InvalidInput(format!("EDF rank certificate: {reason}"))
+}
+
+/// The coordinates of a penalty block that begins at `start` of a `rows × columns` Hessian.
+fn block_span(
+    [rows, columns]: [usize; 2],
+    penalty: ArrayView2<'_, f64>,
+    start: usize,
+) -> Result<Range<usize>, EstimationError> {
+    let end = start + penalty.nrows();
+    if columns != rows || penalty.ncols() != penalty.nrows() || end > rows {
+        return Err(failed(format!(
+            "a {rows}x{columns} Hessian against a {}x{} penalty block at {start}",
+            penalty.nrows(),
+            penalty.ncols()
+        )));
+    }
+    Ok(start..end)
+}
+
+/// The Frobenius norm of a symmetric matrix from one triangle, each entry with whether it is on
+/// the diagonal.
+fn symmetric_norm(triangle: impl Iterator<Item = (bool, f64)>) -> f64 {
+    let squares = triangle.map(|(diagonal, v)| if diagonal { v * v } else { 2.0 * v * v });
+    squares.sum::<f64>().sqrt()
+}
+
+/// The indices of the lower triangle, by columns.
+fn lower_triangle(p: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..p).flat_map(move |j| (j..p).map(move |i| (i, j)))
+}
+
+/// The rounding of the difference `H − λ_k S̃_k` and the shift that takes it up.
 ///
-/// `scaled_penalty_block` is `λ_k S̃_k` on the block it penalizes, whose first
-/// coordinate is `block_start`. The quadratic form of the difference sees only its
-/// symmetric part, which is what is formed. Forming it charges each entry
-/// `2u·(|H_ij| + |λ_k S̃_k,ij|)`, and the spectral norm of that charge is at most its
-/// Frobenius norm `f`. The shift `s = f + p·ε·‖Â‖_F` lifts a zero eigenvalue of a
-/// positive semidefinite difference clear of the factorization's rounding, so such a
-/// block certifies where a Cholesky factorization of the difference refuses. With `e`
-/// the [`gam_math::roundoff::symmetric_inertia_band`] of the factors, no negative
-/// pivot certifies `λ_min(H − λ_k S̃_k) ≥ −band` with `band = s + f + e`.
+/// Forming an entry is off by at most `2u` of the absolute values it is made from, and the
+/// spectral norm of those errors is at most their Frobenius norm `formation`. The shift
+/// `formation + p·ε·‖H − λ_k S̃_k‖_F` lifts a zero eigenvalue of a positive semidefinite difference
+/// clear of the factorization's rounding, so such a block certifies where a Cholesky
+/// factorization of the difference refuses.
+struct Shift {
+    p: usize,
+    formation: f64,
+    shift: f64,
+}
+
+impl Shift {
+    fn new(p: usize, absolute: f64, difference: f64) -> Self {
+        let formation = 2.0 * UNIT_ROUNDOFF * absolute;
+        Self { p, formation, shift: formation + p as f64 * f64::EPSILON * difference }
+    }
+
+    /// With `e` the [`gam_math::roundoff::symmetric_inertia_band`] of the factors of the shifted
+    /// difference, whose norm is `norm`, no negative pivot certifies
+    /// `λ_min(H − λ_k S̃_k) ≥ −(shift + formation + e)`. A negative one certifies nothing.
+    fn bound(&self, norm: f64, inertia: &SymmetricInertia) -> EdfRankBound {
+        let smallest_pivot = inertia.smallest_pivot;
+        let factors =
+            gam_math::roundoff::symmetric_inertia_band(self.p, norm, inertia.factor_magnitude);
+        let band = self.shift + self.formation + factors;
+        if inertia.negative == 0 {
+            EdfRankBound::Certified(EdfRankCertificate::Numerical { smallest_pivot, band })
+        } else {
+            EdfRankBound::Uncertified { smallest_pivot, band }
+        }
+    }
+}
+
+/// Whether `H ⪰ λ_k S̃_k` for one block, from the inertia of `H − λ_k S̃_k` shifted by its rounding
+/// and factored by [`FaerLblt`] (#2901).
 ///
-/// The factorization's copies are reserved on `governor` first, and a refused
+/// `scaled_penalty_block` is `λ_k S̃_k` on the block it penalizes, whose first coordinate is
+/// `block_start`. The quadratic form of the difference sees only its symmetric part, which is what
+/// is formed. The factorization's copies are reserved on `governor` first, and a refused
 /// reservation publishes [`EdfRankBound::NotAssessed`] with the refusal.
 pub fn numerical_rank_bound(
     hessian: ArrayView2<'_, f64>,
     scaled_penalty_block: ArrayView2<'_, f64>,
     block_start: usize,
     governor: &MemoryGovernor,
-) -> Result<EdfRankBound, super::EstimationError> {
+) -> Result<EdfRankBound, EstimationError> {
     let p = hessian.nrows();
-    let block = scaled_penalty_block.nrows();
-    if hessian.ncols() != p || scaled_penalty_block.ncols() != block || block_start + block > p {
-        return Err(super::EstimationError::InvalidInput(format!(
-            "EDF rank certificate: a {}x{} Hessian against a {}x{} penalty block at {block_start}",
-            hessian.nrows(),
-            hessian.ncols(),
-            scaled_penalty_block.nrows(),
-            scaled_penalty_block.ncols()
-        )));
-    }
+    let span = block_span([p, hessian.ncols()], scaled_penalty_block, block_start)?;
     if p == 0 {
-        return Ok(EdfRankBound::Certified(EdfRankCertificate::Numerical {
-            smallest_pivot: 0.0,
-            band: 0.0,
-        }));
+        return Ok(NO_DIRECTION);
     }
-    let reservation = match governor.try_reserve_dense_f64_copies(
-        p,
-        p,
-        EDF_RANK_CERTIFICATE_COPIES,
-        "EDF rank certificate",
-    ) {
-        Ok(reservation) => reservation,
-        Err(refusal) => {
-            return Ok(EdfRankBound::NotAssessed {
-                reason: refusal.to_string(),
-            });
-        }
-    };
-    let span = block_start..block_start + block;
+    let copies = EDF_RANK_CERTIFICATE_COPIES;
+    let reservation =
+        match governor.try_reserve_dense_f64_copies(p, p, copies, "EDF rank certificate") {
+            Ok(reservation) => reservation,
+            Err(refusal) => return Ok(EdfRankBound::NotAssessed { reason: refusal.to_string() }),
+        };
     let penalty = |i: usize, j: usize| -> f64 {
         if span.contains(&i) && span.contains(&j) {
             scaled_penalty_block[[i - block_start, j - block_start]]
@@ -132,104 +181,51 @@ pub fn numerical_rank_bound(
             0.0
         }
     };
+    let absolute = |(i, j): (usize, usize)| hessian[[i, j]].abs() + penalty(i, j).abs();
     let mut shifted = faer::Mat::<f64>::zeros(p, p);
-    let mut formation_sq = 0.0_f64;
-    let mut difference_sq = 0.0_f64;
-    for j in 0..p {
-        for i in j..p {
-            let value =
-                0.5 * ((hessian[[i, j]] - penalty(i, j)) + (hessian[[j, i]] - penalty(j, i)));
-            shifted[(i, j)] = value;
-            let charge = 2.0
-                * gam_linalg::roundoff::UNIT_ROUNDOFF
-                * (hessian[[i, j]].abs() + penalty(i, j).abs());
-            let multiplicity = if i == j { 1.0 } else { 2.0 };
-            formation_sq += multiplicity * charge * charge;
-            difference_sq += multiplicity * value * value;
-        }
+    for (i, j) in lower_triangle(p) {
+        shifted[(i, j)] =
+            0.5 * ((hessian[[i, j]] - penalty(i, j)) + (hessian[[j, i]] - penalty(j, i)));
     }
-    let formation = formation_sq.sqrt();
-    let shift = formation + p as f64 * f64::EPSILON * difference_sq.sqrt();
-    let mut shifted_sq = 0.0_f64;
+    let norm = |matrix: &faer::Mat<f64>| {
+        symmetric_norm(lower_triangle(p).map(|(i, j)| (i == j, matrix[(i, j)])))
+    };
+    let absolute = symmetric_norm(lower_triangle(p).map(|at| (at.0 == at.1, absolute(at))));
+    let shift = Shift::new(p, absolute, norm(&shifted));
     for j in 0..p {
-        shifted[(j, j)] += shift;
-        for i in j..p {
-            let multiplicity = if i == j { 1.0 } else { 2.0 };
-            shifted_sq += multiplicity * shifted[(i, j)] * shifted[(i, j)];
-        }
+        shifted[(j, j)] += shift.shift;
     }
     let inertia = FaerLblt::new(shifted.as_ref(), faer::Side::Lower).inertia();
     drop(reservation);
     if !inertia.smallest_pivot.is_finite() {
-        return Err(super::EstimationError::InvalidInput(
-            "EDF rank certificate: the LDLᵀ pivots of H − λS are not finite".to_string(),
-        ));
+        return Err(failed("the LDLᵀ pivots of H − λS are not finite"));
     }
-    let band = shift
-        + formation
-        + gam_math::roundoff::symmetric_inertia_band(
-            p,
-            shifted_sq.sqrt(),
-            inertia.factor_magnitude,
-        );
-    Ok(rank_bound_from_inertia(&inertia, band))
-}
-
-/// No negative pivot certifies the block; a negative one does not.
-fn rank_bound_from_inertia(inertia: &SymmetricInertia, band: f64) -> EdfRankBound {
-    if inertia.negative == 0 {
-        EdfRankBound::Certified(EdfRankCertificate::Numerical {
-            smallest_pivot: inertia.smallest_pivot,
-            band,
-        })
-    } else {
-        EdfRankBound::Uncertified {
-            smallest_pivot: inertia.smallest_pivot,
-            band,
-        }
-    }
+    Ok(shift.bound(norm(&shifted), &inertia))
 }
 
 /// [`numerical_rank_bound`] for a sparse `H` stored as its upper triangle, factored by
 /// [`gam_linalg::sparse_exact::SparseFactorPlan::inertia`] on the sparse Cholesky's own
 /// ordering and symbolic analysis (#2901).
 ///
-/// The shifted difference keeps `H`'s sparsity plus the penalty block. Its shift and
-/// band are the dense certificate's, with the factor term `‖L̂‖_F²·max|D̂|`. The
-/// workspace reserved on `governor` is the factor's values and the matrix's canonical
-/// and permuted copies, sized by the symbolic analysis. The simplicial `LDLᵀ` does not
-/// pivot, so a zero pivot stops it before its inertia is known, and the block
-/// publishes `Uncertified` with a smallest pivot of zero.
+/// The shifted difference keeps `H`'s sparsity plus the penalty block. The workspace reserved on
+/// `governor` is the factor's values and the matrix's canonical and permuted copies, sized by the
+/// symbolic analysis. The simplicial `LDLᵀ` does not pivot, so a zero pivot stops it before its
+/// inertia is known, and the block publishes `Uncertified` with a smallest pivot of zero.
 pub fn sparse_numerical_rank_bound(
     hessian_upper: &faer::sparse::SparseColMat<usize, f64>,
     scaled_penalty_block: ArrayView2<'_, f64>,
     block_start: usize,
     governor: &MemoryGovernor,
-) -> Result<EdfRankBound, super::EstimationError> {
+) -> Result<EdfRankBound, EstimationError> {
     let p = hessian_upper.nrows();
-    let block = scaled_penalty_block.nrows();
-    if hessian_upper.ncols() != p
-        || scaled_penalty_block.ncols() != block
-        || block_start + block > p
-    {
-        return Err(super::EstimationError::InvalidInput(format!(
-            "EDF rank certificate: a sparse {}x{} Hessian against a {}x{} penalty block at \
-             {block_start}",
-            hessian_upper.nrows(),
-            hessian_upper.ncols(),
-            scaled_penalty_block.nrows(),
-            scaled_penalty_block.ncols()
-        )));
-    }
+    let span = block_span([p, hessian_upper.ncols()], scaled_penalty_block, block_start)?;
     if p == 0 {
-        return Ok(EdfRankBound::Certified(EdfRankCertificate::Numerical {
-            smallest_pivot: 0.0,
-            band: 0.0,
-        }));
+        return Ok(NO_DIRECTION);
     }
-    // Upper-triangle entries keyed `(col, row)`, so iteration is column-major and
-    // sorted by row: each holds the difference and the absolute sum it was formed from.
-    let mut entries = std::collections::BTreeMap::<(usize, usize), (f64, f64)>::new();
+    // The upper triangle keyed `(col, row)`, so iteration is column-major and sorted by row: each
+    // entry of the difference and the sum of the absolute values it is made from.
+    let mut entries: BTreeMap<(usize, usize), (f64, f64)> =
+        (0..p).map(|j| ((j, j), (0.0, 0.0))).collect();
     let (symbolic, values) = hessian_upper.parts();
     for col in 0..p {
         for idx in symbolic.col_ptr()[col]..symbolic.col_ptr()[col + 1] {
@@ -239,48 +235,33 @@ pub fn sparse_numerical_rank_bound(
             entry.1 += values[idx].abs();
         }
     }
-    for b in 0..block {
-        for a in 0..=b {
-            let value = 0.5 * (scaled_penalty_block[[a, b]] + scaled_penalty_block[[b, a]]);
-            let entry = entries
-                .entry((block_start + b, block_start + a))
-                .or_insert((0.0, 0.0));
-            entry.0 -= value;
+    for (b, col) in span.clone().enumerate() {
+        for (a, row) in (span.start..=col).enumerate() {
+            let entry = entries.entry((col, row)).or_insert((0.0, 0.0));
+            entry.0 -= 0.5 * (scaled_penalty_block[[a, b]] + scaled_penalty_block[[b, a]]);
             entry.1 += scaled_penalty_block[[a, b]].abs();
         }
     }
-    for j in 0..p {
-        entries.entry((j, j)).or_insert((0.0, 0.0));
+    let norm = |entries: &BTreeMap<(usize, usize), (f64, f64)>| {
+        symmetric_norm(entries.iter().map(|(&(col, row), entry)| (row == col, entry.0)))
+    };
+    let absolute = entries.iter().map(|(&(col, row), entry)| (row == col, entry.1));
+    let shift = Shift::new(p, symmetric_norm(absolute), norm(&entries));
+    for (&(col, row), entry) in &mut entries {
+        if row == col {
+            entry.0 += shift.shift;
+        }
     }
-    let mut formation_sq = 0.0_f64;
-    let mut difference_sq = 0.0_f64;
-    for (&(col, row), &(value, absolute)) in &entries {
-        let multiplicity = if row == col { 1.0 } else { 2.0 };
-        let charge = 2.0 * gam_linalg::roundoff::UNIT_ROUNDOFF * absolute;
-        formation_sq += multiplicity * charge * charge;
-        difference_sq += multiplicity * value * value;
-    }
-    let formation = formation_sq.sqrt();
-    let shift = formation + p as f64 * f64::EPSILON * difference_sq.sqrt();
-    let mut shifted_sq = 0.0_f64;
-    let mut triplets = Vec::with_capacity(entries.len());
-    for (&(col, row), &(value, _)) in &entries {
-        let value = if row == col { value + shift } else { value };
-        let multiplicity = if row == col { 1.0 } else { 2.0 };
-        shifted_sq += multiplicity * value * value;
-        triplets.push(faer::sparse::Triplet::new(row, col, value));
-    }
+    let triplets: Vec<_> = entries
+        .iter()
+        .map(|(&(col, row), entry)| faer::sparse::Triplet::new(row, col, entry.0))
+        .collect();
     let shifted = faer::sparse::SparseColMat::<usize, f64>::try_new_from_triplets(p, p, &triplets)
         .map_err(|error| {
-            super::EstimationError::InvalidInput(format!(
-                "EDF rank certificate: assembling the sparse shifted difference failed: {error:?}"
-            ))
+            failed(format!("assembling the sparse shifted difference failed: {error:?}"))
         })?;
-    let plan = gam_linalg::sparse_exact::SparseFactorPlan::new(&shifted).map_err(|error| {
-        super::EstimationError::InvalidInput(format!(
-            "EDF rank certificate: sparse symbolic analysis failed: {error}"
-        ))
-    })?;
+    let plan = gam_linalg::sparse_exact::SparseFactorPlan::new(&shifted)
+        .map_err(|error| failed(format!("sparse symbolic analysis failed: {error}")))?;
     let entry_bytes = std::mem::size_of::<f64>() + std::mem::size_of::<usize>();
     let workspace_bytes = plan
         .factor_nnz()
@@ -289,32 +270,16 @@ pub fn sparse_numerical_rank_bound(
         .unwrap_or(usize::MAX);
     let reservation = match governor.try_reserve(workspace_bytes, "EDF rank certificate") {
         Ok(reservation) => reservation,
-        Err(refusal) => {
-            return Ok(EdfRankBound::NotAssessed {
-                reason: refusal.to_string(),
-            });
-        }
+        Err(refusal) => return Ok(EdfRankBound::NotAssessed { reason: refusal.to_string() }),
     };
-    let inertia = plan.inertia().map_err(|error| {
-        super::EstimationError::InvalidInput(format!(
-            "EDF rank certificate: sparse LDLᵀ of H − λS failed: {error}"
-        ))
-    })?;
+    let inertia =
+        plan.inertia().map_err(|error| failed(format!("sparse LDLᵀ of H − λS failed: {error}")))?;
     drop(reservation);
     Ok(match inertia {
-        Some(inertia) => {
-            let band = shift
-                + formation
-                + gam_math::roundoff::symmetric_inertia_band(
-                    p,
-                    shifted_sq.sqrt(),
-                    inertia.factor_magnitude,
-                );
-            rank_bound_from_inertia(&inertia, band)
-        }
+        Some(inertia) => shift.bound(norm(&entries), &inertia),
         None => EdfRankBound::Uncertified {
             smallest_pivot: 0.0,
-            band: shift + formation,
+            band: shift.shift + shift.formation,
         },
     })
 }
@@ -331,10 +296,8 @@ pub struct EdfBundle {
     /// block and unclamped for any other.
     pub edf_by_block: Vec<f64>,
     /// The admitted per-block traces `tr_k`: a certified block's clamped to
-    /// `[0, rank_k]`, any other block's raw. Retained because the per-term
-    /// EDF decomposition is assembled from them (issue #1219), so downstream must
-    /// read the same numbers this accounting used rather than re-clamping the raw
-    /// values itself.
+    /// `[0, rank_k]`, any other block's raw. The terms' degrees of freedom are made
+    /// from them (#1219).
     pub penalty_block_trace: Vec<f64>,
     /// Each block's rank-bound status, aligned 1:1 with `penalty_block_trace`.
     pub rank_bound: Vec<EdfRankBound>,
@@ -365,450 +328,186 @@ pub fn penalized_edf_bundle_within_bands(
     block_ranks: &[usize],
     coefficient_count: usize,
     joint_penalty_nullity: f64,
-) -> Result<EdfBundle, super::EstimationError> {
-    assert_blocks_aligned(raw_block_traces.len(), block_ranks.len());
-    assert_blocks_aligned(trace_bands.len(), block_ranks.len());
-    assert_blocks_aligned(rank_bounds.len(), block_ranks.len());
-    let mut penalty_block_trace = Vec::with_capacity(raw_block_traces.len());
-    for (block, (((&raw, &band), bound), &rank)) in raw_block_traces
-        .iter()
-        .zip(trace_bands.iter())
-        .zip(rank_bounds.iter())
-        .zip(block_ranks.iter())
-        .enumerate()
-    {
-        let ceiling = rank as f64;
-        let refusal = super::EstimationError::EdfTraceOutsideRank {
-            block,
-            trace: raw,
-            rank,
-            band,
-        };
-        if !(raw.is_finite() && band.is_finite()) {
-            return Err(refusal);
+) -> Result<EdfBundle, EstimationError> {
+    // Zipping to the shortest would drop a block's complexity from the total without a word.
+    let given = [raw_block_traces.len(), trace_bands.len(), rank_bounds.len()];
+    assert!(
+        given.iter().all(|&count| count == block_ranks.len()),
+        "{given:?} traces, bands and bounds against {} block ranks; they are aligned 1:1 with the \
+         penalty blocks",
+        block_ranks.len()
+    );
+    let mut penalty_block_trace = raw_block_traces.to_vec();
+    for (block, trace) in penalty_block_trace.iter_mut().enumerate() {
+        let (band, rank) = (trace_bands[block], block_ranks[block]);
+        let (raw, ceiling) = (*trace, rank as f64);
+        let certified = rank_bounds[block].is_certified();
+        let outside = raw < -band || raw > ceiling + band;
+        if !raw.is_finite() || !band.is_finite() || (certified && outside) {
+            return Err(EstimationError::EdfTraceOutsideRank { block, trace: raw, rank, band });
         }
-        if bound.is_certified() {
-            if raw < -band || raw > ceiling + band {
-                return Err(refusal);
-            }
-            penalty_block_trace.push(raw.clamp(0.0, ceiling));
-        } else {
-            penalty_block_trace.push(raw);
+        if certified {
+            *trace = raw.clamp(0.0, ceiling);
         }
     }
-    Ok(assemble_bundle(
-        penalty_block_trace,
-        rank_bounds,
-        block_ranks,
-        coefficient_count,
-        joint_penalty_nullity,
-    ))
-}
-
-/// The accounting once every trace is admitted. A block's clamp applies only when
-/// it is certified, and the `[mp, p]` clamp of the total only when every block is.
-fn assemble_bundle(
-    penalty_block_trace: Vec<f64>,
-    rank_bounds: &[EdfRankBound],
-    block_ranks: &[usize],
-    coefficient_count: usize,
-    joint_penalty_nullity: f64,
-) -> EdfBundle {
-    let edf_by_block: Vec<f64> = penalty_block_trace
-        .iter()
-        .zip(rank_bounds.iter())
-        .zip(block_ranks.iter())
-        .map(|((&trace, bound), &rank)| {
-            let ceiling = rank as f64;
-            if bound.is_certified() {
-                (ceiling - trace).clamp(0.0, ceiling)
-            } else {
-                ceiling - trace
-            }
-        })
-        .collect();
     let p = coefficient_count as f64;
     let raw_total = p - super::penalty::kahan_sum(penalty_block_trace.iter().copied());
-    let every_block_certified = rank_bounds.iter().all(EdfRankBound::is_certified);
-    let edf_total = if every_block_certified {
+    let edf_total = if rank_bounds.iter().all(EdfRankBound::is_certified) {
         raw_total.clamp(joint_penalty_nullity.min(p), p)
     } else {
         raw_total
     };
-    EdfBundle {
+    let blocks = block_ranks.iter().zip(&penalty_block_trace);
+    Ok(EdfBundle {
         edf_total,
-        edf_by_block,
+        edf_by_block: blocks.map(|(&rank, trace)| rank as f64 - trace).collect(),
         penalty_block_trace,
         rank_bound: rank_bounds.to_vec(),
-    }
-}
-
-/// Length agreement between the traces and their ranks is a caller contract, not
-/// a runtime condition to recover from: a mismatch means the caller paired the
-/// wrong penalty blocks, and silently zipping to the shorter of the two would
-/// drop a block's complexity from `edf_total` without a word.
-fn assert_blocks_aligned(traces: usize, ranks: usize) {
-    assert_eq!(
-        traces, ranks,
-        "penalized_edf_bundle_within_bands: {traces} traces against {ranks} block ranks; \
-         they are aligned 1:1 with the penalty blocks"
-    );
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg::faer_ndarray::FaerCholesky;
+    use ndarray::{Array2, array};
 
-    fn structural(blocks: usize) -> Vec<EdfRankBound> {
-        vec![EdfRankBound::Certified(EdfRankCertificate::Structural); blocks]
-    }
+    const CERTIFIED: EdfRankBound = EdfRankBound::Certified(EdfRankCertificate::Structural);
+    const UNCERTIFIED: EdfRankBound =
+        EdfRankBound::Uncertified { smallest_pivot: -1.0, band: 1.0e-15 };
 
-    fn uncertified() -> EdfRankBound {
-        EdfRankBound::Uncertified {
-            smallest_pivot: -1.0,
-            band: 1.0e-15,
-        }
-    }
-
+    /// A certified trace stays in `[0, rank]`, where the rank and not the number of columns is the
+    /// ceiling, and the total at or above the `mp` directions no smoothing removes. A block without
+    /// a certificate keeps its trace, below zero (#2635) and above its rank (#2366) too, and the
+    /// total then isn't clamped either (#2901).
     #[test]
-    fn a_trace_is_admitted_against_its_block_rank_not_its_column_count() {
-        // A rank-2 penalty on a 5-column block: a trace at 2 saturates the
-        // block, and the reported block EDF is measured against 2. Using the
-        // column count as the ceiling would report `5 - 2 = 3` here instead of
-        // `0`, which is exactly the nullity(S_k) = 3 overstatement this
-        // accounting exists to remove.
-        let bundle =
-            penalized_edf_bundle_within_bands(&[2.0], &[0.0], &structural(1), &[2], 5, 3.0)
-                .unwrap();
-        assert_eq!(bundle.penalty_block_trace, vec![2.0]);
-        assert_eq!(bundle.edf_by_block, vec![0.0]);
-    }
-
-    /// #2901: a ceiling-λ redundant block that overflows its product to `+∞` has no
-    /// value to publish. The old accounting saturated it at the rank; it is refused
-    /// by name, certified or not.
-    #[test]
-    fn a_positive_overflow_trace_is_refused_instead_of_saturated_2901() {
-        for bound in [structural(1).remove(0), uncertified()] {
-            let refusal =
-                penalized_edf_bundle_within_bands(&[f64::INFINITY], &[0.0], &[bound], &[3], 6, 3.0)
-                    .unwrap_err();
-            assert!(
-                matches!(
-                    refusal,
-                    super::super::EstimationError::EdfTraceOutsideRank { block: 0, rank: 3, .. }
-                ),
-                "{refusal}"
-            );
-        }
-    }
-
-    /// #2901: NaN carries no value and `−∞` points the way a trace of a positive
-    /// definite `H` cannot go. Both are refused, where the old accounting propagated
-    /// them as NaN for a later validator.
-    #[test]
-    fn a_nan_or_negative_overflow_trace_is_refused_2901() {
-        for raw in [f64::NAN, f64::NEG_INFINITY] {
-            for bound in [structural(1).remove(0), uncertified()] {
-                let refusal =
-                    penalized_edf_bundle_within_bands(&[raw], &[0.0], &[bound], &[3], 6, 3.0)
-                        .unwrap_err();
-                assert!(
-                    matches!(
-                        refusal,
-                        super::super::EstimationError::EdfTraceOutsideRank { block: 0, rank: 3, .. }
-                    ),
-                    "raw trace {raw}: {refusal}"
-                );
-            }
-        }
-    }
-
-    /// #2901: the fs seed-0 fit's per-block traces (probe 1147204 state C). The raw
-    /// rotated roots give the fs block 6.09e4 against a rank of 22. A certified block
-    /// that far above its rank is refused by name, where the clamp published
-    /// `edf = 7.322`. The projected blocks give 20.013 inside the interval, and
-    /// publish `39 − Σ = 9.309`.
-    #[test]
-    fn a_trace_outside_its_rank_beyond_its_band_refuses_and_the_projected_one_publishes_2901() {
-        let ranks = [10, 1, 22, 3, 3];
-        let bands = [1.0e-9; 5];
-        let raw = [4.472975313998, 0.2178209581733, 6.088685603962e4, 2.147964574147, 2.839105270806];
-        let refusal =
-            penalized_edf_bundle_within_bands(&raw, &bands, &structural(5), &ranks, 39, 3.0)
-                .unwrap_err();
-        assert!(
-            matches!(
-                refusal,
-                super::super::EstimationError::EdfTraceOutsideRank { block: 2, rank: 22, .. }
+    fn the_accounts_are_ranks_minus_traces_clamped_where_a_certificate_allows_it_2901() {
+        let unread = EdfRankBound::NotAssessed { reason: "no room".to_string() };
+        // Traces with their bands, bounds and ranks, `p` and `mp`; then the admitted traces and
+        // the total.
+        let cases = [
+            (vec![], 6, 6.0, vec![], 6.0),
+            (vec![(2.0, 0.0, CERTIFIED, 2)], 5, 3.0, vec![2.0], 3.0),
+            (
+                vec![(1.5, 0.0, CERTIFIED, 4), (2.25, 0.0, CERTIFIED, 5)],
+                12,
+                3.0,
+                vec![1.5, 2.25],
+                8.25,
             ),
-            "{refusal}"
-        );
-        let projected = [4.472975313998, 0.2178209581733, 2.001294300186e1, 2.147963642435, 2.839078039171];
-        let bundle =
-            penalized_edf_bundle_within_bands(&projected, &bands, &structural(5), &ranks, 39, 3.0)
-                .unwrap();
-        assert!(
-            (bundle.edf_total - 9.309).abs() <= 5.0e-4,
-            "the projected blocks publish edf {}",
-            bundle.edf_total
-        );
-        assert_eq!(bundle.penalty_block_trace, projected.to_vec());
+            (
+                vec![(7.0, 0.0, CERTIFIED, 7), (1.0, 0.0, CERTIFIED, 1)],
+                10,
+                3.0,
+                vec![7.0, 1.0],
+                3.0,
+            ),
+            (vec![(-0.25, 0.25, CERTIFIED, 4)], 4, 0.0, vec![0.0], 4.0),
+            (vec![(22.3, 189.0, CERTIFIED, 22)], 39, 3.0, vec![22.0], 17.0),
+            (vec![(9.0, 0.0, UNCERTIFIED, 7)], 10, 3.0, vec![9.0], 1.0),
+            (
+                vec![(1.5, 0.0, CERTIFIED, 2), (-2.656741e-4, 1.5616e-13, UNCERTIFIED, 3)],
+                6,
+                1.0,
+                vec![1.5, -2.656741e-4],
+                4.5 + 2.656741e-4,
+            ),
+            (vec![(2.945, 1.0e-15, unread, 1)], 3, 2.0, vec![2.945], 0.055),
+        ];
+        for (blocks, p, mp, admitted, total) in cases {
+            let raw: Vec<f64> = blocks.iter().map(|block| block.0).collect();
+            let bands: Vec<f64> = blocks.iter().map(|block| block.1).collect();
+            let bounds: Vec<EdfRankBound> = blocks.iter().map(|block| block.2.clone()).collect();
+            let ranks: Vec<usize> = blocks.iter().map(|block| block.3).collect();
+            let accounts = penalized_edf_bundle_within_bands(&raw, &bands, &bounds, &ranks, p, mp)
+                .expect("traces inside their bands");
+            let left: Vec<f64> =
+                ranks.iter().zip(&admitted).map(|(&rank, trace)| rank as f64 - trace).collect();
+            assert_eq!(accounts.penalty_block_trace, admitted);
+            assert_eq!(accounts.edf_by_block, left);
+            assert_eq!(accounts.rank_bound, bounds);
+            let off = (accounts.edf_total - total).abs();
+            assert!(off <= 4.0 * f64::EPSILON * p as f64, "{raw:?}: {}", accounts.edf_total);
+        }
     }
 
-    /// #2901: a railed block whose solve is conditioned near 1e15 can compute a
-    /// trace a little above its rank. Its band is then wide, and the trace
-    /// publishes at the rank: vacuous, but honest. An overflowed `+∞` trace and a
-    /// NaN trace carry no value and are refused.
+    /// Such a trace has no value to publish, or its Hessian and its penalty were not one operator.
+    /// The clamp once published 7.322 degrees of freedom for the second one here (#2901).
     #[test]
-    fn a_railed_trace_within_its_band_publishes_and_a_non_finite_trace_refuses_2901() {
-        let railed =
-            penalized_edf_bundle_within_bands(&[22.3], &[189.0], &structural(1), &[22], 39, 3.0)
-                .unwrap();
-        assert_eq!(railed.penalty_block_trace, vec![22.0]);
+    fn a_trace_outside_its_rank_by_more_than_its_band_is_refused_2901() {
+        let mut cases = vec![(-0.25, 0.125, CERTIFIED), (6.088685603962e4, 1.0e-9, CERTIFIED)];
         for raw in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-            let refusal =
-                penalized_edf_bundle_within_bands(&[raw], &[189.0], &structural(1), &[22], 39, 3.0)
-                    .unwrap_err();
-            assert!(
-                matches!(
-                    refusal,
-                    super::super::EstimationError::EdfTraceOutsideRank { block: 0, rank: 22, .. }
-                ),
-                "{refusal}"
-            );
+            cases.extend([(raw, 189.0, CERTIFIED), (raw, 189.0, UNCERTIFIED)]);
         }
-    }
-
-    /// A trace a little below zero, within its solve's band, is rounding and is
-    /// admitted at zero. Below `−band` on a certified block, whose `H ⪰ λS ⪰ 0` makes
-    /// the trace nonnegative, the Hessian and the penalty are not one operator, and it
-    /// is refused.
-    #[test]
-    fn a_negative_trace_is_admitted_at_zero() {
-        let bundle =
-            penalized_edf_bundle_within_bands(&[-0.25], &[0.25], &structural(1), &[4], 4, 0.0)
-                .unwrap();
-        assert_eq!(bundle.penalty_block_trace, vec![0.0]);
-        assert_eq!(bundle.edf_by_block, vec![4.0]);
-        let refusal =
-            penalized_edf_bundle_within_bands(&[-0.25], &[0.125], &structural(1), &[4], 4, 0.0)
-                .unwrap_err();
-        assert!(
-            matches!(
-                refusal,
-                super::super::EstimationError::EdfTraceOutsideRank { block: 0, rank: 4, .. }
-            ),
-            "{refusal}"
-        );
-    }
-
-    /// #2901: the Gaussian location-scale wiggle fit of #2635 converges on its feasible
-    /// cone with an indefinite ambient precision, and its location block traced
-    /// −2.656741e-4 against a band of 1.5616e-13. Nothing certifies
-    /// `H ≻ 0` on an uncertified block, so the trace publishes raw with
-    /// `edf_by_block = rank − tr` unclamped, where refusing it deleted the converged fit.
-    #[test]
-    fn an_uncertified_block_publishes_a_trace_below_its_band_2901() {
-        let bounds = [structural(1).remove(0), uncertified()];
-        let bundle = penalized_edf_bundle_within_bands(
-            &[1.5, -2.656741e-4],
-            &[0.0, 1.5616e-13],
-            &bounds,
-            &[2, 3],
-            6,
-            1.0,
-        )
-        .unwrap();
-        assert_eq!(bundle.penalty_block_trace, vec![1.5, -2.656741e-4]);
-        assert_eq!(bundle.edf_by_block, vec![0.5, 3.0 + 2.656741e-4]);
-        let total = 6.0 - (1.5 - 2.656741e-4);
-        assert!(
-            (bundle.edf_total - total).abs() <= 4.0 * f64::EPSILON * 6.0,
-            "edf_total {} against the unclamped {total}",
-            bundle.edf_total
-        );
-        assert_eq!(bundle.rank_bound, bounds.to_vec());
-    }
-
-    #[test]
-    fn edf_total_cannot_fall_below_the_joint_penalty_null_space() {
-        // p = 10 with mp = 3 unpenalized directions. Even a fully saturated
-        // certified penalty cannot remove them, so the floor is 3, not 0. A `[0, p]`
-        // clamp would report 0 here — an effective dimension below the
-        // mathematically attainable minimum, with nothing downstream to notice.
-        let bundle =
-            penalized_edf_bundle_within_bands(&[7.0], &[0.0], &structural(1), &[7], 10, 3.0)
-                .unwrap();
-        assert_eq!(bundle.edf_total, 3.0);
-        // #2901: the floor is a consequence of every block being rank-bounded. A
-        // block whose data curvature is indefinite can absorb more than its rank,
-        // and the total it publishes is `p − Σ tr` unclamped.
-        let unbounded =
-            penalized_edf_bundle_within_bands(&[9.0], &[0.0], &[uncertified()], &[7], 10, 3.0)
-                .unwrap();
-        assert_eq!(unbounded.edf_total, 1.0);
-    }
-
-    /// #2901: an `Uncertified` block publishes its raw trace and an unclamped
-    /// `rank − trace`, and the total containing it is not clamped either. A certified
-    /// block beside it keeps its clamps.
-    #[test]
-    fn an_uncertified_block_publishes_its_raw_trace_unclamped_2901() {
-        let bounds = [structural(1).remove(0), uncertified()];
-        let bundle =
-            penalized_edf_bundle_within_bands(&[1.5, 2.945], &[0.0, 1.0e-15], &bounds, &[2, 1], 4, 1.0)
-                .unwrap();
-        assert_eq!(bundle.penalty_block_trace, vec![1.5, 2.945]);
-        assert_eq!(bundle.edf_by_block, vec![0.5, 1.0 - 2.945]);
-        assert_eq!(bundle.edf_total, 4.0 - (1.5 + 2.945));
-        assert_eq!(bundle.rank_bound, bounds.to_vec());
-    }
-
-    #[test]
-    fn edf_total_is_p_minus_the_admitted_traces_when_interior() {
-        let bundle = penalized_edf_bundle_within_bands(
-            &[1.5, 2.25],
-            &[0.0, 0.0],
-            &structural(2),
-            &[4, 5],
-            12,
-            3.0,
-        )
-        .unwrap();
-        assert_eq!(bundle.penalty_block_trace, vec![1.5, 2.25]);
-        assert_eq!(bundle.edf_by_block, vec![2.5, 2.75]);
-        assert_eq!(bundle.edf_total, 12.0 - 3.75);
-    }
-
-    #[test]
-    fn an_unpenalized_fit_reports_every_coefficient() {
-        let bundle = penalized_edf_bundle_within_bands(&[], &[], &[], &[], 6, 6.0).unwrap();
-        assert_eq!(bundle.edf_total, 6.0);
-        assert!(bundle.edf_by_block.is_empty());
-        assert!(bundle.penalty_block_trace.is_empty());
+        for (raw, band, bound) in cases {
+            let found = penalized_edf_bundle_within_bands(
+                &[4.0, raw],
+                &[1.0e-9, band],
+                &[CERTIFIED, bound],
+                &[10, 22],
+                39,
+                3.0,
+            );
+            let refused = matches!(
+                found,
+                Err(EstimationError::EdfTraceOutsideRank { block: 1, rank: 22, .. })
+            );
+            assert!(refused, "{raw} within {band}: {found:?}");
+        }
     }
 
     #[test]
     #[should_panic(expected = "aligned 1:1 with the penalty blocks")]
     fn mismatched_traces_and_ranks_are_refused_not_zipped_short() {
-        penalized_edf_bundle_within_bands(&[1.0, 2.0], &[0.0, 0.0], &structural(2), &[3], 5, 0.0)
+        let bounds = [CERTIFIED, CERTIFIED];
+        penalized_edf_bundle_within_bands(&[1.0, 2.0], &[0.0, 0.0], &bounds, &[3], 5, 0.0)
             .expect("the alignment assertion panics before any trace is admitted");
     }
 
-    /// #2901: a block whose certificate workspace the governor refused publishes its raw
-    /// trace and an unclamped `rank − trace`, as an `Uncertified` block does.
     #[test]
-    fn a_block_not_assessed_publishes_its_raw_trace_unclamped_2901() {
-        let bounds = [EdfRankBound::NotAssessed {
-            reason: "EDF rank certificate: cannot reserve 48 bytes".to_string(),
-        }];
-        let bundle =
-            penalized_edf_bundle_within_bands(&[2.945], &[1.0e-15], &bounds, &[1], 3, 2.0)
-                .unwrap();
-        assert_eq!(bundle.penalty_block_trace, vec![2.945]);
-        assert_eq!(bundle.edf_by_block, vec![1.0 - 2.945]);
-        assert_eq!(bundle.edf_total, 3.0 - 2.945);
-        assert_eq!(bundle.rank_bound, bounds.to_vec());
+    fn a_hessian_without_a_free_direction_certifies_with_finite_numbers() {
+        let empty = Array2::<f64>::zeros((0, 0));
+        let bound = numerical_rank_bound(empty.view(), empty.view(), 0, MemoryGovernor::global())
+            .expect("nothing to factor");
+        let expected = EdfRankCertificate::Numerical { smallest_pivot: 0.0, band: 0.0 };
+        assert_eq!(bound, EdfRankBound::Certified(expected));
     }
 
-    /// #2901: no negative pivot of `H − λS` shifted by its band certifies the block, and
-    /// a negative pivot does not. `[[5, 1], [1, 3]] − diag(4, 1)` is positive definite.
-    /// The #2366 double well at its mode, `H = 1` against `λS = 2.945`, is not, and
-    /// neither is `[[1, 1], [1, 1]] − I`, whose factorization takes a 2×2 pivot.
+    /// Also a semidefinite difference certifies, whose zero pivot a Cholesky factorization
+    /// refuses. The double well of #2366 at its mode doesn't, and neither does `[[0, 1], [1, 0]]`,
+    /// which takes a 2×2 pivot. The sparse factorization decides the same.
     #[test]
-    fn the_numerical_certificate_reads_the_inertia_of_the_shifted_difference_2901() {
-        let certified = numerical_rank_bound(
-            ndarray::array![[5.0, 1.0], [1.0, 3.0]].view(),
-            ndarray::array![[4.0, 0.0], [0.0, 1.0]].view(),
-            0,
-            MemoryGovernor::global(),
-        )
-        .unwrap();
-        match certified {
-            EdfRankBound::Certified(EdfRankCertificate::Numerical {
-                smallest_pivot,
-                band,
-            }) => {
-                assert!(smallest_pivot > 0.0, "{smallest_pivot}");
-                assert!(band > 0.0 && band <= 1.0e-12, "{band:e}");
-            }
-            other => panic!("a positive definite difference must certify: {other:?}"),
-        }
-        for (hessian, penalty) in [
-            (ndarray::array![[1.0]], ndarray::array![[2.945]]),
-            (
-                ndarray::array![[1.0, 1.0], [1.0, 1.0]],
-                ndarray::array![[1.0, 0.0], [0.0, 1.0]],
-            ),
+    fn a_block_certifies_where_the_hessian_is_above_its_penalty_2901() {
+        let diagonal = Array2::from_diag(&array![5.0, 5.0, 1.0]);
+        for (hessian, penalty, start, above) in [
+            (array![[5.0, 1.0], [1.0, 3.0]], array![[4.0, 0.0], [0.0, 1.0]], 0, true),
+            (array![[2.0, 1.0], [1.0, 2.0]], array![[1.0, 0.0], [0.0, 1.0]], 0, true),
+            (array![[1.0]], array![[2.945]], 0, false),
+            (array![[1.0, 1.0], [1.0, 1.0]], array![[1.0, 0.0], [0.0, 1.0]], 0, false),
+            (diagonal.clone(), array![[4.0]], 0, true),
+            (diagonal, array![[4.0]], 2, false),
         ] {
-            match numerical_rank_bound(hessian.view(), penalty.view(), 0, MemoryGovernor::global())
-                .unwrap()
-            {
-                EdfRankBound::Uncertified {
-                    smallest_pivot,
-                    band,
-                } => {
-                    assert!(smallest_pivot < -band, "{smallest_pivot} against {band:e}");
+            let governor = MemoryGovernor::global();
+            let dense = numerical_rank_bound(hessian.view(), penalty.view(), start, governor)
+                .expect("a dense factorization");
+            match dense {
+                EdfRankBound::Certified(EdfRankCertificate::Numerical { smallest_pivot, band }) => {
+                    assert!(above && smallest_pivot >= 0.0, "{hessian}: {smallest_pivot}");
+                    assert!(band > 0.0 && band <= 1.0e-12, "{hessian}: {band:e}");
                 }
-                other => panic!("an indefinite difference must not certify: {other:?}"),
+                EdfRankBound::Uncertified { smallest_pivot, band } => {
+                    assert!(!above && smallest_pivot < -band, "{hessian}: {smallest_pivot}");
+                }
+                other => panic!("{hessian}: {other:?}"),
             }
-        }
-    }
-
-    /// #2901: a positive semidefinite difference with a zero eigenvalue satisfies
-    /// `H ⪰ λS` and certifies. `[[2, 1], [1, 2]] − I = [[1, 1], [1, 1]]` has eigenvalues
-    /// 0 and 2, and Cholesky refuses its zero pivot. This is the positive control that
-    /// the certificate is not a Cholesky attempt.
-    #[test]
-    fn a_semidefinite_difference_with_a_zero_eigenvalue_certifies_where_cholesky_refuses_2901() {
-        let hessian = ndarray::array![[2.0, 1.0], [1.0, 2.0]];
-        let penalty = ndarray::array![[1.0, 0.0], [0.0, 1.0]];
-        assert!(
-            (&hessian - &penalty).cholesky(faer::Side::Lower).is_err(),
-            "Cholesky refuses the zero eigenvalue of [[1, 1], [1, 1]]"
-        );
-        match numerical_rank_bound(hessian.view(), penalty.view(), 0, MemoryGovernor::global())
-            .unwrap()
-        {
-            EdfRankBound::Certified(EdfRankCertificate::Numerical { smallest_pivot, .. }) => {
-                assert!(smallest_pivot >= 0.0, "{smallest_pivot}");
-            }
-            other => panic!("a semidefinite difference must certify: {other:?}"),
-        }
-    }
-
-    /// #2901: the penalty block is embedded at its first coordinate, and the sparse
-    /// certificate decides what the dense one decides. `H = diag(5, 5, 1)` against
-    /// `λS = [[4]]` certifies at coordinate 0 and not at coordinate 2.
-    #[test]
-    fn the_sparse_certificate_agrees_with_the_dense_one_on_the_embedded_block_2901() {
-        let hessian = ndarray::Array2::from_diag(&ndarray::array![5.0, 5.0, 1.0]);
-        let sparse_hessian = faer::sparse::SparseColMat::<usize, f64>::try_new_from_triplets(
-            3,
-            3,
-            &[
-                faer::sparse::Triplet::new(0, 0, 5.0),
-                faer::sparse::Triplet::new(1, 1, 5.0),
-                faer::sparse::Triplet::new(2, 2, 1.0),
-            ],
-        )
-        .expect("a diagonal sparse Hessian");
-        let penalty = ndarray::array![[4.0]];
-        for (start, certified) in [(0, true), (2, false)] {
-            let dense =
-                numerical_rank_bound(hessian.view(), penalty.view(), start, MemoryGovernor::global())
-                    .unwrap();
-            let sparse = sparse_numerical_rank_bound(
-                &sparse_hessian,
-                penalty.view(),
-                start,
-                MemoryGovernor::global(),
-            )
-            .unwrap();
-            assert_eq!(dense.is_certified(), certified, "{dense:?}");
-            assert_eq!(sparse.is_certified(), certified, "{sparse:?}");
+            let p = hessian.nrows();
+            let upper: Vec<_> = lower_triangle(p)
+                .map(|(i, j)| faer::sparse::Triplet::new(j, i, hessian[[i, j]]))
+                .collect();
+            let sparse = faer::sparse::SparseColMat::try_new_from_triplets(p, p, &upper)
+                .expect("a sparse Hessian");
+            let sparse = sparse_numerical_rank_bound(&sparse, penalty.view(), start, governor)
+                .expect("a sparse factorization");
+            assert_eq!(sparse.is_certified(), above, "{hessian}: {sparse:?}");
         }
     }
 }

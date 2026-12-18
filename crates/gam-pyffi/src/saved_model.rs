@@ -237,7 +237,7 @@ impl PyFittedModel {
         let Some(name) = self.response_name() else {
             return Err(py_value_error(format!(
                 "{:?} has no single response column to compare predictions with; score a survival \
-                 model with SurvivalPrediction.concordance",
+                 model with SurvivalPrediction.metrics",
                 self.model.payload().formula
             )));
         };

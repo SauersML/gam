@@ -296,14 +296,10 @@ fn open_bspline_chart_obstruction(spec: &BSplineBasisSpec) -> Option<&'static st
              exact cone is written in",
         );
     }
-    if matches!(
-        &spec.identifiability,
-        BSplineIdentifiability::RemoveLinearTrend
-            | BSplineIdentifiability::OrthogonalToDesignColumns { .. }
-    ) {
+    if matches!(&spec.identifiability, BSplineIdentifiability::RemoveLinearTrend) {
         return Some(
             "only sum-to-zero or no identifiability constraint is supported; removing a linear \
-             trend or projecting out design columns does not preserve the shape cone",
+             trend does not preserve the shape cone",
         );
     }
     None

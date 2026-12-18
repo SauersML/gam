@@ -388,6 +388,7 @@ impl BandedRows for PeriodicBsplineRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::basis::clamped_knots;
     use ndarray::Array1;
 
     fn row_at(rows: &dyn BandedRows, x: f64) -> Vec<f64> {
@@ -434,13 +435,6 @@ mod tests {
         knots: Array1<f64>,
     }
 
-    fn clamped(degree: usize, interior: &[f64], left: f64, right: f64) -> Array1<f64> {
-        let mut knots = vec![left; degree + 1];
-        knots.extend_from_slice(interior);
-        knots.extend(vec![right; degree + 1]);
-        Array1::from_vec(knots)
-    }
-
     fn cases() -> Vec<Case> {
         let mut cases = Vec::new();
         for degree in 1..=5usize {
@@ -459,22 +453,22 @@ mod tests {
             cases.push(Case {
                 name: "clamped",
                 degree,
-                knots: clamped(degree, &[0.1, 0.15, 0.7], 0.0, 1.0),
+                knots: clamped_knots((0.0, 1.0), [0.1, 0.15, 0.7], degree),
             });
             cases.push(Case {
                 name: "clamped, repeated interior knot",
                 degree,
-                knots: clamped(degree, &vec![0.4; degree], 0.0, 1.0),
+                knots: clamped_knots((0.0, 1.0), vec![0.4; degree], degree),
             });
             cases.push(Case {
                 name: "clamped, one span",
                 degree,
-                knots: clamped(degree, &[], -3.0, 7.0),
+                knots: clamped_knots((-3.0, 7.0), [], degree),
             });
             cases.push(Case {
                 name: "clamped, narrow and wide spans",
                 degree,
-                knots: clamped(degree, &[1e-9, 2e-9, 5e5], 0.0, 1e6),
+                knots: clamped_knots((0.0, 1e6), [1e-9, 2e-9, 5e5], degree),
             });
         }
         cases
@@ -574,7 +568,7 @@ mod tests {
     #[test]
     fn dense_and_sparse_matrices_hold_the_same_rows() {
         let degree = 3;
-        let knots = clamped(degree, &[0.1, 0.4, 0.4, 0.8], 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.1, 0.4, 0.4, 0.8], degree);
         // More rows than one task, few distinct values, points on every knot
         // and outside the domain.
         let data = Array1::from_iter((0..3000).map(|i| -0.2 + 0.1 * (i * 7 % 15) as f64));
@@ -653,7 +647,7 @@ mod tests {
 
     #[test]
     fn undefined_points_and_domains_are_not_given_values() {
-        let knots = clamped(2, &[0.5], 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.5], 2);
         for order in 0..=2 {
             let open = BsplineRows::new(knots.view(), 2, order).unwrap();
             let ring = PeriodicBsplineRows::new(0.0, 1.0, 2, 4, order).unwrap();

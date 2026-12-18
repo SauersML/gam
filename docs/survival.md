@@ -18,15 +18,19 @@ print(prediction.survival_at([180, 365, 730]))   # one row per person, one colum
 More about the returned object is under
 [Survival predictions](predictions.md#survivalprediction).
 
-To see how well the model ranks people, compute the concordance on rows it has not
-seen. It is the share of comparable pairs in which the person with the higher
-predicted risk died first; 0.5 is chance.
+To see how well the model predicts, score it on rows it has not seen:
 
 ```python
 train, test = data[::2], data[1::2]
 weibull = gamfit.fit(train, "Surv(time, dead) ~ s(age) + sex", survival_likelihood="weibull")
-print(weibull.predict(test).concordance(test.time, test.dead))
+print(weibull.predict(test).metrics(test.time, test.dead))
 ```
+
+`concordance` is the share of comparable pairs in which the person with the higher
+predicted risk died first; 0.5 is chance. It judges the order alone. `brier` also asks
+whether the probabilities are right: it is the squared error of the survival curves, and
+smaller is better. `brier_skill` is the share by which it is below the error of the
+Kaplan-Meier curve, which gives everybody the same chances.
 
 ## The response
 

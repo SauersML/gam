@@ -16,8 +16,7 @@ pub(crate) fn describe_thin_plate_center_request(strategy: &CenterStrategy) -> S
         CenterStrategy::UserProvided(centers) => format!("{} centers", centers.nrows()),
         CenterStrategy::EqualMass { num_centers }
         | CenterStrategy::EqualMassCovarRepresentative { num_centers }
-        | CenterStrategy::FarthestPoint { num_centers }
-        | CenterStrategy::KMeans { num_centers, .. } => format!("{num_centers} centers"),
+        | CenterStrategy::FarthestPoint { num_centers } => format!("{num_centers} centers"),
         CenterStrategy::UniformGrid { points_per_dim } => {
             format!("uniform grid with {points_per_dim} points per dimension")
         }
