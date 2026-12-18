@@ -13,19 +13,13 @@ use gam_linalg::roundoff::{accumulation_growth, factor_singular_band};
 // yields (parametric surfaces > flex deviations, marginal > slope, score_warp >
 // link_dev), as in the survival marginal-slope entry.
 
-/// Marginal surface: strictly above the slope surface so a shared affine
-/// direction is demoted out of slope, never out of marginal.
+/// Above the slope surface, so that an affine direction both share leaves the slope.
 pub(super) const GAUGE_PRIORITY_MARGINAL: u8 = 150;
-/// Slope surface: one rung below the marginal surface.
 pub(super) const GAUGE_PRIORITY_SLOPE: u8 = 120;
-/// `score_warp_dev`: above `link_dev` because in mixed-flex configurations
-/// link_dev is the residualised block and should yield first.
+/// Above `link_dev`, which is orthogonalised against this block too and so yields first.
 pub(super) const GAUGE_PRIORITY_SCORE_WARP_DEV: u8 = 80;
-/// Default for any deviation auxiliary block not otherwise named; below the
-/// parametric default so shared affine directions never demote a parametric
-/// block.
+/// Any other deviation block; below the parametric default.
 pub(super) const GAUGE_PRIORITY_DEVIATION_DEFAULT: u8 = 70;
-/// `link_dev`: lowest rung, yields first among the flex deviation blocks.
 pub(super) const GAUGE_PRIORITY_LINK_DEV: u8 = 60;
 
 /// The rows of an ordinary fit, as its two surfaces see them. The predictor of a row is
@@ -153,74 +147,41 @@ impl BlockEffectiveJacobian for BmsSurfaceJacobian {
     }
 }
 
-/// An exact reduced-basis reparameterization of the BMS slope design through
-/// the family's OWN internal `slope_design` geometry, expressed as a single
-/// linear map `T` (`p_slope × r`, `r ≤ p_slope`).
+/// The slope surface in the basis in which the data tell it from the marginal one: the map `T`
+/// (`p_g × r`, orthonormal columns) with the design `G·T`, the penalties `TᵀST` and the slope
+/// `β_slope = T·β'`.
 ///
-/// # Why a reduced basis (not a dense design swap)
-///
-/// The structural confound is that the score-weighted slope channel
-/// `diag(factor)·G·β_s` overlaps the effective marginal channel `diag(c)·M·β_m`
-/// in the PIRLS row metric `W`, leaving the joint penalised Hessian rank-soft
-/// along the shared direction. The shared-solver primitive
-/// [`OrthogonalReparam`](gam_solve::orthogonal_reparam::OrthogonalReparam)
-/// forms `C̃ = C − M·B`, exactly W-orthogonal to `span(M)` — but `C̃` is a dense
-/// design the BMS family's row kernel does NOT consume: the family reads
-/// `η_slope = G·β_s` from its own `slope_design` and reconstructs the
-/// per-row Jacobian `factor_i · G_i` from that same matrix. A block-level design
-/// swap is therefore ignored by the family, and feeding a rank-deficient `C̃` at
-/// full width desynchronises the inner identifiable-subspace reduction from the
-/// stored design width.
-///
-/// This builds instead a TRUE reparameterization the family consumes: a
-/// full-rank reduced slope design `G_reduced = G·T` (width `r`) plus the
-/// penalty projection `S_reduced = Tᵀ S T`. The map is constructed so that the
-/// directions of raw slope coefficient space whose effective weighted image
-/// is W-explained by the marginal span are removed (they carry ~zero curvature
-/// in the W-orthogonalised effective Gram), and the surviving `r` directions are
-/// full-rank.
-///
-/// # The math
-///
-/// At the rigid pilot, the effective Jacobians are
+/// The slope's channel `diag(f)·G·β_s` can overlap the marginal one `diag(c)·M·β_m` in the row metric
+/// `W` of the likelihood, and the joint Hessian is nearly singular along what they share. At the rigid
+/// pilot the two channels are
 ///
 /// ```text
-///     M_eff = diag(c) · M        (n × p_m),   c_i = sqrt(1 + (s·g_i)²)
-///     G_eff = diag(f) · G        (n × p_g),   f_i = q_i·s²·g_i/c_i + s·z_i
+///     M_eff = diag(c)·M,   c_i = √(1 + (s·g_i)²)
+///     G_eff = diag(f)·G,   f_i = q_i·s²·g_i/c_i + s·z_i
 /// ```
 ///
-/// In the row metric `W` the component of the effective slope design that is
-/// W-orthogonal to `span(M_eff)` has the raw-coordinate Gram
+/// and the part of the slope's channel that is `W`-orthogonal to the marginal one has the Gram
 ///
 /// ```text
-///     Gtt = G_effᵀ W G_eff − (G_effᵀ W M_eff)(M_effᵀ W M_eff)⁺(M_effᵀ W G_eff)
+///     Gtt = G_effᵀWG_eff − (G_effᵀWM_eff)(M_effᵀWM_eff)⁺(M_effᵀWG_eff).
 /// ```
 ///
-/// (a `p_g × p_g` PSD matrix in the raw slope coefficient coordinates). A
-/// direction is confounded when the generalized eigenvalue of
-/// `Gtt v = μ C v`, `C = G_effᵀ W G_eff`, is zero: none of its effective energy
-/// survives the marginal span. The reduced transform `T` is an orthonormal
-/// basis of the directions with `μ` outside the rounding band of 0, decided
-/// scale-free through principal angles (see
-/// [`reduced_slope_transform_effective`]). The new design `G_reduced = G·T`, the
-/// reparameterized penalty `S_reduced = Tᵀ S T`, and the round-trip
-/// `β_slope = T·β'` make the family's geometry consistent at width `r` and
-/// recover the original-basis slope coefficients for prediction/reporting.
+/// A direction is confounded where `μ = 0` in `Gtt v = μ C v`, `C = G_effᵀWG_eff`: the marginal span
+/// explains all it does. `T` spans the others ([`reduced_slope_transform_effective`]).
+///
+/// It is a map of coefficients and no new design `C̃ = C − M·B`, because the row kernel reads `G·β_s`
+/// from the family's own slope design and would not see one.
 #[derive(Debug, Clone)]
 pub(super) struct ReducedSlopeReparam {
-    /// Reduced transform `T` (`p_slope × r`). `G_reduced = G·T`,
-    /// `β_slope = T·β'`, `S_reduced = Tᵀ S T`.
     pub(super) transform: Array2<f64>,
 }
 
 impl ReducedSlopeReparam {
-    /// Original (full) slope width `p_slope`.
     #[inline]
     pub(super) fn original_cols(&self) -> usize {
         self.transform.nrows()
     }
 
-    /// Reduced width `r`.
     #[inline]
     pub(super) fn reduced_cols(&self) -> usize {
         self.transform.ncols()
@@ -228,10 +189,7 @@ impl ReducedSlopeReparam {
 
 }
 
-/// The fit's saved-frame lift `J = blockdiag(I, T, I, …)` over its fitted
-/// blocks: the slope block (block 1) returns to the original basis
-/// `β_slope = T·β'`, and every other block (the marginal and any flex or residual
-/// block) is carried as is.
+/// The map from the fitted to the saved coefficients: `T` on the slope block, the identity elsewhere.
 pub(super) fn reduced_slope_saved_frame(
     reparam: &ReducedSlopeReparam,
     blocks: &[gam_solve::model_types::FittedBlock],
@@ -291,22 +249,12 @@ pub(super) fn build_reduced_slope_reparam(
     }
 }
 
-/// Whether the Bernoulli marginal-slope likelihood identifies a learned
-/// Gaussian-shift frailty scale (gam#3059, gam#2938).
+/// Whether the likelihood identifies a learned Gaussian-shift frailty (gam#3059, gam#2938).
 ///
-/// The probit row likelihood reads the frailty only through the observed slope
-/// `s(σ)·g(x)`, `s = 1/√(1+σ²)`, on every route: the anchor solves
-/// `Σ_m w_m Φ(a + s·g·u_m) = Φ(q)` and the row evaluates `Φ(a + s·g·z)`. The
-/// slope is `g = o + G·β` with the fixed part `o_i = baseline + slope_offset_i`,
-/// the one slope surface that part is added to. So this is exactly the survival
-/// marginal-slope question, and it is answered by the same span test,
-/// [`frailty_identification`], on `G` and `o`. There is no second band.
-///
-/// This function owns the formation of `o` and nothing else. A slope offset
-/// that does not describe the same rows as the slope design is refused by
-/// [`frailty_identification`] itself, which already compares the two and names
-/// the surface; checking it a second time here would be a second rule for one
-/// invariant.
+/// A row reads the frailty only through the observed slope `s(σ)·g(x)`, `s = 1/√(1+σ²)`, on every
+/// route: the anchor solves `Σ_m w_m Φ(a + s·g·u_m) = Φ(q)` and the row is `Φ(a + s·g·z)`. The slope is
+/// `g = o + G·β` with the fixed part `o_i = baseline + slope_offset_i`. That is the question of the
+/// survival marginal slope, and [`frailty_identification`] answers it for both, on `G` and `o`.
 pub(crate) fn learned_frailty_identification(
     slope: ArrayView2<'_, f64>,
     slope_offset: &Array1<f64>,
@@ -316,76 +264,40 @@ pub(crate) fn learned_frailty_identification(
     frailty_identification(&[slope], fixed.view())
 }
 
-/// Distinct outcomes of the effective slope confound audit. `FullRank`
-/// (nothing to reduce, `r == p_g`) and `FullyConfounded` (`r == 0`) must not
-/// share a signal: keeping the raw design is correct for the former, while for
-/// the latter the data identify only a combination of the marginal and
-/// score-slope surfaces, and silently retaining the raw columns would let the
-/// penalty pick an arbitrary decomposition and report it as an estimate.
+/// What the audit of the slope against the marginal surface found.
 #[derive(Debug)]
 pub(crate) enum ReducedSlopeOutcome {
-    /// Every effective slope direction carries its own curvature; keep the
-    /// raw design.
+    /// The data tell every direction of the slope; it keeps its design.
     FullRank,
-    /// `0 < r < p_g`: the reduced basis `T` (`p_g × r`) spanning the
-    /// identifiable directions.
+    /// They tell these, `T` (`p_g × r`, `0 < r < p_g`).
     Reduced(Array2<f64>),
-    /// `r == 0`: the entire effective slope image is W-explained by the
-    /// effective marginal span — the block is unidentified.
+    /// They tell none, only a sum of the two surfaces. The raw design would let the penalties choose how
+    /// to divide it, and report that as an estimate.
     FullyConfounded,
-    /// Neither effective image has a nonzero column: the row metric vanishes
-    /// wherever either design is supported, so the audit has no geometry to
-    /// compare the two spans in. Not a confound: nothing is measured (#3217).
+    /// The row metric is zero wherever either design is not, so nothing was compared (#3217).
     VanishingMetric,
 }
 
-/// Build the reduced slope basis `T` (p_g × r) from the EFFECTIVE BMS pilot
-/// geometry, in the PIRLS row metric `W`. `T`'s columns span the raw slope
-/// coefficient directions whose effective image `diag(f)·G·v` is NOT W-explained
-/// by `span(diag(c)·M)` — i.e. the directions the joint Hessian retains real
-/// curvature along. Returns [`ReducedSlopeOutcome::FullRank`] when there is
-/// nothing to reduce (`r == p_g`, raw design kept) and
-/// [`ReducedSlopeOutcome::FullyConfounded`] when the entire effective
-/// slope image collapses into the effective marginal span (`r == 0`), so the
-/// caller can refuse the unidentified block instead of conflating the two
-/// cases. When the row metric leaves both effective images empty it returns
-/// [`ReducedSlopeOutcome::VanishingMetric`]: that is the metric's degeneracy,
-/// not a confound.
+/// The audit of [`ReducedSlopeReparam`] at the rigid pilot, whose coefficients are zero.
 ///
-/// At the rigid pilot, whose coefficients are zero, the decision is the
-/// generalized eigenproblem `Gtt v = μ C v` (gam#3045) of
-/// [`ReducedSlopeReparam`]. `μ ∈ [0, 1]` is the fraction of direction
-/// `v`'s effective energy the marginal span does not explain: `μ = sin²θ` for
-/// the principal angles `θ` between the two spans. It is computed as those
-/// angles directly, never through the squared Grams:
+/// `μ = sin²θ` for the principal angles `θ` between the two spans, the share of a direction's effect that
+/// the marginal span does not explain. It is taken from the angles and never from the Grams, which
+/// square them (gam#3045):
 ///
-/// 1. each span gets an orthonormal basis from the thin SVD of its
-///    column-equilibrated weighted design, so the basis is a property of the
-///    span, not of the units a column is recorded in (`G → G·D` leaves every
-///    `μ` and every kept image unchanged);
-/// 2. an effective slope direction with `C v = 0` carries no curvature at all,
-///    is unidentified, and drops first;
-/// 3. the singular values of the slope basis's residual off the marginal
-///    basis are the sines `sin θ_k`, and direction `k` drops when its curvature
-///    is inside the band the joint Hessian forms it within.
+/// 1. each span gets an orthonormal basis from the thin SVD of its weighted design with unit columns,
+///    so the units of a column (`G → G·D`) change neither a `μ` nor a kept image;
+/// 2. a direction of the slope with `C v = 0` has no curvature and drops first;
+/// 3. the singular values of the slope's basis less its projection on the marginal one are the sines.
 ///
-/// The span bases are resolved at the SVD's backward error
-/// ([`factor_singular_band`]: a factorization of an `n × k` matrix with unit
-/// columns is exact for a perturbation of relative size `max(n, k)·ε`). The
-/// drop decision is not an angle test against that band. What the fit reads is
-/// direction `k`'s data curvature in the joint Hessian, `sin²θ_k` along the
-/// joint direction `u_k = [a_k; v_k]` whose effective image is the `k`-th
-/// residual (`v_k` reaches the slope image, `a_k` profiles out its marginal
-/// part), and the Hessian's entries are `n`-row sums, so it forms that curvature
-/// within `γ_n·‖|J|·|u_k|‖²` of exact (gam#3045). A direction whose `sin²θ_k` lies
-/// inside that band plus twice the sine's own SVD rounding is one the joint
-/// Hessian cannot tell from a null direction, however far its sine sits above
-/// `max(n, k)·ε`; one above it carries curvature the inner solve can use.
-/// `|J|·|u_k|` does not move when a column is rescaled, so neither does the
-/// decision. Nothing is tuned.
+/// The bases are resolved at the SVD's backward error, [`factor_singular_band`]. Which direction drops is
+/// not a test of its angle against that band. The fit reads the curvature `sin²θ_k` that the joint
+/// Hessian has along `u_k = [a_k; v_k]`, where `v_k` reaches the slope's image and `a_k` takes out its
+/// marginal part, and it forms it as sums over `n` rows, within `γ_n·‖|J|·|u_k|‖²` of exact. Inside that
+/// band and twice the rounding of the sine, the Hessian cannot tell the direction from a null one,
+/// however far its sine is above `max(n, k)·ε`; above it, the inner solve can use the curvature.
+/// `|J|·|u_k|` does not see the units of a column either.
 ///
-/// `T` is an orthonormal basis of the kept generalized eigendirections, which
-/// are `C`-orthogonal to the dropped ones (the complement is coordinate-free).
+/// The kept directions are `C`-orthogonal to the dropped ones, so the split has no coordinates in it.
 pub(super) fn reduced_slope_transform_effective(
     surfaces: &BmsSurfaces,
     row_metric: &Array1<f64>,
@@ -414,7 +326,7 @@ pub(super) fn reduced_slope_transform_effective(
         );
     }
 
-    // Row-metric-weighted effective pilot Jacobians √W·M_eff and √W·G_eff.
+    // √W·M_eff and √W·G_eff.
     let mut m_eff = Array2::<f64>::zeros((n, p_m));
     let mut g_eff = Array2::<f64>::zeros((n, p_g));
     for i in 0..n {
@@ -437,12 +349,10 @@ pub(super) fn reduced_slope_transform_effective(
     let (slope_basis, slope_coefficients) =
         equilibrated_range_basis(&g_eff, factor_singular_band(n, p_g, 1.0))?;
     if slope_basis.ncols() == 0 {
-        // With the marginal image empty too, the metric measured neither
-        // surface: an empty span is not a confound between two (#3217).
+        // An empty marginal image too: the metric measured neither surface (#3217).
         if marginal_basis.ncols() == 0 {
             return Ok(ReducedSlopeOutcome::VanishingMetric);
         }
-        // Every effective slope direction has `C v = 0`: no curvature at all.
         return Ok(ReducedSlopeOutcome::FullyConfounded);
     }
     let cosines = (marginal_basis.ncols() > 0).then(|| fast_atb(&marginal_basis, &slope_basis));
@@ -456,19 +366,15 @@ pub(super) fn reduced_slope_transform_effective(
     let angle_vt = angle_vt.ok_or_else(|| {
         "reduced slope reparam: principal-angle SVD returned no right vectors".to_string()
     })?;
-    // The joint direction behind sine k, u_k = [a_k; v_k]: v_k = V_Y·q_k reaches the
-    // unit slope image U_Y·q_k, and a_k = −V_X·(U_Xᵀ·U_Y)·q_k profiles out its
-    // marginal part, so J·u_k is the residual image and its data curvature is
-    // exactly sin²θ_k.
+    // `u_k = [a_k; v_k]`: `v_k = V_Y·q_k` reaches the unit image `U_Y·q_k` of the slope and
+    // `a_k = −V_X·(U_Xᵀ·U_Y)·q_k` takes out its marginal part, so `J·u_k` is the residual image.
     let rotation = angle_vt.t().to_owned();
     let slope_directions = fast_ab(&slope_coefficients, &rotation);
     let marginal_directions = match cosines.as_ref() {
         Some(cosines) => -fast_ab(&marginal_coefficients, &fast_ab(cosines, &rotation)),
         None => Array2::<f64>::zeros((p_m, rotation.ncols())),
     };
-    // The joint Hessian forms that curvature as an n-row sum, within
-    // γ_n·‖|J|·|u_k|‖² of exact; the product |J|·|u_k| does not move when a column
-    // is rescaled (J → J·D, u → D⁻¹·u).
+    // `‖|J|·|u_k|‖²`.
     let mut absolute_curvature = vec![0.0_f64; rotation.ncols()];
     for row in 0..n {
         for (k, total) in absolute_curvature.iter_mut().enumerate() {
@@ -482,8 +388,7 @@ pub(super) fn reduced_slope_transform_effective(
             *total += image * image;
         }
     }
-    // The SVD of the residual returns each sine within its backward error on
-    // ‖R‖ ≤ 1, so a computed sin²θ_k is within twice that of the curvature.
+    // Each sine is known to the SVD's backward error on `‖R‖ ≤ 1`, and its square to twice that.
     let sine_rounding = factor_singular_band(n, slope_basis.ncols(), 1.0);
     let kept: Vec<usize> = (0..sines.len())
         .filter(|&k| {
@@ -492,19 +397,13 @@ pub(super) fn reduced_slope_transform_effective(
         })
         .collect();
     let r = kept.len();
-    // r == p_g: no effective-confounded direction to remove — keep the raw
-    // design. r == 0: the whole effective slope image is in the effective
-    // marginal span — a distinct outcome the caller must refuse, never a
-    // keep-the-raw-design signal (the raw columns would be an arbitrary
-    // penalty-selected decomposition of an unidentified sum).
     if r == p_g {
         return Ok(ReducedSlopeOutcome::FullRank);
     }
     if r == 0 {
         return Ok(ReducedSlopeOutcome::FullyConfounded);
     }
-    // Raw coefficients of the kept generalized eigendirections, then an
-    // orthonormal basis of their span.
+    // The kept directions in raw coefficients, then an orthonormal basis of their span.
     let mut kept_angles = Array2::<f64>::zeros((slope_basis.ncols(), r));
     for (out_col, &k) in kept.iter().enumerate() {
         kept_angles.column_mut(out_col).assign(&angle_vt.row(k));
@@ -525,12 +424,9 @@ pub(super) fn reduced_slope_transform_effective(
     Ok(ReducedSlopeOutcome::Reduced(transform))
 }
 
-/// Orthonormal basis `U` (`n × r`) of `range(A)` and the coefficient map `V`
-/// (`p × r`) with `A·V = U`, decided on the column-equilibrated `A·D⁻¹`
-/// (`D = diag‖A_j‖`) so the rank is a property of the span, not the column
-/// units. A zero column is an exact null direction; a singular value at or
-/// below `band·σ_max` of the unit-column matrix is inside its rounding band
-/// (see [`reduced_slope_transform_effective`]).
+/// An orthonormal basis `U` (`n × r`) of the range of `A` and the map `V` (`p × r`) with `A·V = U`, from
+/// the SVD of `A` with unit columns. A zero column is a null direction, and so is a singular value of at
+/// most `band·σ_max`.
 fn equilibrated_range_basis(
     a: &Array2<f64>,
     band: f64,
@@ -574,12 +470,8 @@ fn equilibrated_range_basis(
     Ok((basis, coefficients))
 }
 
-/// Apply a [`ReducedSlopeReparam`] to a slope `TermCollectionDesign`,
-/// producing a new design at the reduced width `r`: the design becomes
-/// `G_reduced = G·T`, and every blockwise penalty `S` is reparameterized to
-/// `S_reduced = Tᵀ S T` over the full reduced column range `0..r`. The reduced
-/// penalty's null space is recomputed from its numerical rank so the REML
-/// log-determinant accounting stays consistent at the reduced width.
+/// The slope surface at the reduced width: the design `G·T` and every penalty `TᵀST`, each with the null
+/// space that it has there, which the log-determinant of the criterion counts.
 pub(super) fn reparameterize_slope_design_reduced(
     slope_design: &TermCollectionDesign,
     reparam: &ReducedSlopeReparam,
@@ -596,11 +488,8 @@ pub(super) fn reparameterize_slope_design_reduced(
     }
     let t = &reparam.transform;
     let r = reparam.reduced_cols();
-    // G_reduced = G·T   (n × r).
     let g_reduced = fast_ab(&g, t);
 
-    // Reparameterize each penalty: embed its local block at full width p_g, then
-    // form S_reduced = Tᵀ S T (r × r) over the whole reduced column range.
     let mut new_penalties: Vec<gam_terms::smooth::BlockwisePenalty> =
         Vec::with_capacity(slope_design.penalties.len());
     let mut new_nullspace_dims: Vec<usize> = Vec::with_capacity(slope_design.penalties.len());
@@ -608,13 +497,11 @@ pub(super) fn reparameterize_slope_design_reduced(
         let mut full = Array2::<f64>::zeros((p_g, p_g));
         full.slice_mut(s![bp.col_range.clone(), bp.col_range.clone()])
             .assign(&bp.local);
-        // S_reduced = Tᵀ (S) T.
         let st = fast_ab(&full, t); // p_g × r
         let mut s_reduced = fast_atb(t, &st); // r × r
         s_reduced = (&s_reduced + &s_reduced.t()) * 0.5;
-        // Null-space dimension of the reduced penalty = r − rank(S_reduced), with
-        // the rank counted on the REML engine's positive eigenspace, so the
-        // declared nullspace is the one the penalty pseudo-logdet resolves.
+        // The rank is counted on the criterion's own positive eigenspace, so that the declared null space
+        // is the one its log-determinant leaves out.
         let (evals, _) = s_reduced
             .eigh(Side::Lower)
             .map_err(|e| format!("reduced slope penalty eigendecomposition failed: {e:?}"))?;
@@ -630,16 +517,10 @@ pub(super) fn reparameterize_slope_design_reduced(
     }
 
     let new_design = DesignMatrix::Dense(DenseDesignMatrix::from(g_reduced));
-    // The reduced slope block is a single dense smooth-like surface over the
-    // reparameterized coordinates; it carries no parametric/random-effect/
-    // intercept structure of its own (those live in the marginal block), so the
-    // structural ranges collapse to empty and the smooth metadata is cleared.
-    // The penalties + nullspace_dims above are what the joint REML consumes.
+    // `T` mixes the columns of all terms, so none of them has a range of its own any more.
     Ok(TermCollectionDesign {
         design: new_design,
-        // Reparameterization changes only the coefficient chart G -> G T.
-        // The known affine row function is coefficient-independent and must
-        // therefore pass through unchanged.
+        // A fixed function of the row, which no change of coefficients moves.
         affine_offset: slope_design.affine_offset.clone(),
         penalties: new_penalties,
         nullspace_dims: new_nullspace_dims,
@@ -675,16 +556,9 @@ pub(crate) fn build_deviation_aux_blockspec(
         })
         .transpose()?;
     let mut spec = block.intospec(name)?;
-    // Deviation blocks model pure shape modifications on top of the parametric
-    // blocks, so they yield every direction they share with one.
+    // A deviation changes the shape on top of the parametric blocks and yields what it shares with one.
     spec.gauge_priority = match name {
         "link_dev" => GAUGE_PRIORITY_LINK_DEV,
-        // score_warp_dev gets a slightly higher priority than link_dev
-        // because in mixed-flex configurations (both blocks present)
-        // link_dev is the residualised one (orthogonalised against the
-        // parametric anchors PLUS the already-prepared score_warp
-        // basis at construction time); link_dev should therefore yield
-        // first when an alias still survives into the joint design.
         "score_warp_dev" => GAUGE_PRIORITY_SCORE_WARP_DEV,
         _ => GAUGE_PRIORITY_DEVIATION_DEFAULT,
     };
