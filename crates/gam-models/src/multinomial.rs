@@ -2157,9 +2157,8 @@ pub(crate) fn penalized_multinomial_formula_parts(
             weights.len()
         );
     }
-    // #2612: the class index the posterior-predictive ratio appends its extra
-    // row's label from. Read off the one-hot the fit itself validated, so the
-    // two cannot disagree about which class a row is.
+    // Read off the one-hot the fit itself validated, so the two cannot disagree
+    // about which class a row is.
     let training_class_index: Vec<u32> = (0..n_obs)
         .map(|row| {
             let mut best = 0usize;
@@ -2644,7 +2643,7 @@ pub fn fit_penalized_multinomial_formula(
         );
     }
     let p_per_class = fit.blocks[0].beta.len();
-    let mut coefficients_active = Array2::<f64>::zeros((p_per_class, m));
+    let mut standardized = Array2::<f64>::zeros((p_per_class, m));
     for (a, block) in fit.blocks.iter().enumerate() {
         if block.beta.len() != p_per_class {
             crate::bail_invalid_estim!(
@@ -2652,31 +2651,20 @@ pub fn fit_penalized_multinomial_formula(
                 block.beta.len()
             );
         }
-        for i in 0..p_per_class {
-            coefficients_active[[i, a]] = block.beta[i];
+        standardized.column_mut(a).assign(&block.beta);
+    }
+    // The fit ran on parametric columns `(x − center)/scale`, and the prediction reads the columns
+    // `x`. So a slope is divided by its scale and the intercept takes what the centres held: with
+    // `A` below, `β_raw = A·β` in each class and `Cov_raw = (I ⊗ A)·Cov·(I ⊗ A)ᵀ`. `A` is the
+    // identity in every penalized column.
+    let mut to_raw = Array2::<f64>::eye(p_per_class);
+    for &(col, center, scale) in &parametric_standardization {
+        to_raw[[col, col]] = 1.0 / scale;
+        if let Some(intercept) = design.intercept_range.clone().next() {
+            to_raw[[intercept, col]] = -center / scale;
         }
     }
-    // Map the standardized-column coefficients back to raw units (the exact
-    // inverse of the conditioning reparameterization above): β_raw = b/s, with
-    // the centering mass `Σ_j b_j·m_j/s_j` returned to the intercept.
-    if !parametric_standardization.is_empty() {
-        let intercept_col = design.intercept_range.clone().next();
-        for a in 0..m {
-            let mut intercept_adjust = 0.0;
-            for &(col, center, scale) in &parametric_standardization {
-                if col < p_per_class {
-                    let raw = coefficients_active[[col, a]] / scale;
-                    coefficients_active[[col, a]] = raw;
-                    intercept_adjust += raw * center;
-                }
-            }
-            if let Some(i0) = intercept_col
-                && i0 < p_per_class
-            {
-                coefficients_active[[i0, a]] -= intercept_adjust;
-            }
-        }
-    }
+    let coefficients_active = to_raw.dot(&standardized);
     let expected_joint = p_per_class.checked_mul(m).ok_or_else(|| {
         EstimationError::InvalidInput(
             "multinomial posterior covariance dimension overflowed usize".to_string(),
@@ -2750,61 +2738,13 @@ pub fn fit_penalized_multinomial_formula(
     }
     let coefficients_flat: Vec<f64> = coefficients_active.iter().copied().collect();
 
-    // #1101: surface the joint Laplace posterior covariance `H⁻¹` (block-ordered
-    // [β_0; …; β_{K-2}]) and the influence matrix `F = H⁻¹ X'WX` the REML driver
-    // computed at the converged mode. These power the predict path's delta-method
-    // per-class probability standard errors and the summary's Wald smooth-term
-    // tests. The joint matrices are `(P·M)×(P·M)`. The covariance is mapped back
-    // to RAW units (see below) so it pairs with the raw predict design; the
-    // influence is kept in the fitted basis (the Wald table only slices penalized
-    // columns, which the standardization affine leaves identity-mapped).
-    // The joint Hessian (and thus `H⁻¹`) was assembled in the STANDARDIZED
-    // parametric basis used during fitting, while the saved coefficients and the
-    // raw predict design are in raw units. Map the covariance to raw units with
-    // the same exact affine reparameterization `β_raw = A β_std`: for each
-    // standardized parametric column `col`, `β_raw[col] = β_std[col]/scale` and
-    // the intercept absorbs `−Σ_col (center/scale)·β_std[col]`. So `A = I` except
-    // `A[col,col] = 1/scale` and `A[i0,col] = −center/scale`, replicated
-    // block-diagonally per active class, and `Cov_raw = A Cov_std Aᵀ`. With no
-    // standardization (`parametric_standardization` empty) `A = I` and this is a
-    // no-op. The smooth-term (penalized) columns are untouched by `A`, so the
-    // Wald table's per-term blocks are identical in both bases.
-    let intercept_col0 = design.intercept_range.clone().next();
-    let build_per_class_affine = |amat: &mut Array2<f64>| {
-        for &(col, center, scale) in &parametric_standardization {
-            if col >= p_per_class {
-                continue;
-            }
-            amat[[col, col]] = 1.0 / scale;
-            if let Some(i0) = intercept_col0
-                && i0 < p_per_class
-            {
-                amat[[i0, col]] = -center / scale;
-            }
-        }
-    };
-    // One raw-unit map, used by BOTH joint covariance-frame matrices. `C` lives
-    // in the same lifted frame as `V_cond` (it is assembled against it), so it must take the same
-    // congruence; mapping only one of the pair would publish `V_cond + C` in two
-    // different parameterizations.
-    let to_raw_units = |matrix_std: &Array2<f64>| -> Vec<f64> {
-        if parametric_standardization.is_empty() {
-            return matrix_std.iter().copied().collect::<Vec<f64>>();
-        }
-        // Block-diagonal joint A (same per active class).
-        let mut a_joint = Array2::<f64>::eye(expected_joint);
-        let mut a_class = Array2::<f64>::eye(p_per_class);
-        build_per_class_affine(&mut a_class);
-        for a in 0..m {
-            let base = a * p_per_class;
-            for i in 0..p_per_class {
-                for j in 0..p_per_class {
-                    a_joint[[base + i, base + j]] = a_class[[i, j]];
-                }
-            }
-        }
-        let raw = a_joint.dot(matrix_std).dot(&a_joint.t());
-        raw.iter().copied().collect::<Vec<f64>>()
+    // The covariance and the smoothing correction beside it are published in raw units, so that they
+    // add up and belong to the raw coefficients. The influence matrix stays in the basis of the fit,
+    // since its penalized columns are the same in both.
+    let joint_to_raw =
+        gam_problem::penalty_matrix::kronecker_product(&Array2::eye(m), &to_raw);
+    let to_raw_units = |matrix: &Array2<f64>| -> Vec<f64> {
+        joint_to_raw.dot(matrix).dot(&joint_to_raw.t()).iter().copied().collect()
     };
     let coefficient_covariance_flat = to_raw_units(covariance);
     // gam#2612: the same fit already computed the first-order ρ-uncertainty
