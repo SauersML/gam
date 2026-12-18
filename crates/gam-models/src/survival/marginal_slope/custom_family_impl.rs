@@ -79,9 +79,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
                 .map(Some)
         })
     }
-}
 
-impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMarginalSlopeFamily {
     fn contracted_trace_hessian_directional(
         &self,
         states: &[ParameterBlockState],
@@ -112,7 +110,9 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
             })
             .map(Some)
     }
+}
 
+impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMarginalSlopeFamily {
     fn contracted_trace_hessian_second_directional(
         &self,
         states: &[ParameterBlockState],

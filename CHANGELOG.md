@@ -57,6 +57,12 @@
   posterior, as in every other fit with a curved mean, and the prior counts in it.
 - **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
   the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
+- **Constraints can stand beside `bounded()`.** `linear(x, min=0)`, `nonnegative(x)` and smooths with a
+  `shape=` were refused in a formula with `bounded(z, min=0, max=1)`. The fit now keeps both.
+- **A smooth of a Poisson fit no longer loses its p-value to rounding.** That happened when its penalties had
+  very different scales, or beside a smooth with nearly equal columns. In 400 simulated tables, each fitted
+  with weights and with repeated rows, 163 of 1,600 p-values were missing in 0.1.277 and none is now
+  ([#4645](https://github.com/SauersML/gam/issues/4645)).
 - **Draws of a survival model with late entry and few events reach a baseline that hardly rises.** The
   posterior can have a narrow corner there, which the chains seldom entered without any sign of it. With 24
   events the level of a Weibull hazard spread up to 16% too little.
@@ -428,7 +434,6 @@ Refused, or no answer:
 - A Weibull fit, or a fit of several causes, in which every row enters after time 0 can be refused ([#4593](https://github.com/SauersML/gam/issues/4593)).
 - A survival marginal-slope fit can be refused or run very long, also on ordinary data. On the code of the day before this release, of 11 simulated tables of 1,200 people 3 ended without a model, and one of 5,000 people did after 25 minutes ([#4644](https://github.com/SauersML/gam/issues/4644)). It also happens with few events ([#3209](https://github.com/SauersML/gam/issues/3209)), on one table with 195,780 rows and on one with 160 rows and two smooths.
 - A survival marginal-slope fit with the same smooth in both formulas can be refused although the data have a time trend. We saw it on 3 of 14 simulated tables that the solver before this one fits.
-- A smooth of a Poisson fit can come without a p-value, less often than in 0.1.277: in 400 simulated tables of 150 rows 8 to 30 times, before 11 to 56. The row in `summary()` gives the reason. `compare_models` can still compare the models with and without the smooth ([#4645](https://github.com/SauersML/gam/issues/4645)).
 
 Slow:
 
