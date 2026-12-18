@@ -976,6 +976,7 @@ pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() 
         outer_score_subsample: None,
         auto_outer_subsample: false,
         warm_start: None,
+        walk_left_to_caller: false,
         joint_penalties: None,
     };
     let per_block_log_lambdas = vec![array![10.0_f64.ln()]];

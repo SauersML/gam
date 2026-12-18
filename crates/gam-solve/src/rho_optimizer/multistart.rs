@@ -1031,7 +1031,7 @@ impl OuterProblem {
             .map(|seed| {
                 let mut problem = cold.clone().with_initial_rho(seed.clone());
                 if several {
-                    problem.tails = TailWalk::LeftToMultistart;
+                    problem.tails = TailWalk::LeftToCaller;
                 }
                 problem.warm_start =
                     joined
@@ -1054,7 +1054,7 @@ impl OuterProblem {
         )?;
         let best = outcome
             .winner
-            .filter(|_| several && !cold.preliminary)
+            .filter(|_| several && !cold.preliminary && matches!(cold.tails, TailWalk::Own))
             .and_then(|winner| Some((winner, &outcome.outcomes[winner].as_ref().ok()?.result)))
             .filter(|(_, best)| {
                 let rho_dim = cold.n_params - cold.psi_dim;

@@ -330,6 +330,29 @@ fn a_fall_within_the_error_of_its_values_is_not_a_fall() {
     assert!(blurred.is_none(), "followed a fall inside the error: {blurred:?}");
 }
 
+/// A search whose walk is left to the caller ends at its certified start or a Newton step beside
+/// it, and the caller's last search from there finds the fall.
+#[test]
+fn a_walk_left_to_the_caller_is_made_by_the_callers_last_search() {
+    let end = |start: f64, left: bool| {
+        let (outcome, _) = on_contrasts(
+            vec![(4.0, 1.0e-3)],
+            100_000,
+            array![start],
+            None,
+            |problem, obj| {
+                let problem = problem.clone().with_walk_left_to_caller(left);
+                problem.run_certified(obj, "penalized contrast")
+            },
+        );
+        outcome.expect("a certified point").rho()[0]
+    };
+    let on_the_way = end(28.0, true);
+    assert!(on_the_way > 20.0, "a search on the way followed the criterion to {on_the_way}");
+    let last = end(on_the_way, false);
+    assert!((last + 1.386).abs() < 0.1, "the last search ended at rho={last}");
+}
+
 /// The start is certified, and the criterion falls by about 2000 further along. A search whose
 /// answer only starts another one stays there, while the same search on its own goes to the
 /// minimum at −1.4.

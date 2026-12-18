@@ -2800,6 +2800,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         .with_disable_fixed_point(multi_block_beta_dependent || prices_cone_normalizer)
         .with_tolerance(options.outer_tol)
         .with_max_iter(options.outer_max_iter)
+        .with_walk_left_to_caller(options.walk_left_to_caller)
         .with_initial_rho(rho0.clone())
         .with_problem_size(n_obs, p_total.max(1))
         // Per-coordinate ρ domain (#2812): the interval on which each term's

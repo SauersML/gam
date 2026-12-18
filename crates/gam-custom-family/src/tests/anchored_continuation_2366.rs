@@ -538,6 +538,7 @@ fn double_well_options() -> BlockwiseFitOptions {
         outer_score_subsample: None,
         auto_outer_subsample: false,
         warm_start: None,
+        walk_left_to_caller: false,
         joint_penalties: None,
     }
 }

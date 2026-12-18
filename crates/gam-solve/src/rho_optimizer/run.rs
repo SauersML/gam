@@ -211,9 +211,11 @@ fn statistical_resolution_over(n_eff: f64) -> Option<f64> {
 pub(crate) enum TailWalk {
     /// The search itself, from every point it certifies.
     Own,
-    /// The multistart this search is one seed of, once it has compared the seeds' certified ends:
-    /// a level stretch around an end that loses to another one is not worth its evaluations.
-    LeftToMultistart,
+    /// Whoever compares the certified ends of several searches and lets one more run follow the
+    /// criterion from the one it keeps: a multistart for its seeds, or a caller for the fits it
+    /// makes on the way ([`OuterProblem::with_walk_left_to_caller`]). A level stretch around an
+    /// end that is given up again is not worth its evaluations.
+    LeftToCaller,
     /// This run, from the multistart's winner. It evaluates nothing at the winner, and searches
     /// only where the walk finds a lower state ([`search_below_the_winner`]). `walked` is set once
     /// the walk is made, whatever it finds.
@@ -736,6 +738,15 @@ impl OuterProblem {
     /// does both at its own end.
     pub(crate) fn with_preliminary(mut self, preliminary: bool) -> Self {
         self.preliminary = preliminary;
+        self
+    }
+
+    /// This search is one of several on the way to an answer, and the caller makes the last one
+    /// again from its own end with `left = false`. It ends at the point it certifies, after the
+    /// Newton steps it still has there, without following the criterion along the coordinates
+    /// that show no minimum ([`flat_tail`](super::flat_tail)).
+    pub fn with_walk_left_to_caller(mut self, left: bool) -> Self {
+        self.tails = if left { TailWalk::LeftToCaller } else { TailWalk::Own };
         self
     }
 
@@ -3052,14 +3063,15 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
 /// Follow the criterion from a certified point along the coordinates that show no minimum
 /// ([`flat_tail`](super::flat_tail)). `Some` where it falls: the lower state as a reseed, and
 /// the refusal that names it. Otherwise the objective holds the certified point again. The
-/// certified point of a preliminary search is taken as it is, and so is a multistart seed's.
+/// certified point of a preliminary search is taken as it is, and so is one whose walk is left
+/// to the caller.
 fn fall_from_certified_point(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
 ) -> Result<Option<(EstimationError, CertifyReseed)>, EstimationError> {
-    if config.preliminary || matches!(config.tails, TailWalk::LeftToMultistart) {
+    if config.preliminary || matches!(config.tails, TailWalk::LeftToCaller) {
         return Ok(None);
     }
     match super::flat_tail::walk_tails(obj, config, context, result, None) {

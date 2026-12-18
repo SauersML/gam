@@ -2844,15 +2844,15 @@ fn fit_bounded_term_collection_with_design(
     };
     let run_fit = |adapter: &BoundedLinearFamily,
                    initial_log_lambdas: Array1<f64>,
-                   initial_beta: Array1<f64>| {
+                   initial_beta: Array1<f64>,
+                   walk_left_to_caller: bool| {
         fit_custom_family_arming_on_evidence(
             adapter,
             &[blockspec(initial_log_lambdas, initial_beta)],
-            &fit_options,
+            &BlockwiseFitOptions { walk_left_to_caller, ..fit_options.clone() },
         )
         .map_err(EstimationError::CustomFamily)
     };
-    let mut fit = run_fit(&family_adapter, initial_log_lambdas, initial_beta)?;
 
     // Profiled Gaussian dispersion. The bounded family's profiled-Gaussian rows
     // carry unit dispersion, which leaves the fit invariant to sigma only while
@@ -2878,6 +2878,8 @@ fn fit_bounded_term_collection_with_design(
             .map_err(EstimationError::InvalidInput)?
             .iter()
             .any(Option::is_some));
+    let mut fit =
+        run_fit(&family_adapter, initial_log_lambdas, initial_beta, profiles_gaussian_scale)?;
     // `fit_phi` is the dispersion the current fit ran at. Its lambdas weigh the
     // penalty against a likelihood scaled by `1/phi`, so `phi * lambda` is the
     // unit-dispersion lambda every quantity below is reported on.
@@ -2960,7 +2962,10 @@ fn fit_bounded_term_collection_with_design(
         };
         // Refit at `u`, warm-started from the probe `warm`: the unit-dispersion
         // lambdas `phi * lambda` carry over, so `rho` shifts by the change in `u`.
-        let probe_at = |u: f64, warm: &ScaleProbe| -> Result<ScaleProbe, EstimationError> {
+        let probe_at = |u: f64,
+                        warm: &ScaleProbe,
+                        walk_left_to_caller: bool|
+         -> Result<ScaleProbe, EstimationError> {
             let phi = u.exp();
             let mut adapter = family_adapter.clone();
             adapter.likelihood = gam_problem::GlmLikelihoodSpec::try_new(
@@ -2973,25 +2978,28 @@ fn fit_bounded_term_collection_with_design(
                 &adapter,
                 warm_log_lambdas,
                 warm.fit.block_states[0].beta.clone(),
+                walk_left_to_caller,
             )?;
             measure(phi, fit, adapter)
         };
-        let mut near = measure(1.0, fit, family_adapter.clone())?;
-        let solved = if settled(&near) {
-            near
-        } else {
+        let solve_from = |mut near: ScaleProbe,
+                          walk_left_to_caller: bool|
+         -> Result<ScaleProbe, EstimationError> {
+            if settled(&near) {
+                return Ok(near);
+            }
             // Bracket. The first step is the substitution `u <- ln g`, and each
             // later one doubles it. A secant step would be unbounded: `h` turns
             // where rounding sets the residual, and two probes either side of the
             // turn can agree in `h`.
             let mut step = near.h;
-            let mut far = probe_at(near.u + step, &near)?;
+            let mut far = probe_at(near.u + step, &near, walk_left_to_caller)?;
             while !settled(&far) && far.h.signum() == near.h.signum() {
                 step *= 2.0;
-                let next = probe_at(far.u + step, &far)?;
+                let next = probe_at(far.u + step, &far, walk_left_to_caller)?;
                 near = std::mem::replace(&mut far, next);
             }
-            if settled(&far) {
+            Ok(if settled(&far) {
                 far
             } else {
                 // Illinois regula falsi on the bracket `[near, far]`, `far` the
@@ -3001,7 +3009,7 @@ fn fit_bounded_term_collection_with_design(
                 let mut h_far = far.h;
                 while (far.u - near.u).abs() > BOUNDED_GAUSSIAN_SCALE_TOL {
                     let u = (near.u * h_far - far.u * h_near) / (h_far - h_near);
-                    let next = probe_at(u, &far)?;
+                    let next = probe_at(u, &far, walk_left_to_caller)?;
                     if settled(&next) {
                         far = next;
                         break;
@@ -3022,7 +3030,27 @@ fn fit_bounded_term_collection_with_design(
                 } else {
                     near
                 }
-            }
+            })
+        };
+        // The fits on the way to the root only have to say where it lies. The search that also
+        // follows the criterion along the strengths that show no minimum is made once, at the
+        // root. It ends where it started unless the criterion falls there by more than it
+        // resolves; the dispersion then belongs to other strengths, and is solved from those.
+        let root = solve_from(measure(1.0, fit, family_adapter.clone())?, true)?;
+        let solved = if fit_penalties.is_empty() {
+            root
+        } else {
+            let whole = run_fit(
+                &root.adapter,
+                root.fit.log_lambdas.clone(),
+                root.fit.block_states[0].beta.clone(),
+                false,
+            )?;
+            let fall = fit_score(&root.fit) - fit_score(&whole);
+            let whole = measure(root.phi, whole, root.adapter)?;
+            let resolution =
+                gam_solve::rho_optimizer::criterion_statistical_resolution(y.len()).unwrap_or(0.0);
+            if fall > resolution { solve_from(whole, false)? } else { whole }
         };
         fit = solved.fit;
         fit_phi = solved.phi;

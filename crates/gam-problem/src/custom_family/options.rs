@@ -510,6 +510,11 @@ pub struct BlockwiseFitOptions {
     /// gam#3002). Every outer driver that reads options takes it through
     /// `OuterProblem::with_warm_start`; see [`WarmStart`].
     pub warm_start: Option<WarmStart>,
+    /// If true, this fit is one of several on the way to an answer, and the caller fits once more
+    /// from its end with `false`: the smoothing search stops at the point it certifies and does
+    /// not follow the criterion along the strengths that show no minimum there
+    /// (`OuterProblem::with_walk_left_to_caller`).
+    pub walk_left_to_caller: bool,
     /// Optional bundle of cross-block (full-width) penalties, paired with
     /// their current `log λ` values from the outer ρ vector. When `Some`,
     /// the inner joint-Newton primitives add the contributions
@@ -602,6 +607,7 @@ impl Default for BlockwiseFitOptions {
             outer_score_subsample: None,
             auto_outer_subsample: true,
             warm_start: None,
+            walk_left_to_caller: false,
             joint_penalties: None,
         }
     }
