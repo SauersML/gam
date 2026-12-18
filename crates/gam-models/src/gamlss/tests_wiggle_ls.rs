@@ -1234,27 +1234,6 @@ fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
     );
 }
 
-// =====================================================================
-// #2155 inner-mode geography measurement harness (zz_measure diagnostics).
-//
-// The outer-optimizer half of #2155 mode (b) landed (6966b2a31 / 8739251b6 /
-// ece539920); the residual blocker is the measured warm/cold inner-solve
-// bimodality: a warm-started binomial mean-wiggle solve reaches a strictly
-// lower mode than a cold solve at the same ρ, so the cold-reproducible
-// terminal state is not the mode the search descended. These zz tests map the
-// mode geography of the REAL #2155 fixture (600 rows, seed 2155, y ~ x with a
-// flexible link) at FIXED wiggle log-λ, comparing:
-//   (a) the production cold seed (pilot β, β_w = 0) jumped straight to the
-//       target λ, against
-//   (b) a deterministic warp-penalty continuation: the same solve reached
-//       through a descending λ ladder anchored at the exact large-λ limit
-//       (the pilot fit — see fit_orchestration/fit.rs on the wiggle model
-//       containing the baseline as its large-λ limiting case).
-// If (b) reaches a strictly lower penalized objective than (a) in a λ region,
-// the graduated continuation is the correct canonical cold solve for this
-// family and becomes the production fix.
-// =====================================================================
-
 /// A binomial location-scale wiggle family with one converged-looking state
 /// per block (threshold, log-sigma, wiggle), for the row-lowering gates.
 ///
