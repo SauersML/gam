@@ -70,7 +70,6 @@ pub(crate) fn joint_penalized_hessian_is_nonsingular_where_the_likelihood_alone_
         log_sigma_design: Some(log_sigma_design.clone()),
         wiggle_knots: knots,
         wiggle_degree: 2,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let block = |name: &str, design: DesignMatrix| ParameterBlockSpec {

@@ -510,7 +510,7 @@ pub enum CustomFamilyError {
         terminal: Option<InnerConvergenceTerminalState>,
         /// Sup-norm of the projected KKT residual at the last inner iterate. Near its tolerance the
         /// budget was too small; many orders above it the solve stalled or diverged. `None` when
-        /// the solver path measures none (blockwise fallback, early stop).
+        /// the solve measures none (the blockwise solver, an early stop).
         kkt_residual: Option<f64>,
         /// The stationarity tolerance of `kkt_residual`.
         kkt_tol: Option<f64>,
@@ -557,8 +557,7 @@ pub enum CustomFamilyError {
     /// the data (#3209, #4577).
     #[error("the fitted point is not the optimum: {reason}")]
     ModeNotIdentified { reason: String },
-    /// The outer smoothing search ended without a certified optimum after every fallback, so no
-    /// fit was assembled.
+    /// The outer smoothing search ended without a certified optimum, so no fit was assembled.
     ///
     /// `last_refusal` is the refusal of the search's last evaluation, or `None` if that one did
     /// not refuse. `search_inner_refusal` is the most recent `InnerSolveNotConverged` of any

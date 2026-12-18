@@ -8,7 +8,6 @@ use crate::inference::model::{
 };
 use crate::saved_prior::SavedPrior;
 use crate::survival::predict::resolve_termspec_for_prediction;
-use gam_runtime::resource::ResourcePolicy;
 use std::collections::HashMap;
 
 /// The rows a saved model was fitted to.
@@ -50,7 +49,6 @@ impl LocationScalePosterior {
         let class = model.predict_model_class();
         let warp = model.saved_link_wiggle().map_err(|error| error.to_string())?;
 
-        let policy = ResourcePolicy::default_library();
         let design = |spec: &Option<TermCollectionSpec>,
                       label: &'static str,
                       offset: &Array1<f64>| {
@@ -62,7 +60,7 @@ impl LocationScalePosterior {
             let offset = design
                 .compose_offset(offset.view(), label)
                 .map_err(|error| error.to_string())?;
-            let columns = design.design.try_to_dense_arc_with_policy(label, &policy)?;
+            let columns = design.design.try_to_dense_arc(label)?;
             Ok::<_, String>((columns, offset))
         };
         let (location, location_offset) =
@@ -105,7 +103,6 @@ impl LocationScalePosterior {
                     mu_design: None,
                     log_sigma_design: None,
                     sigma_floor,
-                    policy,
                     cached_row_scalars: std::sync::RwLock::new(None),
                 }),
                 Some((wiggle_knots, wiggle_degree)) => {
@@ -117,7 +114,6 @@ impl LocationScalePosterior {
                         sigma_floor,
                         wiggle_knots,
                         wiggle_degree,
-                        policy,
                         jeffreys_armed: false,
                     })
                 }
@@ -134,7 +130,6 @@ impl LocationScalePosterior {
                     link_kind,
                     threshold_design: None,
                     log_sigma_design: None,
-                    policy,
                     jeffreys_armed: false,
                 }),
                 Some((wiggle_knots, wiggle_degree)) => {
@@ -146,7 +141,6 @@ impl LocationScalePosterior {
                         log_sigma_design: None,
                         wiggle_knots,
                         wiggle_degree,
-                        policy,
                         jeffreys_armed: false,
                     })
                 }

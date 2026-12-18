@@ -8,7 +8,7 @@ use crate::basis::{
     build_bspline_basis_1d, build_bspline_basis_1d_realizing,
     build_constant_curvature_basis,
     build_duchon_basiswithworkspace, build_matern_basis_seeded,
-    build_spherical_spline_basis, build_thin_plate_basis, center_strategy_is_auto,
+    build_spherical_spline_basis_realizing, build_thin_plate_basis, center_strategy_is_auto,
     center_strategy_with_num_centers,
     filter_penalty_candidates,
     pairwise_distance_bounds,

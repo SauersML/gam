@@ -8,7 +8,6 @@ use crate::survival::construction::{
 };
 use crate::survival::predict::{FittedSurvivalBlocks, FittedSurvivalRows, LocationScaleRows};
 use gam_linalg::utils::stack_offsets;
-use gam_runtime::resource::ResourcePolicy;
 
 /// The log posterior in the saved coefficients: those of the time transform, of the location, of
 /// the log scale and of the link wiggle, in this order.
@@ -41,11 +40,8 @@ impl SurvivalLocationScalePosterior {
         let inverse_link = runtime
             .inverse_link
             .ok_or("the saved location-scale model has no inverse link")?;
-        let policy = ResourcePolicy::default_library();
 
-        let dense = |design: &DesignMatrix| {
-            design.try_to_dense_arc_with_policy("saved time transform", &policy)
-        };
+        let dense = |design: &DesignMatrix| design.try_to_dense_arc("saved time transform");
         let [x_time_entry, x_time_exit, x_time_deriv] =
             [dense(&time.entry)?, dense(&time.exit)?, dense(&time.exit_rate)?];
         let warp = runtime.link_wiggle;
@@ -81,7 +77,6 @@ impl SurvivalLocationScalePosterior {
             // A fit without a time transform has `-log t` in the offsets of its location.
             location_log_time: None,
             entry_active,
-            policy,
             jeffreys_armed: false,
             baseline_theta_tangents: None,
         };

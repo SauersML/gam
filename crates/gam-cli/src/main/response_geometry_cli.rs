@@ -11,7 +11,6 @@ use gam_predict::response_geometry::{
 use gam_problem::saved_model::write_saved_model;
 
 pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliResult<()> {
-    let out = args.out.as_deref().ok_or("fit requires --out")?;
     let document = fit_request_document(args)?;
     refuse_swapped_arguments_and_missing_folder(args, &document.formula)?;
     // The left side of the formula is only a label, so a column of the response takes its place.
@@ -30,7 +29,6 @@ pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliRe
     let fit_config = crate::config_resolve::parse_fit_config_json(Some(&config))?;
     let factors = fit_factor_columns(&named, &fit_config)?;
     let dataset = load_dataset_with_factors(&args.data, &columns, &factors)?;
-    require_dataset_rows("fit", &args.data, dataset.values.nrows())?;
     let request = ResponseGeometryRequest {
         geometry: geometry.to_string(),
         response_columns: args.response_columns.clone(),
@@ -40,8 +38,8 @@ pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliRe
     let notes = model.template().payload();
     print_inference_summary(&notes.inference_notes, &notes.informational_notes);
     cli_out!("{}", summary_text(&model));
-    write_saved_model(out, &model.to_saved_bytes()?)?;
-    cli_out!("saved model: {}", out.display());
+    write_saved_model(&args.out, &model.to_saved_bytes()?)?;
+    cli_out!("saved model: {}", args.out.display());
     Ok(())
 }
 
@@ -92,18 +90,16 @@ pub(crate) fn run_predict_response_geometry(args: &PredictArgs) -> CliResult<()>
         (args.noise_offset_column.is_some(), "--noise-offset-column"),
     ] {
         if given {
-            return Err(CliError::IncompatibleConfig {
-                reason: format!(
-                    "{option} does not apply to a response on a manifold: `gam predict` writes the \
-                     predicted response alone"
-                ),
-            });
+            return Err(format!(
+                "{option} does not apply to a response on a manifold: `gam predict` writes the \
+                 predicted response alone"
+            )
+            .into());
         }
     }
     let model = load(&args.model)?;
     let dataset = load_datasetwith_model_schema_extra(&args.new_data, model.template(), &[])?;
     let rows = dataset.values.nrows();
-    require_dataset_rows("predict", &args.new_data, rows)?;
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), rows)?;
     let response = model.predict(dataset)?;
     let columns: Vec<(&str, Vec<f64>)> = model

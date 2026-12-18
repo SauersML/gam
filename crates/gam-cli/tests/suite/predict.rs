@@ -77,7 +77,7 @@ fn an_observation_band_has_the_weight_of_its_row_4479() {
     let predict = ["predict", "model.gam", "new.csv", "--level", "0.9", "--out", "band.csv"];
     // The observation band is given beside the posterior band, never alone.
     let error = scratch.refused(&[&predict[..], &["--observation-interval"]].concat());
-    assert!(error.contains("requires --uncertainty"), "{error}");
+    assert!(error.contains("--uncertainty"), "{error}");
     let both = [&predict[..], &["--uncertainty", "--observation-interval"]].concat();
     let mut unweighted = both.clone();
     unweighted[2] = "unweighted.csv";

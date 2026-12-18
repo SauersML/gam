@@ -675,7 +675,6 @@ pub(crate) fn prepare_survival_location_scale_model(
             .iter()
             .map(|&entry| entry > crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD)
             .collect(),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: spec.baseline_theta_tangents.clone(),
     };

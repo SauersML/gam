@@ -39,7 +39,6 @@ fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; 3]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }
@@ -548,7 +547,6 @@ fn survival_ls_default_guard_unit_family() -> SurvivalLocationScaleFamily {
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; 1]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }
@@ -662,7 +660,6 @@ fn survival_ls_joint_oracle_family(
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; n]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }

@@ -18,7 +18,8 @@
 //! uncertified after 130 iterations; from the second it certified in 9.
 //!
 //! An evaluation refuses only when no start certified a mode. Where two branches' `f` cross, the
-//! published mode changes branch and `V` has a kink.
+//! published mode changes branch. `f` is continuous there and `V` is not: the two modes have
+//! different curvatures, and `V` jumps by the difference of their `½log|H|`.
 //!
 //! Where every start certifies one mode, the starts beside the incumbent's cost a solve each and
 //! change nothing. A search then follows that mode for a while and solves the others only at

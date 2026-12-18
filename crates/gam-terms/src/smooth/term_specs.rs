@@ -3528,7 +3528,7 @@ pub(crate) fn build_single_local_smooth_term_for(
         }
         SmoothBasisSpec::Sphere { feature_cols, spec } => {
             let x = select_columns(data, feature_cols)?;
-            build_spherical_spline_basis(x.view(), spec)?
+            build_spherical_spline_basis_realizing(x.view(), spec, realize_penalties)?
         }
         SmoothBasisSpec::ConstantCurvature { feature_cols, spec } => {
             // Not standardized: the coordinates are the geometry, and another scale would mean

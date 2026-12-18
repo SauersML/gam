@@ -30,7 +30,7 @@ impl DuchonKernel {
     /// (#1424).
     pub(crate) fn bending_penalty(&self, z: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
         let bending = fast_ab(&fast_atb(z, &self.between_centers_reduced()?), z);
-        let bending = symmetrize_penalty(&(bending * (self.chart.scale * self.chart.scale)));
+        let bending = symmetrize(&(bending * (self.chart.scale * self.chart.scale)));
         // The rotation of the columns drops a mode that is not positive, so it would hide such a
         // matrix. A Cholesky factor of the matrix lifted by less than the tolerance shows that there
         // is none, for a small part of the price of the spectrum. The spectrum decides where there
@@ -66,7 +66,7 @@ pub(crate) fn duchon_curvature_factor(
         return Ok(Array2::zeros((0, 0)));
     }
     let (values, vectors) =
-        FaerEigh::eigh(&symmetrize_penalty(omega), Side::Lower).map_err(BasisError::LinalgError)?;
+        FaerEigh::eigh(&symmetrize(omega), Side::Lower).map_err(BasisError::LinalgError)?;
     let least = values.iter().copied().fold(f64::INFINITY, f64::min);
     let largest = values.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
     let tolerance = spectral_noise_tolerance(&values);
@@ -636,7 +636,7 @@ mod native_penalty_tests {
             .slice_mut(s![.., 0..n_kernel])
             .assign(&center_kernel_design);
         center_design.slice_mut(s![.., n_kernel..]).assign(&poly);
-        let gram = symmetrize_penalty(&fast_ata(&center_design));
+        let gram = symmetrize(&fast_ata(&center_design));
         let mut trend_frame = Array2::<f64>::zeros((center_design.ncols(), poly.ncols() - 1));
         for column in 1..poly.ncols() {
             trend_frame[[n_kernel + column, column - 1]] = 1.0;
@@ -645,7 +645,7 @@ mod native_penalty_tests {
         // (1) The shipped block is exactly the complementary metric ridge
         // `R = N(NᵀGN)Nᵀ`.
         let trend_metric = trend_frame.t().dot(&gram).dot(&trend_frame);
-        let reference = symmetrize_penalty(&fast_abt(
+        let reference = symmetrize(&fast_abt(
             &fast_ab(&trend_frame, &trend_metric),
             &trend_frame,
         ));

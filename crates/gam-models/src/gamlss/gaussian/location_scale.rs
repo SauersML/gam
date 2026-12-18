@@ -13,11 +13,6 @@ pub struct GaussianLocationScaleFamily {
     /// σ = b + exp(η): the Sheppard bound δ/√12 of the response's measurement
     /// resolution δ (`gaussian_resolution_sigma_floor`).
     pub sigma_floor: f64,
-    /// Resource policy threaded into PsiDesignMap construction (and any other
-    /// per-call materialization decision) made during exact-Newton joint psi
-    /// derivative evaluation. Defaults to `ResourcePolicy::default_library()`
-    /// when the family is built without an explicit policy.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Cached per-observation row scalars keyed by the FULL `(η_μ, η_logσ)`
     /// predictor pair the scalars were computed at. The row scalars are a
     /// deterministic function of `(η_μ, η_logσ)` (plus the fixed `y`/`weights`),
@@ -39,7 +34,6 @@ impl Clone for GaussianLocationScaleFamily {
             mu_design: self.mu_design.clone(),
             log_sigma_design: self.log_sigma_design.clone(),
             sigma_floor: self.sigma_floor,
-            policy: self.policy.clone(),
             cached_row_scalars: std::sync::RwLock::new(
                 self.cached_row_scalars
                     .read()

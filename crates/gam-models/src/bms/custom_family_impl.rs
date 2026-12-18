@@ -23,13 +23,6 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BernoulliMargi
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         self.expected_information_specs_match(specs)?;
-        if self.residual_active() {
-            // The residual row kernel derives its channels from the canonical
-            // jet lowering, which stops at the fourth order; the order-five
-            // contraction this term needs has no generic lowering. `None` keeps
-            // the released value-only Jeffreys semantics for an armed fit.
-            return Ok(None);
-        }
         let slots = [d_beta_u_flat, d_beta_v_flat].map(InformationSlot::Coefficients);
         self.expected_information_all_axes(block_states, &slots, None).map(Some)
     }
@@ -362,11 +355,13 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
     }
 
     /// The expected information's third coefficient derivative on every row: one
-    /// contracted row fourth per row, rigid or flexible.
+    /// contracted row fourth per row, rigid or flexible. The residual repair block's prior
+    /// reads the observed Hessian, whose third derivative is the likelihood's fifth, and its
+    /// row kernel stops at the fourth: the outer search of such a fit runs on the gradient.
     fn jeffreys_third_information_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        Some(self)
+        if self.residual_active() { None } else { Some(self) }
     }
 
     /// `∇²_β tr(W·I(β))` of the expected information for a caller-supplied full-joint

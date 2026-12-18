@@ -5,10 +5,8 @@ use gam::families::inference::summary_text::render_summary_text;
 use gam_predict::model_report::saved_model_report;
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
-    validate_positive_optional_usize("--samples", args.samples)?;
     let model = load_formula_model(&args.model, "sample")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
-    require_dataset_rows("sample", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
     let training_headers = model.training_headers.as_ref();
     let default = SamplingConfig::default();
@@ -100,7 +98,6 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     // A weighted fit draws each row at its own weight, so the weight column is an input here.
     let weight_column = model.weight_column.clone();
     let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
-    require_dataset_rows("generate", &args.data, ds.values.nrows())?;
     let spec = gam_predict::generative_spec_for_saved_model(&model, &ds)?;
 
     let seed = args.seed.unwrap_or(42);
@@ -159,14 +156,8 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
 
 pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
     let model = load_formula_model(&args.model, "report")?;
-    let table = match args.data.as_ref() {
-        Some(path) => {
-            let table = load_datasetwith_model_schema_for_diagnostics(path, &model)?;
-            require_dataset_rows("report", path, table.values.nrows())?;
-            Some(table)
-        }
-        None => None,
-    };
+    let load = |path| load_datasetwith_model_schema_for_diagnostics(path, &model);
+    let table = args.data.as_deref().map(load).transpose()?;
     let label = args.model.display().to_string();
     let input = saved_model_report(&model, label, table.as_ref())?;
     let out = report::write_report(&input, args.out.as_deref(), &args.model)?;
