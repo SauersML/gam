@@ -1669,8 +1669,8 @@ impl crate::custom_family::JeffreysAxisContractions for SurvivalLocationScaleFam
     }
 }
 
-/// The joint Hessian's derivatives along many directions at one β: the geometry and the scale are
-/// computed once.
+/// The joint Hessian and its derivatives along many directions at one β: the geometry and the scale
+/// are computed once.
 struct SurvivalLocationScaleExactNewtonJointHessianWorkspace {
     family: SurvivalLocationScaleFamily,
     dynamic: SurvivalDynamicGeometry,
@@ -1678,6 +1678,10 @@ struct SurvivalLocationScaleExactNewtonJointHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointHessianWorkspace {
+    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
+        self.family.joint_hessian(&self.dynamic, 0.0).map(Some)
+    }
+
     fn directional_derivative(
         &self,
         d_beta_flat: &Array1<f64>,

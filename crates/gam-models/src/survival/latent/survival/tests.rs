@@ -3888,7 +3888,7 @@
     ///
     /// and the two halves of that numerator are produced by DIFFERENT family
     /// hooks. `old_objective` is built from `current_log_likelihood`, which
-    /// `load_joint_gradient_evaluation` reads off
+    /// the joint solver reads off
     /// `exact_newton_joint_gradient_evaluation`; `trial_objective` is built from
     /// `log_likelihood_only`, which the line search calls at `β + δ`. Writing
     /// `b(β) = ℓ_accept(β) − ℓ_gradient(β)` for the gap between them,

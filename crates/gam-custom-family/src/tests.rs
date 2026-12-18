@@ -899,11 +899,6 @@ impl CustomFamily for DeclaredDenseQuarticWorkspaceFamily {
             non_finite: self.consumed_non_finite,
         })))
     }
-
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_specs_consistent(specs, "declared-dense quartic coefficient HVP availability");
-        true
-    }
 }
 
 fn declared_dense_quartic_family(consumed_non_finite: bool) -> DeclaredDenseQuarticWorkspaceFamily {
