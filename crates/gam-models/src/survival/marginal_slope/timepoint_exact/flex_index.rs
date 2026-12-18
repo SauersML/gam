@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::bms::deviation_runtime::LocalPolynomial;
+use gam_math::special::logaddexp;
 use crate::latent_anchor::{
     LogTailResidual, anchor_residual_rounding, smaller_tail_log_target, solve_log_tail_root,
 };
@@ -202,7 +203,8 @@ impl FlexIndex<'_> {
     }
 
     /// Visits the pieces of `E[Φ(sign·η(Z))]` at the intercept `a`, in the order of the score. A cell's
-    /// nodes integrate `φ(z)·φ(η)` times a polynomial of degree `degree` at most.
+    /// nodes integrate `φ(z)·φ(η)` times a polynomial of degree `degree` at most. Returns the log of
+    /// a bound on the mass that the cells' windows leave out.
     pub(super) fn for_each_piece(
         &self,
         law: CalibrationLaw<'_>,
@@ -210,14 +212,14 @@ impl FlexIndex<'_> {
         sign: f64,
         degree: usize,
         mut visit: impl FnMut(Piece<'_>) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<f64, String> {
         let (mean, sd) = match law {
             CalibrationLaw::Finite(grid) => {
                 for (&z, &log_weight) in grid.nodes.iter().zip(grid.log_weights) {
                     let (warp, link) = self.spans(a, z)?;
                     visit(Piece { probe: z, warp, link, edge: None, nodes: &[(z, log_weight)] })?;
                 }
-                return Ok(());
+                return Ok(f64::NEG_INFINITY);
             }
             CalibrationLaw::Gaussian { mean, sd } => (mean, sd),
         };
@@ -232,6 +234,7 @@ impl FlexIndex<'_> {
         edges.sort_by(f64::total_cmp);
         edges.dedup();
         let mut nodes = Vec::new();
+        let mut log_dropped = f64::NEG_INFINITY;
         for cell in edges.windows(2) {
             let ends = [(cell[0] - mean) / sd, (cell[1] - mean) / sd];
             // Narrower than one unit in the last place of the standard axis.
@@ -242,39 +245,32 @@ impl FlexIndex<'_> {
             let (warp, link) = self.spans(a, probe)?;
             let index = self.polynomial(a, mean, sd, &warp, &link).map(|c| sign * c);
             nodes.clear();
-            exact_kernel::visit_polynomial_log_quadrature(ends, index, degree, |t, weight| {
-                nodes.push((mean + sd * t, weight));
-            })?;
+            let dropped =
+                exact_kernel::visit_polynomial_log_quadrature(ends, index, degree, |t, weight| {
+                    nodes.push((mean + sd * t, weight));
+                })?;
+            log_dropped = logaddexp(log_dropped, dropped);
             let edge = cell[0].is_finite().then_some(cell[0]);
             visit(Piece { probe, warp, link, edge, nodes: &nodes })?;
         }
-        Ok(())
+        Ok(log_dropped)
     }
 
-    /// The terms whose rounding a sum by pieces accumulates.
-    pub(crate) fn summed_terms(&self, law: CalibrationLaw<'_>) -> usize {
-        let breaks = |deviation: Option<Deviation<'_>>| {
-            deviation.map_or(0, |(runtime, _)| runtime.breakpoints().len())
-        };
-        match law {
-            CalibrationLaw::Finite(grid) => grid.len(),
-            CalibrationLaw::Gaussian { .. } => {
-                breaks(self.warp) + breaks(self.link) + 1 + exact_kernel::TERMINAL_GL_ORDER
-            }
-        }
-    }
-
-    /// `[ln T, T_a/T, T_aa/T, T_b/T]` of `T = E[Φ(sign·η(Z))]` at the intercept `a`: the marginal
+    /// `[ln T, T_a/T, T_aa/T, T_b/T, r]` of `T = E[Φ(sign·η(Z))]` at the intercept `a`: the marginal
     /// failure for `sign = 1` and the marginal survival for `sign = −1`. Every term is a positive
-    /// probability, so nothing subtracts probabilities near one.
+    /// probability, so nothing subtracts probabilities near one. `r` bounds the relative error of
+    /// `T` as a sum: the rounding of the longest piece and of the pieces' sum, and the mass that the
+    /// windows leave out.
     pub(crate) fn log_tail(
         &self,
         law: CalibrationLaw<'_>,
         a: f64,
         sign: f64,
-    ) -> Result<[f64; 4], String> {
+    ) -> Result<[f64; 5], String> {
         let mut total = ScaledSum::ZERO;
-        self.for_each_piece(law, a, sign, TAIL_DEGREE, |piece| {
+        let (mut pieces, mut longest) = (0_usize, 0_usize);
+        let log_dropped = self.for_each_piece(law, a, sign, TAIL_DEGREE, |piece| {
+            (pieces, longest) = (pieces + 1, longest.max(piece.nodes.len()));
             let mut sum = ScaledSum::ZERO;
             for &(z, log_weight) in piece.nodes {
                 let [eta, eta_a, eta_b, eta_aa] = self.on_spans(a, z, &piece.warp, &piece.link);
@@ -298,7 +294,12 @@ impl FlexIndex<'_> {
             ));
         }
         let [by_a, by_aa, by_b] = slopes.map(|slope| slope / tail);
-        Ok([log_tail, by_a, by_aa, by_b])
+        let dropped = if log_dropped == f64::NEG_INFINITY {
+            0.0
+        } else {
+            (log_dropped - log_tail).exp()
+        };
+        Ok([log_tail, by_a, by_aa, by_b, f64::EPSILON * (pieces + longest) as f64 + dropped])
     }
 
     /// `T`'s derivatives over `T` at the fixed intercept `a`, in the coefficients of the score warp,
@@ -340,7 +341,7 @@ impl FlexIndex<'_> {
         let survival_side = q >= 0.0;
         let sign = if survival_side { -1.0 } else { 1.0 };
         let log_target = smaller_tail_log_target(q);
-        let rounding = anchor_residual_rounding(log_target, self.summed_terms(law));
+        let logarithms = anchor_residual_rounding(log_target, 0);
         // The last evaluation: the root is at most one step from it, short enough for the slope to
         // follow to rounding.
         let (mut last, mut slope, mut curvature) = (start, 0.0, 0.0);
@@ -348,9 +349,9 @@ impl FlexIndex<'_> {
             start,
             survival_side,
             |a| {
-                let [log_tail, by_a, by_aa, _] = self.log_tail(law, a, sign)?;
+                let [log_tail, by_a, by_aa, _, summed] = self.log_tail(law, a, sign)?;
                 (last, slope, curvature) = (a, by_a, by_aa - by_a * by_a);
-                let value = log_tail - log_target;
+                let (value, rounding) = (log_tail - log_target, logarithms + summed);
                 Ok(LogTailResidual { value, first: slope, second: curvature, rounding })
             },
             "a flexible row's intercept",
