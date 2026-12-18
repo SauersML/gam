@@ -3299,7 +3299,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             }
             if matches!(eval_mode, EvalMode::ValueGradientHessian)
                 && analytic_joint_hessian_available
-                && !selection.result.outer_hessian.is_analytic()
+                && selection.result.outer_hessian.is_none()
             {
                 return Err("exact bernoulli marginal-slope joint [rho, psi] objective did not return an outer Hessian"
                             .to_string().into());

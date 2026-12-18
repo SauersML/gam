@@ -29,10 +29,7 @@ pub(crate) fn outerobjectivegradienthessian<F: CustomFamily + Clone + Send + Syn
     Ok((
         result.objective,
         result.gradient,
-        result
-            .outer_hessian
-            .materialize_dense()
-            .map_err(|error| error.to_string())?,
+        result.outer_hessian,
         result.warm_start,
     ))
 }

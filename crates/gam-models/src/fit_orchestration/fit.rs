@@ -1875,7 +1875,7 @@ fn optimize_survival_transformation_smoothing(
     // Prices the average over the baseline's total rise instead of one mode (#4593).
     averaged: Option<&RiseAverage>,
 ) -> Result<Option<SurvivalSmoothingSelection>, FitFailure> {
-    use gam_problem::{Derivative, HessianValue, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
     // One outer coordinate per penalty block: every block is REML-selected.
     let num_smoothing = penalty_blocks.len();
@@ -1988,7 +1988,7 @@ fn optimize_survival_transformation_smoothing(
     // λ, re-run the constrained inner PIRLS, and evaluate the unified survival
     // LAML. A line-search value probe discards any gradient, so it asks for none.
     let eval_at = |rho_smooth: &Array1<f64>, order: OuterEvalOrder| -> Result<
-        (f64, Option<Array1<f64>>, HessianValue),
+        (f64, Option<Array1<f64>>, Option<Array2<f64>>),
         gam_solve::estimate::EstimationError,
     > {
         if let Some(averaged) = averaged {
@@ -2007,13 +2007,13 @@ fn optimize_survival_transformation_smoothing(
                 warm_beta.borrow_mut().clone_from(cached_beta);
                 match (wants_hessian, wants_gradient, cached_grad) {
                     (false, false, _) => {
-                        return Ok((*cached_cost, None, HessianValue::Unavailable));
+                        return Ok((*cached_cost, None, None));
                     }
                     (false, true, Some(gradient)) => {
                         return Ok((
                             *cached_cost,
                             Some(gradient.clone()),
-                            HessianValue::Unavailable,
+                            None,
                         ));
                     }
                     _ => Some(cached_beta.clone()),
@@ -2213,7 +2213,7 @@ fn optimize_survival_transformation_smoothing(
         // positive-definite secant model built along six coupled log-λ
         // coordinates, several near a λ → ∞ null-space rail, is not the
         // curvature the certificate judges. The exact Hessian is.
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(lower.clone(), upper.clone())
         .with_initial_rho(start_rho);
     let mut obj = problem.build_objective_with_eval_order(

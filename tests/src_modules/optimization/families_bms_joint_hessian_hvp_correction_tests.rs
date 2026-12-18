@@ -515,19 +515,9 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
         psi_dim >= 1,
         "fixture must expose at least one spatial ψ axis"
     );
-    // #740 forces a matrix-free OPERATOR route when the contracted ψψ hook is present. That
-    // hook prices the explicit Jeffreys ψψ term from the observed `hessian_psi`, and this
-    // fixture arms BMS's Jeffreys term on the expected information, so the exact per-pair
-    // route runs and returns the dense outer Hessian (gam#2922). The finite-difference gate
-    // below checks that representation.
-    assert!(
-        matches!(&hess0, gam_problem::HessianValue::Dense(_)),
-        "an armed expected-information Jeffreys term keeps the per-pair ψψ route, got {hess0:?}"
-    );
-    let hess0_dense = hess0
-        .materialize_dense()
-        .expect("materialize outer Hessian")
-        .expect("outer Hessian over (ρ,ψ) present");
+    // This fixture arms BMS's Jeffreys term on the expected information, so the ψψ block is
+    // priced pair by pair (gam#2922).
+    let hess0_dense = hess0.expect("outer Hessian over (ρ,ψ) present");
 
     let eps = 1e-4_f64;
 

@@ -122,7 +122,7 @@ pub(crate) fn pullback_labeled_outer_eval(
             layout.initial_rho.len(),
         );
     }
-    if let gam_problem::HessianValue::Dense(hessian) = &mut result.outer_hessian {
+    if let Some(hessian) = &mut result.outer_hessian {
         *hessian = aggregate_labeled_hessian(hessian, layout)?;
     }
     result.warm_start.rho = rho.clone();

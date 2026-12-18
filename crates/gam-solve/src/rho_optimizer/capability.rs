@@ -115,11 +115,7 @@ impl OuterThetaLayout {
 #[derive(Clone, Debug)]
 pub struct OuterCapability {
     pub gradient: Derivative,
-    /// Declared shape of the analytic Hessian (or its absence). Replaces
-    /// the binary `Derivative` so the planner can route between dense
-    /// ARC and matrix-free trust-region *before* seed evaluation. See
-    /// [`DeclaredHessianForm`].
-    pub hessian: DeclaredHessianForm,
+    pub hessian: Derivative,
     /// Number of smoothing (+ any auxiliary hyper-) parameters being optimized.
     pub n_params: usize,
     /// Number of ψ (design-moving) coordinates among the extended
@@ -159,14 +155,6 @@ impl OuterCapability {
     /// True when all coordinates are penalty-like (no ψ coords).
     pub(crate) const fn all_penalty_like(&self) -> bool {
         self.psi_dim == 0
-    }
-
-    fn declared_hessian_for_planning(&self) -> Derivative {
-        if self.hessian.is_analytic() {
-            Derivative::Analytic
-        } else {
-            Derivative::Unavailable
-        }
     }
 }
 
@@ -228,21 +216,6 @@ impl std::fmt::Display for OuterPlan {
     }
 }
 
-impl OuterPlan {
-    /// Stable, grep-friendly routing token for large-scale/log regression
-    /// assertions. Emits `solver=<Solver>;hessian=<Source>;matrix-free=<bool>`.
-    /// Planning alone does not prove the runtime Hessian representation;
-    /// matrix-free routing is decided after the seed evaluation returns an
-    /// operator Hessian, so the static plan token reports `false`.
-    pub(crate) fn routing_log_line(&self) -> String {
-        let matrix_free = false;
-        format!(
-            "solver={:?};hessian={:?};matrix-free={}",
-            self.solver, self.hessian_source, matrix_free
-        )
-    }
-}
-
 /// Select the outer optimization strategy from the declared capability.
 ///
 /// This is a pure function with no side effects. All policy lives here.
@@ -251,7 +224,7 @@ pub fn plan(cap: &OuterCapability) -> OuterPlan {
     use HessianSource as H;
     use Solver as S;
 
-    match (cap.gradient, cap.declared_hessian_for_planning()) {
+    match (cap.gradient, cap.hessian) {
         (D::Analytic, D::Analytic) if cap.prefer_gradient_only => OuterPlan {
             solver: S::Bfgs,
             hessian_source: H::BfgsApprox,
@@ -293,12 +266,11 @@ pub(crate) fn log_plan(context: &str, cap: &OuterCapability, the_plan: &OuterPla
     // and why. That information is otherwise inferred only from the per-iter
     // log tag prefix once the loop has started.
     log::debug!(
-        "[OUTER] {context}: n_params={}, gradient={:?}, hessian={:?} -> {} [{}]{hess_warning}",
+        "[OUTER] {context}: n_params={}, gradient={:?}, hessian={:?} -> {}{hess_warning}",
         cap.n_params,
         cap.gradient,
         cap.hessian,
         the_plan,
-        the_plan.routing_log_line(),
     );
 }
 
@@ -331,7 +303,7 @@ pub(crate) fn automatic_fallback_attempts(cap: &OuterCapability) -> Vec<OuterCap
     // multinomial refit presents along its search path (#2627).
     if cap.prefer_gradient_only
         && cap.gradient == Derivative::Analytic
-        && cap.declared_hessian_for_planning() == Derivative::Analytic
+        && cap.hessian == Derivative::Analytic
     {
         let mut exact_curvature = cap.clone();
         exact_curvature.prefer_gradient_only = false;
@@ -358,7 +330,7 @@ pub(crate) fn primary_capability_for_config(
     if config.curvature_search_latched
         && cap.prefer_gradient_only
         && cap.gradient == Derivative::Analytic
-        && cap.declared_hessian_for_planning() == Derivative::Analytic
+        && cap.hessian == Derivative::Analytic
     {
         // A positive-definite secant model cannot follow the negative curvature
         // the mint just measured, and restarted inside its own gradient band it

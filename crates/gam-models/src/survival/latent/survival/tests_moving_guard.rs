@@ -151,8 +151,6 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
     let base = evaluate(&theta, EvalMode::ValueGradientHessian);
     let hessian = base
         .outer_hessian
-        .materialize_dense()
-        .expect("dense outer Hessian")
         .expect("the chart axes carry an exact outer Hessian");
     let h = 1e-3;
     for axis in 0..theta.len() {

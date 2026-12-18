@@ -176,12 +176,8 @@ pub use psi_terms::{
 };
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
-    DeclaredHessianForm,
     Derivative,
     EfsEval,
-    HessianMaterialization,
-    HessianOperator,
-    HessianValue,
     ObjectiveEvalError,
     OuterEval,
     OuterEvalOrder,

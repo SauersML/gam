@@ -49,7 +49,7 @@ fn certificate_attests_consistent_quadratic() {
     let grad_center = center.clone();
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![2.0, 2.0]);
     let mut obj = problem.build_objective(
         (),
@@ -62,7 +62,7 @@ fn certificate_attests_consistent_quadratic() {
             Ok(OuterEval {
                 cost: 0.5 * d.dot(&d),
                 gradient: d,
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -110,7 +110,7 @@ fn closure_objective_default_order_dispatch_preserves_value_lane() {
                 Ok(OuterEval {
                     cost: 11.0,
                     gradient: Array1::ones(rho.len()),
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             }
@@ -143,7 +143,7 @@ fn closure_objective_default_order_dispatch_preserves_value_lane() {
 fn analytic_hessian_candidate_screening_requires_only_first_order_evidence_2414() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense);
+        .with_hessian(Derivative::Analytic);
     let mut objective = problem.build_objective_with_eval_order(
         Vec::<OuterEvalOrder>::new(),
         |_, _: &Array1<f64>| Ok(0.0),
@@ -157,13 +157,13 @@ fn analytic_hessian_candidate_screening_requires_only_first_order_evidence_2414(
                 OuterEvalOrder::ValueAndGradient => OuterEval {
                     cost: 0.0,
                     gradient: array![0.0],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 },
                 OuterEvalOrder::ValueGradientHessian => OuterEval {
                     cost: 0.0,
                     gradient: array![0.0],
-                    hessian: HessianValue::Dense(array![[1.0]]),
+                    hessian: Some(array![[1.0]]),
                     inner_beta_hint: None,
                 },
             })
@@ -216,7 +216,7 @@ fn terminal_certification_does_not_change_outer_solution() {
     let center = array![0.25];
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![1.5])
         .with_problem_size(8, 3);
     let config = problem.config();
@@ -237,7 +237,7 @@ fn terminal_certification_does_not_change_outer_solution() {
                 Ok(OuterEval {
                     cost: 0.5 * d.dot(&d),
                     gradient: d,
-                    hessian: HessianValue::Dense(array![[1.0]]),
+                    hessian: Some(array![[1.0]]),
                     inner_beta_hint: None,
                 })
             }
@@ -261,7 +261,7 @@ fn terminal_certification_does_not_change_outer_solution() {
                 Ok(OuterEval {
                     cost: 0.5 * d.dot(&d),
                     gradient: d,
-                    hessian: HessianValue::Dense(array![[1.0]]),
+                    hessian: Some(array![[1.0]]),
                     inner_beta_hint: None,
                 })
             }
@@ -296,7 +296,7 @@ fn certificate_flags_value_gradient_desync() {
     let wrong_center_for_eval = wrong_center.clone();
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![1.0, 1.0]);
     // eval(): a self-consistent but WRONG world (shifted center) so the
     // line search accepts steps and BFGS converges to wrong_center.
@@ -312,7 +312,7 @@ fn certificate_flags_value_gradient_desync() {
             Ok(OuterEval {
                 cost: 0.5 * d.dot(&d),
                 gradient: d,
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -418,7 +418,7 @@ fn audit_at_railed_optimum(
     let slope = value_slope_railed;
     let mut obj = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| {
@@ -430,7 +430,7 @@ fn audit_at_railed_optimum(
                 Ok(OuterEval {
                     cost: 0.5 * rho[0] * rho[0] + slope * rho[1],
                     gradient: array![rho[0], slope],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             },
@@ -509,7 +509,7 @@ fn a_certificate_at_an_edge_states_its_values_rounding() {
     let cost = |rho: &Array1<f64>| 1.0 + (-rho[0]).exp() + 0.5 * rho[1] * rho[1];
     let mut obj = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
@@ -518,7 +518,7 @@ fn a_certificate_at_an_edge_states_its_values_rounding() {
                 Ok(OuterEval {
                     cost: cost(rho),
                     gradient: array![-tail, rho[1]],
-                    hessian: HessianValue::Dense(array![[tail, 0.0], [0.0, 1.0]]),
+                    hessian: Some(array![[tail, 0.0], [0.0, 1.0]]),
                     inner_beta_hint: Some(array![tail, 0.0]),
                 })
             },
@@ -564,7 +564,7 @@ fn active_set_reduction_freezes_a_railed_coordinate_when_the_interior_is_unpolis
     let a = 1.0_f64;
     let mut obj = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(a * (-rho[0]).exp() + 0.5 * rho[1] * rho[1]),
@@ -573,7 +573,7 @@ fn active_set_reduction_freezes_a_railed_coordinate_when_the_interior_is_unpolis
                 Ok(OuterEval {
                     cost: a * e0 + 0.5 * rho[1] * rho[1],
                     gradient: array![-a * e0, rho[1]],
-                    hessian: HessianValue::Dense(array![[a * e0, 0.0], [0.0, 1.0]]),
+                    hessian: Some(array![[a * e0, 0.0], [0.0, 1.0]]),
                     inner_beta_hint: Some(array![e0, 0.0]),
                 })
             },
@@ -650,7 +650,7 @@ fn active_set_reduction_leaves_an_inward_railed_coordinate_free_2454() {
     };
     let mut obj = OuterProblem::new(3)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
@@ -659,7 +659,7 @@ fn active_set_reduction_leaves_an_inward_railed_coordinate_free_2454() {
                 Ok(OuterEval {
                     cost: cost(rho),
                     gradient: array![-a * e0, rho[1] - 26.0, rho[2]],
-                    hessian: HessianValue::Dense(array![
+                    hessian: Some(array![
                         [a * e0, 0.0, 0.0],
                         [0.0, 1.0, 0.0],
                         [0.0, 0.0, 1.0],
@@ -738,14 +738,14 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         OuterEval {
             cost: AMPLITUDE * (-q + 0.5 * q * q),
             gradient: array![AMPLITUDE * (q - q * q)],
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: Some(array![q]),
         }
     };
 
     let audit_problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_bounds(
             Array1::from_elem(1, -WRONG_RAIL_FACE),
             Array1::from_elem(1, WRONG_RAIL_FACE),
@@ -782,7 +782,7 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
     // reach and certify the known interior minimum, not merely mint a vector.
     let recovery_problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_bounds(
             Array1::from_elem(1, -WRONG_RAIL_FACE),
             Array1::from_elem(1, WRONG_RAIL_FACE),
@@ -832,7 +832,7 @@ fn audit_interior_with_dense_curvature(
     };
     let mut obj = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(0.5 * rho[0] * rho[0]),
@@ -840,7 +840,7 @@ fn audit_interior_with_dense_curvature(
                 Ok(OuterEval {
                     cost: 0.5 * rho[0] * rho[0],
                     gradient: array![rho[0]],
-                    hessian: HessianValue::Dense(array![[1.0]]),
+                    hessian: Some(array![[1.0]]),
                     inner_beta_hint: None,
                 })
             },
@@ -930,7 +930,7 @@ fn standard_reml_certificate_uses_fresh_inner_state_2309() {
     let feedback = terminal_fidelity_feedback();
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_tolerance(1.0e-6)
         .with_inner_progress_feedback(feedback.clone());
     let config = problem.config();
@@ -948,7 +948,7 @@ fn standard_reml_certificate_uses_fresh_inner_state_2309() {
                 return Ok(OuterEval {
                     cost: 10.0,
                     gradient: array![0.5],
-                    hessian: HessianValue::Dense(array![[1.25e8]]),
+                    hessian: Some(array![[1.25e8]]),
                     inner_beta_hint: None,
                 });
             }
@@ -961,7 +961,7 @@ fn standard_reml_certificate_uses_fresh_inner_state_2309() {
             Ok(OuterEval {
                 cost: 10.0,
                 gradient: array![37.0],
-                hessian: HessianValue::Dense(array![[1.0]]),
+                hessian: Some(array![[1.0]]),
                 inner_beta_hint: None,
             })
         },
@@ -1013,7 +1013,7 @@ fn mixture_reml_certificate_recomputes_augmented_theta_fresh_2309() {
     let feedback = terminal_fidelity_feedback();
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_psi_dim(1)
         .with_tolerance(1.0e-6)
         .with_inner_progress_feedback(feedback.clone());
@@ -1034,7 +1034,7 @@ fn mixture_reml_certificate_recomputes_augmented_theta_fresh_2309() {
                 return Ok(OuterEval {
                     cost: 10.0,
                     gradient: array![0.0, 0.5],
-                    hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, 1.25e8]]),
+                    hessian: Some(array![[1.0, 0.0], [0.0, 1.25e8]]),
                     inner_beta_hint: None,
                 });
             }
@@ -1047,7 +1047,7 @@ fn mixture_reml_certificate_recomputes_augmented_theta_fresh_2309() {
             Ok(OuterEval {
                 cost: 10.0,
                 gradient: array![0.0, 37.0],
-                hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, 1.0]]),
+                hessian: Some(array![[1.0, 0.0], [0.0, 1.0]]),
                 inner_beta_hint: None,
             })
         },
@@ -1150,7 +1150,7 @@ fn audit_gradient_only_roundoff_residual_2269(
     // available to the final certificate.
     let mut obj = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .build_objective(
             (),
             move |_: &mut (), _: &Array1<f64>| Ok(SCORE_CHANNEL_2269),
@@ -1161,7 +1161,7 @@ fn audit_gradient_only_roundoff_residual_2269(
                 Ok(OuterEval {
                     cost: SCORE_CHANNEL_2269,
                     gradient: array![residual],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             },
@@ -1243,7 +1243,7 @@ fn certify_saturated_flat_coordinate_2299(
 ) -> Result<OuterCriterionCertificate, EstimationError> {
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_tolerance(1.0e-6);
     let config = problem.config();
     let mut obj = problem.build_objective(
@@ -1253,7 +1253,7 @@ fn certify_saturated_flat_coordinate_2299(
             Ok(OuterEval {
                 cost: saturated_flat_cost_2299(real_slope, rho),
                 gradient: array![rho[0], SATURATED_FLAT_SLOPE_2299],
-                hessian: HessianValue::Dense(array![[1.0, 0.0], [0.0, 0.0]]),
+                hessian: Some(array![[1.0, 0.0], [0.0, 0.0]]),
                 inner_beta_hint: None,
             })
         },
@@ -1366,105 +1366,11 @@ fn certificate_full_space_unchanged_when_nothing_railed() {
 // coverage now lives upstream as
 // `opt::tests::gradient_tolerance_relative_to_cost_matches_textbook_form`.
 
-struct FailingSeedMaterializationOperator {
-    dim: usize,
-}
-
-impl HessianOperator for FailingSeedMaterializationOperator {
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn apply_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<(), ObjectiveEvalError> {
-        out.assign(v);
-        Ok(())
-    }
-
-    fn materialization(&self) -> HessianMaterialization {
-        HessianMaterialization::Explicit
-    }
-
-    fn materialize_dense(&self) -> Result<Array2<f64>, ObjectiveEvalError> {
-        Err(ObjectiveEvalError::fatal("seed materialization failed"))
-    }
-}
-
-#[test]
-fn materialize_dense_uses_single_batched_apply_mat() {
-    struct BatchedOnlyHessian {
-        matrix: Array2<f64>,
-        apply_calls: Arc<AtomicUsize>,
-        apply_mat_calls: Arc<AtomicUsize>,
-        rhs_columns: Arc<AtomicUsize>,
-    }
-
-    impl HessianOperator for BatchedOnlyHessian {
-        fn dim(&self) -> usize {
-            self.matrix.nrows()
-        }
-
-        fn apply_into(
-            &self,
-            v: &Array1<f64>,
-            out: &mut Array1<f64>,
-        ) -> Result<(), ObjectiveEvalError> {
-            self.apply_calls.fetch_add(1, Ordering::Relaxed);
-            out.assign(&self.matrix.dot(v));
-            Ok(())
-        }
-
-        fn apply_mat(
-            &self,
-            factor: ArrayView2<'_, f64>,
-        ) -> Result<Array2<f64>, ObjectiveEvalError> {
-            self.apply_mat_calls.fetch_add(1, Ordering::Relaxed);
-            self.rhs_columns
-                .fetch_add(factor.ncols(), Ordering::Relaxed);
-            Ok(self.matrix.dot(&factor))
-        }
-
-        fn materialization(&self) -> HessianMaterialization {
-            HessianMaterialization::BatchedHvp
-        }
-    }
-
-    let apply_calls = Arc::new(AtomicUsize::new(0));
-    let apply_mat_calls = Arc::new(AtomicUsize::new(0));
-    let rhs_columns = Arc::new(AtomicUsize::new(0));
-    let op = BatchedOnlyHessian {
-        matrix: array![[2.0, 0.25, -0.5], [0.5, 3.0, 1.0], [-0.25, 2.0, 4.0]],
-        apply_calls: Arc::clone(&apply_calls),
-        apply_mat_calls: Arc::clone(&apply_mat_calls),
-        rhs_columns: Arc::clone(&rhs_columns),
-    };
-
-    let dense = op
-        .materialize_dense()
-        .expect("batched dense materialization");
-    let expected = array![[2.0, 0.375, -0.375], [0.375, 3.0, 1.5], [-0.375, 1.5, 4.0]];
-    assert_eq!(dense, expected);
-    assert_eq!(
-        apply_mat_calls.load(Ordering::Relaxed),
-        1,
-        "dense materialization must batch all identity columns into one apply_mat call"
-    );
-    assert_eq!(
-        rhs_columns.load(Ordering::Relaxed),
-        3,
-        "the single batched materialization call must include every identity RHS"
-    );
-    assert_eq!(
-        apply_calls.load(Ordering::Relaxed),
-        0,
-        "operators with batched apply_mat must not be probed column-by-column"
-    );
-}
-
 #[test]
 fn plan_analytic_hessian_selects_arc() {
     let cap = OuterCapability {
         gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Either,
+        hessian: Derivative::Analytic,
         n_params: 3,
         psi_dim: 0,
         fixed_point_available: false,
@@ -1480,7 +1386,7 @@ fn plan_analytic_hessian_selects_arc() {
 fn plan_reserves_analytic_hessian_for_terminal_certificate_2359() {
     let cap = OuterCapability {
         gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Either,
+        hessian: Derivative::Analytic,
         n_params: 3,
         psi_dim: 1,
         fixed_point_available: true,
@@ -1496,7 +1402,7 @@ fn plan_reserves_analytic_hessian_for_terminal_certificate_2359() {
 fn plan_no_hessian_few_params_selects_bfgs() {
     let cap = OuterCapability {
         gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Unavailable,
+        hessian: Derivative::Unavailable,
         n_params: 3,
         psi_dim: 0,
         fixed_point_available: false,
@@ -1512,7 +1418,7 @@ fn plan_no_hessian_few_params_selects_bfgs() {
 fn plan_no_hessian_many_params_selects_bfgs() {
     let cap = OuterCapability {
         gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Unavailable,
+        hessian: Derivative::Unavailable,
         n_params: 12,
         psi_dim: 0,
         fixed_point_available: false,
@@ -1533,7 +1439,7 @@ fn plan_cost_only_few_params_fails_loudly_with_bfgs() {
     // design, a cost-only objective has no working primary.
     let cap = OuterCapability {
         gradient: Derivative::Unavailable,
-        hessian: DeclaredHessianForm::Unavailable,
+        hessian: Derivative::Unavailable,
         n_params: 5,
         psi_dim: 0,
         fixed_point_available: false,
@@ -1550,7 +1456,7 @@ fn plan_no_gradient_with_declared_hessian_stays_bfgs() {
     // Bfgs reject-with-context path.
     let cap = OuterCapability {
         gradient: Derivative::Unavailable,
-        hessian: DeclaredHessianForm::Either,
+        hessian: Derivative::Analytic,
         n_params: 4,
         psi_dim: 0,
         fixed_point_available: false,
@@ -1563,23 +1469,10 @@ fn plan_no_gradient_with_declared_hessian_stays_bfgs() {
 }
 
 #[test]
-fn hessian_result_reports_analytic_variant() {
-    let h = Array2::<f64>::eye(3);
-    let result = HessianValue::Dense(h.clone());
-    assert!(result.is_analytic());
-    match result {
-        HessianValue::Dense(extracted) => assert_eq!(extracted, h),
-        HessianValue::Operator(_) | HessianValue::Unavailable => {
-            panic!("expected dense analytic Hessian")
-        }
-    }
-}
-
-#[test]
 fn zero_params_selects_arc() {
     let cap = OuterCapability {
         gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Either,
+        hessian: Derivative::Analytic,
         n_params: 0,
         psi_dim: 0,
         fixed_point_available: false,
@@ -1597,7 +1490,7 @@ fn closure_objective_delegates() {
         state: 42_i32,
         cap: OuterCapability {
             gradient: Derivative::Analytic,
-            hessian: DeclaredHessianForm::Unavailable,
+            hessian: Derivative::Unavailable,
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
@@ -1609,7 +1502,7 @@ fn closure_objective_delegates() {
             Ok(OuterEval {
                 cost: 1.0,
                 gradient: Array1::zeros(1),
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -1638,7 +1531,7 @@ fn closure_objective_seed_inner_state_delegates_when_hook_present() {
         state: Vec::<f64>::new(),
         cap: OuterCapability {
             gradient: Derivative::Analytic,
-            hessian: DeclaredHessianForm::Unavailable,
+            hessian: Derivative::Unavailable,
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
@@ -1650,7 +1543,7 @@ fn closure_objective_seed_inner_state_delegates_when_hook_present() {
             Ok(OuterEval {
                 cost: 0.0,
                 gradient: Array1::zeros(1),
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -1688,7 +1581,7 @@ fn writable_inner_seed_hook_does_not_authorize_off_target_evaluations() {
     let literal_seed = array![0.375];
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(literal_seed.clone())
         .with_bounds(array![-8.0], array![8.0])
         .with_max_iter(1);
@@ -1708,7 +1601,7 @@ fn writable_inner_seed_hook_does_not_authorize_off_target_evaluations() {
                 Ok(OuterEval {
                     cost: 0.5 * delta * delta,
                     gradient: array![delta],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: Some(array![11.0]),
                 })
             },
@@ -1756,7 +1649,7 @@ fn auxiliary_psi_is_never_synthetically_oversmoothed() {
     let literal_seed = array![0.25, -1.75];
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_psi_dim(1)
         .with_initial_rho(literal_seed.clone())
         .with_bounds(array![-8.0, -8.0], array![8.0, 8.0])
@@ -1777,7 +1670,7 @@ fn auxiliary_psi_is_never_synthetically_oversmoothed() {
                 Ok(OuterEval {
                     cost: 0.5 * delta.dot(&delta),
                     gradient: delta,
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: Some(array![7.0]),
                 })
             },
@@ -1811,7 +1704,7 @@ fn run_bfgs_mode_aware_eval_skips_hessian_work() {
     let seen_orders = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![1.0])
         .with_max_iter(1);
     let mut obj = problem.build_objective_with_eval_order(
@@ -1829,7 +1722,7 @@ fn run_bfgs_mode_aware_eval_skips_hessian_work() {
                 Ok(OuterEval {
                     cost: theta[0] * theta[0],
                     gradient: array![2.0 * theta[0]],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             }
@@ -1867,7 +1760,7 @@ fn optimize_three_certify_four_exactly_once_at_mint_2359() {
     let seen_orders = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(true)
         .with_initial_rho(array![0.0])
         .with_max_iter(1);
@@ -1888,10 +1781,10 @@ fn optimize_three_certify_four_exactly_once_at_mint_2359() {
                     gradient: array![2.0 * theta[0]],
                     hessian: match order {
                         OuterEvalOrder::ValueGradientHessian => {
-                            HessianValue::Dense(array![[2.0]])
+                            Some(array![[2.0]])
                         }
                         OuterEvalOrder::Value | OuterEvalOrder::ValueAndGradient => {
-                            HessianValue::Unavailable
+                            None
                         }
                     },
                     inner_beta_hint: None,
@@ -1955,7 +1848,7 @@ fn certify_four_spends_order_four_once_and_prices_the_curvature_against_the_crit
     let fourth_order_calls = Arc::new(AtomicUsize::new(0));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(true)
         .with_initial_rho(array![0.0])
         .with_max_iter(1);
@@ -1972,9 +1865,9 @@ fn certify_four_spends_order_four_once_and_prices_the_curvature_against_the_crit
             move |_: &mut (), theta: &Array1<f64>, order: OuterEvalOrder| {
                 let hessian = if order == OuterEvalOrder::ValueGradientHessian {
                     fourth_order_calls.fetch_add(1, Ordering::Relaxed);
-                    HessianValue::Dense(array![[-1.0]])
+                    Some(array![[-1.0]])
                 } else {
-                    HessianValue::Unavailable
+                    None
                 };
                 Ok(OuterEval {
                     cost: 1.0 + theta[0] * theta[0],
@@ -2051,7 +1944,7 @@ fn first_order_bridge_keeps_true_gradient_on_repeated_flat_cost() {
     let eval_calls = Arc::new(AtomicUsize::new(0));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable);
+        .with_hessian(Derivative::Unavailable);
     let mut obj = problem.build_objective(
         (),
         |_: &mut (), _: &Array1<f64>| Ok(1000.0),
@@ -2067,7 +1960,7 @@ fn first_order_bridge_keeps_true_gradient_on_repeated_flat_cost() {
                 Ok(OuterEval {
                     cost,
                     gradient: array![4.0],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             }
@@ -2112,7 +2005,7 @@ fn outer_second_order_bridge_separates_first_and_second_order_requests() {
     let seen_orders = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), theta: &Array1<f64>| Ok(theta[0] * theta[0]),
@@ -2129,9 +2022,9 @@ fn outer_second_order_bridge_separates_first_and_second_order_requests() {
                     cost: theta[0] * theta[0],
                     gradient: array![2.0 * theta[0]],
                     hessian: match order {
-                        OuterEvalOrder::Value => HessianValue::Unavailable,
-                        OuterEvalOrder::ValueAndGradient => HessianValue::Unavailable,
-                        OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[2.0]]),
+                        OuterEvalOrder::Value => None,
+                        OuterEvalOrder::ValueAndGradient => None,
+                        OuterEvalOrder::ValueGradientHessian => Some(array![[2.0]]),
                     },
                     inner_beta_hint: None,
                 })
@@ -2183,7 +2076,7 @@ fn outer_second_order_bridge_separates_first_and_second_order_requests() {
 fn outer_second_order_bridge_rejects_a_candidate_whose_row_geometry_refuses_2627() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), theta: &Array1<f64>| Ok(theta[0] * theta[0]),
@@ -2258,7 +2151,7 @@ fn outer_second_order_bridge_rejects_a_candidate_whose_row_geometry_refuses_2627
 fn outer_second_order_bridge_keeps_structural_refusals_fatal_2627() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), theta: &Array1<f64>| Ok(theta[0] * theta[0]),
@@ -2304,14 +2197,14 @@ fn outer_second_order_bridge_keeps_structural_refusals_fatal_2627() {
 
 /// Phase 1.1 — On `HessianSource::Analytic` the bridge MUST surface a
 /// fatal error rather than producing `SecondOrderSample { hessian: None }`
-/// when the runtime returns `HessianValue::Unavailable`, so the seed loop
+/// when the runtime returns `None`, so the seed loop
 /// retries, demotes, or fails loudly with the route's own diagnosis instead
 /// of opt's generic missing-Hessian refusal.
 #[test]
 fn analytic_route_unavailable_hessian_is_fatal() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), theta: &Array1<f64>| Ok(theta[0] * theta[0]),
@@ -2324,7 +2217,7 @@ fn analytic_route_unavailable_hessian_is_fatal() {
             Ok(OuterEval {
                 cost: theta[0] * theta[0],
                 gradient: array![2.0 * theta[0]],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -2571,7 +2464,7 @@ fn arc_bridge_finite_cost_stall_defers_at_bound_separation() {
     let hi = array![10.0];
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), _: &Array1<f64>| Ok(1.0),
@@ -2588,8 +2481,8 @@ fn arc_bridge_finite_cost_stall_defers_at_bound_separation() {
                 // = 1 forever, but the bound-projected residual at rho=-10 is 0.
                 gradient: array![1.0],
                 hessian: match order {
-                    OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
-                    _ => HessianValue::Unavailable,
+                    OuterEvalOrder::ValueGradientHessian => Some(array![[1.0]]),
+                    _ => None,
                 },
                 inner_beta_hint: None,
             })
@@ -2643,7 +2536,7 @@ fn the_checkpoint_follows_accepted_steps_beside_bound_pinned_coordinates() {
     let cost = |rho: &Array1<f64>| 0.5 * rho[2] * rho[2];
     let problem = OuterProblem::new(3)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective(
         (),
         move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
@@ -2651,7 +2544,7 @@ fn the_checkpoint_follows_accepted_steps_beside_bound_pinned_coordinates() {
             Ok(OuterEval {
                 cost: cost(rho),
                 gradient: array![1.0, 1.0, rho[2]],
-                hessian: HessianValue::Dense(Array2::eye(3)),
+                hessian: Some(Array2::eye(3)),
                 inner_beta_hint: None,
             })
         },
@@ -2691,7 +2584,7 @@ fn arc_bridge_finite_stall_delivers_interior_negative_curvature() {
     let point = array![0.0];
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), _: &Array1<f64>| Ok(1.0),
@@ -2705,8 +2598,8 @@ fn arc_bridge_finite_stall_delivers_interior_negative_curvature() {
                 cost: 1.0,
                 gradient: array![0.0],
                 hessian: match order {
-                    OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[-1.0]]),
-                    _ => HessianValue::Unavailable,
+                    OuterEvalOrder::ValueGradientHessian => Some(array![[-1.0]]),
+                    _ => None,
                 },
                 inner_beta_hint: None,
             })
@@ -2764,7 +2657,7 @@ fn arc_bridge_finite_stall_defers_kkt_stationary_bound_descent() {
     let step = std::cell::Cell::new(0u32);
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), _: &Array1<f64>| Ok(1.0),
@@ -2784,8 +2677,8 @@ fn arc_bridge_finite_stall_defers_kkt_stationary_bound_descent() {
                 // forever, bound-projected residual = 0 (KKT-stationary).
                 gradient: array![1.0],
                 hessian: match order {
-                    OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
-                    _ => HessianValue::Unavailable,
+                    OuterEvalOrder::ValueGradientHessian => Some(array![[1.0]]),
+                    _ => None,
                 },
                 inner_beta_hint: None,
             })
@@ -2847,7 +2740,7 @@ fn arc_bridge_cost_stall_halts_on_infeasible_separation_run() {
     let eval_idx = std::cell::Cell::new(0usize);
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let feasible_for_obj = feasible_rho.clone();
     let mut obj = problem.build_objective_with_eval_order(
         (),
@@ -2867,8 +2760,8 @@ fn arc_bridge_cost_stall_halts_on_infeasible_separation_run() {
                     cost: 1.0,
                     gradient: array![1.0e-9],
                     hessian: match order {
-                        OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
-                        _ => HessianValue::Unavailable,
+                        OuterEvalOrder::ValueGradientHessian => Some(array![[1.0]]),
+                        _ => None,
                     },
                     inner_beta_hint: None,
                 })
@@ -2956,7 +2849,7 @@ fn arc_bridge_cost_stall_halts_on_a_run_of_typed_refusals_2735() {
     let eval_idx = std::cell::Cell::new(0usize);
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let feasible_for_obj = feasible_rho.clone();
     let mut obj = problem.build_objective_with_eval_order(
         (),
@@ -2974,8 +2867,8 @@ fn arc_bridge_cost_stall_halts_on_a_run_of_typed_refusals_2735() {
                     cost: 1.0,
                     gradient: array![1.0e-9],
                     hessian: match order {
-                        OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
-                        _ => HessianValue::Unavailable,
+                        OuterEvalOrder::ValueGradientHessian => Some(array![[1.0]]),
+                        _ => None,
                     },
                     inner_beta_hint: None,
                 })
@@ -3756,7 +3649,7 @@ fn criterion_flat_halt_is_refused_by_the_ladder_not_rescued_by_a_constant_2458()
     let residual = 0.042_f64;
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_tolerance(1.0e-10)
         .with_problem_size(1_000, 1);
     let config = problem.config();
@@ -3767,7 +3660,7 @@ fn criterion_flat_halt_is_refused_by_the_ladder_not_rescued_by_a_constant_2458()
             Ok(OuterEval {
                 cost: score + residual * rho[0],
                 gradient: array![residual],
-                hessian: HessianValue::Dense(array![[0.0]]),
+                hessian: Some(array![[0.0]]),
                 inner_beta_hint: None,
             })
         },
@@ -3775,7 +3668,7 @@ fn criterion_flat_halt_is_refused_by_the_ladder_not_rescued_by_a_constant_2458()
             Ok(OuterEval {
                 cost: score + residual * rho[0],
                 gradient: array![residual],
-                hessian: HessianValue::Dense(array![[0.0]]),
+                hessian: Some(array![[0.0]]),
                 inner_beta_hint: None,
             })
         },
@@ -3867,8 +3760,6 @@ fn probe_noise_floor_capped_never_certifies_steep_point_2241() {
 // equivalent integration coverage now lives upstream as
 // `opt::tests::with_initial_sample_serves_first_call_from_cache`
 // and `opt::tests::bfgs_with_initial_sample_serves_first_call_from_cache`.
-// The fatal-on-Analytic-route contract (Phase 1.1) is still tested
-// here since it lives in gam's `build_bridge_hessian_for_source`.
 
 #[test]
 fn outer_config_default() {
@@ -3878,29 +3769,11 @@ fn outer_config_default() {
     assert!(cfg.model_domain_bounds.is_none());
 }
 
-// ----------------------------------------------------------------------
-// Routing regression tests (spec section 12).
-//
-// Post-#1 (compute-budget failure paths removed) and #2 (Hessian
-// cost-gating in custom_family.rs removed), the planner no longer
-// downgrades `(Analytic, Analytic)` to BFGS at any problem size. The
-// contract is:
-//
-//   high dense work + analytic+analytic     → ARC + Analytic
-//                                             (runtime then chooses
-//                                              operator HVP per family)
-//   high dense work + analytic + Unavailable → BFGS + BfgsApprox
-//                                             (matrix-free not advertised
-//                                              by the family — BFGS is
-//                                              still the right choice)
-//
-// `routing_log_line()` exposes a stable token that large-scale log
-// regressions in tests/bench_large_scale_runner_test.py pin against.
-// ----------------------------------------------------------------------
+// The plan follows the declared derivatives alone, whatever the problem's size.
 
 fn cap_for_routing(
     gradient: Derivative,
-    hessian: DeclaredHessianForm,
+    hessian: Derivative,
     n_params: usize,
 ) -> OuterCapability {
     OuterCapability {
@@ -3920,17 +3793,7 @@ fn routing_analytic_analytic_stays_arc_at_large_scale() {
     // aggregate `k·n·p²` cost-driven downgrade. Post-#1 the planner has
     // no scale-driven downgrade, so `(Analytic, Analytic)` must stay on
     // ARC + Analytic regardless of the problem dimensions.
-    let cap = cap_for_routing(Derivative::Analytic, DeclaredHessianForm::Either, 6);
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Arc);
-    assert_eq!(p.hessian_source, HessianSource::Analytic);
-}
-
-#[test]
-fn routing_analytic_analytic_stays_arc_at_dense_work_scale() {
-    // n=3·10⁵, p=300 used to trigger the per-inner-solve `n·p²` downgrade
-    // (`2.7·10¹⁰ ≫ 5·10⁹`). Post-#1, no work-hint API exists; ARC stays.
-    let cap = cap_for_routing(Derivative::Analytic, DeclaredHessianForm::Either, 3);
+    let cap = cap_for_routing(Derivative::Analytic, Derivative::Analytic, 6);
     let p = plan(&cap);
     assert_eq!(p.solver, Solver::Arc);
     assert_eq!(p.hessian_source, HessianSource::Analytic);
@@ -3939,8 +3802,8 @@ fn routing_analytic_analytic_stays_arc_at_dense_work_scale() {
 #[test]
 fn routing_unavailable_hessian_routes_to_bfgs() {
     // Spec section 12: when the family cannot provide a second derivative
-    // (matrix-free or otherwise), BFGS is the correct route.
-    let cap = cap_for_routing(Derivative::Analytic, DeclaredHessianForm::Unavailable, 8);
+    // BFGS is the correct route.
+    let cap = cap_for_routing(Derivative::Analytic, Derivative::Unavailable, 8);
     let p = plan(&cap);
     assert_eq!(p.solver, Solver::Bfgs);
     assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
@@ -3951,91 +3814,11 @@ fn routing_explicit_prefer_gradient_only_reserves_exact_hessian_for_mint_2359() 
     // The objective continues to declare exact curvature so terminal
     // certification can audit the selected point. The explicit lifecycle
     // policy keeps that expensive derivative order out of search.
-    let mut cap = cap_for_routing(Derivative::Analytic, DeclaredHessianForm::Either, 6);
+    let mut cap = cap_for_routing(Derivative::Analytic, Derivative::Analytic, 6);
     cap.prefer_gradient_only = true;
     let p = plan(&cap);
     assert_eq!(p.solver, Solver::Bfgs);
     assert_eq!(p.hessian_source, HessianSource::BfgsApprox);
-}
-
-#[test]
-fn routing_log_line_arc_analytic_does_not_advertise_matrix_free() {
-    // Token pinned by tests/bench_large_scale_runner_test.py. Renaming
-    // any of these substrings is a log-regression and breaks downstream
-    // grep patterns.
-    let p = OuterPlan {
-        solver: Solver::Arc,
-        hessian_source: HessianSource::Analytic,
-    };
-    let line = p.routing_log_line();
-    assert!(line.contains("solver=Arc"), "got {line}");
-    assert!(line.contains("hessian=Analytic"), "got {line}");
-    assert!(line.contains("matrix-free=false"), "got {line}");
-}
-
-#[test]
-fn routing_log_line_bfgs_reports_no_matrix_free() {
-    let p = OuterPlan {
-        solver: Solver::Bfgs,
-        hessian_source: HessianSource::BfgsApprox,
-    };
-    let line = p.routing_log_line();
-    assert!(line.contains("solver=Bfgs"), "got {line}");
-    assert!(line.contains("hessian=BfgsApprox"), "got {line}");
-    assert!(line.contains("matrix-free=false"), "got {line}");
-}
-
-// ----------------------------------------------------------------------
-// Per-family routing regression tests.
-//
-// Each family that gains matrix-free Hessian operators must, at the
-// OuterProblem build site, declare both derivatives `Analytic` so the
-// planner stays on ARC + Analytic. These tests pin that contract from
-// the planner side. The runtime's choice between dense-Hessian-assembly
-// and operator-HVPs is independent of the planner; a separate per-family
-// test (in the family's own module) should pin that.
-//
-// ----------------------------------------------------------------------
-
-#[test]
-fn routing_custom_family_gamlss_stays_on_arc_when_both_derivs_analytic() {
-    // Post-#5/#12, GAMLSS advertises matrix-free directional operators
-    // for the joint Hessian; the OuterProblem build site must declare
-    // both derivatives Analytic so ARC + Analytic stays in effect.
-    let cap = cap_for_routing(Derivative::Analytic, DeclaredHessianForm::Either, 4);
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Arc);
-    assert_eq!(p.hessian_source, HessianSource::Analytic);
-}
-
-#[test]
-fn routing_matern_iso_kappa_stays_on_arc_when_both_derivs_analytic() {
-    // Post-#7, Matern/TPS spatial κ/τ derivative drifts ship as
-    // HyperOperators; planner contract: (Analytic, Analytic) → ARC.
-    let cap = cap_for_routing(Derivative::Analytic, DeclaredHessianForm::Either, 5);
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Arc);
-    assert_eq!(p.hessian_source, HessianSource::Analytic);
-}
-
-#[test]
-fn routing_matern_iso_large_kappa_dim_stays_on_arc_with_analytic_hessian() {
-    // Spatial isotropic κ no longer declares Hessian unavailable when
-    // kappa_dim > 30.  Large κ blocks are represented by exact HVP
-    // operators at evaluation time, so the planner must keep second-order
-    // ARC instead of dropping to BFGS.
-    let cap = OuterCapability {
-        gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Either,
-        n_params: 37,
-        psi_dim: 31,
-        fixed_point_available: true,
-        prefer_gradient_only: false,
-        disable_fixed_point: false,
-    };
-    let p = plan(&cap);
-    assert_eq!(p.solver, Solver::Arc);
-    assert_eq!(p.hessian_source, HessianSource::Analytic);
 }
 
 #[test]
@@ -4050,7 +3833,7 @@ fn automatic_fallbacks_preserve_analytic_hessian_for_arc_primary() {
     // non-convergence, verbatim (#2817).
     let cap = OuterCapability {
         gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Either,
+        hessian: Derivative::Analytic,
         n_params: 12,
         psi_dim: 0,
         fixed_point_available: false,
@@ -4076,7 +3859,7 @@ fn automatic_fallbacks_escalate_a_gradient_only_primary_to_the_declared_curvatur
     // there once custom families searched gradient-only (#2627).
     let cap = OuterCapability {
         gradient: Derivative::Analytic,
-        hessian: DeclaredHessianForm::Either,
+        hessian: Derivative::Analytic,
         n_params: 12,
         psi_dim: 0,
         fixed_point_available: false,
@@ -4092,12 +3875,12 @@ fn automatic_fallbacks_escalate_a_gradient_only_primary_to_the_declared_curvatur
     );
     assert!(!attempts[0].prefer_gradient_only);
     assert_eq!(attempts[0].gradient, Derivative::Analytic);
-    assert_eq!(attempts[0].hessian, DeclaredHessianForm::Either);
+    assert_eq!(attempts[0].hessian, Derivative::Analytic);
     assert_eq!(plan(&attempts[0]).solver, Solver::Arc);
 
     // Without a declared analytic Hessian there is no curvature to escalate to.
     let undeclared = OuterCapability {
-        hessian: DeclaredHessianForm::Unavailable,
+        hessian: Derivative::Unavailable,
         ..cap.clone()
     };
     assert_eq!(plan(&undeclared).solver, Solver::Bfgs);
@@ -4112,7 +3895,7 @@ fn run_malformed_gradient_seed_surfaces_as_error() {
     // disabled in production.
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(Array1::zeros(2))
         .with_max_iter(1);
     let mut obj = problem.build_objective(
@@ -4122,7 +3905,7 @@ fn run_malformed_gradient_seed_surfaces_as_error() {
             Ok(OuterEval {
                 cost: 0.0,
                 gradient: Array1::zeros(1),
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -4159,7 +3942,7 @@ fn run_malformed_gradient_seed_surfaces_as_error() {
 fn run_bfgs_ignores_malformed_hessian_payload() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![0.0])
         .with_max_iter(1);
     let mut obj = problem.build_objective(
@@ -4170,7 +3953,7 @@ fn run_bfgs_ignores_malformed_hessian_payload() {
                 cost: theta[0] * theta[0],
                 gradient: array![2.0 * theta[0]],
                 // First-order paths must ignore Hessian payload quality.
-                hessian: HessianValue::Dense(array![[f64::NAN, 0.0], [0.0, 1.0]]),
+                hessian: Some(array![[f64::NAN, 0.0], [0.0, 1.0]]),
                 inner_beta_hint: None,
             })
         },
@@ -4192,7 +3975,7 @@ fn finite_outer_eval_reports_gradient_length_mismatch() {
         OuterEval {
             cost: 0.0,
             gradient: Array1::zeros(1),
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: None,
         },
     )
@@ -4277,9 +4060,9 @@ fn rail_slope_audit_ordered_eval(
         cost,
         gradient: array![RAIL_SLOPE],
         hessian: match order {
-            OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
+            OuterEvalOrder::ValueGradientHessian => Some(array![[1.0]]),
             OuterEvalOrder::Value | OuterEvalOrder::ValueAndGradient => {
-                HessianValue::Unavailable
+                None
             }
         },
         inner_beta_hint: None,
@@ -4301,7 +4084,7 @@ fn rail_slope_audit_eager_eval(
 fn lower_model_rail_singleton_search_preserves_derivative_in_screening_and_mint_2514() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(array![-5.0], array![5.0])
         .with_initial_rho(array![-5.0]);
     let mut objective = problem.build_objective_with_eval_order(
@@ -4390,7 +4173,7 @@ fn lower_model_rail_singleton_search_preserves_derivative_in_screening_and_mint_
 fn model_upper_rail_projects_the_true_slope_in_screening_and_mint_2514() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(array![-5.0], array![5.0])
         .with_initial_rho(array![5.0]);
     let mut objective = problem.build_objective_with_eval_order(
@@ -4565,7 +4348,7 @@ fn strict_curvature_requirement_does_not_reinterpret_floor_clearance_as_psd() {
 fn run_indefinite_analytic_seed_stays_on_arc_and_its_declared_curvature_is_measured() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![0.0])
         .with_max_iter(1);
     let mut obj = problem.build_objective(
@@ -4586,7 +4369,7 @@ fn run_indefinite_analytic_seed_stays_on_arc_and_its_declared_curvature_is_measu
             Ok(OuterEval {
                 cost: 0.0,
                 gradient: array![0.0],
-                hessian: HessianValue::Dense(array![[-1.0]]),
+                hessian: Some(array![[-1.0]]),
                 inner_beta_hint: None,
             })
         },
@@ -4650,47 +4433,6 @@ fn run_indefinite_analytic_seed_stays_on_arc_and_its_declared_curvature_is_measu
 }
 
 #[test]
-fn run_seed_materialization_failure_surfaces_arc_error_verbatim() {
-    // An ARC primary with `(Analytic, Analytic)` capability has zero
-    // degraded fallbacks. A seed-materialization failure surfaces as `Err`
-    // verbatim — there is no lateral demote to BFGS+BfgsApprox that would
-    // silently discard the analytic outer Hessian, and no budget retry
-    // (#2817). Hence the runner returns the original Err.
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
-        .with_initial_rho(array![0.0])
-        .with_max_iter(1);
-    let mut obj = problem.build_objective(
-        (),
-        |_: &mut (), theta: &Array1<f64>| Ok(theta[0] * theta[0]),
-        |_: &mut (), _: &Array1<f64>| {
-            Ok(OuterEval {
-                cost: 0.0,
-                gradient: array![0.0],
-                hessian: HessianValue::Operator(Arc::new(FailingSeedMaterializationOperator {
-                    dim: 1,
-                })),
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-    );
-    let err = problem
-        .run(&mut obj, "seed materialization failure")
-        .expect_err(
-            "ARC primary must surface the materialization failure verbatim — \
-                 no lateral demote to BFGS+BfgsApprox",
-        );
-    let msg = err.to_string();
-    assert!(
-        msg.contains("seed materialization failed"),
-        "error must propagate the underlying materialization message; got: {msg}"
-    );
-}
-
-#[test]
 fn run_nonconverged_arc_returns_typed_checkpoint_without_a_budget_retry() {
     // When an ARC primary exhausts its iteration budget, the runner refuses:
     // it hands the best finite checkpoint to the certificate, which returns
@@ -4712,7 +4454,7 @@ fn run_nonconverged_arc_returns_typed_checkpoint_without_a_budget_retry() {
     const SCALE: f64 = 1.0e6;
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![5.0])
         .with_max_iter(1);
     let mut obj = problem.build_objective(
@@ -4723,7 +4465,7 @@ fn run_nonconverged_arc_returns_typed_checkpoint_without_a_budget_retry() {
             Ok(OuterEval {
                 cost: SCALE * d.powi(4),
                 gradient: array![SCALE * 4.0 * d.powi(3)],
-                hessian: HessianValue::Dense(array![[SCALE * 12.0 * d.powi(2)]]),
+                hessian: Some(array![[SCALE * 12.0 * d.powi(2)]]),
                 inner_beta_hint: None,
             })
         },
@@ -4797,7 +4539,7 @@ mod run_plan_stopped_run_2953_tests;
 fn inverted_rho_box_is_a_typed_error_not_a_clamp_panic_2370() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![0.0])
         // lower (-10) strictly ABOVE upper (-11.855…): the exact inversion the
         // effective-df ceiling produced for a binomial flexible_link fit.
@@ -4809,7 +4551,7 @@ fn inverted_rho_box_is_a_typed_error_not_a_clamp_panic_2370() {
             Ok(OuterEval {
                 cost: 0.5 * rho[0] * rho[0],
                 gradient: array![rho[0]],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -4837,7 +4579,7 @@ fn inverted_rho_box_is_a_typed_error_not_a_clamp_panic_2370() {
 fn pinned_equal_rho_bounds_are_accepted_2370() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![2.0])
         .with_bounds(array![2.0], array![2.0]);
     let mut obj = problem.build_objective(
@@ -4847,7 +4589,7 @@ fn pinned_equal_rho_bounds_are_accepted_2370() {
             Ok(OuterEval {
                 cost: 0.5 * rho[0] * rho[0],
                 gradient: array![rho[0]],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },

@@ -19,7 +19,6 @@ use super::reml_outer_engine::EvalMode;
 use super::tests::gaussian_identity_glm_spec;
 use super::*;
 use crate::rho_optimizer::OuterEvalOrder;
-use gam_problem::HessianValue;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2};
 
@@ -146,7 +145,7 @@ fn cached_rows(state: &RemlState<'_>, rho: &Array1<f64>) -> BundleRows {
 
 fn dense_hessian(eval: &OuterEval) -> Array2<f64> {
     match &eval.hessian {
-        HessianValue::Dense(h) => h.clone(),
+        Some(h) => h.clone(),
         _ => panic!("a two-coordinate REML surface returns a dense analytic Hessian"),
     }
 }

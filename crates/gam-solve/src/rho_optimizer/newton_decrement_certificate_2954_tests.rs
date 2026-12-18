@@ -81,7 +81,7 @@ fn certify_beside_a_parent_2954(
     };
     let mut obj = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
@@ -110,7 +110,7 @@ fn certify_beside_a_parent_2954(
                 Ok(OuterEval {
                     cost: cost(rho),
                     gradient: array![n * rho[0]],
-                    hessian: HessianValue::Dense(array![[n]]),
+                    hessian: Some(array![[n]]),
                     inner_beta_hint: None,
                 })
             },
@@ -476,7 +476,7 @@ fn certify_scripted_beside_a_parent_2954(
     };
     let mut obj = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(n * f(rho[0])[0]),
@@ -486,7 +486,7 @@ fn certify_scripted_beside_a_parent_2954(
                 Ok(OuterEval {
                     cost: n * value,
                     gradient: array![n * gradient],
-                    hessian: HessianValue::Dense(array![[n * curvature]]),
+                    hessian: Some(array![[n * curvature]]),
                     inner_beta_hint: None,
                 })
             },
@@ -1124,7 +1124,7 @@ fn a_coupled_tail_is_railed_as_one_face_2954() {
     };
     let mut obj = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(value(rho)),
@@ -1162,7 +1162,7 @@ fn a_coupled_tail_is_railed_as_one_face_2954() {
                 Ok(OuterEval {
                     cost: value(rho),
                     gradient,
-                    hessian: HessianValue::Dense(hessian),
+                    hessian: Some(hessian),
                     inner_beta_hint: None,
                 })
             },
@@ -1252,7 +1252,7 @@ fn projected_newton_path_rails_the_tail_and_leaves_the_interior_free_2954() {
     };
     let mut obj = OuterProblem::new(5)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (),
             move |_: &mut (), rho: &Array1<f64>| Ok(value(rho)),
@@ -1300,7 +1300,7 @@ fn projected_newton_path_rails_the_tail_and_leaves_the_interior_free_2954() {
                 Ok(OuterEval {
                     cost: value(rho),
                     gradient,
-                    hessian: HessianValue::Dense(hessian),
+                    hessian: Some(hessian),
                     inner_beta_hint: None,
                 })
             },
@@ -1420,7 +1420,7 @@ fn certify_two_route_walk_2954(
     };
     let mut obj = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .build_objective(
             (
                 std::collections::HashSet::from([theta.to_bits()]),
@@ -1448,7 +1448,7 @@ fn certify_two_route_walk_2954(
                 let evaluation = OuterEval {
                     cost: n * value,
                     gradient: array![n * gradient],
-                    hessian: HessianValue::Dense(array![[n * curvature]]),
+                    hessian: Some(array![[n * curvature]]),
                     inner_beta_hint: None,
                 };
                 if !published.insert(rho[0].to_bits()) {

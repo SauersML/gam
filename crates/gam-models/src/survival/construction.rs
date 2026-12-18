@@ -1115,7 +1115,7 @@ where
     let problem = OuterProblem::new(dim)
         .with_problem_size(age_exit.len(), dim)
         .with_gradient(gam_problem::Derivative::Analytic)
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(lower, upper)
         .with_initial_rho(seed.clone());
     let mut obj = problem.build_objective(
@@ -1188,7 +1188,7 @@ where
                 theta.len()
             )));
         }
-        if let gam_problem::HessianValue::Dense(ref h) = eval.hessian {
+        if let Some(ref h) = eval.hessian {
             if h.nrows() != theta.len() || h.ncols() != theta.len() {
                 return Err(crate::model_types::EstimationError::InvalidInput(format!(
                     "{engine_context}: baseline Hessian dimension mismatch: got {}x{}, expected {}x{}",
@@ -1312,13 +1312,13 @@ pub fn optimize_survival_baseline_config<F>(
 where
     F: FnMut(&SurvivalBaselineConfig) -> Result<(f64, Array1<f64>, Array2<f64>), String>,
 {
-    use gam_problem::{HessianValue, OuterEval};
+    use gam_problem::OuterEval;
     run_baseline_theta_optimizer_with_eval(initial, age_exit, context, move |cfg| {
         let (cost, gradient, hessian) = objective(cfg)?;
         Ok(OuterEval {
             cost,
             gradient,
-            hessian: HessianValue::Dense(hessian),
+            hessian: Some(hessian),
             inner_beta_hint: None,
         })
     })

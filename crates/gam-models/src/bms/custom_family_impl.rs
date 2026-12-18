@@ -268,13 +268,13 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         // `exact_newton_joint_psi_terms`; the joint mode response H u_k = −g_k
         // is solved through the inner Hv workspace. The generic exact
         // joint-hyper assembler in `custom_family::outer_objective` consumes
-        // these directional kernels to produce an
-        // `HessianOperator`, so advertising this capability lifts the
+        // these directional kernels to produce the
+        // exact outer Hessian, so advertising this capability lifts the
         // outer-derivative order to `Second` and routes the planner to ARC /
         // exact outer Newton instead of BFGS — converging the outer ρ-loop in
         // ≤ a couple of iterations rather than several BFGS line searches, each
-        // of which costs a full inner re-solve. The operator is the EXACT
-        // analytic θ-HVP (no finite differences, no quasi-Newton surrogate),
+        // of which costs a full inner re-solve. The Hessian is the EXACT
+        // analytic one (no finite differences, no quasi-Newton surrogate),
         // so the REML/LAML optimum is bit-identical to the first-order path.
         parameter_block_specs_match_rows(specs, self.y.len())
     }

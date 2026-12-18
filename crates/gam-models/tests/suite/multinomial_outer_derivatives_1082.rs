@@ -7,7 +7,7 @@ use gam_custom_family::{
     fit_custom_family_with_rho_prior,
 };
 use gam_models::MultinomialFamily;
-use gam_problem::{EvalMode, HessianValue, PenaltyMatrix, RhoPrior};
+use gam_problem::{EvalMode, PenaltyMatrix, RhoPrior};
 use ndarray::{Array1, Array2, array};
 use std::sync::Arc;
 
@@ -80,7 +80,7 @@ fn check_outer_derivatives(armed: bool) {
         let center = evaluate(&rho, None, EvalMode::ValueGradientHessian);
         assert_eq!(center.gradient.len(), dimension);
         assert!(center.inner_converged);
-        let HessianValue::Dense(hessian) = &center.outer_hessian else {
+        let Some(hessian) = &center.outer_hessian else {
             panic!("small multinomial must supply dense exact outer curvature");
         };
         let h = 2e-4;
@@ -126,7 +126,7 @@ fn outer_hessian_at(family: &MultinomialFamily, rho: &Array1<f64>) -> Array2<f64
     )
     .expect("converged fixed joint-rho Laplace mode");
     assert!(evaluation.inner_converged);
-    let HessianValue::Dense(hessian) = &evaluation.outer_hessian else {
+    let Some(hessian) = &evaluation.outer_hessian else {
         panic!("small multinomial must supply dense exact outer curvature");
     };
     hessian.clone()

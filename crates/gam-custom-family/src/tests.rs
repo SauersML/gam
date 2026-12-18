@@ -1601,7 +1601,7 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
 
     assert_eq!(result.gradient.len(), 1);
     let analytic = match &result.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => {
+        Some(hessian) => {
             assert_eq!(hessian.dim(), (1, 1));
             hessian[[0, 0]]
         }
@@ -1767,14 +1767,14 @@ pub(crate) fn generic_single_block_fallback_includes_nonzero_d2h_drift() {
     .expect("single-block fallback with zero d2H should evaluate");
 
     let h_with = match with_d2.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => hessian,
-        gam_problem::HessianValue::Operator(_) | gam_problem::HessianValue::Unavailable => {
+        Some(hessian) => hessian,
+        None => {
             panic!("expected dense analytic Hessian")
         }
     };
     let h_without = match without_d2_contribution.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => hessian,
-        gam_problem::HessianValue::Operator(_) | gam_problem::HessianValue::Unavailable => {
+        Some(hessian) => hessian,
+        None => {
             panic!("expected dense analytic Hessian")
         }
     };
@@ -3514,7 +3514,7 @@ pub(crate) fn certified_test_outer(
     let gradient_center = theta.clone();
     let problem = gam_solve::rho_optimizer::OuterProblem::new(dimension)
         .with_gradient(gam_problem::Derivative::Analytic)
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_disable_fixed_point(true)
         .with_fallback_policy(gam_solve::rho_optimizer::FallbackPolicy::Disabled)
         .with_initial_rho(theta);
@@ -3529,7 +3529,7 @@ pub(crate) fn certified_test_outer(
             Ok(gam_problem::OuterEval {
                 cost: objective + displacement.dot(&displacement),
                 gradient: displacement.mapv(|value| 2.0 * value),
-                hessian: gam_problem::HessianValue::Dense(Array2::from_shape_fn(
+                hessian: Some(Array2::from_shape_fn(
                     (dimension, dimension),
                     |(row, column)| if row == column { 2.0 } else { 0.0 },
                 )),
@@ -4308,7 +4308,7 @@ pub(crate) fn completion_priced_outer_hessian_matches_central_differences_2905()
     .expect("Jeffreys plan at the mode");
     assert!(plan.is_active(), "the Jeffreys term must act at the mode");
     let analytic_hessian = match &at.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => {
+        Some(hessian) => {
             assert_eq!(hessian.dim(), (1, 1));
             hessian[[0, 0]]
         }

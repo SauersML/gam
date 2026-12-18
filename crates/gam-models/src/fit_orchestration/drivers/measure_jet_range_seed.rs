@@ -379,7 +379,7 @@ fn screen_measure_jet_range(
     weights: Option<ArrayView1<'_, f64>>,
     spec: &gam_terms::basis::MeasureJetBasisSpec,
 ) -> Option<f64> {
-    use gam_problem::{Derivative, HessianValue, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::rho_optimizer::OuterProblem;
     let bracket = gam_terms::basis::measure_jet_range_bracket(data, spec).ok()?;
     let (lower, upper) = gam_terms::basis::measure_jet_ln_range_window(data, spec).ok()?;
@@ -417,7 +417,7 @@ fn screen_measure_jet_range(
         let problem = OuterProblem::new(1)
             .with_problem_size(y.len(), p_coefficients)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+            .with_hessian(gam_problem::Derivative::Analytic)
             .with_bounds(Array1::from_vec(vec![lower]), Array1::from_vec(vec![upper]))
             .with_initial_rho(Array1::from_vec(vec![start.clamp(lower, upper)]));
         let mut objective = problem.build_objective(
@@ -430,7 +430,7 @@ fn screen_measure_jet_range(
                 Ok(OuterEval {
                     cost,
                     gradient: Array1::from_vec(vec![gradient]),
-                    hessian: HessianValue::Dense(Array2::from_elem((1, 1), curvature)),
+                    hessian: Some(Array2::from_elem((1, 1), curvature)),
                     inner_beta_hint: None,
                 })
             },
