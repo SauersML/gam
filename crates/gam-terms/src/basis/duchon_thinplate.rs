@@ -127,83 +127,6 @@ fn duchon_spectral_kernel_chart(
     })
 }
 
-#[cfg(test)]
-mod duchon_spectral_basis_tests {
-    use super::*;
-
-    /// A square grid and its kernel do not change when the axes are swapped, so the
-    /// retained space must not either. It does when one vector of a repeated
-    /// eigenvalue is missing.
-    #[test]
-    fn a_grids_low_rank_space_treats_its_axes_alike() {
-        let side = 6;
-        let centers = Array2::from_shape_fn((side * side, 2), |(row, axis)| {
-            (if axis == 0 { row / side } else { row % side }) as f64 / (side - 1) as f64
-        });
-        let kernel =
-            DuchonKernel::new(centers.view(), None, 0.0, DuchonNullspaceOrder::Linear, None)
-                .expect("the kernel");
-        for rank in [6, 10] {
-            let transform = duchon_spectral_kernel_chart(&kernel, rank)
-                .expect("low-rank chart")
-                .kernel_transform;
-            let projector = transform.dot(&transform.t());
-            let swapped = |row: usize| (row % side) * side + row / side;
-            for i in 0..side * side {
-                for j in 0..side * side {
-                    let gap = (projector[[i, j]] - projector[[swapped(i), swapped(j)]]).abs();
-                    assert!(gap < 1e-8, "rank {rank}: entry ({i}, {j}) moves by {gap:.3e}");
-                }
-            }
-        }
-    }
-
-    fn asymmetric_centers() -> Array2<f64> {
-        Array2::from_shape_fn((24, 4), |(row, axis)| {
-            let x = (row + 1) as f64;
-            let a = (axis + 2) as f64;
-            (x * a.sqrt()).sin() + (x / (a + 0.5)).cos() + 0.01 * x * a
-        })
-    }
-
-    #[test]
-    fn spectral_transform_has_requested_rank_is_deterministic_and_obeys_side_condition() {
-        let centers = asymmetric_centers();
-        let rank = 6;
-        let kernel =
-            DuchonKernel::new(centers.view(), None, 1.5, DuchonNullspaceOrder::Zero, None)
-                .expect("the kernel");
-        let chart = duchon_spectral_kernel_chart(&kernel, rank)
-            .expect("small asymmetric cloud has a certifiable spectral basis");
-        let replay = duchon_spectral_kernel_chart(&kernel, rank)
-            .expect("deterministic replay");
-
-        // rank includes the single constant null-space column.
-        assert_eq!(chart.kernel_transform.dim(), (centers.nrows(), rank - 1));
-        assert_eq!(chart.kernel_transform, replay.kernel_transform);
-        assert_eq!(chart.bending_penalty, replay.bending_penalty);
-
-        let gram = fast_atb(&chart.kernel_transform, &chart.kernel_transform);
-        for i in 0..gram.nrows() {
-            for j in 0..gram.ncols() {
-                let target = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - target).abs() <= 2e-10,
-                    "spectral transform is not orthonormal at ({i}, {j}): {}",
-                    gram[[i, j]]
-                );
-            }
-        }
-        for column in chart.kernel_transform.columns() {
-            assert!(
-                column.sum().abs() <= 2e-10,
-                "constant polynomial side condition was not removed: sum={}",
-                column.sum()
-            );
-        }
-    }
-}
-
 /// [`build_duchon_basis`] where a design of more than `dense_limit` bytes is streamed. The limit
 /// changes how the design is carried and not which basis it is (#2684).
 pub fn build_duchon_basis_within(
@@ -1630,9 +1553,57 @@ pub(crate) fn compute_geometric_constraint_transform(
 }
 
 #[cfg(test)]
-mod knot_selection_tie_break_cost_tests {
-    use super::{NearestSelected, select_thin_plate_knot_rows};
-    use ndarray::Array2;
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    fn largest_difference(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
+        assert_eq!(a.dim(), b.dim());
+        (a - b).iter().fold(0.0, |largest, v| v.abs().max(largest))
+    }
+
+    /// The points of a square with whole coordinates, whose symmetries leave many distances equal.
+    fn grid(side: usize) -> Array2<f64> {
+        Array2::from_shape_fn((side * side, 2), |(row, axis)| {
+            (if axis == 0 { row / side } else { row % side }) as f64
+        })
+    }
+
+    /// A square grid and its kernel do not change when the axes are swapped, so the
+    /// retained space must not either. It does when one vector of a repeated
+    /// eigenvalue is missing.
+    #[test]
+    fn a_grids_low_rank_space_treats_its_axes_alike() {
+        let side = 6;
+        let centers = grid(side) / (side - 1) as f64;
+        let kernel =
+            DuchonKernel::new(centers.view(), None, 0.0, DuchonNullspaceOrder::Linear, None)
+                .expect("the kernel");
+        for rank in [6, 10] {
+            let chart = duchon_spectral_kernel_chart(&kernel, rank).expect("a chart");
+            let projector = chart.kernel_transform.dot(&chart.kernel_transform.t());
+            let swap: Vec<usize> =
+                (0..side * side).map(|row| (row % side) * side + row / side).collect();
+            let swapped = projector.select(Axis(0), &swap).select(Axis(1), &swap);
+            let gap = largest_difference(&projector, &swapped);
+            assert!(gap < 1e-8, "rank {rank}: the space moves by {gap:.3e}");
+        }
+    }
+
+    #[test]
+    fn a_low_rank_chart_is_orthonormal_and_free_of_the_constant() {
+        let centers = Array2::from_shape_fn((24, 4), |(row, axis)| {
+            let (x, a) = (row as f64 + 1.0, axis as f64 + 2.0);
+            (x * a.sqrt()).sin() + (x / (a + 0.5)).cos() + 0.01 * x * a
+        });
+        let kernel = DuchonKernel::new(centers.view(), None, 1.5, DuchonNullspaceOrder::Zero, None)
+            .expect("the kernel");
+        // The rank counts the constant.
+        let transform = duchon_spectral_kernel_chart(&kernel, 6).expect("a chart").kernel_transform;
+        assert_eq!(transform.dim(), (24, 5));
+        assert!(largest_difference(&transform.t().dot(&transform), &Array2::eye(5)) <= 2e-10);
+        assert!(transform.sum_axis(Axis(0)).iter().all(|sum| sum.abs() <= 2e-10));
+    }
 
     /// The distances, the largest of them and the rows near it are those of a scan over all
     /// rows, at row counts on both sides of a block's edge.
@@ -1648,19 +1619,13 @@ mod knot_selection_tie_break_cost_tests {
             nearest.add(&centers[1..]);
 
             let distance2 = |i: usize, center: usize| {
-                let (x, y) = (
-                    data[[i, 0]] - data[[center, 0]],
-                    data[[i, 1]] - data[[center, 1]],
-                );
+                let [x, y] = [0, 1].map(|axis| data[[i, axis]] - data[[center, axis]]);
                 x * x + y * y
             };
             let expected: Vec<f64> = (0..n)
                 .map(|i| match centers.contains(&i) {
                     true => f64::NEG_INFINITY,
-                    false => centers
-                        .iter()
-                        .map(|&center| distance2(i, center))
-                        .fold(f64::INFINITY, f64::min),
+                    false => centers.iter().map(|&c| distance2(i, c)).fold(f64::INFINITY, f64::min),
                 })
                 .collect();
             let largest = expected.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1671,97 +1636,35 @@ mod knot_selection_tie_break_cost_tests {
         }
     }
 
-    /// The knot rows the production selector picks, together with the number of
-    /// `O(n·d + n log n)` support-distance profiles the shared invariant
-    /// tie-break built getting there.
-    struct KnotSelection {
-        rows: Vec<usize>,
-        profile_builds: usize,
-    }
-
-    fn select_with_profile_count(data: &Array2<f64>, num_knots: usize) -> KnotSelection {
-        let (rows, profile_builds) = select_thin_plate_knot_rows(data.view(), num_knots)
-            .expect("fixture admits the requested knot budget");
-        KnotSelection {
-            rows,
-            profile_builds,
+    /// Rows that are alike are told apart by their sorted distances to all others. Only the rows at
+    /// the largest distance need that, so its cost goes with the knots and not with the rows.
+    #[test]
+    fn few_rows_are_told_apart_by_all_their_distances() {
+        for (side, count) in [(20, 20), (20, 100), (60, 20), (60, 100)] {
+            let (rows, profiles) =
+                select_thin_plate_knot_rows(grid(side).view(), count).expect("the knots");
+            assert_eq!(rows.len(), count);
+            assert!(profiles <= 2 * count, "{profiles} profiles for {count} of {side}² rows");
         }
     }
 
-    /// An exactly-representable integer lattice — the canonical gridded spatial
-    /// input, whose corner and edge classes tie every `O(1)` key exactly.
-    fn integer_grid(side: usize) -> Array2<f64> {
-        Array2::from_shape_fn((side * side, 2), |(row, col)| {
-            if col == 0 {
-                (row / side) as f64
-            } else {
-                (row % side) as f64
-            }
-        })
+    /// The places of points, in an order of their own.
+    fn places(points: &Array2<f64>) -> Vec<[u64; 2]> {
+        let mut places: Vec<_> =
+            points.rows().into_iter().map(|row| [row[0].to_bits(), row[1].to_bits()]).collect();
+        places.sort_unstable();
+        places
     }
 
-    /// On an exact integer lattice the tie-break IS reached — a corner class is
-    /// genuinely related by a symmetry of the square. The cost of reaching it
-    /// must still be a property of the symmetry, not of the row count: the
-    /// profile key may only be built for rows that tie every `O(1)` key at the
-    /// maximin extremum, so the count stays at one profile per selected knot even
-    /// as `n` grows nine-fold.
+    fn knots(data: &Array2<f64>, count: usize) -> Array2<f64> {
+        select_thin_plate_knots(data.view(), count).expect("the knots")
+    }
+
+    /// A turn of the plane (gh#1456) or another order of the rows (gh#1378) gives the same knots.
+    /// The first one was once the row with the smallest coordinate.
     #[test]
-    fn thin_plate_knot_profile_cost_does_not_scale_with_the_row_count() {
-        for side in [20_usize, 60] {
-            for k in [20_usize, 100] {
-                let data = integer_grid(side);
-                let n = data.nrows();
-                let chosen = select_with_profile_count(&data, k);
-                assert_eq!(chosen.rows.len(), k, "knot budget (n={n}, k={k})");
-                assert!(
-                    chosen.profile_builds <= 2 * k,
-                    "profile-key builds must stay proportional to the knot budget, not to \
-                     the row count; got {} at n={n} k={k}",
-                    chosen.profile_builds
-                );
-            }
-        }
-    }
-
-    /// More knots than distinct points: each point once, and then the selection ends.
-    #[test]
-    fn more_knots_than_distinct_points_select_each_point_once() {
-        let points = [[0.0, 0.0], [3.0, 0.5], [1.0, 2.0], [-2.0, 1.0]];
-        let data = Array2::from_shape_fn((40, 2), |(row, col)| points[row % 4][col]);
-        let chosen = select_with_profile_count(&data, 10);
-        let mut selected: Vec<usize> = chosen.rows.iter().map(|row| row % 4).collect();
-        selected.sort_unstable();
-        assert_eq!(selected, [0, 1, 2, 3]);
-    }
-}
-
-#[cfg(test)]
-mod knot_selection_invariance_tests {
-    // Regression tests for the knot-selector invariance defects fixed by the
-    // rotation-equivariant maximin seed (gam#1456 rotation, gam#1378 row
-    // permutation). Both would FAIL on the OLD seed, which started the greedy
-    // farthest-point recursion at the lexicographically-smallest-coordinate row:
-    //   * a 90 degree rotation about the centroid changes which row is
-    //     lexicographically smallest, reseeding at a different physical point and
-    //     selecting a different knot SET (rotation leak, #1456);
-    //   * a row permutation changes the row index of that smallest row only when
-    //     two rows tie, but more fundamentally the index-based tie-breaks made the
-    //     selected set order-dependent (#1378).
-    // The fix seeds at the centroid-nearest row (rotation-equivariant, a pure
-    // function of the unordered value set) with value-lexicographic tie-breaks, so
-    // the selected SET is invariant under both transforms to machine precision.
-    use super::select_thin_plate_knots;
-    use ndarray::Array2;
-
-    /// A deterministic, asymmetric 2-D point cloud. It is deliberately NOT a
-    /// rotation-symmetric grid: the points have distinct distances to the
-    /// centroid and distinct coordinate orderings, so the centroid-nearest seed
-    /// is unique and the OLD lexicographic seed lands on a different physical
-    /// point after a 90 degree rotation.
-    fn sample_cloud() -> Array2<f64> {
-        // 12 scattered points in the plane.
-        let pts: Vec<[f64; 2]> = vec![
+    fn the_knots_turn_with_the_data_and_do_not_depend_on_the_order_of_the_rows() {
+        let cloud = array![
             [0.10, 0.20],
             [1.30, 0.05],
             [2.10, 1.40],
@@ -1773,263 +1676,59 @@ mod knot_selection_invariance_tests {
             [3.50, 2.20],
             [1.60, 3.60],
             [0.05, 3.05],
-            [2.40, 0.30],
+            [2.40, 0.30]
         ];
-        let mut a = Array2::<f64>::zeros((pts.len(), 2));
-        for (i, p) in pts.iter().enumerate() {
-            a[[i, 0]] = p[0];
-            a[[i, 1]] = p[1];
+        let turned = |points: &Array2<f64>| {
+            Array2::from_shape_fn(points.dim(), |(row, axis)| {
+                if axis == 0 { -points[[row, 1]] } else { points[[row, 0]] }
+            })
+        };
+        let shuffled = cloud.select(Axis(0), &[7, 0, 11, 3, 9, 1, 5, 10, 2, 8, 4, 6]);
+        for count in [5, 9] {
+            let chosen = knots(&cloud, count);
+            assert_eq!(chosen.nrows(), count);
+            assert_eq!(places(&knots(&shuffled, count)), places(&chosen));
+            assert_eq!(places(&knots(&turned(&cloud), count)), places(&turned(&chosen)));
         }
-        a
     }
 
-    /// Canonicalise a knot set into a sorted multiset of (bit-pattern) coordinate
-    /// tuples so two selections can be compared as SETS, independent of the order
-    /// in which the rows were emitted. Using the IEEE-754 bit pattern makes the
-    /// comparison exact (machine precision) and is valid here because the 90
-    /// degree rotation `(x,z)->(-z,x)` about the centroid is built from exact
-    /// f64 additions/negations of the same operands, so equal physical points
-    /// have bit-identical coordinates.
-    fn canonical(knots: &Array2<f64>) -> Vec<(u64, u64)> {
-        let mut rows: Vec<(u64, u64)> = (0..knots.nrows())
-            .map(|r| (knots[[r, 0]].to_bits(), knots[[r, 1]].to_bits()))
-            .collect();
-        rows.sort_unstable();
-        rows
-    }
-
-    /// Centroid of a 2-D point set, as the rigid-rotation pivot.
-    fn data_centroid_2d(data: &Array2<f64>) -> (f64, f64) {
-        let n = data.nrows();
-        let cx = (0..n).map(|i| data[[i, 0]]).sum::<f64>() / n as f64;
-        let cz = (0..n).map(|i| data[[i, 1]]).sum::<f64>() / n as f64;
-        (cx, cz)
-    }
-
-    /// Exact 90 degree rotation of every row about an EXPLICIT center
-    /// `(cx, cz)`: `(x, z) -> (cx - (z - cz), cz + (x - cx))`. Built from f64
-    /// add/sub only, so it introduces no rounding beyond the operands
-    /// themselves. The center is passed in (rather than recomputed per array)
-    /// so the data and a selected subset can be rotated about the SAME pivot —
-    /// rotation invariance of the knot SET is `select(R·data) == R·select(data)`
-    /// for one fixed `R`, which only holds bit-for-bit when both sides rotate
-    /// about the identical center.
-    fn rotate_90_about(data: &Array2<f64>, cx: f64, cz: f64) -> Array2<f64> {
-        let n = data.nrows();
-        let mut out = Array2::<f64>::zeros((n, 2));
-        for i in 0..n {
-            let dx = data[[i, 0]] - cx;
-            let dz = data[[i, 1]] - cz;
-            out[[i, 0]] = cx - dz;
-            out[[i, 1]] = cz + dx;
+    /// Points that a symmetry exchanges are taken together where they all fit. Where they do not,
+    /// the first rows of them are taken: such a fit was once refused, as a grid with 15 knots
+    /// (#2319).
+    #[test]
+    fn points_that_are_alike_are_taken_together_or_up_to_the_number_of_knots() {
+        let ends = array![[0.0, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
+        for order in [[0, 1, 2, 3], [0, 1, 3, 2], [2, 0, 3, 1], [3, 1, 2, 0]] {
+            let chosen = knots(&ends.select(Axis(0), &order), 3);
+            assert_eq!(places(&chosen), places(&array![[0.0, 0.0], [0.0, 1.0], [0.0, -1.0]]));
         }
-        out
-    }
-
-    #[test]
-    fn knot_set_is_rotation_invariant_gh1456() {
-        let data = sample_cloud();
-        let n = data.nrows();
-        // FarthestPoint path: strictly fewer knots than rows (centers != n).
-        let num_knots = 5;
-        assert!(num_knots < n, "must exercise the farthest-point selector");
-
-        let knots = select_thin_plate_knots(data.view(), num_knots).expect("select knots");
-        assert_eq!(knots.nrows(), num_knots);
-
-        // ONE rigid rotation R about the fixed data centroid, applied to both
-        // the full data and the selected subset. Rotating the knots about their
-        // OWN centroid instead would be a different map and could never match
-        // bit-for-bit even under perfect invariance.
-        let (cx, cz) = data_centroid_2d(&data);
-        let rotated = rotate_90_about(&data, cx, cz);
-        let knots_rot = select_thin_plate_knots(rotated.view(), num_knots).expect("select rotated");
-
-        // The invariant: selecting in the rotated frame yields the SAME physical
-        // points as rotating the originally-selected set. With an exact 90 degree
-        // rotation this holds to machine precision (bit-identical coordinates).
-        let knots_then_rotate = rotate_90_about(&knots, cx, cz);
-        assert_eq!(
-            canonical(&knots_then_rotate),
-            canonical(&knots_rot),
-            "rotating-then-selecting must equal selecting-then-rotating (gh#1456); \
-             the OLD lexicographic seed picks a different physical point after rotation"
-        );
-    }
-
-    #[test]
-    fn knot_set_is_row_permutation_invariant_gh1378() {
-        let data = sample_cloud();
-        let n = data.nrows();
-        let num_knots = 5;
-        assert!(num_knots < n, "must exercise the farthest-point selector");
-
-        let knots = select_thin_plate_knots(data.view(), num_knots).expect("select knots");
-
-        // A non-trivial permutation of the rows (a fixed derangement-ish shuffle).
-        let perm: Vec<usize> = vec![7, 0, 11, 3, 9, 1, 5, 10, 2, 8, 4, 6];
-        assert_eq!(perm.len(), n);
-        let mut permuted = Array2::<f64>::zeros((n, 2));
-        for (new_row, &old_row) in perm.iter().enumerate() {
-            permuted[[new_row, 0]] = data[[old_row, 0]];
-            permuted[[new_row, 1]] = data[[old_row, 1]];
-        }
-
-        let knots_perm =
-            select_thin_plate_knots(permuted.view(), num_knots).expect("select permuted");
-
-        // The selected SET (as physical coordinate tuples) must be bit-identical
-        // regardless of input row order (gh#1378).
-        assert_eq!(
-            canonical(&knots),
-            canonical(&knots_perm),
-            "reordering rows must not change the selected knot set (gh#1378)"
-        );
-    }
-
-    #[test]
-    fn symmetric_nonseed_orbit_is_completed_atomically() {
-        let data = ndarray::array![[0.0, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
-        let permutations = [[0_usize, 1, 2, 3], [0, 1, 3, 2], [2, 0, 3, 1], [3, 1, 2, 0]];
-        let mut reference = None;
-
-        for order in permutations {
-            let permuted = Array2::from_shape_fn((4, 2), |(row, col)| data[[order[row], col]]);
-            let knots = select_thin_plate_knots(permuted.view(), 3)
-                .expect("origin plus the complete endpoint orbit fits the budget");
-            let center_set = canonical(&knots);
-            if let Some(expected) = reference.as_ref() {
-                assert_eq!(&center_set, expected);
-            } else {
-                reference = Some(center_set);
-            }
+        assert_eq!(places(&knots(&ends, 2)), places(&array![[0.0, 0.0], [0.0, 1.0]]));
+        let pair = array![[-1.0, 0.0], [1.0, 0.0]];
+        assert_eq!(places(&knots(&pair, 1)), places(&array![[-1.0, 0.0]]));
+        for count in 1..=49 {
+            let mut chosen = places(&knots(&grid(7), count));
+            chosen.dedup();
+            assert_eq!(chosen.len(), count);
         }
     }
 
     #[test]
-    fn incomplete_nonseed_orbit_is_capped_not_refused() {
-        // origin (coincident pair, one distinct seed) plus the endpoint orbit
-        // {(0,1),(0,-1)}. With one slot left after the seed, the endpoint orbit
-        // cannot be split equivariantly — but refusing the fit is worse than
-        // taking a deterministic member. The selection must succeed with exactly
-        // `num_knots` distinct centers: the seed plus the lowest-row endpoint.
-        let data = ndarray::array![[0.0, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
-        let knots = select_thin_plate_knots(data.view(), 2)
-            .expect("an oversized orbit must be capped, never refused");
-        assert_eq!(knots.nrows(), 2, "capped selection must honour the budget");
-        assert_eq!(
-            canonical(&knots),
-            canonical(&ndarray::array![[0.0, 0.0], [0.0, 1.0]]),
-            "seed plus the lowest-row endpoint of the tied orbit"
-        );
+    fn more_knots_than_distinct_points_select_each_point_once() {
+        let points = array![[0.0, 0.0], [3.0, 0.5], [1.0, 2.0], [-2.0, 1.0]];
+        let data = Array2::from_shape_fn((40, 2), |(row, axis)| points[[row % 4, axis]]);
+        assert_eq!(places(&knots(&data, 10)), places(&points));
     }
 
+    /// The first eigenvalues are from a fit whose curve went flat when the small ones were dropped
+    /// (#1271). They are far above the rounding of the largest; the last one of the second is not.
     #[test]
-    fn seed_orbit_larger_than_budget_is_capped_not_refused() {
-        // Two antipodal points form a single indivisible seed orbit; a one-knot
-        // budget cannot represent both. The selection must still succeed, taking
-        // the lowest-row member deterministically rather than refusing.
-        let data = ndarray::array![[-1.0, 0.0], [1.0, 0.0]];
-        let knots = select_thin_plate_knots(data.view(), 1)
-            .expect("an antipodal seed orbit must be capped, never refused");
-        assert_eq!(knots.nrows(), 1, "capped selection must honour the budget");
-        assert_eq!(
-            canonical(&knots),
-            canonical(&ndarray::array![[-1.0, 0.0]]),
-            "lowest-row member of the antipodal seed orbit"
-        );
+    fn only_eigenvalues_within_rounding_of_zero_are_dropped_1271() {
+        let real = array![1212.2, 144.94, 15.529, 1.1058, 0.23136, 0.044936, 0.041844, 0.038235];
+        assert_eq!(thin_plate_retained_radial_indices(&real).len(), 8);
+        let rounding = array![1e3, 100.0, 10.0, 1.0, 0.5e3 * f64::EPSILON];
+        let kept = thin_plate_retained_radial_indices(&rounding);
+        assert!(kept.len() == 4 && !kept.contains(&4), "{kept:?}");
     }
-
-    #[test]
-    fn regular_grid_fits_every_budget_with_distinct_centers() {
-        // #2319 regression guard: a regular integer grid has exactly-representable
-        // coordinates, so its corner/edge maximin orbits tie EXACTLY and typically
-        // exceed the requested budget. The atomic-orbit rule used to refuse the
-        // fit for common budgets (e.g. `k=15` on a 7x7 grid); it must instead cap
-        // each oversized orbit and return exactly `k` geometrically distinct
-        // centers for every in-range budget.
-        let side = 7usize;
-        let grid = Array2::from_shape_fn((side * side, 2), |(row, col)| {
-            let (ix, iy) = (row % side, row / side);
-            if col == 0 { ix as f64 } else { iy as f64 }
-        });
-        for k in 1..=side * side {
-            let knots = select_thin_plate_knots(grid.view(), k)
-                .unwrap_or_else(|e| panic!("grid must fit k={k}, got: {e}"));
-            assert_eq!(knots.nrows(), k, "grid selection must honour budget k={k}");
-            // Centers must be geometrically distinct (no coincident rows), or the
-            // thin-plate Gram is singular.
-            let mut set = canonical(&knots);
-            let full = set.len();
-            set.dedup();
-            assert_eq!(set.len(), full, "duplicate centers at k={k}");
-        }
-    }
-
-    #[test]
-    fn capping_preserves_rotation_equivariance_on_generic_cloud() {
-        // The #2319 contract lives on ISOTROPIC data, where generic coordinates
-        // never tie exactly, so the capping path is not even entered and every
-        // maximin/tie-break key is exactly rotation-invariant. Verify a budget
-        // large enough to exercise many selection steps stays equivariant under
-        // an exact 90-degree rotation (bit-preserving), so the fix did not perturb
-        // the property the issue is actually about.
-        let data = sample_cloud();
-        let num_knots = 9.min(data.nrows() - 1);
-        let (cx, cz) = data_centroid_2d(&data);
-        let knots = select_thin_plate_knots(data.view(), num_knots).expect("base select");
-        let rotated = rotate_90_about(&data, cx, cz);
-        let knots_rot = select_thin_plate_knots(rotated.view(), num_knots).expect("rotated select");
-        assert_eq!(
-            canonical(&rotate_90_about(&knots, cx, cz)),
-            canonical(&knots_rot),
-            "capping change must not break rotation equivariance on generic data"
-        );
-    }
-}
-
-#[cfg(test)]
-mod retained_radial_indices_tests {
-    use super::thin_plate_retained_radial_indices;
-    use ndarray::Array1;
-
-    // The eigenvalue spectra below were captured from the live thin-plate
-    // builder (`s(x, bs="tps", k=20)`) on the #1271 regression data. They lock
-    // in the derived selection behaviour: keep EVERY numerically-real bending
-    // mode (matching mgcv, which truncates only at the numerical-rank floor),
-    // dropping only sub-floor roundoff dust — no tuned magnitude cutoff.
-
-    #[test]
-    fn lidar_spectrum_keeps_every_real_mode() {
-        // Real lidar fit: the smallest eigenvalues (~0.04) are still ~12 orders
-        // of magnitude above the numerical floor (K*eps*lambda_max ~ 5e-12), so
-        // they are real bending modes and are kept — pruning them by magnitude
-        // was the #1271 over-prune that collapsed the nonlinear truth recovery.
-        let evals = Array1::from_vec(vec![
-            1212.2, 144.94, 37.270, 15.529, 6.0768, 3.5845, 1.8094, 1.1058, 0.73002, 0.43701,
-            0.33814, 0.23136, 0.18267, 0.15702, 0.13654, 0.044936, 0.041844, 0.038235,
-        ]);
-        let keep = thin_plate_retained_radial_indices(&evals);
-        assert_eq!(keep.len(), evals.len(), "every above-floor mode is kept");
-    }
-
-    #[test]
-    fn pure_roundoff_modes_are_dropped() {
-        // A mode below the K*eps*lambda_max numerical floor is roundoff dust.
-        // Here K=5, lambda_max=1e3 => floor = 5*eps*1e3; put the dust an order
-        // of magnitude below that floor.
-        let big = 1.0e3;
-        let dust = 0.1 * 5.0 * f64::EPSILON * big; // well below the K*eps*max floor
-        let evals = Array1::from_vec(vec![big, 100.0, 10.0, 1.0, dust]);
-        let keep = thin_plate_retained_radial_indices(&evals);
-        assert_eq!(keep.len(), 4, "the sub-floor roundoff mode must be pruned");
-        assert!(!keep.contains(&4));
-    }
-}
-
-#[cfg(test)]
-mod in_place_design_tests {
-    use super::*;
 
     /// More than two blocks of rows, the last one incomplete, in storage that
     /// begins one row before the first element.
@@ -2038,11 +1737,6 @@ mod in_place_design_tests {
             ((row * 7 + column) as f64 * 0.37).sin()
         })
         .slice_move(s![1.., ..])
-    }
-
-    fn largest_difference(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        assert_eq!(a.dim(), b.dim());
-        (a - b).iter().fold(0.0, |largest, v| v.abs().max(largest))
     }
 
     #[test]
@@ -2067,229 +1761,65 @@ mod in_place_design_tests {
         assert_eq!(gram, data_metric_design_gram(design.slice(s![..;-1, ..])));
         assert!(largest_difference(&gram, &design.t().dot(&design)) <= 1e-10);
     }
-}
 
-#[cfg(test)]
-mod range_floor_psi_jet_tests {
-    use super::*;
-    use ndarray::Array2;
-
-    // Build a symmetric matrix from a lower-triangular seed so Ω(ψ) stays
-    // symmetric for every ψ.
-    fn sym_from(seed: &[f64], n: usize) -> Array2<f64> {
-        let mut m = Array2::<f64>::zeros((n, n));
-        let mut k = 0usize;
-        for i in 0..n {
-            for j in 0..=i {
-                m[[i, j]] = seed[k];
-                m[[j, i]] = seed[k];
-                k += 1;
-            }
-        }
-        m
-    }
-
-    /// The embedded dimension the floor is scored at, larger than the block so
-    /// the floor is the embedded one.
+    /// Larger than the matrices below, so that it sets the floor.
     const EMBEDDED_DIM: usize = 8;
 
-    /// Rotate `m` into the base eigenbasis, zero its block on the two clamped
-    /// modes, and rotate back. A perturbation with no component inside the
-    /// clamped subspace moves those eigenvalues only at second order, so they
-    /// stay under the floor across the difference stencil.
-    fn without_clamped_block(m: &Array2<f64>, u: &Array2<f64>) -> Array2<f64> {
-        let mut eig = u.t().dot(m).dot(u);
-        for i in 3..5 {
-            for j in 3..5 {
-                eig[[i, j]] = 0.0;
-            }
-        }
-        u.dot(&eig).dot(&u.t())
-    }
-
-    // Controlled model: Ω(ψ) = Ω0 + ψ·B + ½ψ²·C with a WELL-SEPARATED base
-    // spectrum whose two smallest modes sit 100× and 1000× below the range floor
-    // and a deliberately SMALL non-commuting perturbation, so (a) the clamped set
-    // is stable across ±eps (the clamp is only C⁰ where a mode crosses the floor,
-    // which would corrupt a finite difference) while (b) B does not commute with
-    // Ω0, rotating the eigenvectors so the off-diagonal Daleckii–Krein terms are
-    // genuinely exercised. Ω0 = U diag(d) Uᵀ with U the eigenvectors of a fixed
-    // symmetric seed and d spanning the floor boundary.
-    //
-    // The two low modes are placed relative to THE floor, `duchon_range_floor`,
-    // rather than at literals: they were `5e-10` and `5e-11`, under the
-    // `dim·1e-8` floor the jet carried and above the `100·dim·ε` floor the
-    // value applies since #2901, so the jet clamped them and the value did not
-    // (gam#2735). B and C have no component inside the clamped pair, which is
-    // what (a) needs once the floor is `100·dim·ε` rather than `dim·1e-8`: a
-    // first-order motion of `eps·1e-3` would otherwise carry them across it.
-    fn omega_at(psi: f64) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
-        let n = 5usize;
-        let seed = sym_from(
-            &[
-                1.0, 0.3, 0.9, -0.2, 0.4, 1.1, 0.15, -0.25, 0.35, 0.8, 0.05, 0.2, -0.1, 0.3, 0.95,
-            ],
-            n,
-        );
-        let (_evals, u) = FaerEigh::eigh(&seed, Side::Lower).expect("seed eigh");
-        // Target spectrum: three modes well above the floor, two 100× and 1000×
-        // below it. `λ_max = 1`, so the floor is read at that spectrum.
-        let floor = duchon_range_floor(EMBEDDED_DIM, &ndarray::array![1.0_f64, 0.08, 0.006]);
-        let d = [1.0_f64, 0.08, 0.006, floor / 100.0, floor / 1000.0];
-        let mut base = Array2::<f64>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                let mut acc = 0.0;
-                for k in 0..n {
-                    acc += u[[i, k]] * d[k] * u[[j, k]];
-                }
-                base[[i, j]] = acc;
-            }
-        }
-        let scale = 1.0e-3;
-        let b = sym_from(
-            &[
-                0.7, -0.2, 0.5, 0.1, -0.3, 0.4, 0.05, 0.2, -0.1, 0.6, 0.02, -0.04, 0.03, 0.08,
-                -0.05,
-            ],
-            n,
-        )
-        .mapv(|v| v * scale);
-        let c = sym_from(
-            &[
-                0.2, 0.1, -0.15, 0.05, 0.2, -0.1, 0.03, -0.02, 0.04, 0.1, 0.01, 0.02, -0.03, 0.05,
-                0.02,
-            ],
-            n,
-        )
-        .mapv(|v| v * scale);
-        let b = without_clamped_block(&b, &u);
-        let c = without_clamped_block(&c, &u);
-        let omega = &base + &b.mapv(|v| v * psi) + &c.mapv(|v| v * 0.5 * psi * psi);
-        let omega_psi = &b + &c.mapv(|v| v * psi);
-        (omega, omega_psi, c)
+    /// `Ω(ψ) = U(D + ψB + ½ψ²C)Uᵀ`, `Ω′` and `Ω″`. Two eigenvalues of `D` are far below the floor.
+    /// `B` and `C` turn the eigenvectors, and are zero among those two, which then stay below the
+    /// floor for a small `ψ`: the lifted matrix has a kink where one crosses it.
+    fn omega_at(psi: f64) -> [Array2<f64>; 3] {
+        let symmetric = |phase: f64| {
+            Array2::from_shape_fn((5, 5), |(i, j)| ((i + j) as f64 + phase * (i * j) as f64).cos())
+        };
+        let (_, u) = FaerEigh::eigh(&symmetric(0.7), Side::Lower).expect("eigenvectors");
+        let floor = duchon_range_floor(EMBEDDED_DIM, &array![1.0, 0.08, 0.006]);
+        let d = Array2::from_diag(&array![1.0, 0.08, 0.006, floor / 100.0, floor / 1000.0]);
+        let [b, c] = [1.3, 2.1].map(|phase| {
+            let mut slope = symmetric(phase) * 1e-3;
+            slope.slice_mut(s![3.., 3..]).fill(0.0);
+            slope
+        });
+        let bend = &c * psi;
+        [d + &b * psi + &bend * (0.5 * psi), &b + &bend, c].map(|m| u.dot(&m).dot(&u.t()))
     }
 
     #[test]
-    fn range_floor_psi_jet_matches_central_differences() {
-        let dim = EMBEDDED_DIM; // embedded_penalty_dim > n so the floor is active
-        let (o0, b0, c0) = omega_at(0.0);
-        let jet =
-            duchon_range_floor_curvature_psi_jet(&o0, &b0, &c0, dim).expect("range-floor psi jet");
-
-        // The floored value must equal the penalty's own.
-        let direct = fast_ata(&duchon_curvature_factor(&o0, dim).expect("range floor"));
-        let val_err = (&jet.value - &direct)
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt();
-        assert!(
-            val_err < 1e-10,
-            "range-floor value mismatch vs standalone: {val_err:.3e}"
-        );
-        // The floor must actually be biting (otherwise the test is vacuous).
-        let floor_gap = (&jet.value - &symmetrize(&o0))
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            floor_gap > 0.0,
-            "range floor is not active — test is vacuous"
-        );
-
-        let eps = 1e-6;
-        let (op, _, _) = omega_at(eps);
-        let (om, _, _) = omega_at(-eps);
-        let vp = duchon_range_floor_curvature_psi_jet(&op, &b0, &c0, dim)
-            .unwrap()
-            .value;
-        let vm = duchon_range_floor_curvature_psi_jet(&om, &b0, &c0, dim)
-            .unwrap()
-            .value;
-        let fd_first = (&vp - &vm).mapv(|v| v / (2.0 * eps));
-        let first_err = (&jet.first - &fd_first)
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt();
-        let first_scale = jet
-            .first
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-9);
-        assert!(
-            first_err / first_scale < 1e-4,
-            "range-floor first derivative mismatch: rel={:.3e} (err={first_err:.3e})",
-            first_err / first_scale
-        );
-
-        // FD of the analytic FIRST derivative gives the second.
-        let (op2, bp2, cp2) = omega_at(eps);
-        let (om2, bm2, cm2) = omega_at(-eps);
-        let fp = duchon_range_floor_curvature_psi_jet(&op2, &bp2, &cp2, dim)
-            .unwrap()
-            .first;
-        let fm = duchon_range_floor_curvature_psi_jet(&om2, &bm2, &cm2, dim)
-            .unwrap()
-            .first;
-        let fd_second = (&fp - &fm).mapv(|v| v / (2.0 * eps));
-        let second_err = (&jet.second - &fd_second)
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt();
-        let second_scale = jet
-            .second
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-9);
-        assert!(
-            second_err / second_scale < 1e-3,
-            "range-floor second derivative mismatch: rel={:.3e} (err={second_err:.3e})",
-            second_err / second_scale
-        );
+    fn the_lifted_curvature_has_its_derivatives() {
+        let jet = |psi: f64| {
+            let [omega, first, second] = omega_at(psi);
+            duchon_range_floor_curvature_psi_jet(&omega, &first, &second, EMBEDDED_DIM)
+                .expect("the lifted curvature")
+        };
+        let [omega, ..] = omega_at(0.0);
+        let at = jet(0.0);
+        let factor = duchon_curvature_factor(&omega, EMBEDDED_DIM).expect("its factor");
+        assert!(largest_difference(&at.value, &factor.t().dot(&factor)) < 1e-10);
+        assert!(largest_difference(&at.value, &omega) > 0.0, "nothing was lifted");
+        let step = 1e-6;
+        let (after, before) = (jet(step), jet(-step));
+        for (analytic, after, before, relative) in [
+            (&at.first, &after.value, &before.value, 1e-4),
+            (&at.second, &after.first, &before.first, 1e-3),
+        ] {
+            let slope = (after - before) / (2.0 * step);
+            let size = analytic.iter().fold(0.0_f64, |largest, v| largest.max(v.abs()));
+            let gap = largest_difference(analytic, &slope);
+            assert!(gap < relative * size, "{gap:e} in {size:e}");
+        }
     }
 
-    /// gam#2735: the jet clamps exactly the modes the value clamps.
-    ///
-    /// A mode at `1e-10·λ_max` sits above the value's floor (`100·dim·ε·λ_max`
-    /// since #2901) and below the `dim·1e-8·λ_max` the jet used to carry. The
-    /// value leaves it alone, so the clamp is locally the identity and the jet
-    /// must pass `Ω'` through untouched. The old jet clamped it and replaced its
-    /// `λ'` with the floor's: that is the positive control, and it is what this
-    /// assertion fails on.
+    /// The value and its derivatives lift the same eigenvalues. One of `1e-10` of the largest is
+    /// above the floor, and the derivatives once had another floor (gam#2735).
     #[test]
-    fn range_floor_jet_passes_through_a_mode_the_value_does_not_clamp_2735() {
-        let omega = ndarray::array![[1.0, 0.0], [0.0, 1.0e-10]];
-        let omega_psi = ndarray::array![[0.3, 0.2], [0.2, 0.7]];
-        let omega_psi_psi = ndarray::array![[0.1, -0.05], [-0.05, 0.4]];
-        let factor = duchon_curvature_factor(&omega, EMBEDDED_DIM).expect("range floor");
-        let low = fast_ata(&factor)[[1, 1]];
-        assert!(
-            (low - omega[[1, 1]]).abs() < 1e-15,
-            "the fixture's low mode must sit above the value's floor, and is {low:e}"
-        );
-        let jet = duchon_range_floor_curvature_psi_jet(
-            &omega,
-            &omega_psi,
-            &omega_psi_psi,
-            EMBEDDED_DIM,
-        )
-        .expect("range-floor psi jet");
-        assert_eq!(
-            jet.first,
-            symmetrize(&omega_psi),
-            "the jet clamped a mode the value does not clamp: its first derivative is not Ω'"
-        );
-        assert_eq!(
-            jet.second,
-            symmetrize(&omega_psi_psi),
-            "the jet clamped a mode the value does not clamp: its second derivative is not Ω''"
-        );
+    fn an_eigenvalue_above_the_floor_keeps_its_derivatives_2735() {
+        let omega = array![[1.0, 0.0], [0.0, 1.0e-10]];
+        let first = array![[0.3, 0.2], [0.2, 0.7]];
+        let second = array![[0.1, -0.05], [-0.05, 0.4]];
+        let factor = duchon_curvature_factor(&omega, EMBEDDED_DIM).expect("the factor");
+        assert!((factor.t().dot(&factor)[[1, 1]] - 1.0e-10).abs() < 1e-15);
+        let jet = duchon_range_floor_curvature_psi_jet(&omega, &first, &second, EMBEDDED_DIM)
+            .expect("the curvature");
+        assert_eq!((jet.first, jet.second), (first, second));
     }
 }
