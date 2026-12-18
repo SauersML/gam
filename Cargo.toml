@@ -76,7 +76,7 @@ unwrap_used = "deny"
 # solves the ARC subproblem to its rounding on every spectrum (opt#19). This is
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
-opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "c779ad82a88528b67adf8633f0b16e43a16d840e" }
+opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "df634c46cfe7fe8b821910590ac77871cf15e30b" }
 cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints]

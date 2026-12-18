@@ -2144,7 +2144,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "opt"
 version = "0.9.0"
-source = "git+https://github.com/SauersML/opt.git?rev=c779ad82a88528b67adf8633f0b16e43a16d840e#c779ad82a88528b67adf8633f0b16e43a16d840e"
+source = "git+https://github.com/SauersML/opt.git?rev=df634c46cfe7fe8b821910590ac77871cf15e30b#df634c46cfe7fe8b821910590ac77871cf15e30b"
 dependencies = [
  "faer",
  "log",
