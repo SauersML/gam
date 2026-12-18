@@ -162,7 +162,7 @@ fn directional_cubic_contractions(
             }
         }
         None => {
-            let x_dense = design.to_dense_cow();
+            let x_dense = design.to_dense_arc();
             let x_dense = x_dense.as_ref();
             let rows = x_dense.nrows().min(c_weights.len());
             if rows == 0 {

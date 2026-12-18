@@ -7,10 +7,7 @@ use super::gram::{
     certify_signed_weights, dense_diag_gram, filled_sparse_gram, sparse_column, sparse_diag_gram,
     sparse_matvec, sparse_row, sparse_transpose_matvec, sparse_xt_diag_x,
 };
-use super::materialize::{
-    dense_materialization_chunk_rows, governed_dense_operator_to_dense_by_chunks,
-    panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy,
-};
+use super::materialize::{allow_dense, charged_dense};
 use super::operator::{
     DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
 };
@@ -19,12 +16,11 @@ use super::sparse_factor::SparseFactor;
 use super::weights::FiniteSignedWeightsView;
 use faer::sparse::{SparseColMat, Triplet};
 use gam_runtime::resource::{
-    Governed, MaterializationPolicy, MatrixMaterializationError, MemoryGovernor, ResourcePolicy,
+    Governed, MaterializationPolicy, MatrixMaterializationError, ResourcePolicy,
 };
 use ndarray::{
     Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2, Axis, CowArray, Ix1, s,
 };
-use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -115,10 +111,6 @@ impl DenseDesignOperator for DesignMatrix {
             Self::Dense(design) => design.materialization_policy(),
             Self::Sparse(_) => None,
         }
-    }
-
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        self.compute_xtwy_view(weights.view(), y.view())
     }
 
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
@@ -350,53 +342,17 @@ impl DesignMatrix {
         <Self as DenseDesignOperator>::row_chunk_matmul_into(self, rows, rhs, out)
     }
 
-    /// Fully materialize this design under the process-wide byte governor.
-    ///
-    /// The returned owner retains the RAII reservation for precisely the
-    /// matrix lifetime. A refusal is typed, happens before allocation, and is
-    /// the caller's signal to remain row-chunked or matrix-free.
-    pub fn try_to_dense_governed(
-        &self,
-        context: &'static str,
-    ) -> Result<Governed<Array2<f64>>, MatrixMaterializationError> {
-        self.try_to_dense_governed_with_policy(
-            &ResourcePolicy::default_library().material_policy(),
-            context,
-        )
+    /// A dense copy that holds its ledger charge as long as it lives. A refusal comes before the
+    /// allocation; the caller then stays with chunks of rows or with products.
+    pub fn try_to_dense_governed(&self, context: &str) -> Result<Governed<Array2<f64>>, String> {
+        allow_dense(self, &ResourcePolicy::default_library(), context)?;
+        charged_dense(self, context).map(|(charge, dense)| charge.bind(dense))
     }
 
-    /// Policy-aware form of [`Self::try_to_dense_governed`]. Structural
-    /// operator-only policies refuse before consulting or charging the ledger.
-    pub(crate) fn try_to_dense_governed_with_policy(
-        &self,
-        policy: &MaterializationPolicy,
-        context: &'static str,
-    ) -> Result<Governed<Array2<f64>>, MatrixMaterializationError> {
-        governed_dense_operator_to_dense_by_chunks(self, policy, context)
-    }
-
+    /// An owned dense copy, charged only while it is written. Prefer
+    /// [`Self::try_to_dense_governed`] where the caller can hold the charge.
     pub fn try_to_dense_by_chunks(&self, context: &str) -> Result<Array2<f64>, String> {
-        let n = self.nrows();
-        let p = self.ncols();
-        // Owned-return variant: the escaping buffer cannot carry an RAII charge,
-        // so account at least the construction window on the joint ledger. A
-        // design the process cannot hold is refused here, before allocation,
-        // instead of exhausting memory (SPEC rule 10). Callers that can hold the
-        // charge for the buffer's lifetime use `try_to_dense_governed`.
-        let construction_charge = MemoryGovernor::global()
-            .try_reserve_dense_f64(n, p, context)
-            .map_err(|err| format!("refusing to densify {n}x{p} design: {err}"))?;
-        let chunk_rows = dense_materialization_chunk_rows(n, p);
-        let mut out = Array2::<f64>::zeros((n, p));
-        for start in (0..n).step_by(chunk_rows) {
-            let end = (start + chunk_rows).min(n);
-            let slice = out.slice_mut(s![start..end, ..]);
-            self.row_chunk_into(start..end, slice)
-                .map_err(|err| format!("{context}: failed to materialize row chunk: {err}"))?;
-        }
-        // The charge covers exactly the construction window (see above).
-        drop(construction_charge);
-        Ok(out)
+        charged_dense(self, context).map(|(_, dense)| dense)
     }
 
     /// Row `row` as it is stored. The rows of an operator are computed.
@@ -575,7 +531,7 @@ impl DesignMatrix {
     ///
     /// An operator without a dense copy applies itself to a unit vector for every
     /// call, which costs a whole column. To sweep many cells, take
-    /// [`Self::to_dense_cow`] once and index that.
+    /// [`Self::to_dense_arc`] once and index that.
     #[inline]
     pub fn get(&self, i: usize, j: usize) -> f64 {
         match self {
@@ -666,91 +622,20 @@ impl DesignMatrix {
         matches!(self, Self::Sparse(_))
     }
 
-    /// Borrow when already-materialized dense, otherwise materialize via
-    /// chunks (or via the sparse conversion path) and return an owned `Cow`.
-    ///
-    /// Use this when a code path genuinely needs a contiguous `Array2<f64>`
-    /// view of an operator-backed design (e.g. legacy dense linear-algebra
-    /// helpers that the operator-aware code paths have not yet replaced).
-    /// Prefer `try_row_chunk` / `matrixvectormultiply` when chunked or
-    /// matrix-free access suffices.
-    pub fn to_dense_cow(&self) -> Cow<'_, Array2<f64>> {
-        match self {
-            Self::Dense(DenseDesignMatrix::Materialized(matrix)) => Cow::Borrowed(matrix.as_ref()),
-            Self::Dense(DenseDesignMatrix::Lazy(lazy)) => {
-                if let Some(dense) = lazy.as_dense_ref() {
-                    Cow::Borrowed(dense)
-                } else {
-                    let policy = ResourcePolicy::default_library();
-                    panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy(
-                        "DesignMatrix::to_dense_cow",
-                        lazy.nrows(),
-                        lazy.ncols(),
-                        &policy,
-                    )
-                    .unwrap_or_else(|reason| std::panic::panic_any(reason));
-                    // Materialize (or reuse) the design's governed dense memo
-                    // and borrow from it: zero-copy for repeat callers, and
-                    // the bytes stay charged on the joint ledger for the
-                    // memo's lifetime instead of escaping as an unaccounted
-                    // owned buffer per call.
-                    lazy.try_governed_dense_arc("DesignMatrix::to_dense_cow")
-                        // SAFETY: dense-by-contract accessor; refusal means the joint ledger cannot fit this design's dense form.
-                        .unwrap_or_else(|msg| std::panic::panic_any(msg));
-                    Cow::Borrowed(
-                        lazy.dense_memo
-                            .get()
-                            .expect("memo initialized by try_governed_dense_arc just above")
-                            .as_ref()
-                            .as_ref(),
-                    )
-                }
-            }
-            Self::Sparse(matrix) => Cow::Owned(
-                matrix
-                    .try_to_dense_arc("DesignMatrix::to_dense_cow")
-                    // SAFETY: callers of `to_dense_cow` have committed to a
-                    // dense `Array2<f64>` consumer; densification failure
-                    // would mean the sparse matrix exceeds the conservative
-                    // byte cap which this accessor's contract forbids.
-                    // SAFETY: caller of to_dense_cow has accepted dense materialization budget.
-                    .unwrap_or_else(|msg| std::panic::panic_any(msg))
-                    .as_ref()
-                    .clone(),
-            ),
-        }
-    }
-
-    /// Returns the design as a contiguous `Array2<f64>`.
-    ///
-    /// Operator-backed designs consult the available-memory-derived policy
-    /// before allocating. Production code that can handle refusal must prefer
-    /// [`Self::try_to_dense_governed`], which additionally holds the
-    /// process-wide reservation for the returned matrix's whole lifetime.
-    ///
-    /// Sparse designs refuse to densify past the process memory budget
-    /// (an n×p dense materialization that can never fit is a caller bug —
-    /// the design should have stayed sparse).
+    /// An owned dense copy. It is refused by a panic where the design was built to be streamed or
+    /// does not fit in memory: a caller that can do without takes [`Self::try_to_dense_arc`].
     pub fn to_dense(&self) -> Array2<f64> {
         match self {
             Self::Dense(matrix) => matrix.to_dense(),
-            Self::Sparse(matrix) => matrix
-                .try_to_dense_arc("DesignMatrix::to_dense")
-                // SAFETY: dense-by-contract accessor; failure means the dense footprint exceeds the whole process budget.
-                .unwrap_or_else(|msg| std::panic::panic_any(msg))
-                .as_ref()
-                .clone(),
+            Self::Sparse(matrix) => matrix.to_dense_arc().as_ref().clone(),
         }
     }
 
-    /// Arc-shared variant of [`Self::to_dense`], with the same policy guard.
+    /// The dense copy that the clones of this design share, refused like [`Self::to_dense`].
     pub fn to_dense_arc(&self) -> Arc<Array2<f64>> {
         match self {
             Self::Dense(matrix) => matrix.to_dense_arc(),
-            Self::Sparse(matrix) => matrix
-                .try_to_dense_arc("DesignMatrix::to_dense_arc")
-                // SAFETY: dense-by-contract accessor; failure means the dense footprint exceeds the whole process budget.
-                .unwrap_or_else(|msg| std::panic::panic_any(msg)),
+            Self::Sparse(matrix) => matrix.to_dense_arc(),
         }
     }
 
@@ -781,13 +666,6 @@ impl DesignMatrix {
         }
     }
 
-    pub fn as_dense(&self) -> Option<&Array2<f64>> {
-        match self {
-            Self::Dense(matrix) => matrix.as_dense_ref(),
-            Self::Sparse(_) => None,
-        }
-    }
-
     pub(super) fn apply_transpose_view(&self, vector: ArrayView1<'_, f64>) -> Array1<f64> {
         match self {
             Self::Dense(DenseDesignMatrix::Materialized(matrix)) => fast_atv(matrix, &vector),
@@ -812,32 +690,6 @@ impl DesignMatrix {
             }
             Self::Dense(DenseDesignMatrix::Lazy(op)) => op.diag_gram(&weights.to_owned()),
             Self::Sparse(xs) => Ok(sparse_diag_gram(xs.by_rows(), weights)),
-        }
-    }
-
-    pub(super) fn compute_xtwy_view(
-        &self,
-        weights: ArrayView1<'_, f64>,
-        y: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        if weights.len() != self.nrows() || y.len() != self.nrows() {
-            return Err(format!(
-                "compute_xtwy dimension mismatch: weights={}, y={}, nrows={}",
-                weights.len(),
-                y.len(),
-                self.nrows()
-            ));
-        }
-        FiniteSignedWeightsView::try_new(weights)
-            .map_err(|reason| format!("DesignMatrix::compute_xtwy_view: {reason}"))?;
-        match self {
-            Self::Dense(DenseDesignMatrix::Materialized(matrix)) => {
-                Ok(fast_atv(matrix, &(&weights * &y)))
-            }
-            Self::Dense(DenseDesignMatrix::Lazy(op)) => {
-                op.compute_xtwy(&weights.to_owned(), &y.to_owned())
-            }
-            Self::Sparse(xs) => Ok(sparse_transpose_matvec(xs, |row| weights[row] * y[row])),
         }
     }
 

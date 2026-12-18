@@ -781,13 +781,6 @@ impl DenseDesignOperator for SparseFactorDesign {
     ) -> Result<(), MatrixMaterializationError> {
         self.rows_times(rows, &self.transformed(rhs), out)
     }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.rows.n, self.ncols()));
-        self.rows_times(0..self.rows.n, &self.transform, out.view_mut())
-            .expect("the output has the shape of the design");
-        out
-    }
 }
 
 impl SparseFactorDesign {

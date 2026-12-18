@@ -91,36 +91,12 @@ impl DenseDesignOperator for ReparamOperator {
             .structured_row_energy(fast_ab(&self.qs, &factor).view())
     }
 
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        // Qs^T · X^T(w ⊙ y)
-        let xtwy = self.x_original.compute_xtwy(weights, y)?;
-        Ok(fast_atv(&self.qs, &xtwy))
-    }
-
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         // diag(X Qs M Qs^T X^T) = diag(X · (Qs M Qs^T) · X^T)
         // Compute M_orig = Qs · M · Qs^T (p×p), then delegate to x_original.
         let qm = fast_ab(&self.qs, middle);
         let m_orig = fast_ab(&qm, &self.qs.t().to_owned());
         self.x_original.quadratic_form_diag(&m_orig)
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        match &self.x_original {
-            DesignMatrix::Dense(x) => fast_ab(x.to_dense_arc().as_ref(), &self.qs),
-            _ => {
-                let x_dense = self.x_original.to_dense();
-                fast_ab(&x_dense, &self.qs)
-            }
-        }
-    }
-
-    fn to_dense_arc(&self) -> Arc<Array2<f64>> {
-        Arc::new(self.to_dense())
-    }
-
-    fn as_dense_ref(&self) -> Option<&Array2<f64>> {
-        None
     }
 
     fn materialization_policy(&self) -> Option<MaterializationPolicy> {
@@ -131,32 +107,14 @@ impl DenseDesignOperator for ReparamOperator {
         // (X · Qs)[:, cols] = X · Qs[:, cols] — one batched matvec over the inner
         // design instead of one-per-column dispatch on a unit vector.
         let qs_cols = self.qs.select(Axis(1), cols);
-        match &self.x_original {
-            DesignMatrix::Dense(x) => match x.as_dense_ref() {
-                Some(x_dense) => fast_ab(x_dense, &qs_cols),
-                None => {
-                    let n = self.n;
-                    let mut out = Array2::<f64>::zeros((n, cols.len()));
-                    for k in 0..cols.len() {
-                        let col = qs_cols.column(k).to_owned();
-                        let xc = self.x_original.apply(&col);
-                        out.column_mut(k).assign(&xc);
-                    }
-                    out
-                }
-            },
-            DesignMatrix::Sparse(_) => {
-                // Sparse X: apply column-by-column over the small qs_cols block.
-                let n = self.n;
-                let mut out = Array2::<f64>::zeros((n, cols.len()));
-                for k in 0..cols.len() {
-                    let col = qs_cols.column(k).to_owned();
-                    let xc = self.x_original.apply(&col);
-                    out.column_mut(k).assign(&xc);
-                }
-                out
-            }
+        if let Some(dense) = self.x_original.as_dense_ref() {
+            return fast_ab(dense, &qs_cols);
         }
+        let mut out = Array2::<f64>::zeros((self.n, cols.len()));
+        for (mut out, direction) in out.columns_mut().into_iter().zip(qs_cols.columns()) {
+            out.assign(&self.x_original.apply_view(direction));
+        }
+        out
     }
 
     fn row_chunk_into(

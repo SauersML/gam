@@ -1646,7 +1646,7 @@ fn fit_bounded_term_collection_with_design(
         &design.design,
         &unpenalized,
     );
-    let fit_design = conditioning.transform_matrix_columnswith_a(&design.design.to_dense_cow());
+    let fit_design = conditioning.transform_matrix_columnswith_a(&design.design.to_dense_arc());
     // The only penalty on one of these columns is the ridge of a bounded coefficient, which acts
     // on its logit. So no penalty changes with the columns.
     let fit_penalties: Vec<PenaltySpec> =
