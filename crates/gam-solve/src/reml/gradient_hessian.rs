@@ -1093,7 +1093,7 @@ impl<'a> RemlState<'a> {
             },
             rho_prior: self.rho_prior.clone(),
             skewed_directions: self.skewed_directions(),
-            penalties: ArcIdentity(Arc::clone(&self.canonical_penalties)),
+            penalties: PenaltySurface(Arc::clone(&self.canonical_penalties)),
         }
     }
 
@@ -1687,15 +1687,13 @@ impl<'a> RemlState<'a> {
                 if cost_only_gaussian_rows.is_none()
                     && let Some(key) = key_opt
                 {
+                    let solved = Arc::new(pirls_result.compact_for_reml_cache());
+                    let bytes = pirls_result_cache_bytes(&solved);
                     self.cache_manager
                         .pirls_cache
                         .write()
                         .expect("PIRLS result cache lock poisoned")
-                        .insert_with_provenance(
-                            key,
-                            Arc::new(pirls_result.compact_for_reml_cache()),
-                            seed_independent_problem,
-                        );
+                        .insert(key, solved, bytes, seed_independent_problem);
                 }
                 Ok((pirls_result, realised_rows))
             }

@@ -41,7 +41,7 @@ fn change_the_mode(state: &RemlState<'_>, change: impl FnOnce(&mut crate::pirls:
     mode.cache_compacted = false;
     let key = state.rhokey_sanitized(&array![0.0]).expect("a key");
     let mut cache = state.cache_manager.pirls_cache.write().expect("the cache");
-    cache.insert_with_provenance(key, Arc::new(mode), None);
+    cache.insert(key, Arc::new(mode), 1, None);
 }
 
 /// What decides is how full the penalized Hessian is, not how the design is stored (#2413).
