@@ -115,10 +115,11 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
     let mut previous_error = f64::INFINITY;
     for order in [9, 15, 21] {
         let gh = GaussHermite::new(order).expect("rule");
-        let from = Grid::standard(&gh, vec![0], &0.0);
+        let from = Arc::new(Grid::standard(&gh, vec![0], &0.0));
         // The next node's grid, at the predicted moments.
         let to = from.at(&gh, vec![phi * mean], &[phi * phi * variance + q]);
         let density = SplitDensity {
+            grid: Arc::clone(&from),
             smooth: (0..from.size())
                 .map(|i| gaussian(*from.coordinate(i, 0), 0.0, 1.0).ln() - log_c)
                 .collect(),
@@ -132,7 +133,7 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
                 constant: 0.0,
             },
         };
-        let kernel = ForwardKernel::new(&gh, &from, &density, &to, &[AtomTransition::new(&kappa)]);
+        let kernel = ForwardKernel::new(&gh, &density, &to, &[AtomTransition::new(&kappa)]);
         let predicted = kernel.log_predicted();
         let mut error = 0.0_f64;
         for (j, &log_p) in predicted.iter().enumerate() {
@@ -159,7 +160,7 @@ fn by_target(values: &[f64], targets: usize) -> Vec<Vec<f64>> {
 #[test]
 fn forward_kernel_is_exact_on_a_gaussian() {
     let gh = GaussHermite::new(15).expect("rule");
-    let from = Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0);
+    let from = Arc::new(Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0));
     let to = Grid::new(&gh, vec![0.4], vec![0.5], vec![0], &0.0);
     let kappa = 0.35;
     let transition = AtomTransition::new(&kappa);
@@ -176,7 +177,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         .map(|i| gaussian(*from.coordinate(i, 0), mu0, sigma0 * sigma0).ln())
         .collect();
     let kernel =
-        ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &[transition.clone()]);
+        ForwardKernel::new(&gh, &SplitDensity::whole(&from, &log_alpha), &to, &[transition.clone()]);
     let predicted = kernel.log_predicted();
     let tau2 = phi * phi * sigma0 * sigma0 + q;
     let rows: Vec<Vec<f64>> = kernel.rows().flat_map(|rows| by_target(&rows.transfer(), rows.targets.len())).collect();
@@ -245,8 +246,9 @@ fn forward_kernel_is_exact_on_a_gaussian() {
 fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
     let gh = GaussHermite::new(21).expect("rule");
     let transitions = [AtomTransition::new(&0.35), AtomTransition::new(&0.0)];
-    let from = Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0)
-        .at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]);
+    let from = Arc::new(
+        Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0).at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]),
+    );
     assert_eq!(from.atoms, [1, 0], "the static atom's axis comes first");
     let (mean, cov) = ([0.3, -0.2], [0.5, -0.2, -0.2, 0.4]);
     let phi = [transitions[0].phi, transitions[1].phi];
@@ -265,7 +267,7 @@ fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
     };
     let point = |grid: &Grid<f64>, i: usize| [*grid.coordinate(i, 0), *grid.coordinate(i, 1)];
     let log_alpha: Vec<f64> = (0..from.size()).map(|i| log_normal(point(&from, i), mean, cov)).collect();
-    let kernel = ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &transitions);
+    let kernel = ForwardKernel::new(&gh, &SplitDensity::whole(&from, &log_alpha), &to, &transitions);
     let predicted = kernel.log_predicted();
     let targets = kernel.rows().flat_map(|rows| {
         let batch = rows.targets.len();
