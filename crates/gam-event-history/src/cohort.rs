@@ -30,14 +30,19 @@
 //! from the left limit `X(t⁻)`, so a covariate that changes at the instant of
 //! an event never explains the event that changed it.
 
+use gam_problem::ErrorCategory;
 use ndarray::Array2;
 use thiserror::Error;
 
 /// Errors raised by the event-history family.
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum EventHistoryError {
+    /// The call is wrong: a formula, an option or a time that the model can't answer for.
     #[error("{reason}")]
     InvalidInput { reason: String },
+    /// The tables can't support the model.
+    #[error("{reason}")]
+    InvalidData { reason: String },
     #[error("{reason}")]
     NumericalFailure { reason: String },
     /// The implicit-midpoint killing step of the reference evolution does not
@@ -53,6 +58,20 @@ pub enum EventHistoryError {
     Fit { reason: String },
 }
 
+impl EventHistoryError {
+    /// Who has to act on the failure. Every front end classifies it by this.
+    #[must_use]
+    pub fn error_category(&self) -> ErrorCategory {
+        match self {
+            Self::InvalidInput { .. } => ErrorCategory::Formula,
+            Self::InvalidData { .. } => ErrorCategory::Data,
+            Self::NumericalFailure { .. } | Self::ReferenceStep { .. } | Self::Fit { .. } => {
+                ErrorCategory::Convergence
+            }
+        }
+    }
+}
+
 impl From<EventHistoryError> for String {
     fn from(error: EventHistoryError) -> Self {
         error.to_string()
@@ -61,6 +80,12 @@ impl From<EventHistoryError> for String {
 
 fn invalid(reason: impl Into<String>) -> EventHistoryError {
     EventHistoryError::InvalidInput {
+        reason: reason.into(),
+    }
+}
+
+fn invalid_data(reason: impl Into<String>) -> EventHistoryError {
+    EventHistoryError::InvalidData {
         reason: reason.into(),
     }
 }
@@ -163,10 +188,10 @@ pub fn code_covariate_value(
 ) -> Result<f64, EventHistoryError> {
     match value {
         CovariateValue::Number(number) if levels.is_empty() => Ok(number),
-        CovariateValue::Number(number) => Err(invalid(format!(
+        CovariateValue::Number(number) => Err(invalid_data(format!(
             "categorical covariate {name:?} takes one of its levels {levels:?}, not the number {number}"
         ))),
-        CovariateValue::Label(label) if levels.is_empty() => Err(invalid(format!(
+        CovariateValue::Label(label) if levels.is_empty() => Err(invalid_data(format!(
             "continuous covariate {name:?} takes a number, not the label {label:?}"
         ))),
         CovariateValue::Label(label) => levels
@@ -174,7 +199,7 @@ pub fn code_covariate_value(
             .position(|level| *level == label)
             .map(|index| index as f64)
             .ok_or_else(|| {
-                invalid(format!(
+                invalid_data(format!(
                     "unknown level {label:?} for categorical covariate {name:?}; levels: {levels:?}"
                 ))
             }),
@@ -206,7 +231,7 @@ pub fn resolve_mark_vocabulary(
         None => observed_mark_vocabulary(event_marks.iter().copied()),
     };
     if names.is_empty() {
-        return Err(invalid(
+        return Err(invalid_data(
             "no mark vocabulary: none was declared and there are no events to observe",
         ));
     }
@@ -220,7 +245,7 @@ pub fn resolve_mark_vocabulary(
 /// The index of a mark label in a cohort's mark vocabulary.
 pub fn mark_index_of(names: &[String], label: &str) -> Result<usize, EventHistoryError> {
     names.iter().position(|name| name == label).ok_or_else(|| {
-        invalid(format!(
+        invalid_data(format!(
             "event mark {label:?} is not in the mark vocabulary {names:?}"
         ))
     })
@@ -297,7 +322,7 @@ impl SubjectHistory {
             (false, None) => self.events.push(Event { time, mark }),
             (true, Some(value)) => self.readings.push(Reading { time, mark, value }),
             (measured, _) => {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?} at {time}: {}",
                     self.id,
                     if measured { "a measured mark needs a value" } else { "only a measured mark takes a value" }
@@ -441,12 +466,12 @@ impl EventHistoryCohort {
             )));
         }
         if self.subjects.is_empty() {
-            return Err(invalid(
+            return Err(invalid_data(
                 "an event-history cohort needs at least one subject",
             ));
         }
         if self.covariates.iter().any(|v| !v.is_finite()) {
-            return Err(invalid("covariate table contains a non-finite value"));
+            return Err(invalid_data("covariate table contains a non-finite value"));
         }
         if self.covariate_names.len() != self.covariates.ncols() {
             return Err(invalid(format!(
@@ -488,7 +513,7 @@ impl EventHistoryCohort {
             let mut ids: Vec<&str> = self.subjects.iter().map(|s| s.id.as_str()).collect();
             ids.sort_unstable();
             if let Some(w) = ids.windows(2).find(|w| w[0] == w[1]) {
-                return Err(invalid(format!("duplicate subject identifier {:?}", w[0])));
+                return Err(invalid_data(format!("duplicate subject identifier {:?}", w[0])));
             }
         }
         let marks = self.marks();
@@ -496,32 +521,32 @@ impl EventHistoryCohort {
         let kinds = &self.mark_kinds;
         for subject in &mut self.subjects {
             if subject.id.is_empty() {
-                return Err(invalid("subject identifier must be non-empty"));
+                return Err(invalid_data("subject identifier must be non-empty"));
             }
             if !subject.entry.is_finite()
                 || !subject.exit.is_finite()
                 || subject.exit <= subject.entry
             {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?} needs finite entry < exit, got {} and {}",
                     subject.id, subject.entry, subject.exit
                 )));
             }
             if subject.segments.is_empty() {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?} needs at least one covariate segment",
                     subject.id
                 )));
             }
             for segment in &subject.segments {
                 if !segment.start.is_finite() {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} has a non-finite segment start",
                         subject.id
                     )));
                 }
                 if segment.row >= rows {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} references covariate row {} of a {}-row table",
                         subject.id, segment.row, rows
                     )));
@@ -529,7 +554,7 @@ impl EventHistoryCohort {
             }
             subject.segments.sort_by(|a, b| a.start.total_cmp(&b.start));
             if subject.segments[0].start > subject.entry {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?}: the first covariate segment must start at or before entry",
                     subject.id
                 )));
@@ -539,7 +564,7 @@ impl EventHistoryCohort {
                 .windows(2)
                 .find(|w| w[0].start == w[1].start)
             {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?} has two covariate segments starting at {}",
                     subject.id, w[0].start
                 )));
@@ -548,7 +573,7 @@ impl EventHistoryCohort {
                 .iter()
                 .find(|s| s.start <= subject.entry || s.start >= subject.exit)
             {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?}: covariate segment starting at {} is outside (entry, exit) = ({}, {})",
                     subject.id, late.start, subject.entry, subject.exit
                 )));
@@ -561,19 +586,19 @@ impl EventHistoryCohort {
                 // lets a first-occurrence mark know it has already fired.
                 // Only an event after exit is outside the record.
                 if !event.time.is_finite() || event.time > subject.exit {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} has an event at {}, after its exit {}",
                         subject.id, event.time, subject.exit
                     )));
                 }
                 if event.mark >= marks {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} has an event with mark {} but only {} marks are declared",
                         subject.id, event.mark, marks
                     )));
                 }
                 if kinds[event.mark] == MarkKind::Measured {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} has an event of the measured mark {:?}, which is read and never fires",
                         subject.id, self.mark_names[event.mark]
                     )));
@@ -582,13 +607,13 @@ impl EventHistoryCohort {
             subject.readings.sort_by(|a, b| a.time.total_cmp(&b.time));
             for reading in &subject.readings {
                 if kinds.get(reading.mark) != Some(&MarkKind::Measured) {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} has a reading of mark {}, which is not a measured mark",
                         subject.id, reading.mark
                     )));
                 }
                 if !(reading.value.is_finite() && reading.time >= subject.entry && reading.time <= subject.exit) {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} has the reading {} of {:?} at {}; a reading is finite and lies between entry {} and exit {}",
                         subject.id, reading.value, self.mark_names[reading.mark], reading.time, subject.entry, subject.exit
                     )));
@@ -600,7 +625,7 @@ impl EventHistoryCohort {
                 }
                 let count = subject.events.iter().filter(|e| e.mark == d).count();
                 if count > 1 {
-                    return Err(invalid(format!(
+                    return Err(invalid_data(format!(
                         "subject {:?} has {count} events of the {} mark {:?}, which can fire at most once",
                         subject.id,
                         kinds[d].name(),
@@ -613,7 +638,7 @@ impl EventHistoryCohort {
                 .iter()
                 .find(|e| kinds[e.mark] == MarkKind::Terminal && e.time <= subject.entry)
             {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?} has a terminal event at {}, at or before its entry {}; it has no follow-up to model",
                     subject.id, event.time, subject.entry
                 )));
@@ -624,7 +649,7 @@ impl EventHistoryCohort {
                 .filter(|e| kinds[e.mark] == MarkKind::Terminal)
                 .count();
             if terminal_events > 1 {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?} has {terminal_events} terminal events; a terminal event ends follow-up",
                     subject.id
                 )));
@@ -632,7 +657,7 @@ impl EventHistoryCohort {
             if let Some(event) = subject.terminal_event(kinds)
                 && event.time != subject.exit
             {
-                return Err(invalid(format!(
+                return Err(invalid_data(format!(
                     "subject {:?}: terminal event at {} must end follow-up, but exit is {}",
                     subject.id, event.time, subject.exit
                 )));
@@ -657,7 +682,7 @@ impl EventHistoryCohort {
                 if scale.is_finite() && scale > 0.0 {
                     Ok(MeasuredUnit { mark, centre, scale })
                 } else {
-                    Err(invalid(format!(
+                    Err(invalid_data(format!(
                         "the measured mark {:?} needs readings of at least two different values in the training cohort",
                         self.mark_names[mark]
                     )))

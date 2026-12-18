@@ -85,7 +85,8 @@ fn saved_terms_rebuild_the_design_of_the_fit() {
 }
 
 /// Each level has a wave of another frequency. Terms that forget their basis or their
-/// levels give all of them one curve, or none (#700, #704, #978).
+/// levels give all of them one curve, or none (#700, #704, #978). Beside `s(x)` the smooths of
+/// the levels once lost all their columns.
 #[test]
 fn each_level_has_its_own_curve_at_new_points() {
     let mut rng = TestRng::new(704);
@@ -98,6 +99,7 @@ fn each_level_has_its_own_curve_at_new_points() {
     for terms in [
         "s(x) + s(g, x, bs='sz')",
         "s(x) + fs(x, g)",
+        "s(x) + s(x, by=g)",
         "s(x, by=g, bs='matern', k=15)",
         "s(x, by=g, bs='duchon', k=15)",
     ] {

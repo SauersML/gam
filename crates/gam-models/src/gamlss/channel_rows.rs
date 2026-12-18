@@ -442,7 +442,7 @@ fn finite_rows<const K: usize, const F: usize, const P: usize>(
 /// Rows to hold at once when each takes `entries` numbers.
 fn chunk_rows(entries: usize) -> usize {
     gam_runtime::resource::rows_for_target_bytes(
-        gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes,
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES,
         entries.max(1),
     )
 }

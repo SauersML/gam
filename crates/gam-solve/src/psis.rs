@@ -1,155 +1,65 @@
-//! Pareto-smoothed importance-sampling utilities.
+//! How heavy the upper tail of a vector of importance weights is.
 //!
-//! The implementation is intentionally self-contained: it estimates the
-//! generalized-Pareto tail shape `k` from the largest positive weights and
-//! replaces only that empirical tail by monotone GPD expected quantiles.  The
-//! returned `k_hat` has the usual GPD tail interpretation: values near zero
-//! indicate light tails, `k > 0.5` indicates that the fitted tail has infinite
-//! variance, and larger values mark increasingly unstable upper tails. Consumers
-//! decide whether that tail is a draw-wise PSIS reliability diagnostic or another
-//! influence diagnostic based on what the supplied weights represent.
-//!
-//! The shape is recovered with the Zhang–Stephens (2009) empirical-Bayes
-//! profile estimator — the same GPD tail fit used by `loo`/ArviZ for draw-wise
-//! PSIS diagnostics.
-//! Crucially it is consistent across the entire `k ∈ (−∞, ∞)` range, including
-//! the dangerous `k ≥ 0.5` regime where the GPD variance is infinite and the
-//! older method-of-moments form `k = ½(1 − μ²/Var)` is structurally capped
-//! below `0.5` and so cannot fire a heavy-tail gate.
+//! A generalized Pareto distribution is fitted to the largest weights, by the profile estimator of
+//! Zhang and Stephens (2009) that `loo` and ArviZ use. Its shape `k` is near zero for a light
+//! tail, and above 0.5 the fitted tail has no finite variance. The estimator is consistent for
+//! every `k`. The method of moments, `k = ½(1 − μ²/Var)`, stays below 0.5 for every sample and
+//! can't say that a tail is heavy (#585).
 
-/// Upper-tail shape of a vector of weights (#3202).
-///
-/// The weights' largest `tail_count(M)` values either carry a tail the
-/// generalized Pareto can be fitted to, or all equal the largest weight below
-/// them. The second case is not a tail with a shape of `−∞`: it has no tail at
-/// all.
+/// The shape of the upper tail of a vector of weights (#3202).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WeightTailShape {
-    /// The fitted generalized-Pareto shape `k̂` of the upper tail.
+    /// The fitted generalized Pareto shape `k̂`.
     Pareto(f64),
-    /// Every tail weight equals the threshold weight bit for bit.
+    /// Every weight in the tail equals the largest one below it, bit for bit. That is no tail,
+    /// not one of the shape `−∞`.
     Flat,
 }
 
-#[derive(Debug, Clone)]
-pub struct PsisResult {
-    pub smoothed: Vec<f64>,
-    /// The fitted GPD shape of the upper tail, or [`WeightTailShape::Flat`]
-    /// when every tail weight equals the threshold weight.
+/// The upper tail of a vector of weights.
+#[derive(Debug, Clone, Copy)]
+pub struct WeightTail {
     pub shape: WeightTailShape,
-    pub tail_start: usize,
-    pub tail_count: usize,
+    /// How many of the weights form it.
+    pub count: usize,
 }
 
-pub const MIN_TAIL_COUNT: usize = 5;
-const MAX_TAIL_FRACTION: f64 = 0.2;
+/// The fewest values a generalized Pareto distribution is fitted to.
+const MIN_TAIL_COUNT: usize = 5;
 
-/// Pseudo-observations of the weak `N(0.5, ·)`-style shrinkage prior that the
-/// Zhang–Stephens estimator places on the REPORTED shape (Zhang & Stephens
-/// 2009; the same `10` that `loo`/ArviZ use). The reported shape is the
-/// convex combination `(n·k_raw + P·SHAPE_PRIOR_MEAN) / (n + P)` of the profile
-/// fit and the prior mean, so it is materially prior-driven whenever the tail
-/// sample `n` is not large compared with `P`.
-pub(crate) const SHAPE_PRIOR_PSEUDO_OBSERVATIONS: f64 = 10.0;
-/// Prior mean the reported shape is shrunk toward.
-pub(crate) const SHAPE_PRIOR_MEAN: f64 = 0.5;
-
-/// How many of the `n` sorted weights form the tail the GPD is fitted to.
-///
-/// This is the single source of truth for the rule — `pareto_smooth_weights`
-/// calls it, and any consumer that needs to know how much tail sample a given
-/// draw count buys (and hence how finely `k_hat` can be resolved) must ask
-/// here rather than re-deriving `⌈√n⌉`.
-///
-/// Returns `0` for inputs too small to leave any non-tail observation.
-pub fn tail_count(n: usize) -> usize {
-    if n < 2 {
-        return 0;
-    }
-    ((n as f64).sqrt().ceil() as usize)
-        .max(MIN_TAIL_COUNT)
-        .min(((MAX_TAIL_FRACTION * n as f64).ceil() as usize).max(MIN_TAIL_COUNT))
-        .min(n - 1)
-}
-
-/// Pareto-smooth a non-negative weight vector and report the fitted GPD tail
-/// shape.  Non-tail observations are left bit-identical; only the largest tail
-/// observations are replaced by sorted GPD expected quantiles and then clipped
-/// to be non-decreasing in the original sorted order.
-///
-/// When the largest weight equals the threshold (the largest non-tail weight),
-/// every tail excess is exactly zero: the weights have no upper tail, there is
-/// no shape to fit, and smoothing would return the same weights. That case is
-/// reported as [`WeightTailShape::Flat`] with the weights unchanged (#3202). The
-/// comparison is exact, because the tail is sorted and each of its weights lies
-/// between the threshold and the largest weight.
-pub fn pareto_smooth_weights(weights: &[f64]) -> Option<PsisResult> {
-    if weights.len() < MIN_TAIL_COUNT * 2 || weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+/// The upper tail of `weights`: the `⌈√n⌉` largest, at least [`MIN_TAIL_COUNT`]. `None` where
+/// there are fewer than twice that many weights, where one is negative or not finite, and where
+/// the tail has too few values above the rest for a fit.
+pub fn weight_tail(weights: &[f64]) -> Option<WeightTail> {
+    let n = weights.len();
+    if n < MIN_TAIL_COUNT * 2 || weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
         return None;
     }
-    let mut indexed: Vec<(usize, f64)> = weights.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let n = indexed.len();
-    let tail_count = tail_count(n);
-    if tail_count == 0 {
-        return None;
+    let mut sorted = weights.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let count = ((n as f64).sqrt().ceil() as usize).max(MIN_TAIL_COUNT);
+    let (rest, tail) = sorted.split_at(n - count);
+    let threshold = rest[rest.len() - 1];
+    if tail[count - 1] == threshold {
+        return Some(WeightTail { shape: WeightTailShape::Flat, count });
     }
-    let tail_start = n - tail_count;
-    let threshold = indexed[tail_start - 1].1;
-    if indexed[n - 1].1 == threshold {
-        return Some(PsisResult {
-            smoothed: weights.to_vec(),
-            shape: WeightTailShape::Flat,
-            tail_start,
-            tail_count,
-        });
-    }
-    let excesses: Vec<f64> = indexed[tail_start..]
-        .iter()
-        .map(|(_, w)| (w - threshold).max(0.0))
-        .collect();
-    let (k_hat, sigma_hat) = fit_gpd_moments(&excesses)?;
-    let mut smoothed = weights.to_vec();
-    let mut previous = threshold;
-    for (rank, (original_idx, _)) in indexed[tail_start..].iter().enumerate() {
-        let p = (rank as f64 + 0.5) / tail_count as f64;
-        let q = threshold + gpd_quantile(p, k_hat, sigma_hat).max(0.0);
-        let monotone = q.max(previous);
-        smoothed[*original_idx] = monotone;
-        previous = monotone;
-    }
-    Some(PsisResult {
-        smoothed,
-        shape: WeightTailShape::Pareto(k_hat),
-        tail_start,
-        tail_count,
-    })
+    let excesses: Vec<f64> = tail.iter().map(|w| w - threshold).collect();
+    let (shape, _) = fit_generalized_pareto(&excesses)?;
+    Some(WeightTail { shape: WeightTailShape::Pareto(shape), count })
 }
 
-/// Fit a generalized-Pareto distribution `1 − (1 + k·x/σ)^(−1/k)` to positive
-/// excesses with the Zhang–Stephens (2009) empirical-Bayes profile estimator.
+/// The shape `k` and the scale `σ` of the generalized Pareto distribution
+/// `1 − (1 + k·x/σ)^(−1/k)` of positive `excesses`, by the estimator of Zhang and Stephens (2009).
 ///
-/// The GPD is reparameterised by the single scalar `b = −k/σ`.  For a fixed
-/// `b` the shape has the closed-form profile MLE
-/// `k(b) = mean_i log(1 − b·xᵢ)`, and the profile log-likelihood (up to an
-/// additive constant) is `ℓ(b) = n·(log(−b/k(b)) − k(b) − 1)`.  Zhang &
-/// Stephens place a diffuse grid of candidate `b` values around `1/x_max`
-/// (the boundary of the admissible region) plus a quartile-scaled spread, then
-/// average `b` under the softmax of `ℓ` — an empirical-Bayes posterior mean
-/// rather than a single maximiser, which is markedly more stable in small
-/// samples.  The shape is read back off the posterior-mean `b` and shrunk
-/// toward `0.5` by a weak `N(0.5, …)`-style prior worth `PRIOR_K`
-/// pseudo-observations (negligible once `n ≫ PRIOR_K`).
+/// With `b = −k/σ` the shape has the closed form `k(b) = mean_i log(1 − b·xᵢ)` for a fixed `b`, and
+/// the profile log-likelihood is `n·(log(−b/k(b)) − k(b) − 1)`. `b` is its average over a diffuse
+/// grid about `1/x_max`, the end of the admissible range, weighted by the likelihood. In small
+/// samples that is much more stable than the maximum. The shape at that `b` is then drawn towards
+/// 0.5 by a prior worth ten observations.
 ///
-/// Unlike the method-of-moments identity `k = ½(1 − μ²/Var)` — which is bounded
-/// above by `0.5` for every real sample and so can never report the heavy tails
-/// (`k > 0.7`) the diagnostic exists to flag — this estimator is consistent for
-/// `k` up to and beyond `1`, recovering the true shape to a couple percent from
-/// a large exact sample.
-///
-/// Returns `(k_hat, sigma_hat)`, or `None` when there are too few positive
-/// excesses or the data are degenerate (all equal / non-finite).
-pub fn fit_gpd_moments(excesses: &[f64]) -> Option<(f64, f64)> {
+/// `None` for fewer than [`MIN_TAIL_COUNT`] positive finite values, or where no `b` of the grid has
+/// a finite likelihood.
+fn fit_generalized_pareto(excesses: &[f64]) -> Option<(f64, f64)> {
     let mut x: Vec<f64> = excesses
         .iter()
         .copied()
@@ -173,10 +83,9 @@ pub fn fit_gpd_moments(excesses: &[f64]) -> Option<(f64, f64)> {
         return None;
     }
 
-    // Weakly-informative prior: `PRIOR_BS` controls grid spread, `PRIOR_K`
-    // pseudo-observations shrink the final shape toward 0.5 (Zhang–Stephens / loo).
+    // The spread of the grid, and the observations the prior on the shape is worth.
     const PRIOR_BS: f64 = 3.0;
-    const PRIOR_K: f64 = SHAPE_PRIOR_PSEUDO_OBSERVATIONS;
+    const PRIOR_K: f64 = 10.0;
     let m_est = 30 + (nf.sqrt() as usize);
 
     // Profile log-likelihood `ℓ(b)` on the candidate grid (the `n·` factor and
@@ -229,32 +138,18 @@ pub fn fit_gpd_moments(excesses: &[f64]) -> Option<(f64, f64)> {
     }
 
     let k_raw = profile_shape(b_post, &x)?;
-    // The GPD scale is fixed by the fitted `b_post` and the *profile* shape that
-    // generated it: `σ = −k(b_post)/b_post`. This is positive by construction for
-    // a genuine tail, because the admissible profile shape `k_raw = mean log(1 −
-    // b·xᵢ)` always carries the opposite sign of `b_post` (every `1 − b·xᵢ ∈ (0,
-    // 1)` for `b_post > 0`, so `k_raw < 0`; symmetrically `k_raw > 0` for
-    // `b_post < 0`). Computing σ here, before the shape is shrunk, mirrors
-    // loo/ArviZ and keeps the sign relationship intact: a light tail (`k_raw < 0`)
-    // yields `σ > 0` rather than being rejected.
+    // `k(b)` and `b` have opposite signs, so this is positive, also for a tail that ends. It comes
+    // before the shape is drawn towards 0.5, which can change the sign of the shape (#1655).
     let sigma = -k_raw / b_post;
-    // Shrink only the *reported* shape toward 0.5 by `PRIOR_K` pseudo-observations.
-    // This affects the diagnostic value alone, never the scale's validity, so the
-    // weak toward-0.5 prior can no longer flip `k`'s sign relative to `b_post` and
-    // spuriously reject a perfectly valid light-tail fit.
-    let k = (nf * k_raw + PRIOR_K * SHAPE_PRIOR_MEAN) / (nf + PRIOR_K);
+    let k = (nf * k_raw + PRIOR_K * 0.5) / (nf + PRIOR_K);
     if !(k.is_finite() && sigma.is_finite() && sigma > 0.0) {
         return None;
     }
     Some((k, sigma))
 }
 
-/// Closed-form profile shape `k(b) = mean_i log(1 − b·xᵢ)` for fixed `b`.
-///
-/// A candidate is admissible only when every `1 - b*x_i` is finite and strictly
-/// positive. Boundary or out-of-domain candidates are rejected before any log is
-/// evaluated, so they cannot leak NaN/Inf through the profile likelihood.
-#[inline]
+/// `k(b) = mean_i log(1 − b·xᵢ)`. `None` where one of the logarithms has no positive finite
+/// argument.
 fn profile_shape(b: f64, x: &[f64]) -> Option<f64> {
     if !b.is_finite() || x.is_empty() {
         return None;
@@ -270,198 +165,75 @@ fn profile_shape(b: f64, x: &[f64]) -> Option<f64> {
     Some(acc / x.len() as f64)
 }
 
-#[inline]
-fn gpd_quantile(p: f64, k: f64, sigma: f64) -> f64 {
-    // Callers pass `p = (rank + ½) / tail_count`, strictly inside (0, 1), so the
-    // survival is strictly inside (0, 1) and needs no floor before its log.
-    let survival = 1.0 - p;
-    // `σ (S^{-k} − 1) / k = −σ ln S · (eˣ − 1) / x` with `x = −k ln S`: `expm1`
-    // carries `eˣ − 1` without cancellation at every `k`, and `x = 0` (including a
-    // `k` whose product with `ln S` underflows) is the exponential limit `−σ ln S`.
-    let log_survival = survival.ln();
-    let x = -k * log_survival;
-    let exprel = if x == 0.0 { 1.0 } else { x.exp_m1() / x };
-    -sigma * log_survival * exprel
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn gpd_sample(u: f64, k: f64, sigma: f64) -> f64 {
-        if k.abs() < 1e-12 {
-            -sigma * (1.0 - u).ln()
-        } else {
-            sigma * ((1.0 - u).powf(-k) - 1.0) / k
-        }
+    /// `count` values at the quantiles of a generalized Pareto distribution.
+    fn pareto(shape: f64, scale: f64, count: usize) -> Vec<f64> {
+        let at = |i: usize| (i as f64 + 0.5) / count as f64;
+        (0..count).map(|i| scale * ((1.0 - at(i)).powf(-shape) - 1.0) / shape).collect()
     }
 
+    /// Also from 0.5 on, where the method of moments gave about 0.5 for every tail (#585).
     #[test]
-    fn psis_k_hat_recovers_known_generalized_pareto_tail() {
-        let k_true = 0.35_f64;
-        let sigma = 1.7_f64;
-        let mut xs = Vec::new();
-        for i in 1..=10_000 {
-            let u = (i as f64 - 0.5) / 10_000.0;
-            xs.push(gpd_sample(u, k_true, sigma));
+    fn a_tail_has_the_shape_it_was_drawn_with_585() {
+        let (shape, scale) = fit_generalized_pareto(&pareto(0.35, 1.7, 10_000)).expect("a fit");
+        assert!((shape - 0.35).abs() < 0.03, "the shape {shape}");
+        assert!((scale - 1.7).abs() < 0.08, "the scale {scale}");
+        for truth in [0.5, 0.7, 0.85, 1.0, 1.2] {
+            let (shape, _) = fit_generalized_pareto(&pareto(truth, 1.0, 100_000)).expect("a fit");
+            assert!((shape - truth).abs() < 0.05, "the shape {shape} of {truth}");
         }
-        let (k_hat, sigma_hat) = fit_gpd_moments(&xs).expect("GPD fit should succeed");
-        assert!(
-            (k_hat - k_true).abs() < 0.03,
-            "k_hat={k_hat}, k_true={k_true}"
-        );
-        assert!(
-            (sigma_hat - sigma).abs() < 0.08,
-            "sigma_hat={sigma_hat}, sigma={sigma}"
-        );
     }
 
     /// The shape is drawn towards 0.5 at the end. The scale once came from the shape after that,
     /// which is positive here, and was negative. Such a tail, which ends, had no fit (#1655).
     #[test]
     fn a_tail_that_ends_is_fitted_1655() {
-        let tail: Vec<f64> =
-            (0..20).map(|i| gpd_sample((f64::from(i) + 0.5) / 20.0, -0.2, 0.5)).collect();
-        let (shape, scale) = fit_gpd_moments(&tail).expect("a fit");
+        let tail = pareto(-0.2, 0.5, 20);
+        let (shape, scale) = fit_generalized_pareto(&tail).expect("a fit");
         assert!(shape.is_finite() && shape < 0.5, "the shape {shape}");
         assert!(scale.is_finite() && scale > 0.0, "the scale {scale}");
-        // Of 400 weights 20 are the tail.
-        let mut weights = vec![1.0; 380];
-        weights.extend(tail.iter().map(|excess| 1.0 + excess));
-        let found = pareto_smooth_weights(&weights).expect("a fit").shape;
-        assert!(matches!(found, WeightTailShape::Pareto(shape) if shape < 0.5), "{found:?}");
     }
 
+    /// Of 400 weights 20 are the tail, of 320 weights 18.
     #[test]
-    fn pareto_smoothing_preserves_nontail_and_reports_heavy_tail() {
-        // A flat block of baseline weights plus a genuine GPD(k=0.7) tail. The
-        // tail is heavy enough to sit in the infinite-variance regime, so a
-        // consistent estimator must report `k_hat > 0.5` for it.
-        let mut w = vec![1.0; 200];
-        for i in 1..=120 {
-            let u = (i as f64 - 0.5) / 120.0;
-            w.push(1.0 + gpd_sample(u, 0.7, 0.5));
+    fn the_largest_weights_are_the_tail() {
+        for (shape, drawn, count) in [(-0.2, 20, 20), (0.7, 120, 18)] {
+            let mut weights = vec![1.0; if drawn == 20 { 380 } else { 200 }];
+            weights.extend(pareto(shape, 0.5, drawn).iter().map(|excess| 1.0 + excess));
+            let tail = weight_tail(&weights).expect("a fit");
+            assert_eq!(tail.count, count);
+            let WeightTailShape::Pareto(found) = tail.shape else {
+                panic!("the shape {shape} has a tail");
+            };
+            assert_eq!(found > 0.5, shape > 0.5, "the shape {found} of {shape}");
         }
-        let out = pareto_smooth_weights(&w).expect("PSIS should fit a positive tail");
-        assert_eq!(out.smoothed[0], 1.0);
-        let WeightTailShape::Pareto(k_hat) = out.shape else {
-            panic!("a genuine GPD tail must be fitted, got {:?}", out.shape);
-        };
-        assert!(
-            k_hat > 0.5,
-            "genuine GPD(k=0.7) tail should be flagged as heavy (infinite variance); got k_hat={k_hat}"
-        );
     }
 
-    /// #3202: an exact proposal makes every weight the same number. Its tail
-    /// excesses are all zero, which is no tail rather than too few to fit, so
-    /// the weights come back unchanged with the typed flat shape. A plateau at
-    /// the top over weights that vary below it is flat in the same sense: the
-    /// tail is what the shape describes.
+    /// An exact proposal makes every weight the same number, and a plateau above weights that vary
+    /// is as flat: the shape is that of the tail (#3202).
     #[test]
-    fn flat_tail_is_reported_as_flat_with_the_weights_unchanged_3202() {
-        for n in [10usize, 64, 1000] {
-            let w = vec![0.75; n];
-            let out = pareto_smooth_weights(&w).expect("constant weights have a flat tail");
-            assert_eq!(out.shape, WeightTailShape::Flat, "n = {n}");
-            assert_eq!(out.smoothed, w, "n = {n}");
-            assert_eq!(out.tail_count, tail_count(n));
-        }
+    fn weights_that_are_equal_have_a_flat_tail_3202() {
         let mut plateau: Vec<f64> = (0..64).map(|i| 0.01 * (i + 1) as f64).collect();
-        let tail = tail_count(64);
-        for v in &mut plateau[64 - tail - 1..] {
-            *v = 1.0;
-        }
-        let out = pareto_smooth_weights(&plateau).expect("a flat top is a flat tail");
-        assert_eq!(out.shape, WeightTailShape::Flat);
-        assert_eq!(out.smoothed, plateau);
-    }
-
-    /// Regression for #585 from the *shape-recovery* angle: the moment estimator
-    /// `k = ½(1 − μ²/Var)` is structurally `≤ 0.5`, so heavy tails collapsed
-    /// onto an indistinguishable ~0.5. The Zhang–Stephens estimator must instead
-    /// recover the true shape across the dangerous range — and the fitted shapes
-    /// must stay *strictly ordered*, since a diagnostic that cannot separate
-    /// `k=0.7` from `k=1.0` is useless.
-    #[test]
-    fn psis_k_hat_tracks_and_orders_heavy_tails() {
-        let recover = |k_true: f64| -> f64 {
-            let xs: Vec<f64> = (1..=100_000)
-                .map(|i| gpd_sample((i as f64 - 0.5) / 100_000.0, k_true, 1.0))
-                .collect();
-            fit_gpd_moments(&xs).expect("GPD fit should succeed").0
-        };
-        let mut last = f64::NEG_INFINITY;
-        for &k_true in &[0.5_f64, 0.7, 0.85, 1.0, 1.2] {
-            let k_hat = recover(k_true);
-            assert!(
-                (k_hat - k_true).abs() < 0.05,
-                "k_true={k_true}: fitted k_hat={k_hat} not within 0.05"
-            );
-            assert!(
-                k_hat > last,
-                "k_hat must increase with the true shape: {k_hat} !> {last}"
-            );
-            last = k_hat;
+        plateau[64 - 8 - 1..].fill(1.0);
+        for (weights, count) in
+            [(vec![0.75; 10], 5), (vec![0.75; 64], 8), (vec![0.75; 1000], 32), (plateau, 8)]
+        {
+            let tail = weight_tail(&weights).expect("a flat tail");
+            assert_eq!((tail.shape, tail.count), (WeightTailShape::Flat, count));
         }
     }
 
-    /// The estimator must degrade gracefully: too few positive excesses and
-    /// fully degenerate (all-equal) inputs return `None` rather than NaN/`0.5`.
+    /// Too few values above zero have no fit, and equal ones, with the lightest tail there is,
+    /// have none that is heavy.
     #[test]
-    fn psis_gpd_fit_handles_degenerate_inputs() {
-        assert!(
-            fit_gpd_moments(&[1.0, 2.0, 3.0]).is_none(),
-            "fewer than MIN_TAIL_COUNT"
-        );
-        assert!(
-            fit_gpd_moments(&[0.0, -1.0, f64::NAN, 0.0]).is_none(),
-            "no positive finite excesses"
-        );
-        // All-equal positive excesses are degenerate (x_max == x_star). The fit
-        // must not panic or emit NaN, and — most importantly — must never report
-        // a spuriously *heavy* tail; a near-constant block is the lightest tail
-        // there is, so any returned shape must sit well below the 0.5 gate.
-        if let Some((k_hat, sigma_hat)) = fit_gpd_moments(&[2.0; 50]) {
-            assert!(k_hat.is_finite() && sigma_hat.is_finite() && sigma_hat > 0.0);
-            assert!(
-                k_hat < 0.5,
-                "degenerate equal excesses must not be flagged heavy; got k_hat={k_hat}"
-            );
-        }
-    }
-
-    #[test]
-    fn psis_profile_shape_rejects_inadmissible_candidates() {
-        let x = [0.25, 1.0, 2.0];
-        assert!(
-            profile_shape(0.49, &x).is_some(),
-            "b below 1/x_max is admissible for all excesses"
-        );
-        assert!(
-            profile_shape(0.5, &x).is_none(),
-            "b at 1/x_max puts the largest excess on the log boundary"
-        );
-        assert!(
-            profile_shape(0.75, &x).is_none(),
-            "b above 1/x_max makes at least one log argument negative"
-        );
-    }
-
-    /// The publicly exposed tail rule IS the rule the smoother applies — a
-    /// consumer sizing its draw budget from [`tail_count`] must get the same
-    /// tail sample the fit actually used, or every resolution it derives from
-    /// it is about a different estimator than the one that ran.
-    #[test]
-    fn psis_public_tail_count_matches_the_fitted_tail() {
-        for n in [10usize, 25, 64, 100, 512, 1000, 4096] {
-            let w: Vec<f64> = (0..n).map(|i| 1.0 + (i as f64) / (n as f64)).collect();
-            let res = pareto_smooth_weights(&w).expect("smoothing a bounded positive weight vector");
-            assert_eq!(
-                res.tail_count,
-                tail_count(n),
-                "public tail_count({n}) must equal the tail the fit used"
-            );
+    fn a_tail_without_a_spread_is_not_heavy() {
+        assert!(fit_generalized_pareto(&[1.0, 2.0, 3.0]).is_none());
+        assert!(fit_generalized_pareto(&[0.0, -1.0, f64::NAN, 0.0]).is_none());
+        if let Some((shape, scale)) = fit_generalized_pareto(&[2.0; 50]) {
+            assert!(shape < 0.5 && scale.is_finite() && scale > 0.0, "{shape}, {scale}");
         }
     }
 }

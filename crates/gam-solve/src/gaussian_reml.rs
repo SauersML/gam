@@ -2559,18 +2559,16 @@ fn validate_reml_profile_residuals(
 /// ordering of two ρ candidates is rounding noise.
 const RHO_BRACKET_RESOLUTION: f64 = 1.0e-12;
 
-/// ⌈log₂(range/resolution)⌉: how many bisections take the window down to the bracket resolution.
-fn dfs_max_depth(range: f64, resolution: f64) -> usize {
+/// How many bisections take a window of this width down to [`RHO_BRACKET_RESOLUTION`].
+fn dfs_max_depth(range: f64) -> usize {
     let mut width = range;
     let mut depth = 0usize;
-    while width > resolution {
+    while width > RHO_BRACKET_RESOLUTION {
         width *= 0.5;
         depth += 1;
     }
     depth
 }
-
-/// Maximum branch-and-bound recursion depth (= 46 for the ±30 window at 1e-12).
 
 /// A closed real interval `[lo, hi]` used to enclose `V′`/`V″` over a ρ-cell.
 #[derive(Clone, Copy)]
@@ -2969,8 +2967,8 @@ fn profile_search_refusal(
         final_value: e.cost,
         projected_grad_norm: e.grad.is_finite().then_some(e.grad.abs()),
         // This route makes NO stationarity comparison, so it reports no bound (#2458, #2530):
-        // it accepts on `width <= resolution * scale`, a bracket width in rho, and every
-        // refusal above is a bracket, enclosure or representability failure.
+        // it accepts on `width <= RHO_BRACKET_RESOLUTION * scale`, a bracket width in rho, and
+        // every refusal above is a bracket, enclosure or representability failure.
         stationarity_standard: StationarityStandard::NoComparison,
         rho_checkpoint: vec![checkpoint],
     }
@@ -2985,7 +2983,6 @@ fn refine_stationary_rho_core(
     eval: &impl Fn(f64) -> ObjectiveEval,
     mut lo: f64,
     mut hi: f64,
-    resolution: f64,
     mut hint: Option<f64>,
 ) -> Result<StationaryRoot, EstimationError> {
     let mut left = eval(lo);
@@ -3013,7 +3010,7 @@ fn refine_stationary_rho_core(
     loop {
         let width = hi - lo;
         let scale = 1.0 + lo.abs().max(hi.abs());
-        if width <= resolution * scale {
+        if width <= RHO_BRACKET_RESOLUTION * scale {
             let midpoint = lo + 0.5 * width;
             let middle = if midpoint > lo && midpoint < hi {
                 Some((midpoint, eval(midpoint)))
@@ -3041,7 +3038,8 @@ fn refine_stationary_rho_core(
                 eval,
                 midpoint,
                 format!(
-                    "stationary root on [{lo}, {hi}] reached floating-point spacing before rho resolution {resolution}"
+                    "stationary root on [{lo}, {hi}] reached floating-point spacing before rho \
+                     resolution {RHO_BRACKET_RESOLUTION}"
                 ),
             ));
         }
@@ -3183,7 +3181,7 @@ fn enumerate_and_select_rho(
     (lower, upper): (f64, f64),
 ) -> Result<f64, EstimationError> {
     // The bisection depth follows the domain's width at the bracket resolution (#2812).
-    let max_depth = dfs_max_depth(upper - lower, RHO_BRACKET_RESOLUTION);
+    let max_depth = dfs_max_depth(upper - lower);
     let cap = max_depth + 4;
     let lower_eval = eval(lower);
     let upper_eval = eval(upper);
@@ -3293,7 +3291,7 @@ fn enumerate_and_select_rho(
             let crosses = (ea.grad <= 0.0 && eb.grad >= 0.0) || (ea.grad >= 0.0 && eb.grad <= 0.0);
             if crosses {
                 let hint = init_rho.filter(|rho| rho.is_finite() && *rho >= a && *rho <= b);
-                let root = refine_stationary_rho_core(&eval, a, b, RHO_BRACKET_RESOLUTION, hint)?;
+                let root = refine_stationary_rho_core(&eval, a, b, hint)?;
                 let duplicate = last_root.is_some_and(|previous| {
                     root.rho.to_bits() == previous.rho.to_bits()
                         || (root.bracket[0] <= previous.bracket[1]
@@ -3656,7 +3654,7 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg_test_support::coefficient_difference_penalty;
+    use gam_test_support::coefficient_difference_penalty;
     use ndarray::array;
     use std::f64::consts::{PI, TAU};
 

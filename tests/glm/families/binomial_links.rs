@@ -10,7 +10,7 @@ use gam::test_support::rng::TestRng;
 use gam::types::InverseLink;
 use gam_math::probability::normal_cdf;
 use gam_math::special::logistic;
-use gam_predict::predict_gam;
+use gam_inference::predict::predict_gam;
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;

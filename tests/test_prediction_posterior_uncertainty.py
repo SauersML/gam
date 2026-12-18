@@ -1,32 +1,18 @@
-"""Prediction uncertainty is the posterior of η and of μ = g⁻¹(η), for every
-family (pyGAM audit robustness F5 / inference G3).
+"""The errors and the bands of a prediction are those of the posterior.
 
-``Model.predict(interval=...)`` reports
-
-* ``linear_predictor_standard_error`` — the posterior SD of η,
-  ``√diag(G V Gᵀ)`` under the covariance the band names;
-* ``posterior_mean_standard_error`` — the posterior SD of μ, from the same
-  Gaussian η integral as the ``posterior_mean`` point (the delta method
-  ``|dμ/dη|·SE(η)`` collapses to zero wherever the inverse link saturates,
-  while the posterior of μ stays wide);
-* ``posterior_mean_lower`` / ``posterior_mean_upper`` — the inverse link of the
-  η credible quantiles.
-
-All of them stand on the centre of the posterior, not on its mode η̂.
-
-``Model.sample`` draws carry the smoothing-parameter uncertainty for every
-family (non-Gaussian draws used to be conditional on ρ̂), and its μ draws are
-the inverse link of its η draws.
+The error of the linear predictor is ``sqrt(diag(G V G'))`` under the covariance that the table
+names. The error of the mean is that of the inverse link over the same posterior and not the slope
+of the link times the other error, which vanishes where a probability is close to 0 or 1. A band is
+the inverse link of the quantiles of the predictor around the centre of its posterior. Draws carry
+the uncertainty of the strengths too.
 """
 
 from __future__ import annotations
 
-import importlib
 from typing import Any
 
-pytest: Any = importlib.import_module("pytest")
-np = pytest.importorskip("numpy")
-pytest.importorskip("gamfit._rust")
+import numpy as np
+import pytest
 
 import gamfit
 
@@ -137,6 +123,16 @@ def test_the_columns_name_what_they_estimate(family: str) -> None:
     assert gap == 0.0 if family == "gaussian" else gap > 1e-6
 
 
+def test_the_probabilities_add_up_to_the_events() -> None:
+    """An average over the coefficients around their mode is closer to one half than the mode, for
+    every row, and the sum was off. The centre of the posterior is where this cancels."""
+    rng = np.random.default_rng(11)
+    x = rng.uniform(-3.0, 3.0, 2000)
+    data = {"x": x, "y": rng.binomial(1, _expit(0.5 * np.sin(x))).astype(float)}
+    model = gamfit.fit(data, "y ~ s(x)", family="binomial")
+    np.testing.assert_allclose(np.sum(model.predict(data)), data["y"].sum(), rtol=1e-3)
+
+
 def test_an_estimated_scale_gives_an_interval_of_student_t() -> None:
     model = gamfit.fit(_simulate("gaussian", seed=7, n=60), "y ~ s(x, k=10)", family="gaussian")
     out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)})
@@ -148,18 +144,47 @@ def test_an_estimated_scale_gives_an_interval_of_student_t() -> None:
     assert 2.002465 < multiplier[0] < 2.008559
 
 
-def test_a_conformal_interval_has_the_level_that_was_asked_for() -> None:
+@pytest.mark.parametrize("rows", ["training_data", "calibration"])
+def test_a_conformal_interval_has_the_level_that_was_asked_for(rows: str) -> None:
     """Half of the error was once spent, which gave 0.75 for a level of 0.5."""
-    train, new = (_simulate("gaussian", seed=seed, n=n) for seed, n in ((3, 250), (4, 3000)))
-    model = gamfit.fit(train, "y ~ s(x)", family="gaussian")
-    out = model.predict(
-        {"x": new["x"]}, interval="conformal", training_data=train, conformal_level=0.5
+    train, new, held = (
+        _simulate("gaussian", seed=seed, n=n) for seed, n in ((3, 250), (4, 3000), (5, 250))
     )
+    model = gamfit.fit(train, "y ~ s(x)", family="gaussian")
+    labelled = train if rows == "training_data" else held
+    out = model.predict(
+        {"x": new["x"]}, interval="conformal", conformal_level=0.5, **{rows: labelled}
+    )
+    with pytest.raises(gamfit.errors.GamfitError, match="y"):
+        model.predict({"x": new["x"]}, interval="conformal", **{rows: {"x": labelled["x"]}})
     lower, upper = (np.asarray(out[f"posterior_mean_{side}"]) for side in ("lower", "upper"))
     assert np.all(lower <= upper)
     # Over samples of 250 rows this share has a standard deviation of 0.03.
     covered = np.mean((lower <= new["y"]) & (new["y"] <= upper))
     assert abs(covered - 0.5) < 0.1, covered
+
+
+def test_a_conformal_band_is_scaled_by_the_weights() -> None:
+    def weighted(seed: int) -> dict[str, Any]:
+        x, w = np.linspace(0.0, 6.0, 200), np.tile([1.0, 4.0], 100)
+        noise = np.random.default_rng(seed).normal(0.0, 0.2, 200) / np.sqrt(w)
+        return {"x": x, "y": np.sin(x) + noise, "w": w}
+
+    model = gamfit.fit(weighted(3), "y ~ s(x)", weights="w")
+    held, new = weighted(4), {"x": [3.0, 3.0], "w": [1.0, 4.0]}
+
+    def band(rows: Any, calibration: Any) -> Any:
+        return model.predict(
+            rows, interval="conformal", calibration=calibration, return_type="dict"
+        )
+
+    found = band(new, held)
+    wide, narrow = np.subtract(found["posterior_mean_upper"], found["posterior_mean_lower"])
+    # Four times the weight is half the noise. The error of the mean, which both share, is small.
+    assert 1.8 < wide / narrow < 2.0
+    for rows, calibration in [(new, {"x": held["x"], "y": held["y"]}), ({"x": new["x"]}, held)]:
+        with pytest.raises(gamfit.errors.GamfitError, match="'w'"):
+            band(rows, calibration)
 
 
 @pytest.mark.parametrize("family", ["poisson", "binomial"])

@@ -15,7 +15,7 @@ use gam_problem::saved_model::{saved_model_header, write_saved_model};
 /// A fitted model. The command line, the Python package and Rust callers all
 /// fit, save and load through this type, so one request gives one model. A
 /// response on a manifold has a model of its own, in
-/// `gam_predict::response_geometry`.
+/// `gam_inference::predict::response_geometry`.
 ///
 /// ```
 /// use gam::{FitConfig, Model, encode_recordswith_inferred_schema};

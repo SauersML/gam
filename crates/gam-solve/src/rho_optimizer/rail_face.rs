@@ -253,13 +253,8 @@ pub(crate) struct RailFaceProof {
     pub band: f64,
     /// `λ_min(C)`, reported on either route.
     pub min_curvature: f64,
-    /// `‖C‖₂`.
-    pub form_norm: f64,
     /// Analytic pencil constants `c_j` in `face` order: `∂V/∂ρ_j → −c_j e^{−ρ_j}`.
     pub tail_constants: Vec<f64>,
-    /// The rounding band `τ_j` of each `c_j`, in `face` order (`0` for an
-    /// unidentified coordinate, which carries no constant to resolve).
-    pub tail_bands: Vec<f64>,
     /// Per-coordinate identifiability at the face, in `face` order.
     pub coordinate_kinds: Vec<FaceCoordinateKind>,
     /// The joint pencil constant along the ray that releases the whole face
@@ -434,6 +429,8 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
     // space of the others; on that subspace the ordinary one-coordinate tail
     // law holds with `c_j = ½tr((Q_jᵀS_jQ_j)⁻¹ Q_jᵀCQ_j)`.
     let mut tail_constants = Vec::with_capacity(limit.face.len());
+    // The rounding band `τ_j` of each constant, `0` for an unidentified coordinate, which carries
+    // no constant to resolve.
     let mut tail_bands = Vec::with_capacity(limit.face.len());
     let mut coordinate_kinds = Vec::with_capacity(limit.face.len());
     let mut released_ranks = Vec::with_capacity(limit.face.len());
@@ -651,9 +648,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
         statistic,
         band,
         min_curvature,
-        form_norm,
         tail_constants,
-        tail_bands,
         coordinate_kinds,
         joint_tail_constant,
         value_gap,

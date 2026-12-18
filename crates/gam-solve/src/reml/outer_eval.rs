@@ -28,11 +28,13 @@ pub(crate) use gam_problem::{
 };
 pub(crate) use gam_problem::OuterEval;
 pub(crate) use gam_terms::construction::precompute_reparam_invariant_from_canonical;
-pub(crate) use gam_problem::laplace_sampler_contract::BlockExcessTarget;
+pub(crate) use crate::estimate::reml::block_quadrature_contract::BlockExcessTarget;
 pub(crate) use ndarray::{Array1, Array2, ArrayView1};
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use std::sync::Arc;
 
+#[path = "block_axes.rs"]
+mod block_axes;
 #[path = "block_correction_hessian.rs"]
 mod block_correction_hessian;
 #[path = "block_quadrature.rs"]

@@ -139,11 +139,11 @@ impl ConstantCurvature {
     /// ```
     ///
     /// At κ = 0 this is `x + y`; for κ < 0 it is the Möbius addition of the Poincaré ball.
-    pub fn mobius_add(
+    pub(super) fn mobius_add(
         &self,
         x: ArrayView1<'_, f64>,
         y: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
+    ) -> GeometryResult<MobiusSum> {
         let k = self.kappa;
         let xy = x.dot(&y);
         let xx = x.dot(&x);
@@ -163,11 +163,8 @@ impl ConstantCurvature {
         }
         let a = 1.0 - 2.0 * k * xy - k * yy;
         let b = 1.0 + k * xx;
-        let mut out = Array1::zeros(x.len());
-        for i in 0..x.len() {
-            out[i] = (a * x[i] + b * y[i]) / denom;
-        }
-        Ok(out)
+        let sum = Array1::from_shape_fn(x.len(), |i| (a * x[i] + b * y[i]) / denom);
+        Ok(MobiusSum { sum, a, b, denom, xx, yy })
     }
 
     /// `tn_κ(t) = sn(t)/cs(t)`: `tan(√κ t)/√κ`, `t`, or `tanh(√−κ t)/√−κ`.
@@ -240,6 +237,16 @@ impl ConstantCurvature {
 
 }
 
+/// `x ⊕_κ y = (a·x + b·y)/denom` with its parts, `‖x‖²` and `‖y‖²`.
+pub(super) struct MobiusSum {
+    pub(super) sum: Array1<f64>,
+    a: f64,
+    b: f64,
+    denom: f64,
+    xx: f64,
+    yy: f64,
+}
+
 /// What [`ConstantCurvature::separation`] finds: `‖y − x‖`, `D` and the geodesic distance.
 struct Separation {
     span: f64,
@@ -280,7 +287,7 @@ impl RiemannianManifold for ConstantCurvature {
         let t = n / gauge; // λ_x‖v‖/2 = ‖v‖/(1 + κ‖x‖²)
         let scale = self.tn(t)? / n;
         let step = tangent_vec.mapv(|z| z * scale);
-        self.mobius_add(point, step.view())
+        Ok(self.mobius_add(point, step.view())?.sum)
     }
 
     /// The direction of `(−x) ⊕_κ y` with the length `d_κ(x, y)/λ_x`.
@@ -323,7 +330,7 @@ impl RiemannianManifold for ConstantCurvature {
         Ok(tangent.mapv(|value| value * scale))
     }
 
-    /// The reverse mode of `exp_map` with `mobius_add` inlined, in both arguments:
+    /// The reverse mode of `exp_map` in both arguments:
     ///
     /// ```text
     ///   gauge = 1 + κ‖x‖²,  n = ‖v‖,  t = n/gauge,  τ = tn_κ(t),
@@ -363,26 +370,8 @@ impl RiemannianManifold for ConstantCurvature {
         let tau = self.tn(t)?; // generalized tangent (errors at conjugate point)
         let scale = tau / n;
         let step = tangent_vec.mapv(|z| z * scale);
-        let p = point.dot(&step); // ⟨x, step⟩
-        let xx = point.dot(&point); // ‖x‖²
-        let ss = step.dot(&step); // ‖step‖²
-        let a = 1.0 - 2.0 * k * p - k * ss;
-        let b = 1.0 + k * xx; // = gauge
-        let denom = 1.0 - 2.0 * k * p + k * k * xx * ss;
-        // Same antipodal test as `mobius_add`: the denominator's rounding band.
-        let denom_band = gam_linalg::roundoff::accumulation_band(
-            2 * point.len() + 3,
-            1.0 + (2.0 * k * p).abs() + k * k * xx * ss,
-        );
-        if denom.abs() <= denom_band {
-            return Err(GeometryError::Singular(
-                "Möbius addition at the κ>0 antipodal point",
-            ));
-        }
-        let mut y = Array1::zeros(d);
-        for i in 0..d {
-            y[i] = (a * point[i] + b * step[i]) / denom;
-        }
+        let MobiusSum { sum: y, a, b, denom, xx, yy: ss } =
+            self.mobius_add(point, step.view())?;
 
         // Reverse.
         let g = grad_output;

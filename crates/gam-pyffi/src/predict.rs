@@ -2,18 +2,18 @@
 //! designs and synthetic responses.
 
 use crate::errors::{
-    DataError, FormulaError, detach_py_result, detach_typed_py_result, frame_error_to_pyerr,
-    py_value_error,
+    detach_typed_py_result, py_value_error, workflow_error_to_pyerr,
 };
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
 use crate::survival::survival_surfaces_into_py;
 use crate::table::PyEncodedTable;
 use gam::data::EncodedDataset;
+use gam::families::fit_orchestration::{FitFailure, WorkflowError};
 use gam::families::inference::saved_summary::prediction_model_class_label;
 use gam::inference::model::{FittedFamily, FittedModel, PredictModelClass};
-use gam_predict::model_frame::{
-    ModelFrameError, project_columns_to_model_schema, project_to_model_schema,
+use gam_inference::predict::model_frame::{
+    project_columns_to_model_schema, project_to_model_schema,
 };
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::prelude::*;
@@ -39,7 +39,7 @@ struct PyPredictOptions {
     interval: Option<f64>,
     time_grid: Option<Vec<f64>>,
     /// The covariance the caller requires. `None` takes the one the fit publishes.
-    covariance_mode: Option<gam_predict::InferenceCovarianceMode>,
+    covariance_mode: Option<gam_inference::predict::InferenceCovarianceMode>,
     /// Also return bounds for a new observation, `Var(mean) + Var(Y | mean)`.
     observation_interval: bool,
 }
@@ -69,8 +69,8 @@ impl PyPredictOptions {
     }
 
     /// The options as the library's one-value-per-row prediction reads them.
-    fn for_table(&self) -> gam_predict::PredictOptions<'static> {
-        gam_predict::PredictOptions {
+    fn for_table(&self) -> gam_inference::predict::PredictOptions<'static> {
+        gam_inference::predict::PredictOptions {
             level: self.interval,
             covariance_mode: self.covariance_mode,
             observation_interval: self.observation_interval,
@@ -86,7 +86,7 @@ impl PyPredictOptions {
 /// frontend.
 fn parse_covariance_mode(
     raw: Option<&str>,
-) -> Result<Option<gam_predict::InferenceCovarianceMode>, String> {
+) -> Result<Option<gam_inference::predict::InferenceCovarianceMode>, String> {
     raw.map(str::parse).transpose()
 }
 
@@ -110,7 +110,7 @@ fn predict_table(
         py,
         "predict_table",
         move || predict_encoded_table_impl(&predicting, dataset, options),
-        frame_error_to_pyerr,
+        workflow_error_to_pyerr,
     )?
     .into_py(py, &model)
 }
@@ -119,24 +119,19 @@ fn predict_encoded_table_impl(
     model: &FittedModel,
     source: &EncodedDataset,
     mut options: PyPredictOptions,
-) -> Result<TablePrediction, ModelFrameError> {
+) -> Result<TablePrediction, WorkflowError> {
     let model_class = model.predict_model_class();
     // A survival prediction evaluates every row at the caller's own times when it
     // supplies them (a study reads each row's own follow-up window, not the
     // whole training range) and at the model's default grid otherwise.
     options.time_grid = match options.time_grid {
-        None => default_survival_time_grid_from_model(model, source)
-            .map_err(ModelFrameError::Other)?,
+        None => default_survival_time_grid_from_model(model, source)?,
         Some(times) => {
             if !matches!(model_class, PredictModelClass::Survival) {
-                return Err(ModelFrameError::Other(
-                    "time_grid applies to survival models only".to_string(),
-                ));
+                return Err("time_grid applies to survival models only".into());
             }
             if times.is_empty() || times.iter().any(|t| !t.is_finite()) {
-                return Err(ModelFrameError::Other(
-                    "time_grid needs at least one finite time".to_string(),
-                ));
+                return Err("time_grid needs at least one time, and finite ones only".into());
             }
             Some(times)
         }
@@ -144,13 +139,12 @@ fn predict_encoded_table_impl(
     let dataset = project_to_model_schema(model, source)?;
     let table_options = options.for_table();
     match &options.time_grid {
-        Some(times) => gam_predict::predict_survival_surfaces(model, &dataset, &table_options, times)
+        Some(times) => gam_inference::predict::predict_survival_surfaces(model, &dataset, &table_options, times)
             .map(|surfaces| TablePrediction::Survival { surfaces, level: options.interval }),
         None => {
-            gam_predict::predict_table(model, &dataset, &table_options).map(TablePrediction::Point)
+            gam_inference::predict::predict_table(model, &dataset, &table_options).map(TablePrediction::Point)
         }
     }
-    .map_err(ModelFrameError::Other)
 }
 
 /// The times a survival model's surfaces are evaluated at when the caller names none; `None` for a
@@ -158,7 +152,7 @@ fn predict_encoded_table_impl(
 fn default_survival_time_grid_from_model(
     model: &FittedModel,
     dataset: &EncodedDataset,
-) -> Result<Option<Vec<f64>>, String> {
+) -> Result<Option<Vec<f64>>, WorkflowError> {
     if model.predict_model_class() != PredictModelClass::Survival || predicts_own_window(model) {
         return Ok(None);
     }
@@ -197,18 +191,20 @@ fn predict_table_conformal(
     let dataset = rows.for_model(py, &model)?;
     let calibration = calibration_rows.training_rows(py, &model)?;
     let predicting = Arc::clone(&model);
-    let prediction = detach_py_result(py, "predict_table_conformal", move || {
-        gam_predict::conformal_routes::split_conformal_prediction(
+    let predict = move || {
+        gam_inference::predict::conformal_routes::split_conformal_prediction(
             &predicting,
             &dataset,
             &calibration,
-            &gam_predict::PredictOptions {
+            &gam_inference::predict::PredictOptions {
                 level: Some(conformal_level),
                 covariance_mode,
                 ..Default::default()
             },
         )
-    })?;
+    };
+    let prediction =
+        detach_typed_py_result(py, "predict_table_conformal", predict, workflow_error_to_pyerr)?;
     prediction_into_py(py, &model, prediction)
 }
 
@@ -239,7 +235,7 @@ fn predict_table_conformal(
 ///
 /// Raises `FormulaError` for ineligible models (prior weights — pointing to split
 /// conformal with `calibration=` — unsupported family, …) and
-/// `DataError` for a numerical failure.
+/// `ConvergenceError` for a set that cannot be computed.
 #[pyfunction(signature = (model, rows, training_rows, conformal_level=0.9))]
 fn predict_table_full_conformal(
     py: Python<'_>,
@@ -248,7 +244,6 @@ fn predict_table_full_conformal(
     training_rows: PyRef<'_, PyEncodedTable>,
     conformal_level: f64,
 ) -> PyResult<PyObject> {
-    use gam_predict::conformal_routes::FullConformalError;
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
     let training = training_rows.training_rows(py, &model)?;
@@ -257,27 +252,23 @@ fn predict_table_full_conformal(
         py,
         "predict_table_full_conformal",
         move || {
-            gam_predict::conformal_routes::full_conformal_prediction(
+            gam_inference::predict::conformal_routes::full_conformal_prediction(
                 &predicting,
                 &dataset,
                 &training,
-                &gam_predict::PredictOptions { level: Some(conformal_level), ..Default::default() },
+                &gam_inference::predict::PredictOptions { level: Some(conformal_level), ..Default::default() },
             )
         },
-        |error| match error {
-            FullConformalError::Failed(message) => DataError::new_err(message),
-            refused @ (FullConformalError::PriorWeights { .. }
-            | FullConformalError::Unsupported(_)) => FormulaError::new_err(refused.to_string()),
-        },
+        workflow_error_to_pyerr,
     )?;
     prediction_into_py(py, &model, prediction)
 }
 
 /// A table prediction as the library returned it.
 enum TablePrediction {
-    Point(gam_predict::Prediction),
+    Point(gam_inference::predict::Prediction),
     Survival {
-        surfaces: gam_predict::SurvivalSurfaces,
+        surfaces: gam_inference::predict::SurvivalSurfaces,
         level: Option<f64>,
     },
 }
@@ -298,7 +289,7 @@ impl TablePrediction {
 fn prediction_into_py(
     py: Python<'_>,
     model: &FittedModel,
-    prediction: gam_predict::Prediction,
+    prediction: gam_inference::predict::Prediction,
 ) -> PyResult<PyObject> {
     let out = PyDict::new(py);
     out.set_item("model_class", prediction_model_class_label(model))?;
@@ -346,8 +337,8 @@ fn transformation_score_table<'py>(
     let scores = detach_typed_py_result(
         py,
         "transformation_score_table",
-        move || gam_predict::model_frame::transformation_scores(&model, dataset),
-        frame_error_to_pyerr,
+        move || gam_inference::predict::model_frame::transformation_scores(&model, dataset),
+        workflow_error_to_pyerr,
     )?;
     Ok(scores.into_pyarray(py).unbind())
 }
@@ -369,17 +360,14 @@ fn latent_conditional_residual_table<'py>(
         py,
         "latent_conditional_residual_table",
         move || {
-            let columns = model
-                .latent_conditional_residual_columns()
-                .map_err(ModelFrameError::Other)?;
+            let columns =
+                model.latent_conditional_residual_columns().map_err(FitFailure::input)?;
             let dataset = project_columns_to_model_schema(
                 &model, source, &columns,
             )?;
-            model
-                .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
-                .map_err(|error| ModelFrameError::Other(error.to_string()))
+            Ok(model.latent_conditional_residual(dataset.values.view(), &dataset.column_map())?)
         },
-        frame_error_to_pyerr,
+        workflow_error_to_pyerr,
     )?;
     Ok(residual.map(|values| values.into_pyarray(py).unbind()))
 }
@@ -399,9 +387,14 @@ fn residuals_table<'py>(
         .map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let dataset = rows.training_rows(py, &model)?;
-    let residuals = detach_py_result(py, "residuals_table", move || {
-        gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
-    })?;
+    let residuals = detach_typed_py_result(
+        py,
+        "residuals_table",
+        move || {
+            gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
+        },
+        workflow_error_to_pyerr,
+    )?;
     Ok(residuals.into_pyarray(py).unbind())
 }
 
@@ -415,12 +408,15 @@ fn affine_design_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let (affine, matrix, gradient) = detach_py_result(py, "affine_design_table", move || {
-        let affine = gam_predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
-        let matrix = affine.matrix.try_to_dense_by_chunks("affine design")?;
+    let build = move || {
+        let affine = gam_inference::predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
+        let matrix =
+            affine.matrix.try_to_dense_by_chunks("affine design").map_err(FitFailure::input)?;
         let gradient = affine.learned_link_gradient(&matrix);
         Ok((affine, matrix, gradient))
-    })?;
+    };
+    let (affine, matrix, gradient) =
+        detach_typed_py_result(py, "affine_design_table", build, workflow_error_to_pyerr)?;
     let matrix = matrix.into_pyarray(py);
     // Without a learned link the predictor is linear in its coefficients: the matrix is its gradient.
     let gradient = gradient.map_or_else(|| matrix.clone(), |gradient| gradient.into_pyarray(py));
@@ -456,20 +452,20 @@ fn generative_replicates<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let draws = detach_py_result(py, "generative_replicates", move || {
-        let spec = gam_predict::generative_spec_for_saved_model(&model, &dataset)?;
-        gam::inference::generative::sampleobservation_seeded_replicates(
+    let draw = move || {
+        let spec = gam_inference::predict::generative_spec_for_saved_model(&model, &dataset)?;
+        Ok(gam::inference::generative::sampleobservation_seeded_replicates(
             &spec, first_draw, n_draws, seed,
-        )
-        .map_err(|error| error.to_string())
-    })?;
+        )?)
+    };
+    let draws = detach_typed_py_result(py, "generative_replicates", draw, workflow_error_to_pyerr)?;
     Ok(draws.into_pyarray(py))
 }
 
 #[cfg(test)]
 mod prediction_payload_tests {
     use super::parse_covariance_mode;
-    use gam_predict::InferenceCovarianceMode;
+    use gam_inference::predict::InferenceCovarianceMode;
 
     #[test]
     fn public_covariance_modes_are_exact_and_default_to_required_smoothing() {

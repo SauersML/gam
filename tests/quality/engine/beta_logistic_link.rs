@@ -9,7 +9,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{RowTerms, predict_gam_posterior};
+use gam_inference::predict::{RowTerms, predict_gam_posterior};
 use gam_solve::model_types::FittedLinkState;
 use ndarray::Array1;
 use rand::{RngExt, SeedableRng, rngs::StdRng};

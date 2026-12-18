@@ -140,7 +140,7 @@ fn the_curvature_along_an_invariance_is_that_of_the_gradient_2676() {
     let judged = judged_subspace_basis(3, &[], Some(&directions)).expect("two directions are left");
     assert_eq!(judged.ncols(), 2);
     assert!(smallest(&compress_to_judged_subspace(&hessian, &judged)) > 0.0);
-    let removed = deflated_directions(3, &judged).expect("one direction is not");
+    let removed = deflated_directions(&judged).expect("one direction is not");
     assert!((removed.column(0).dot(&t).abs() - 1.0).abs() < 1e-12);
 }
 

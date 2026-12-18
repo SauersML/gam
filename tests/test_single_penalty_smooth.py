@@ -4,14 +4,12 @@ the data, and keeps its intervals and summary when it is saved."""
 
 from __future__ import annotations
 
-import importlib
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-pytest: Any = importlib.import_module("pytest")
-np = pytest.importorskip("numpy")
-pytest.importorskip("gamfit._rust")
+import numpy as np
+import pytest
 
 import gamfit
 

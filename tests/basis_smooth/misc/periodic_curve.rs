@@ -167,9 +167,10 @@ fn periodic_bspline_terms_build_with_cyclic_penalty() {
     )
     .unwrap();
     match &built.metadata {
-        gam::terms::basis::BasisMetadata::BSpline1D { periodic, .. } => {
-            assert_eq!(*periodic, Some((0.0, 1.0, 10)));
-        }
+        gam::terms::basis::BasisMetadata::Curve {
+            functions: gam::terms::basis::CurveFunctions::Periodic { range, degree, count },
+            ..
+        } => assert_eq!((*range, *degree, *count), ((0.0, 1.0), 3, 10)),
         other => panic!("unexpected metadata {other:?}"),
     }
 }

@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import importlib
 import math
 from typing import Any
 
 import numpy as np
 
-pytest: Any = importlib.import_module("pytest")
-
-pytest.importorskip("gamfit._rust")
+import pytest
 
 import gamfit
 

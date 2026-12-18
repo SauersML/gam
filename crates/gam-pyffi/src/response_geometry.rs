@@ -2,14 +2,14 @@
 
 use crate::convert::{Numbers, json_to_py};
 use crate::errors::{
-    DataError, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
-    frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr, workflow_error_to_pyerr,
+    DataError, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr, py_value_error,
+    saved_document_error_to_pyerr, workflow_error_to_pyerr,
 };
 use crate::PyObject;
 use crate::table::PyEncodedTable;
 use gam::families::fit_orchestration::schema_factor_columns;
 use gam::geometry::{response_curvature, simplex, sphere};
-use gam_predict::response_geometry::{
+use gam_inference::predict::response_geometry::{
     ResponseGeometryError, ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
 };
 use ndarray::{Array1, ArrayView1, ArrayView2};
@@ -83,10 +83,10 @@ impl PyResponseGeometryModel {
         self.model.template().payload().inference_notes.clone()
     }
 
-    /// See [`gam_predict::model_frame::positional_headers`].
+    /// See [`gam_inference::predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
-        gam_predict::model_frame::model_positional_headers(self.model.template(), width)
-            .map_err(frame_error_to_pyerr)
+        gam_inference::predict::model_frame::model_positional_headers(self.model.template(), width)
+            .map_err(workflow_error_to_pyerr)
     }
 
     fn summary(&self, py: Python<'_>) -> PyResult<PyObject> {

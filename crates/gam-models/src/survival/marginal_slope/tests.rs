@@ -1461,8 +1461,8 @@ fn survival_contracted_trace_hessian_directional_derivatives_match_fd_2894() {
     };
     let directional_at = |beta_flat: &Array1<f64>| {
         family
-            .jeffreys_completion_outer_derivatives()
-            .expect("the rigid static path exposes the completion outer derivatives")
+            .jeffreys_third_information_derivative()
+            .expect("the rigid static path has the third derivative")
             .contracted_trace_hessian_directional(
                 &states_at(beta_flat),
                 &specs,

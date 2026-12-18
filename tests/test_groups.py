@@ -128,6 +128,16 @@ def test_a_prior_on_the_precision_shrinks_the_groups(model):
             _fit({"g": prior})
 
 
+def test_what_is_known_about_the_groups_is_saved_with_the_model():
+    known = {
+        "alpha": {"source": "a", "batch": 7, "scores": [0.25, 0.75], "audited": True},
+        "beta": {"source": "b", "tags": ["heldout", "priority"], "audited": False},
+    }
+    fit = gamfit.fit(_table(), "y ~ group(g)", config={"group_metadata": known})
+    assert fit.group_metadata == known
+    assert gamfit.loads(fit.dumps()).group_metadata == known
+
+
 def test_fits_share_one_precision(model):
     """The numbers are tested in Rust; these are the ways to ask for them."""
     other = _fit(scale=0.35)

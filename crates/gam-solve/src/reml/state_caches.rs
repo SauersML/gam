@@ -1,7 +1,7 @@
 use super::closed_rows::ClosedRows;
 use super::*;
 use gam_math::branch_free::{Row, RowKernel, sweep_rows};
-use gam_problem::laplace_sampler_contract::BlockNodeEvaluation;
+use crate::estimate::reml::block_quadrature_contract::BlockNodeEvaluation;
 use ndarray::ShapeBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -246,7 +246,7 @@ pub(crate) fn reml_fixed_glm_dispersion(
 pub(crate) struct Gam784BlockTarget<'t> {
     /// `X_t` (transformed-basis dense design, matching `h_total`/`solve_c_array`).
     pub(crate) x_transformed: &'t Array2<f64>,
-    /// Block eigenvectors `V_b` (columns), shape `p × m`.
+    /// The block's axes `V_b` (columns), shape `p × m`.
     pub(crate) block_vecs: Array2<f64>,
     /// `X_t·V_b` (n × m) and `|X_t|·|V_b|`, formed once per target from the two
     /// fields above. A node `t` moves the rows by `s = X_t V_b t`, so every node
@@ -254,7 +254,7 @@ pub(crate) struct Gam784BlockTarget<'t> {
     /// (`n·p` per node), and so do the moment channels and the axis truncation;
     /// the magnitude is the design term of the excess's rounding band.
     pub(crate) block_design: Gam784BlockDesign,
-    /// Block curvatures `λ_r` (the `H_total` eigenvalues), length `m`.
+    /// The curvature `v_rᵀHv_r` along each axis, length `m`: one, for axes of the criterion.
     pub(crate) block_lambdas: Array1<f64>,
     /// Mode linear predictor η̂ = X_t β̂.
     pub(crate) eta_hat: Array1<f64>,
@@ -840,9 +840,9 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
     /// `t = 0` because the mode is feasible.
     fn axis_truncation(
         &self,
-    ) -> Option<Box<dyn gam_problem::laplace_sampler_contract::BlockAxisTruncation + '_>> {
+    ) -> Option<Box<dyn crate::estimate::reml::block_quadrature_contract::BlockAxisTruncation + '_>> {
         use gam_problem::EtaFeasibility;
-        use gam_problem::laplace_sampler_contract::BlockAxisCut;
+        use crate::estimate::reml::block_quadrature_contract::BlockAxisCut;
         let domain = crate::pirls::linear_predictor_domain(&self.likelihood, &self.inverse_link);
         if self.block_dim() != 1 || domain == EtaFeasibility::Unrestricted {
             return None;
@@ -894,16 +894,16 @@ struct BoundedDomainAxis<'a> {
     /// `Σ_i W_i xv_i²`, the curvature the Taylor remainder subtracts.
     curvature: f64,
     base_neg_score: &'a Array1<f64>,
-    lower: Option<gam_problem::laplace_sampler_contract::BlockAxisCut>,
-    upper: Option<gam_problem::laplace_sampler_contract::BlockAxisCut>,
+    lower: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>,
+    upper: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>,
 }
 
-impl gam_problem::laplace_sampler_contract::BlockAxisTruncation for BoundedDomainAxis<'_> {
-    fn lower(&self) -> Option<gam_problem::laplace_sampler_contract::BlockAxisCut> {
+impl crate::estimate::reml::block_quadrature_contract::BlockAxisTruncation for BoundedDomainAxis<'_> {
+    fn lower(&self) -> Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut> {
         self.lower
     }
 
-    fn upper(&self) -> Option<gam_problem::laplace_sampler_contract::BlockAxisCut> {
+    fn upper(&self) -> Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut> {
         self.upper
     }
 

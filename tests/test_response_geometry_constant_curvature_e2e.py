@@ -6,14 +6,12 @@ the true curvature, by the formula below.
 
 from __future__ import annotations
 
-import importlib
 import math
 from typing import Any
 
-pytest: Any = importlib.import_module("pytest")
-np = pytest.importorskip("numpy")
-pd = pytest.importorskip("pandas")
-pytest.importorskip("gamfit._rust")
+import numpy as np
+import pandas as pd
+import pytest
 
 import gamfit
 from gamfit.response_geometry import estimate_curvature

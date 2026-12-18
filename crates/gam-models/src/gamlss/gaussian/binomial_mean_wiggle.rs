@@ -466,35 +466,13 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         if spec.name != "wiggle" {
             return Ok((spec.design.clone(), spec.offset.clone()));
         }
-        if block_states.is_empty() {
+        let Some(state) = block_states.get(Self::BLOCK_ETA) else {
             return Err(GamlssError::UnsupportedConfiguration {
                 reason: "wiggle geometry requires eta block".to_string(),
             }
             .into());
-        }
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        if eta.len() != self.y.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily eta size mismatch".to_string(),
-            }
-            .into());
-        }
-        let x = self.wiggle_design(eta.view())?;
-        if x.ncols() != spec.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "dynamic wiggle design col mismatch: got {}, expected {}",
-                    x.ncols(),
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        let nrows = x.nrows();
-        Ok((
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            Array1::zeros(nrows),
-        ))
+        };
+        self.warp_geometry(spec, state.eta.view())
     }
 
     fn block_geometry_is_dynamic(&self) -> bool {

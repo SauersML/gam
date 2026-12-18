@@ -146,7 +146,7 @@ pub(crate) fn outer_start_point(
     {
         return Ok(initial.clone());
     }
-    let envelope = gam_problem::OrderedRhoBounds::envelope(
+    let envelope = crate::seeding::OrderedRhoBounds::envelope(
         model_domain_bounds.0.iter().copied(),
         model_domain_bounds.1.iter().copied(),
     )?;
@@ -194,7 +194,6 @@ fn eval_seed_restoring_rays(
     order: OuterEvalOrder,
     domain: RayRestorationDomain<'_>,
     context: &str,
-    seed_idx: usize,
 ) -> Result<(OuterEval, crate::estimate::outer_eval_capture::CertificateEvidence), EstimationError> {
     let RayRestorationDomain { upper, rho_dim } = domain;
     let mut restorations = 0usize;
@@ -213,7 +212,7 @@ fn eval_seed_restoring_rays(
         };
         if restorations >= rho_dim {
             log::debug!(
-                "[OUTER] {context}: seed {seed_idx} still descends a ray after {restorations} \
+                "[OUTER] {context}: the start still descends a ray after {restorations} \
                  restorations (one per rho coordinate); refusing it as evaluated: {ray}"
             );
             return Err(err);
@@ -242,7 +241,7 @@ fn eval_seed_restoring_rays(
         if !raised_any {
             // No strength the model admits closes this direction.
             log::debug!(
-                "[OUTER] {context}: seed {seed_idx} descends a ray whose every coordinate is \
+                "[OUTER] {context}: the start descends a ray whose every coordinate is \
                  already at its domain ceiling ({}); no admissible penalty strength closes it, \
                  so refusing it as evaluated: {ray}",
                 capped
@@ -258,7 +257,7 @@ fn eval_seed_restoring_rays(
         }
         if !capped.is_empty() {
             log::debug!(
-                "[OUTER] {context}: seed {seed_idx} raises the {} coordinate(s) of this block \
+                "[OUTER] {context}: the start raises the {} coordinate(s) of this block \
                  that still have room and leaves {} at the ceiling ({}); the block gains less \
                  than the ray's full {:.4}, which is a step along it, not past it",
                 ray.rho_indices.len() - capped.len(),
@@ -275,7 +274,7 @@ fn eval_seed_restoring_rays(
             );
         }
         log::debug!(
-            "[OUTER] {context}: seed {seed_idx} is under-penalized, not failed — {ray}; \
+            "[OUTER] {context}: the start is under-penalized, not failed — {ray}; \
              restoring rho{:?} from {:?} to {:?} and re-evaluating",
             native_coordinates(config.native_coordinate_order.as_deref(), &ray.rho_indices),
             ray.rho_indices.iter().map(|&j| seed[j]).collect::<Vec<_>>(),
@@ -389,8 +388,8 @@ impl crate::estimate::outer_eval_capture::OuterSeedProbe for RunnerSeedProbe<'_>
 }
 
 /// The start's value and derivatives as `solver` needs them, checked to be finite, with their
-/// evidence (#3018). `None` where the criterion has no value there: that is noted among the
-/// rejections, and another start may do better.
+/// evidence (#3018). The inner error says that the criterion has no value there, the outer one ends
+/// the search.
 fn evaluate_start(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -399,19 +398,17 @@ fn evaluate_start(
     layout: OuterThetaLayout,
     upper: &Array1<f64>,
     context: &str,
-    rejections: &mut Vec<SeedRejection>,
 ) -> Result<
-    Option<(OuterEval, crate::estimate::outer_eval_capture::CertificateEvidence)>,
+    Result<(OuterEval, crate::estimate::outer_eval_capture::CertificateEvidence), EstimationError>,
     EstimationError,
 > {
     const FAILED: &str = "outer eval failed";
-    let seed_idx = 0usize;
     let order = match solver {
         Solver::Arc => OuterEvalOrder::ValueGradientHessian,
         Solver::Bfgs => OuterEvalOrder::ValueAndGradient,
     };
     let domain = RayRestorationDomain { upper, rho_dim: layout.rho_dim() };
-    let evaluated = eval_seed_restoring_rays(obj, config, seed, order, domain, context, seed_idx)
+    let evaluated = eval_seed_restoring_rays(obj, config, seed, order, domain, context)
         .map_err(|err| into_objective_error(FAILED, err))
         .and_then(|(eval, evidence)| {
             let eval = match solver {
@@ -421,11 +418,13 @@ fn evaluate_start(
             Ok((eval, evidence))
         });
     match evaluated {
-        Ok(start) => Ok(Some(start)),
+        Ok(start) => Ok(Ok(start)),
         Err(err) if err.is_recoverable() => {
             log::debug!("[OUTER] {context}: rejecting the start before {solver:?} runs: {err}");
-            rejections.push(SeedRejection::from_objective_error(seed_idx, "validation", &err));
-            Ok(None)
+            Ok(Err(EstimationError::StartupSeedsRefused(format!(
+                "the outer search has no usable start ({context}): {}",
+                err.message()
+            ))))
         }
         Err(err) => Err(EstimationError::fatal_objective_evaluation(
             format!("outer {solver:?} start"),
@@ -450,7 +449,6 @@ pub(crate) fn run_outer_with_plan(
         &outer_start_point(config, cap.n_params, &model_domain_bounds)?,
         Some(&bounds_template),
     );
-    let seed_idx = 0usize;
 
     // The certified winner, when the search from the start certifies.
     let mut best: Option<CertifiedOuterCandidate> = None;
@@ -460,10 +458,14 @@ pub(crate) fn run_outer_with_plan(
     let mut best_checkpoint: Option<OuterResult> = config.carried_checkpoint.clone();
     // The lower point beside a certified saddle, for one new start (#2357).
     let mut saddle_escape_reseed_point: Option<Array1<f64>> = None;
-    // Every refusal of the start, with its typed error.
-    let mut seed_rejections: Vec<SeedRejection> = Vec::new();
+    // Why the search from the start certified nothing.
+    let mut refusal: Option<EstimationError> = None;
+    let search_failed = |error: &EstimationError| {
+        EstimationError::RemlOptimizationFailed(format!(
+            "the outer search failed ({context}): {error}"
+        ))
+    };
     let layout = cap.theta_layout();
-    let mut started_seeds = 0usize;
     // Iterations spent by the search this attempt started (#2817).
     let mut spent_seed_iterations: usize = 0;
 
@@ -517,14 +519,12 @@ pub(crate) fn run_outer_with_plan(
             config,
             seed,
             &bounds_template,
-            seed_idx,
             context,
         ) {
             let mut candidate = OuterResult::new(seed.clone(), seed_cost, 0, true, *the_plan);
             candidate.origin = OuterResultOrigin::SeedAcceptedWithoutIteration;
             match CertifiedOuterCandidate::from_solver_claim(obj, config, context, candidate) {
                 Ok(candidate) => {
-                    started_seeds += 1;
                     best = Some(candidate);
                     break 'seed_attempt;
                 }
@@ -546,7 +546,7 @@ pub(crate) fn run_outer_with_plan(
                 cap.gradient,
             )));
         }
-        let Some((seed_eval, seed_evidence)) = evaluate_start(
+        let (seed_eval, seed_evidence) = match evaluate_start(
             obj,
             config,
             seed,
@@ -554,12 +554,13 @@ pub(crate) fn run_outer_with_plan(
             layout,
             &bounds_template.1,
             context,
-            &mut seed_rejections,
-        )?
-        else {
-            break 'seed_attempt;
+        )? {
+            Ok(start) => start,
+            Err(refused) => {
+                refusal = Some(refused);
+                break 'seed_attempt;
+            }
         };
-        started_seeds += 1;
         let result: Result<OuterResult, EstimationError> = match the_plan.solver {
             Solver::Arc => {
                 let hessian_source = the_plan.hessian_source;
@@ -974,7 +975,7 @@ pub(crate) fn run_outer_with_plan(
                     match crossing_eval {
                         Ok(eval) if eval.cost < final_value - resolution => {
                             log::debug!(
-                                "[OUTER] {context}: seed {seed_idx} crosses from kept rank \
+                                "[OUTER] {context}: BFGS crosses from kept rank \
                                  {from_rank} to {} at criterion {:.6e} -> {:.6e} (delta {:.3e}) \
                                  and restarts BFGS there; the trial's own mode sat below the \
                                  incumbent branch's there by {} (#2765, gam#3173)",
@@ -995,7 +996,7 @@ pub(crate) fn run_outer_with_plan(
                         }
                         Ok(eval) => {
                             log::debug!(
-                                "[OUTER] {context}: seed {seed_idx} stays on kept rank {from_rank}: \
+                                "[OUTER] {context}: BFGS stays on kept rank {from_rank}: \
                                  the refused rank-{} trial re-evaluates at {:.6e}, not below the \
                                  run's {:.6e} by more than {:.3e}; its own mode sat below the \
                                  incumbent branch's by {} (#2765, gam#3173)",
@@ -1012,7 +1013,7 @@ pub(crate) fn run_outer_with_plan(
                         }
                         Err(err) => {
                             log::debug!(
-                                "[OUTER] {context}: seed {seed_idx} stays on kept rank {from_rank}: \
+                                "[OUTER] {context}: BFGS stays on kept rank {from_rank}: \
                                  the refused rank-{} trial did not re-evaluate: {err} (#2765)",
                                 probe.rank,
                             );
@@ -1190,11 +1191,7 @@ pub(crate) fn run_outer_with_plan(
                         );
                         saddle_escape_reseed_point = checkpoint.saddle_escape_reseed.clone();
                         retain_best_outer_checkpoint(&mut best_checkpoint, checkpoint);
-                        seed_rejections.push(SeedRejection::from_estimation_error(
-                            seed_idx,
-                            "certificate",
-                            &error,
-                        ));
+                        refusal = Some(search_failed(&error));
                     }
                 }
             }
@@ -1208,7 +1205,7 @@ pub(crate) fn run_outer_with_plan(
                     seed_elapsed,
                     e,
                 );
-                seed_rejections.push(SeedRejection::from_estimation_error(seed_idx, "solver", &e));
+                refusal = Some(search_failed(&e));
             }
         }
     }
@@ -1408,7 +1405,7 @@ pub(crate) fn run_outer_with_plan(
             Err(retry_error) => {
                 log::debug!(
                     "[OUTER] {context}: saddle-escape reseed retry failed ({retry_error}); \
-                     falling through to the original exhaustion accounting"
+                     reporting the first attempt"
                 );
             }
         }
@@ -1420,33 +1417,11 @@ pub(crate) fn run_outer_with_plan(
         return Ok(PlanRunOutcome::Exhausted(checkpoint));
     }
 
-    Err({
-        // One start was generated and screened; it either reached a rejection
-        // site in this attempt or started the solver.
-        let n_exact_validated = seed_rejections.len() + started_seeds;
-        let stats = StartupStats::from_rejections(
-            1,
-            1,
-            n_exact_validated,
-            started_seeds,
-            &seed_rejections,
-        );
-        if started_seeds == 0 {
-            EstimationError::StartupSeedsRefused(format_no_seeds_passed(
-                context,
-                &stats,
-                &seed_rejections,
-            ))
-        } else {
-            let header = format!(
-                "the outer start failed ({context}); generated={}, screened={}, \
-                 exact_validated={}, solver_started={}",
-                stats.generated, stats.screened, stats.exact_validated, stats.solver_started,
-            );
-            let body = format_no_seeds_passed(context, &stats, &seed_rejections);
-            EstimationError::RemlOptimizationFailed(format!("{header}\n{body}"))
-        }
-    })
+    Err(refusal.unwrap_or_else(|| {
+        EstimationError::RemlOptimizationFailed(format!(
+            "the outer search ended without a finite value ({context})"
+        ))
+    }))
 }
 
 /// A solver's `ObjectiveFailed` as the error the objective itself raised.
@@ -1499,7 +1474,6 @@ fn claim_prior_terminal_certificate(
     config: &OuterConfig,
     seed: &Array1<f64>,
     bounds_template: &(Array1<f64>, Array1<f64>),
-    seed_idx: usize,
     context: &str,
 ) -> Option<f64> {
     if !config.initial_rho_is_prior_terminal_certificate {
@@ -1522,7 +1496,7 @@ fn claim_prior_terminal_certificate(
             > crate::rho_optimizer::outer_value_agreement_bound(recorded, eval.cost)
     {
         log::debug!(
-            "[OUTER] {context}: resumed certificate seed {seed_idx} was certified at \
+            "[OUTER] {context}: the resumed certificate was certified at \
              value {recorded:.12e}, this search's criterion is {:.12e} there; declining",
             eval.cost
         );
@@ -1534,7 +1508,7 @@ fn claim_prior_terminal_certificate(
     // (#3312).
     let projected = rail_projected_gradient_norm(seed, &eval.gradient, Some(bounds_template));
     log::debug!(
-        "[OUTER] {context}: seed {seed_idx} is a prior fit's terminal certificate for this \
+        "[OUTER] {context}: the start is a prior fit's terminal certificate for this \
          criterion (|Pg|={projected:.6e}); claiming it with zero outer iterations for the \
          certificate to re-judge"
     );
@@ -1565,7 +1539,7 @@ pub(crate) fn resume_prior_certificate(
     obj.reset();
     install_matching_initial_inner_seed(obj, config, &seed, context)?;
     let cost =
-        claim_prior_terminal_certificate(obj, config, &seed, &bounds_template, 0, context)
+        claim_prior_terminal_certificate(obj, config, &seed, &bounds_template, context)
             .ok_or_else(|| {
                 declined("the point is not certified for this search's criterion".to_string())
             })?;

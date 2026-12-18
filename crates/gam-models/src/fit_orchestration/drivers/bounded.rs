@@ -143,145 +143,94 @@ fn on_both_sides(
     out
 }
 
-/// One bounded coefficient for posterior sampling: its place among the coefficients and its bounds
-/// on their scale.
-#[derive(Debug, Clone, Copy)]
-pub struct BoundedSampleColumn {
-    pub col_idx: usize,
-    pub min: f64,
-    pub max: f64,
+/// The coordinates a fit with `bounded()` coefficients states its posterior in: along the tangent
+/// of each interval map at the posterior mode, in the unit of the coefficient. The tangent touches
+/// the interval at the reported mean, and it is a linear function of the logit. There the
+/// posterior is close to normal, or to a normal cut off at constraints of other coefficients. A
+/// coefficient without an interval is its own coordinate.
+pub struct BoundedTangent(Vec<TangentColumn>);
+
+struct TangentColumn {
+    term: BoundedLinearTermMeta,
+    /// The reported coefficient and its logit.
+    mean: f64,
+    logit: f64,
+    /// `dβ/dθ` at the mode.
+    slope: f64,
 }
 
-impl BoundedSampleColumn {
-    /// The map from the tangent of the interval at the posterior `mode` to the interval. The
-    /// tangent has the coefficient's unit and touches the interval at the reported `mean`. There
-    /// the posterior is normal, or a normal cut off at constraints of other coefficients.
-    pub fn interval_map(
-        &self,
+impl TangentColumn {
+    fn logit_at(&self, coordinate: f64) -> f64 {
+        self.logit + (coordinate - self.mean) / self.slope
+    }
+}
+
+impl BoundedTangent {
+    /// For the bounded terms of `spec`, whose linear columns begin at column `first`.
+    pub fn new(
+        spec: &TermCollectionSpec,
+        first: usize,
         mode: &Array1<f64>,
         mean: &Array1<f64>,
-    ) -> Result<impl Fn(f64) -> f64 + use<>, EstimationError> {
-        let &Self { col_idx, min, max } = self;
-        let (Some(&mode), Some(&mean)) = (mode.get(col_idx), mean.get(col_idx)) else {
-            crate::bail_invalid_estim!("the fit has no coefficient for bounded column {col_idx}");
-        };
-        let centre = bounded_user_to_latent(mean, min, max);
-        let [_, slope, ..] = bounded_map(bounded_user_to_latent(mode, min, max), min, max);
-        if !(centre.is_finite() && slope.is_finite() && slope > 0.0) {
-            crate::bail_invalid_estim!(
-                "the coefficient {mean} of column {col_idx} has no logit between the bounds \
-                 ({min}, {max})"
-            );
-        }
-        Ok(move |at: f64| bounded_map(centre + (at - mean) / slope, min, max)[0])
-    }
-}
-
-/// Posterior draws for a model with `bounded()` coefficients, one row per draw.
-///
-/// The approximation is normal in the logits `θ`, as in the fit. A normal draw of `β` itself could
-/// leave the bounds, and would lose the skew they cause. So this draws
-/// `θ ~ N(θ̂, sqrt_cov_scale²·H_θ⁻¹)` and maps every draw to `β`. The caller has the mode and the
-/// penalized Hessian in `β`, and with `J = diag(dβ/dθ)` that is `H_θ = J·H_β·J`. Coefficients
-/// without bounds have `J = 1` and are drawn along, with their correlations.
-///
-/// `user_hessian` has unit dispersion. `sqrt_cov_scale²` is the scale of the reported covariance:
-/// `σ̂²` for a profiled Gaussian, 1 where the working weights already hold the dispersion (#1514).
-pub fn sample_bounded_latent_posterior_internal(
-    beta_user: &Array1<f64>,
-    user_hessian: &Array2<f64>,
-    bounded_columns: &[BoundedSampleColumn],
-    n_draws: usize,
-    sqrt_cov_scale: f64,
-    base_seed: u64,
-) -> Result<Array2<f64>, EstimationError> {
-    use gam_linalg::faer_ndarray::FaerCholesky as _;
-    use rand::SeedableRng as _;
-    let p = beta_user.len();
-    if user_hessian.dim() != (p, p) {
-        crate::bail_invalid_estim!(
-            "bounded posterior sampling: {p} coefficients with a Hessian of {}x{}",
-            user_hessian.nrows(),
-            user_hessian.ncols()
-        );
-    }
-    if beta_user.iter().chain(user_hessian).any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!("bounded posterior sampling requires a finite mode and Hessian");
-    }
-    if !(sqrt_cov_scale.is_finite() && sqrt_cov_scale >= 0.0) {
-        crate::bail_invalid_estim!(
-            "bounded posterior sampling covariance scale must be finite and non-negative, got {sqrt_cov_scale}"
-        );
+    ) -> Result<Self, String> {
+        let columns = spec.linear_terms.iter().zip(first..).filter_map(|(term, column)| {
+            let LinearCoefficientGeometry::Bounded { min, max, prior } = &term.coefficient_geometry
+            else {
+                return None;
+            };
+            let [min, max, mode, mean] = [*min, *max, mode[column], mean[column]];
+            let logit = bounded_user_to_latent(mean, min, max);
+            let [_, slope, ..] = bounded_map(bounded_user_to_latent(mode, min, max), min, max);
+            Some(if logit.is_finite() && slope.is_finite() && slope > 0.0 {
+                let term = BoundedLinearTermMeta::new(column, min, max, prior.clone());
+                Ok(TangentColumn { term, mean, logit, slope })
+            } else {
+                Err(format!(
+                    "the coefficient {mean} of column {column} has no logit between the bounds \
+                     ({min}, {max})"
+                ))
+            })
+        });
+        Ok(Self(columns.collect::<Result<_, _>>()?))
     }
 
-    let mut theta_mode = beta_user.clone();
-    let mut slopes = Array1::<f64>::ones(p);
-    for &BoundedSampleColumn { col_idx, min, max } in bounded_columns {
-        let Some(&beta) = beta_user.get(col_idx) else {
-            crate::bail_invalid_estim!(
-                "bounded posterior sampling: bounded column {col_idx} of {p} coefficients"
-            );
-        };
-        let theta = bounded_user_to_latent(beta, min, max);
-        let [_, slope, ..] = bounded_map(theta, min, max);
-        if !((max - min).is_finite() && min < beta && beta < max && theta.is_finite() && slope > 0.0) {
-            crate::bail_invalid_estim!(
-                "bounded posterior sampling: the coefficient {beta} of column {col_idx} has no \
-                 logit between the bounds ({min}, {max})"
-            );
-        }
-        theta_mode[col_idx] = theta;
-        slopes[col_idx] = slope;
+    /// The columns of the bounded coefficients.
+    pub fn columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().map(|column| column.term.col_idx)
     }
-    let h_latent = on_both_sides(user_hessian, &slopes, |value, slope| value * slope);
-    let lower = h_latent
-        .cholesky(faer::Side::Lower)
-        .map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "bounded posterior sampling: Cholesky of the latent penalized Hessian failed: {error:?}"
-            ))
-        })?
-        .lower_triangular();
 
-    let mut draws = Array2::<f64>::zeros((n_draws, p));
-    let mut rng = rand::rngs::StdRng::seed_from_u64(base_seed);
-    for mut draw in draws.rows_mut() {
-        for value in draw.iter_mut() {
-            *value = standard_normal_draw(&mut rng);
+    /// Replaces `coordinates` by the coefficients there, and returns the slope of each.
+    pub fn to_coefficients(&self, mut coordinates: ndarray::ArrayViewMut1<'_, f64>) -> Array1<f64> {
+        let mut slopes = Array1::ones(coordinates.len());
+        for column in &self.0 {
+            let BoundedLinearTermMeta { col_idx, min, max, .. } = column.term;
+            let [value, slope, ..] = bounded_map(column.logit_at(coordinates[col_idx]), min, max);
+            coordinates[col_idx] = value;
+            slopes[col_idx] = slope / column.slope;
         }
-        // `Lᵀδ = ε`, from the last row up. The covariance of `δ` is `(LLᵀ)⁻¹ = H_θ⁻¹`.
-        for i in (0..p).rev() {
-            let mut rest = draw[i];
-            for j in (i + 1)..p {
-                rest -= lower[[j, i]] * draw[j];
-            }
-            draw[i] = rest / lower[[i, i]];
-        }
-        if draw.iter().any(|value| !value.is_finite()) {
-            crate::bail_invalid_estim!("bounded posterior sampling: a draw is not representable");
-        }
-        for (value, mode) in draw.iter_mut().zip(&theta_mode) {
-            *value = mode + sqrt_cov_scale * *value;
-        }
-        for column in bounded_columns {
-            draw[column.col_idx] = bounded_map(draw[column.col_idx], column.min, column.max)[0];
-        }
+        slopes
     }
-    Ok(draws)
-}
 
-/// A standard normal number, by Box and Muller.
-#[inline]
-fn standard_normal_draw<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
-    use rand::RngExt as _;
-    let u1 = loop {
-        let candidate = rng.random::<f64>();
-        if candidate > 0.0 {
-            break candidate;
+    /// The log prior of the bounded coefficients at `coordinates`, with its slopes added to
+    /// `gradient`. The default prior is the ridge `½·ridges[column]·t²` on the fitted coordinate
+    /// `t`. `None` where a prior cannot be represented.
+    pub fn log_prior(
+        &self,
+        coordinates: &Array1<f64>,
+        ridges: &Array1<f64>,
+        gradient: &mut Array1<f64>,
+    ) -> Option<f64> {
+        let mut sum = 0.0;
+        for column in &self.0 {
+            let index = column.term.col_idx;
+            let logit = column.logit_at(coordinates[index]);
+            let [value, slope, ..] = bounded_log_prior(logit, &column.term.prior).ok()?;
+            let from_center = logit - column.term.latent_center;
+            sum += value - 0.5 * ridges[index] * from_center.powi(2);
+            gradient[index] += (slope - ridges[index] * from_center) / column.slope;
         }
-    };
-    let u2 = rng.random::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        Some(sum)
+    }
 }
 
 /// `logit` where the interval map is injective in binary64, and the end of that range beyond it.
@@ -1488,6 +1437,7 @@ fn fit_bounded_term_collection_with_design(
             pirls: None,
             criterion_certificate: fit.artifacts.criterion_certificate.clone(),
             coefficient_mode_selection: fit.artifacts.coefficient_mode_selection.clone(),
+            jeffreys_arming_evidence: fit.artifacts.jeffreys_arming_evidence.clone(),
             ..Default::default()
         },
         inner_cycles: 0,

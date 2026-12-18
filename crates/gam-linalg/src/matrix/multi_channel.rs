@@ -2,9 +2,8 @@
 
 use super::design::DesignMatrix;
 use super::gram::certify_signed_weights;
-use super::materialize::merge_operator_materialization_policies;
 use super::operator::{DenseDesignOperator, LinearOperator};
-use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
+use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayViewMut2, s};
 use std::ops::Range;
 
@@ -109,12 +108,6 @@ impl LinearOperator for MultiChannelOperator {
 }
 
 impl DenseDesignOperator for MultiChannelOperator {
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        self.channels.iter().fold(None, |policy, channel| {
-            merge_operator_materialization_policies(policy, channel.materialization_policy())
-        })
-    }
-
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         let n = self.n_per_channel;
         let mut out = Array1::<f64>::zeros(self.nrows());

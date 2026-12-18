@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 pub mod assembly;
+mod block_quadrature_contract;
 pub(crate) mod eval;
 mod expected_curvature;
 mod firth;
@@ -1618,13 +1619,13 @@ pub(crate) enum BlockCorrectionDecision {
 /// the rules it was admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
 /// that rule's (#2748).
 ///
-/// The block is held by the positions of its directions in the ascending spectrum of the penalized
-/// Hessian. Each later ρ takes the eigenvectors at these positions, so a rule stays with the
-/// direction it was certified on. They move continuously away from a coincidence of eigenvalues,
-/// and steeply near an avoided one.
+/// The block itself is latched as the `m` functionals `Gᵀβ` of the coefficients that the
+/// admission integrated over, in the coefficients' own frame. Each later ρ takes the axes
+/// that move them (`block_axes`), so axis `r`'s rule stays with functional `r`, and
+/// the criterion is continuous in ρ whatever order the curvatures sort into.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BlockQuadratureLatch {
-    pub(crate) block_positions: Vec<usize>,
+    pub(crate) functionals: Arc<Array2<f64>>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
     pub(crate) coupled: Arc<outer_eval::CoupledSets>,
 }
@@ -1647,7 +1648,7 @@ pub(crate) enum LatchedPieceRule {
     /// admission adapted, in the logistic image of the standardized axis `z = √λ·t`
     /// oriented so its standardized skewness is positive.
     Composite {
-        breakpoints: Vec<gam_problem::laplace_sampler_contract::AxisBreakpoint>,
+        breakpoints: Vec<crate::estimate::reml::block_quadrature_contract::AxisBreakpoint>,
     },
 }
 
@@ -1667,7 +1668,6 @@ pub(crate) struct RemlState<'a> {
     pub(crate) runtime_mixture_link_state: Option<gam_problem::MixtureLinkState>,
     pub(crate) runtime_beta_logistic_state: Option<BetaLogisticState>,
     pub(crate) nullspace_dims: Vec<usize>,
-    pub(crate) coefficient_lower_bounds: Option<Array1<f64>>,
     pub(crate) linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
     /// Explicit prior on log smoothing parameters used by the REML/LAML objective.
     pub(crate) rho_prior: gam_problem::RhoPrior,
@@ -1695,8 +1695,8 @@ pub(crate) struct RemlState<'a> {
     /// [`BlockCorrectionDecision`].
     pub(crate) block_correction_decision: std::sync::Mutex<BlockCorrectionDecision>,
     /// The Gauss–Hermite orders for each axis, held with [`Self::block_correction_admission`]
-    /// (#2623): the smallest whose paired differences resolve `min(|Δ_b|, 1/n_eff²)`. The nodes are
-    /// then the same at every ρ, and so is the choice to integrate axis by axis.
+    /// (#2623): the smallest whose paired differences resolve what the criterion's value does. The
+    /// nodes are then the same at every ρ, and so is the choice to integrate axis by axis.
     pub(crate) block_correction_axis_orders: std::sync::Mutex<Option<BlockQuadratureLatch>>,
     /// The certificate's resolution `band_f` where the admission is decided (#3004): the error that
     /// `V` has there already from its parts, its factor and its mode's residual.

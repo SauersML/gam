@@ -1,8 +1,8 @@
 //! Models of a response with several classes.
 
 use crate::errors::{
-    detach_estimation_result, detach_typed_py_result, estimation_error_to_pyerr,
-    frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr,
+    detach_estimation_result, detach_typed_py_result, estimation_error_to_pyerr, py_value_error,
+    saved_document_error_to_pyerr, workflow_error_to_pyerr,
 };
 use crate::table::PyEncodedTable;
 use gam::families::fit_orchestration::schema_factor_columns;
@@ -70,16 +70,16 @@ impl PyMultinomialModel {
         &self.model.training_table_kind
     }
 
-    /// See [`gam_predict::model_frame::positional_headers`].
+    /// See [`gam_inference::predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
         let required = self.model.prediction_required_columns().map_err(py_value_error)?;
-        gam_predict::model_frame::positional_headers(
+        gam_inference::predict::model_frame::positional_headers(
             &self.model.training_table_kind,
             &self.training_headers(),
             &required,
             width,
         )
-        .map_err(frame_error_to_pyerr)
+        .map_err(workflow_error_to_pyerr)
     }
 
     #[getter]

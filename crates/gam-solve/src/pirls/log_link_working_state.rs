@@ -49,9 +49,8 @@ impl LogLinkRule {
         prior_weight: f64,
     ) -> Result<WorkingRow, EstimationError> {
         let mu = crate::mixture_link::log_link_solver_exp(eta)?;
-        let link = [mu; 3];
         if prior_weight == 0.0 {
-            return Ok(WorkingRow::weightless(eta, mu, link));
+            return Ok(WorkingRow::weightless(eta, mu));
         }
         if let Self::InverseGaussian { .. } = self {
             certify_edm_response(EdmVariance::InverseGaussian, row, eta, y)?;
@@ -67,7 +66,6 @@ impl LogLinkRule {
             z: finite_row_value(row, "working response", eta, eta + y / mu - 1.0)?,
             c,
             d: finite_row_value(row, "d2W/deta2", eta, d_ratio * c)?,
-            link,
         })
     }
 

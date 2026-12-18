@@ -174,8 +174,8 @@ fn a_blocked_face_is_an_answer_and_no_error_2719() {
             delta: &Array1<f64>,
         ) -> Result<Option<f64>, String> {
             self.0
-                .max_contract_feasible_step(states[block].beta.view(), delta.view())
-                .map(|limit| Some(limit.fraction))
+                .feasible_step_fraction(&states[block].beta, delta)
+                .map(Some)
                 .map_err(|error| error.to_string())
         }
     }

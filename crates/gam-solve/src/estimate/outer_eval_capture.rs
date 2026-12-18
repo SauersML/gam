@@ -1,50 +1,51 @@
-//! Structured capture of outer-objective evidence for integration tests.
+//! What an outer evaluation records beside its value, for whoever armed a channel on its thread.
 //!
-//! Two channels serve tests that grade the outer criterion's derivatives. Both
-//! are disabled by default and thread-local, so a parallel integration test can
-//! neither consume nor overwrite another test's evidence, and an ordinary fit
-//! pays one thread-local read per publication site.
+//! - The certificate's evidence (#2954): the parts of value and gradient and the errors they carry.
+//!   The outer search arms it around each evaluation it judges.
+//! - The outer-seed probe (#2460, #2765): a test registers an observer with
+//!   [`observe_next_outer_seed`]. At the first seed with enough ψ axes the outer runner lends it an
+//!   [`OuterSeedProbe`], which evaluates the real objective at any θ from that seed's own inner
+//!   start. It returns analytic evidence only: the test forms the differences itself (#2901).
+//! - The ρ-block audit (#2454): the parts of value and gradient, for tests that compare each part
+//!   of a gradient with a difference of its own part of the value.
 //!
-//! - The outer-seed probe (#2460, #2765). A test registers an observer with
-//!   [`observe_next_outer_seed`]. At the first seed with enough ψ axes the
-//!   generic outer runner lends it an [`OuterSeedProbe`], which evaluates the
-//!   real objective at any θ from that seed's own inner start. Every evaluation
-//!   returns analytic evidence only: the criterion value, its analytic gradient
-//!   and Hessian, the scalar criterion components, and the selected coefficient mode with its
-//!   analytic mode response. A test that compares that evidence with a finite
-//!   difference forms the difference itself, so the production tree differences
-//!   nothing (SPEC rule 2, #2901).
-//! - The ρ-block audit (#2454), below.
-//!
-//! Tests consume typed arrays rather than scraping formatted production logs.
+//! Every channel belongs to its thread and is off by default, so tests can't read each other's
+//! evidence and an ordinary fit pays one thread-local read where something is published.
 
 use crate::estimate::EstimationError;
+use crate::estimate::reml::reml_outer_engine::RemlLamlResult;
 use crate::model_types::ProjectedKktResidual;
 use ndarray::{Array1, Array2};
+use std::any::Any;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::LocalKey;
 
-/// Which derivative order one probe evaluation returns.
+type Slot<T> = LocalKey<RefCell<Option<T>>>;
+
+/// Changes what an armed channel holds. `change` does not run where nobody listens.
+fn if_armed<T: 'static>(slot: &'static Slot<T>, change: impl FnOnce(&mut T)) {
+    slot.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            change(held);
+        }
+    });
+}
+
+/// What a probe evaluation computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OuterSeedOrder {
-    /// The criterion value alone.
     Value,
-    /// The criterion value and its analytic θ-gradient.
     ValueAndGradient,
-    /// The criterion value, its analytic θ-gradient and its analytic θ-Hessian.
     ValueGradientHessian,
 }
 
-/// The seed a probe is lent at, and the box every evaluation it makes has to
-/// stay inside.
+/// The seed a probe is lent at, and the box its evaluations have to stay inside.
 ///
-/// `seed` is the complete outer coordinate `θ = (ρ ‖ ψ)`, and `rho_dim` locates
-/// the ψ block inside it.
-///
-/// The layout is published from inside the runner's search frame, so on a route
-/// whose structural keys permute ρ (#1538/#1539) `seed`, `lower`, `upper` and the
-/// θ a probe evaluates are in canonical order, not the caller's. `native_seed` is
-/// `seed` in the caller's order (#2902).
+/// `seed` is the whole outer coordinate `θ = (ρ ‖ ψ)`, and `rho_dim` says where ψ begins. `seed`,
+/// `lower`, `upper` and the θ a probe evaluates are in the runner's order, which can permute ρ
+/// (#1538, #1539). `native_seed` is the seed in the caller's order (#2902).
 #[derive(Clone, Debug)]
 pub struct OuterSeedLayout {
     pub seed: Array1<f64>,
@@ -55,42 +56,28 @@ pub struct OuterSeedLayout {
     pub psi_dim: usize,
 }
 
-/// Analytic evidence from one probe evaluation at one θ.
+/// The analytic evidence of one probe evaluation.
 #[derive(Clone, Debug)]
 pub struct OuterSeedEvaluation {
-    /// The criterion value.
     pub cost: f64,
-    /// The analytic θ-gradient, present exactly when the evaluation asked for
-    /// [`OuterSeedOrder::ValueAndGradient`] or
-    /// [`OuterSeedOrder::ValueGradientHessian`].
+    /// The θ-gradient, where the order asks for it.
     pub gradient: Option<Array1<f64>>,
-    /// The analytic θ-Hessian, materialized dense, on a
-    /// [`OuterSeedOrder::ValueGradientHessian`] evaluation. `None` otherwise, and
-    /// where the objective declares no analytic Hessian.
+    /// The dense θ-Hessian, where the order asks for it and the objective has an analytic one.
     pub hessian: Option<Array2<f64>>,
-    /// `(cost, [fixed_beta, logdet_h, logdet_s, kkt])` as the evaluator
-    /// published them.
-    ///
-    /// `None` where the criterion is not assembled from REML atoms. The
-    /// constant-curvature fair profile computes its value and derivative in
-    /// closed form and publishes neither this nor a selected mode.
+    /// `(cost, [fixed_beta, logdet_h, logdet_s, kkt])` as the evaluator published them. `None`,
+    /// like the mode below, for a criterion in closed form such as the constant-curvature profile.
     pub criterion_components: Option<(f64, [f64; 4])>,
-    /// The selected coefficient mode `β̂` and, on gradient evaluations, the
-    /// analytic extended-coordinate response columns `v_i`, with
-    /// `dβ̂/dψ_i = −v_i`.
+    /// The mode `β̂` and, with a gradient, the columns `v_i` with `dβ̂/dψ_i = −v_i`.
     pub selected_mode: Option<(Array1<f64>, Option<Array2<f64>>)>,
 }
 
-/// Evaluation access to the real outer objective at one runner seed.
+/// Evaluates the real outer objective at one seed of the runner.
 pub trait OuterSeedProbe {
     /// The seed this probe was lent at, and its box.
     fn layout(&self) -> &OuterSeedLayout;
 
-    /// Evaluate the criterion at `theta` from the seed's own inner start.
-    ///
-    /// Every call resets the objective first, so two calls at one θ are the
-    /// same evaluation, and a displaced θ is solved from the starting point the
-    /// seed itself is solved from.
+    /// The criterion at `theta` from the seed's own inner start. Every call resets the objective,
+    /// so two calls at one θ are the same evaluation.
     fn evaluate(
         &mut self,
         theta: &Array1<f64>,
@@ -98,15 +85,11 @@ pub trait OuterSeedProbe {
     ) -> Result<OuterSeedEvaluation, EstimationError>;
 }
 
-/// A test's inspection of the outer objective at one seed.
+/// A test's look at the outer objective at one seed.
 ///
-/// The runner logs an error it returns and proceeds with the seed cascade
-/// unchanged: an observer must not decide the fit it observes.
-///
-/// `Send` because the fit it observes runs on a pool worker, not on the thread
-/// that registered it (gam#4566): the fit entry points run through
-/// `gam_runtime::parallel::install`, and the observer travels with the
-/// computation ([`observe_next_outer_seed`]).
+/// The runner logs an error it returns and goes on: an observer must not decide the fit it
+/// observes. `Send`, because the fit runs on a pool worker and the observer goes with it
+/// (gam#4566).
 pub type OuterSeedObserver =
     Box<dyn FnOnce(&mut dyn OuterSeedProbe) -> Result<(), EstimationError> + Send>;
 
@@ -137,425 +120,206 @@ impl OuterSeedCapture {
 thread_local! {
     static SEED_OBSERVER: RefCell<Option<(usize, OuterSeedObserver)>> = const { RefCell::new(None) };
     static SEED_CAPTURE: RefCell<Option<OuterSeedCapture>> = const { RefCell::new(None) };
+    static RHO_AUDIT: RefCell<Option<RhoOuterAudit>> = const { RefCell::new(None) };
+    static CERTIFICATE_EVIDENCE: RefCell<Option<CertificateEvidence>> =
+        const { RefCell::new(None) };
+    /// The inner residual whose energy the evaluation in progress is about to charge.
+    static CERTIFICATE_BAND_RESIDUAL: RefCell<Option<(ProjectedKktResidual, InnerResidualSource)>> =
+        const { RefCell::new(None) };
 }
 
-/// Lend `observer` a probe at the next outer seed on this thread that has at
-/// least `min_psi_dim` ψ axes. Replaces an observer that has not run yet.
-///
-/// "This thread" includes the pool worker a fit entry point hands the fit to:
-/// the slot is carried across `gam_runtime::parallel::install` both ways, so an
-/// observer the fit did not consume is still registered when the entry point
-/// returns (gam#4566).
+/// Lend `observer` a probe at the next outer seed with at least `min_psi_dim` ψ axes, on this
+/// thread or on the pool worker that a fit entry point hands the fit to. Replaces an observer that
+/// has not run yet; one that the fit did not use is still registered afterwards (gam#4566).
 pub fn observe_next_outer_seed(min_psi_dim: usize, observer: OuterSeedObserver) {
     carry_capture_channels_across_install();
-    SEED_OBSERVER.with(|slot| *slot.borrow_mut() = Some((min_psi_dim, observer)));
+    SEED_OBSERVER.set(Some((min_psi_dim, observer)));
 }
 
-/// Whether this process has registered the test-armed capture channels with
-/// `gam_runtime::parallel::carry_across_install`. A plain flag rather than a
-/// `Once`, for the pool module's reason: a `Once` caught mid-call by a
-/// `fork()` blocks the child forever.
-static CAPTURE_CHANNELS_CARRIED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Register the channels a test arms on its own thread and reads after the fit
-/// returns: the seed observer and the ρ-block audit.
-///
-/// The fit entry points run the fit on a pool worker
-/// (`gam_runtime::parallel::install`, `244cc54227`), where a thread-local the
-/// caller set is empty. Before this was registered, an armed observer was never
-/// lent and an armed audit was never written, and the only symptom was a test
-/// reading "the outer runner lent no seed probe" after a fit that had
-/// certified (gam#4566). The per-evaluation captures (seed-probe capture,
-/// certificate evidence) are opened and read inside one evaluation on one
-/// thread, so they are not carried.
+/// The fit entry points run the fit on a pool worker (`gam_runtime::parallel::install`), where a
+/// thread-local of the caller is empty. So the two channels that a test arms before a fit and reads
+/// after it travel both ways (gam#4566). The others are opened and read within one evaluation.
 fn carry_capture_channels_across_install() {
-    if CAPTURE_CHANNELS_CARRIED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+    // A plain flag: a `Once` that a `fork()` catches in its call blocks the child for ever.
+    static CARRIED: AtomicBool = AtomicBool::new(false);
+    if CARRIED.swap(true, Ordering::AcqRel) {
         return;
     }
-    gam_runtime::parallel::carry_across_install(swap_seed_observer);
-    gam_runtime::parallel::carry_across_install(swap_rho_outer_audit);
+    gam_runtime::parallel::carry_across_install(|value| swap(&SEED_OBSERVER, value));
+    gam_runtime::parallel::carry_across_install(|value| swap(&RHO_AUDIT, value));
 }
 
-fn swap_seed_observer(
-    value: Option<Box<dyn std::any::Any + Send>>,
-) -> Option<Box<dyn std::any::Any + Send>> {
-    let incoming = value.map(|value| {
-        *value
-            .downcast::<(usize, OuterSeedObserver)>()
-            .expect("the seed-observer carrier only ever carries its own slot")
-    });
-    SEED_OBSERVER
-        .with(|slot| slot.replace(incoming))
-        .map(|held| Box::new(held) as Box<dyn std::any::Any + Send>)
+fn swap<T: Send + 'static>(
+    slot: &'static Slot<T>,
+    value: Option<Box<dyn Any + Send>>,
+) -> Option<Box<dyn Any + Send>> {
+    let incoming = value
+        .map(|value| *value.downcast::<T>().expect("a carrier brings what it took from this slot"));
+    slot.replace(incoming).map(|held| Box::new(held) as Box<dyn Any + Send>)
 }
 
-/// Take this thread's observer when a seed with `psi_dim` ψ axes satisfies it.
+/// Take the registered observer if this seed has the ψ axes it asked for.
 pub(crate) fn take_outer_seed_observer(psi_dim: usize) -> Option<OuterSeedObserver> {
-    SEED_OBSERVER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot
-            .as_ref()
-            .is_some_and(|(min_psi_dim, _)| psi_dim >= *min_psi_dim)
-        {
-            slot.take().map(|(_, observer)| observer)
-        } else {
-            None
-        }
+    SEED_OBSERVER.with_borrow_mut(|slot| {
+        slot.take_if(|(min_psi_dim, _)| psi_dim >= *min_psi_dim).map(|(_, observer)| observer)
     })
 }
 
-/// Open the publication window for one probe evaluation.
 pub(crate) fn begin_outer_seed_capture() {
-    SEED_CAPTURE.with(|capture| *capture.borrow_mut() = Some(OuterSeedCapture::default()));
+    SEED_CAPTURE.set(Some(OuterSeedCapture::default()));
 }
 
-/// Close the publication window and take what the evaluation published.
 pub(crate) fn end_outer_seed_capture() -> OuterSeedCapture {
-    SEED_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap_or_default())
+    SEED_CAPTURE.take().unwrap_or_default()
 }
 
-/// Whether a probe evaluation is in flight on this thread.
-///
-/// Emitters consult this before building the evidence they would hand to
-/// [`record_outer_selected_mode`], so an ordinary fit pays a thread-local read
-/// rather than a coefficient-vector clone on every outer evaluation.
+/// Whether a probe evaluation is in flight on this thread. Ask before building what
+/// [`record_outer_selected_mode`] takes: an ordinary fit then copies no coefficients.
 pub fn outer_seed_capture_armed() -> bool {
-    SEED_CAPTURE.with(|capture| capture.borrow().is_some())
+    SEED_CAPTURE.with_borrow(Option::is_some)
 }
 
-/// Publish the selected scalar-criterion decomposition to an in-flight probe
-/// evaluation.
-///
-/// Public so sibling workspace evaluators can report through the same typed
-/// sink after their own nonconvex mode selection. No-op outside a probe
-/// evaluation.
+/// Hand the parts of the criterion to a probe evaluation in flight. Public for the evaluators of
+/// other crates, which report after they have chosen their mode.
 pub fn record_outer_criterion_components(cost: f64, components: [f64; 4]) {
-    SEED_CAPTURE.with(|capture| {
-        if let Some(state) = capture.borrow_mut().as_mut() {
-            state.criterion_components = Some((cost, components));
-        }
-    });
+    if_armed(&SEED_CAPTURE, |capture| capture.criterion_components = Some((cost, components)));
 }
 
-/// Publish the selected coefficient mode and its analytic extended-coordinate
-/// response columns to an in-flight probe evaluation.
-///
-/// Sibling workspace evaluators call this only after nonconvex candidate
-/// selection, beside [`record_outer_criterion_components`]. Value-only
-/// evaluations pass no response columns but still publish their selected
-/// coefficients. No-op outside a probe evaluation.
+/// Hand the selected mode, and with a gradient its response along the extended coordinates, to a
+/// probe evaluation in flight.
 pub fn record_outer_selected_mode(
     beta: Array1<f64>,
     ext_mode_response_cols: Option<Array2<f64>>,
 ) {
-    SEED_CAPTURE.with(|capture| {
-        if let Some(state) = capture.borrow_mut().as_mut() {
-            state.selected_mode = Some((beta, ext_mode_response_cols));
-        }
+    if_armed(&SEED_CAPTURE, |capture| {
+        capture.selected_mode = Some((beta, ext_mode_response_cols));
     });
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  ρ-block outer audit (#2454)
-// ═══════════════════════════════════════════════════════════════════════════
-//
-// The seed probe has carried typed analytic ψ evidence since #2460; the ρ
-// block had none, so every large-λ smoothing-gradient investigation had to
-// scrape `log::trace!` lines or bolt an environment-gated instrument onto the
-// evaluator. This channel closes that asymmetry: it emits, per outer
-// evaluation, the SAME four-way additive decomposition the criterion VALUE
-// carries (`RemlCriterionComponents`) but for each ρ coordinate's analytic
-// gradient — so a caller can finite-difference each criterion component and
-// grade the gradient part that owns it, instead of grading only their sum.
-//
-// Thread-local and disabled by default, matching the seed probe: a parallel
-// integration test can neither consume nor overwrite another test's audit.
-
-/// One ρ coordinate's analytic gradient, split into the additive parts that
-/// match the criterion-value components of `RemlCriterionComponents`.
+/// The gradient along one ρ coordinate, in the parts of `RemlCriterionComponents`.
 ///
-/// `fixed_beta + logdet_h + logdet_s` is the envelope gradient entry as
-/// assembled; `total` additionally carries any IFT/KKT correction folded in
-/// afterwards, so `total − (fixed_beta + logdet_h + logdet_s)` is the `kkt`
-/// part. `lambda` and `block_quadratic` are the two raw inputs the
-/// `fixed_beta` part is built from (`½·λ_k·q_k`, scaled by the dispersion
-/// channel), retained because a defect that is proportional to `λ_k` is only
-/// diagnosable against the `λ_k` it was multiplied by.
+/// `fixed_beta + logdet_h + logdet_s` is the entry at the mode, and what `total` has beyond it is
+/// the correction for the inner residual, the `kkt` part.
 #[derive(Clone, Copy, Debug)]
 pub struct RhoGradientParts {
     pub index: usize,
     pub lambda: f64,
+    /// `q_k = β̂ᵀS_kβ̂`, of which `fixed_beta` is `½·λ_k·q_k` times the rate of the scale.
     pub block_quadratic: f64,
-    /// `rank(S_k)` as the outer penalty coordinate represents it (rows of its
-    /// root), and the ambient dimension it acts on.
+    /// `rank(S_k)`: the rows of the coordinate's root.
     pub rank: usize,
     /// `λ_k·tr(S_λ⁺S_k)`: how much of its rank this penalty holds against the others on the same
     /// directions, from none where they dominate to `rank` where it does. `None` where the
     /// criterion prices no `log|S_λ|₊`.
     pub penalty_share: Option<f64>,
+    /// The dimension `S_k` acts on.
     pub dim: usize,
     pub fixed_beta: f64,
     pub logdet_h: f64,
-    /// `logdet_h` split at the drift: `½ tr(K · λ_k S_k)`, the half that does
-    /// not read the coefficient mode response. Both `K` and `S_k` are PSD, so a
-    /// NEGATIVE value here is a defect with no oracle required. Formed only under the audit.
+    /// The share `½ tr(K · λ_k S_k)` of `logdet_h` at a fixed mode. Both factors are positive
+    /// semidefinite, so a negative value is a defect. Formed only under the audit.
     pub frozen_logdet_h: f64,
-    /// The other half, `½ tr(K · D_β H[v_k])`, of either sign.
+    /// The other share, `½ tr(K · D_β H[v_k])`, of either sign.
     pub mode_response_logdet_h: f64,
     pub logdet_s: f64,
     pub total: f64,
 }
 
-/// The two floating-point spellings of the penalty energy `β̂ᵀS(λ)β̂` that the
-/// criterion and its ρ-gradient respectively read.
-///
-/// `stable` is the inner solve's stable-basis emission (what the criterion
-/// VALUE uses); `block_sum` is `Σ_k λ_k q_k` rebuilt from the outer penalty
-/// coordinates (what `½λ_k q_k` — the gradient's `fixed_beta` channel — is a
-/// per-block projection of). They are the same mathematical quantity, so any
-/// disagreement is a floating-point one; the ρ-derivative multiplies it by
-/// `λ_k`, which is why it must be measured rather than assumed small.
+/// The two ranks that have to be one (#2454). `log|S|₊` grows by half of its rank per unit of ρ and
+/// `log|H|` by at most half of the rank of the penalty in it: a difference is a slope that no λ
+/// cancels, and the criterion has no optimum.
 #[derive(Clone, Copy, Debug)]
-pub struct PenaltyEnergyAudit {
-    pub stable: f64,
-    pub block_sum: f64,
-}
-
-/// The penalized subspace the inner solve and `H` use, beside the one
-/// `log|S(λ)|₊` is taken on (#2454).
-#[derive(Clone, Debug)]
 pub struct PenaltyFrameAudit {
-    /// The reconstruction's row count (`structural_rank`), and the dimension of
-    /// the λ-invariant DECLARED-NULL subspace the split excludes.
-    pub e_rows: usize,
-    pub null_dim: usize,
-    /// `‖U_⊥ᵀ β_t‖²` — how much of β̂ lives in the declared-null subspace.
-    pub beta_null_energy: f64,
-    /// The rank the criterion's own `−½ log|S(λ)|₊` term ranges over, and its
-    /// value. The `fixed_beta` channel and `H` both carry the split-projected
-    /// `S̃`, whose rank is `e_rows`, while `log|S|₊` is taken on `Σ_k λ_k S_k`
-    /// and can therefore charge MORE directions than `½log|H|` will ever
-    /// inflate. The asymptotic slope of the criterion in ρ is
-    /// `½(rank(S̃) − penalty_rank)`, so any gap between these two integers is a
-    /// linear-in-ρ ramp with no interior optimum.
-    pub penalty_logdet_rank: usize,
-    pub penalty_logdet_value: f64,
+    /// Of the penalty that `H` and the inner solve carry.
+    pub penalized_rank: usize,
+    /// Of `log|S(λ)|₊`.
+    pub logdet_rank: usize,
+    pub logdet_value: f64,
 }
 
-/// One outer evaluation's #784 block-local quadrature record: the
-/// spliced value `Δ_b`, the block the splice selected, and the four gradient
-/// channels PER ρ COORDINATE exactly as the assembly formed them (#2623).
-///
-/// Every field is in the corrector's own `Δ_b`-side convention, i.e. the sign the
-/// producer emits, NOT the cost-side sign. `delta_b` is `+Δ_b` (the criterion
-/// carries `−Δ_b`) and `explicit_a` is the raw quadrature gradient. Recording
-/// the raw values is the whole point: the sign question this decides is which
-/// side of `d(cost)/dρ = −d(Δ_b)/dρ` each channel already lives on, and a record
-/// that pre-applied a sign would assume the answer.
+/// The block-local quadrature that an evaluation's criterion was corrected by (#784, #2623).
 #[derive(Clone, Debug)]
 pub struct QuadratureMarginalAudit {
-    /// `Δ_b` as the corrector reports it: added to the block marginal
-    /// log-likelihood, SUBTRACTED from the criterion.
+    /// `Δ_b`, which the criterion carries with a minus sign.
     pub delta_b: f64,
-    /// The paired-rule error on `delta_b`: summed over the separately
-    /// integrated pieces (one per axis when the block is split axis by axis,
-    /// the whole block otherwise), each piece contributing its largest
-    /// per-axis paired difference.
+    /// The bound of the error of `delta_b`.
     pub quadrature_error: f64,
-    /// Nodes evaluated, summed over those pieces.
+    /// Nodes evaluated over all pieces.
     pub node_count: usize,
-    /// Per-axis node counts of the latched rules: a Gauss–Hermite axis's order, or
-    /// a composite Gauss–Kronrod axis's total node count.
+    /// The nodes per axis of the latched rules.
     pub axis_orders: Vec<usize>,
-    /// Per-axis quadrature errors: a Gauss–Hermite axis's paired difference with
-    /// the rule one order lower, or a composite axis's Gauss–Kronrod error.
-    pub axis_quadrature_errors: Vec<f64>,
-    /// The activation evidence: `max|γ_r|` over curvature directions.
-    pub max_abs_skewness: f64,
-    /// Which `H` eigenvector indices form the integrated block, ascending.
-    ///
-    /// An FD stencil must compare this ACROSS its points. The block is selected
-    /// by a threshold on a per-direction diagnostic, so a stencil that changes
-    /// block membership is differencing two different functions and its
-    /// quotient is not a derivative of either.
-    pub block_cols: Vec<usize>,
-    /// Per separately integrated piece, whether it was integrated on a feasible
-    /// interval with at least one finite end
-    /// (`BlockExcessTarget::axis_truncation`), so its ends, transported nodes
-    /// and mass `ln Z` move with ρ.
+    /// How many axes the integrated block has.
+    pub block_dim: usize,
+    /// Whether a piece has a feasible interval with an end, which moves with ρ.
     pub truncated_pieces: Vec<bool>,
-    /// Per separately integrated piece, whether its latched rule is the composite
-    /// Gauss–Kronrod partition (`LatchedPieceRule::Composite`) rather than a
-    /// Gauss–Hermite rule.
+    /// Whether a piece's rule is the composite Gauss–Kronrod partition.
     pub composite_pieces: Vec<bool>,
-    /// Channel (a), `∂Δ_b/∂ρ_j` — the corrector's explicit penalty-score channel,
-    /// raw.
-    pub explicit_a: Vec<f64>,
-    /// Channels (b)+(c) together, `tr(Ḣ_j · (Q_b + Q_c))`.
-    pub trace_bc: Vec<f64>,
-    /// Channel (d), `g_dᵀ · dβ̂/dρ_j`.
-    pub mode_d: Vec<f64>,
 }
 
-/// One outer evaluation's ρ-block audit: the criterion value decomposition and
-/// the per-coordinate analytic gradient decomposition that pairs with it.
+/// What the last outer evaluation published to an armed audit.
 #[derive(Clone, Debug, Default)]
 pub struct RhoOuterAudit {
-    /// `(cost, [fixed_beta, logdet_h, logdet_s, kkt])` for the criterion VALUE.
+    /// `(cost, [fixed_beta, logdet_h, logdet_s, kkt])` of the value.
     pub criterion: Option<(f64, [f64; 4])>,
-    /// Per-ρ-coordinate analytic gradient parts, in coordinate order.
+    /// The gradient's parts, one entry per ρ coordinate.
     pub parts: Vec<RhoGradientParts>,
-    /// The penalty-energy spellings behind the `fixed_beta` channel.
-    pub penalty_energy: Option<PenaltyEnergyAudit>,
-    /// The original-frame vs transformed-frame penalty roots at the assembly
-    /// site.
     pub penalty_frame: Option<PenaltyFrameAudit>,
-    /// Whether the #784 block-local quadrature ENGAGED on this
-    /// evaluation (#2623).
-    ///
-    /// False means the splice DECLINED, so gradient channels (b), (c) and (d)
-    /// were never formed. A finite-difference comparison of those channels is
-    /// then vacuous rather than passing: it is the shape where a guard is
-    /// satisfied by an absence. Any FD row that means to exercise them must
-    /// ASSERT this true before comparing, or it silently degenerates into the
-    /// well-behaved regime where the splice never runs.
-    pub quadrature_marginal_engaged: bool,
-    /// The engaged splice's value, block and per-coordinate channel split, or
-    /// `None` when it declined (#2623).
-    ///
-    /// Present exactly when `quadrature_marginal_engaged` is true. Kept beside the
-    /// flag rather than behind a separate accessor so a reader cannot assert
-    /// engagement without having the channels in hand, nor read the channels
-    /// without having checked engagement.
+    /// `None` where the criterion has no such correction. A test of the correction's gradient must
+    /// ask for it first, or it tests nothing.
     pub quadrature_marginal: Option<QuadratureMarginalAudit>,
 }
 
-thread_local! {
-    static RHO_AUDIT: RefCell<Option<RhoOuterAudit>> = const { RefCell::new(None) };
-}
-
-/// Arm the ρ-block audit on this thread, discarding any previous window.
-///
-/// Every subsequent outer evaluation on this thread overwrites the window, so
-/// the caller reads the audit for the LAST evaluation it triggered — which is
-/// the contract a probe wants when it evaluates at one θ at a time.
+/// Arm the ρ-block audit on this thread. It holds the last evaluation that follows.
 pub fn enable_rho_outer_audit() {
     carry_capture_channels_across_install();
-    RHO_AUDIT.with(|audit| *audit.borrow_mut() = Some(RhoOuterAudit::default()));
+    RHO_AUDIT.set(Some(RhoOuterAudit::default()));
 }
 
-fn swap_rho_outer_audit(
-    value: Option<Box<dyn std::any::Any + Send>>,
-) -> Option<Box<dyn std::any::Any + Send>> {
-    let incoming = value.map(|value| {
-        *value
-            .downcast::<RhoOuterAudit>()
-            .expect("the rho-audit carrier only ever carries its own window")
-    });
-    RHO_AUDIT
-        .with(|audit| audit.replace(incoming))
-        .map(|held| Box::new(held) as Box<dyn std::any::Any + Send>)
-}
-
-/// Disarm the ρ-block audit and take the last evaluation's window.
+/// Disarm the audit and take what it holds.
 pub fn take_rho_outer_audit() -> Option<RhoOuterAudit> {
-    RHO_AUDIT.with(|audit| audit.borrow_mut().take())
+    RHO_AUDIT.take()
 }
 
 pub(crate) fn rho_outer_audit_enabled() -> bool {
-    RHO_AUDIT.with(|audit| audit.borrow().is_some())
+    RHO_AUDIT.with_borrow(Option::is_some)
 }
 
-/// Start a fresh window for one outer evaluation (no-op when disarmed).
-///
-/// Clears the criterion and per-coordinate gradient slots, which the evaluator
-/// refills on this evaluation. The penalty-frame slot is deliberately NOT
-/// cleared: it is written at the assembly site, which runs BEFORE the evaluator
-/// for the same evaluation, so clearing it here would discard the record the
-/// caller asked for.
+/// Changes what an armed audit holds. `change` does not run without one.
+pub(crate) fn if_audited(change: impl FnOnce(&mut RhoOuterAudit)) {
+    if_armed(&RHO_AUDIT, change);
+}
+
+/// Forget the evaluation before this one. The penalty frame stays: the assembly has already written
+/// that of this evaluation.
 pub(crate) fn begin_rho_outer_audit_eval() {
-    RHO_AUDIT.with(|audit| {
-        if let Some(state) = audit.borrow_mut().as_mut() {
-            state.criterion = None;
-            state.parts = Vec::new();
-            // Engagement is decided INSIDE the evaluation, so it is cleared
-            // here and set again if the splice runs. Latching it across
-            // evaluations would let one engaged eval vouch for a later
-            // declined one (#2623).
-            state.quadrature_marginal_engaged = false;
-            state.quadrature_marginal = None;
-        }
+    if_audited(|audit| {
+        audit.criterion = None;
+        audit.parts = Vec::new();
+        audit.quadrature_marginal = None;
     });
 }
 
-/// Record that the #784 quadrature splice engaged on this
-/// evaluation, together with the channels it formed (#2623). No-op when the
-/// audit is disarmed.
-pub(crate) fn record_quadrature_marginal(record: QuadratureMarginalAudit) {
-    RHO_AUDIT.with(|audit| {
-        if let Some(state) = audit.borrow_mut().as_mut() {
-            state.quadrature_marginal_engaged = true;
-            state.quadrature_marginal = Some(record);
-        }
-    });
-}
-
-/// The record written by the last engaged splice on this thread, if the audit is
-/// armed and one has been written since the window began.
-///
-/// The correction is computed once per inner solution and cached on the eval
-/// bundle, while the audit window is cleared at the START of every assemble call
-/// sharing that bundle — and one ρ drives two or three of them (value,
-/// value+gradient, value+gradient+Hessian). So the assemble that computes the
-/// splice records it and the next one clears the record and then hits the cache,
-/// which would report a genuinely engaged evaluation as declined. The cache
-/// carries this record forward and re-publishes it, which is what this reader is
-/// for (#2623).
+/// The correction in the audit's window, for the store that answers the next evaluations at this ρ:
+/// each of them opens a new window and has to publish it again (#2623).
 pub(crate) fn last_quadrature_marginal_record() -> Option<QuadratureMarginalAudit> {
-    RHO_AUDIT.with(|audit| {
-        audit
-            .borrow()
-            .as_ref()
-            .and_then(|state| state.quadrature_marginal.clone())
-    })
+    RHO_AUDIT.with_borrow(|audit| audit.as_ref()?.quadrature_marginal.clone())
 }
 
-pub(crate) fn record_rho_outer_criterion(cost: f64, components: [f64; 4]) {
-    RHO_AUDIT.with(|audit| {
-        if let Some(state) = audit.borrow_mut().as_mut() {
-            state.criterion = Some((cost, components));
-        }
+/// Hands an evaluation's value and its parts to an armed audit and an armed certificate.
+pub(crate) fn record_criterion(result: &RemlLamlResult) {
+    let components = result.criterion_components;
+    if_audited(|audit| audit.criterion = Some((result.cost, components.parts())));
+    record_certificate_criterion(CertificateCriterion {
+        cost: result.cost,
+        fixed_beta: components.fixed_beta,
+        logdet_h: components.logdet_h,
+        logdet_s: components.logdet_s,
+        kkt: components.kkt,
+        inner_residual_energy: result.ift_residual_energy,
     });
 }
 
-pub(crate) fn record_rho_penalty_frame(frame: PenaltyFrameAudit) {
-    RHO_AUDIT.with(|audit| {
-        if let Some(state) = audit.borrow_mut().as_mut() {
-            state.penalty_frame = Some(frame);
-        }
-    });
-}
-
-pub(crate) fn record_rho_penalty_energy(energy: PenaltyEnergyAudit) {
-    RHO_AUDIT.with(|audit| {
-        if let Some(state) = audit.borrow_mut().as_mut() {
-            state.penalty_energy = Some(energy);
-        }
-    });
-}
-
-pub(crate) fn record_rho_gradient_parts(parts: Vec<RhoGradientParts>) {
-    RHO_AUDIT.with(|audit| {
-        if let Some(state) = audit.borrow_mut().as_mut() {
-            state.parts = parts;
-        }
-    });
-}
-
-/// The criterion's additive channels at one evaluation, beside its value
-/// (#2954): the scalars `RemlCriterionComponents` splits the cost into, and the
-/// inner mode's KKT-residual energy when the evaluation formed one.
+/// An evaluation's value and its parts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CertificateCriterion {
     pub cost: f64,
@@ -563,9 +327,8 @@ pub struct CertificateCriterion {
     pub logdet_h: f64,
     pub logdet_s: f64,
     pub kkt: f64,
-    /// `½·rᵀH_β⁻¹r` of the inner mode's KKT residual `r` (with the moving-Hessian
-    /// log-det response where the family's Hessian moves with `β`), as the
-    /// evaluation formed it. `None` when it formed none.
+    /// `½·rᵀH_β⁻¹r` of the inner mode's residual `r`, with the response of the log-determinant
+    /// where the family's Hessian moves with `β`. `None` when the evaluation formed none.
     pub inner_residual_energy: Option<f64>,
 }
 
@@ -574,17 +337,13 @@ pub struct CertificateCriterion {
 pub struct CertificateEvidence {
     /// Each ρ coordinate's gradient parts. Empty when the route publishes none.
     pub parts: Vec<RhoGradientParts>,
-    /// The criterion's channels. `None` when the route publishes none.
+    /// `None` when the route publishes none.
     pub criterion: Option<CertificateCriterion>,
-    /// The inner factor `log|H_β|` was read from. `None` when the route publishes
-    /// none, or its factorization forms no condition bound.
+    /// `None` when the route publishes none, or its factorization has no error bound.
     pub inner_factor: Option<InnerFactorCondition>,
-    /// The error `V` carries because its inner mode stops at a residual rather
-    /// than at the exact mode. `None` when the evaluation could form no residual.
+    /// `None` when the evaluation could form no residual.
     pub inner_residual: Option<InnerResidualCharge>,
-    /// The error `V` carries from the #784 block-local Gauss--Hermite
-    /// correction spliced into it. `None` when no correction is spliced, which
-    /// is an exact zero and not a missing term (#3004).
+    /// `None` without a block-local correction, which is an exact zero (#3004).
     pub quadrature: Option<QuadratureCharge>,
     /// The terms the outer Hessian lacks because the model does not publish them. The evaluation's
     /// pair callbacks fill it, on any thread and as late as the Hessian's materialization.
@@ -641,36 +400,25 @@ impl std::fmt::Display for LikelierOptimum {
     }
 }
 
-/// The #784 block-local quadrature's error in an evaluation's value (#3004).
-///
-/// `Δ_b` is integrated by a latched Gauss--Hermite rule per axis, and `error`
-/// is the bound that rule's own paired difference with the next lower rule
-/// certified at admission, summed over the separately integrated pieces because
-/// their errors add in `Δ_b`, with what the pairs and triples of axes left out of the
-/// mixed-axis part add up to. The criterion carries `−Δ_b`, so this is `V`'s
-/// error in `V`'s own units and adds to `band_f` like any other term.
-///
-/// It is published on EVERY evaluation whose splice engages, not only on audited
-/// ones: the certificate's band must exist wherever the correction does. Once
-/// the order target is the certificate's own value resolution (#3004 L3), this
-/// term is the same size as the rest of `band_f`, and a certificate that ignores
-/// an error of its own size is not a certificate.
+/// The error that a block-local correction adds to an evaluation's value (#3004): the bound of the
+/// latched rules, summed over the pieces, with what the mixed-axis part left out. The order of the
+/// rules aims at the certificate's own resolution, so this is as large as the rest of its band and
+/// is charged wherever the correction is part of the criterion.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuadratureCharge {
-    /// The latched rules' certified paired-rule error on `Δ_b`.
     pub error: f64,
 }
 
-/// The inner-mode error an evaluation's value carries (#2954): `E_r = ½·rᵀH_β⁻¹r`
-/// in `V`'s own units, for the residual `r` the inner solve stopped at. Where the penalized deviance
-/// was read off the factorization and not at a mode, its rounding is added.
+/// The error in an evaluation's value because its inner solve stopped at a residual `r` (#2954):
+/// `½·rᵀH_β⁻¹r` in the units of `V`. Where the penalized deviance was read off the factorization
+/// and not at a mode, its rounding is added.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InnerResidualCharge {
     pub energy: f64,
     pub source: InnerResidualSource,
 }
 
-/// Where an evaluation's inner-mode residual came from (#2954).
+/// Where an evaluation's inner residual came from (#2954).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InnerResidualSource {
     /// The iterative inner Newton's own final penalized gradient `∇_β L_pen(β̂)`.
@@ -680,8 +428,7 @@ pub enum InnerResidualSource {
     NormalEquations,
 }
 
-/// The factors behind an evaluation's two log-determinants (#2954): the first-order
-/// forward error each one's own backward error carries into its log-determinant.
+/// The first-order error that each factor carries into its log-determinant (#2954).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InnerFactorCondition {
     /// Of the inner Hessian's `log|H_β|`.
@@ -690,100 +437,67 @@ pub struct InnerFactorCondition {
     pub penalty_forward_error: f64,
 }
 
-thread_local! {
-    static CERTIFICATE_EVIDENCE: RefCell<Option<CertificateEvidence>> =
-        const { RefCell::new(None) };
-    static CERTIFICATE_BAND_RESIDUAL: RefCell<Option<(ProjectedKktResidual, InnerResidualSource)>> =
-        const { RefCell::new(None) };
-}
-
-/// Arm the capture an outer stationarity verdict reads (#2954), discarding any
-/// previous window.
+/// Arm the capture that an outer stationarity verdict reads (#2954), and forget what it held.
 ///
-/// The Newton-decrement verdict charges each gradient component on the
-/// magnitudes of the channels it was summed from, and the criterion's own band
-/// on the error its value carries, and only the evaluation itself has either.
-/// This capture records those and nothing else: none of the ρ-block audit's
-/// drift split, penalty frame or penalty energy, so arming it costs the
-/// evaluation almost nothing, and a caller's armed audit is never touched.
+/// The verdict weighs each gradient component against the parts it was summed from, and the value
+/// against the error it carries. Only the evaluation has either.
 pub fn begin_certificate_parts_capture() {
-    CERTIFICATE_EVIDENCE.with(|slot| *slot.borrow_mut() = Some(CertificateEvidence::default()));
-    CERTIFICATE_BAND_RESIDUAL.with(|slot| *slot.borrow_mut() = None);
+    CERTIFICATE_EVIDENCE.set(Some(CertificateEvidence::default()));
+    CERTIFICATE_BAND_RESIDUAL.set(None);
 }
 
 /// Disarm the capture and take what the last evaluation published.
 pub fn take_certificate_evidence() -> CertificateEvidence {
-    CERTIFICATE_BAND_RESIDUAL.with(|slot| *slot.borrow_mut() = None);
-    CERTIFICATE_EVIDENCE.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+    CERTIFICATE_BAND_RESIDUAL.set(None);
+    CERTIFICATE_EVIDENCE.take().unwrap_or_default()
 }
 
-/// What the armed capture holds right now, without disarming it: the evidence
-/// the evaluation that just finished published, for a cache that must hand it
-/// back when it answers the same evaluation later. `None` when disarmed.
+/// What the armed capture holds now, for a cache that has to hand it back when it answers the same
+/// evaluation later. `None` when disarmed.
 pub fn peek_certificate_evidence() -> Option<CertificateEvidence> {
-    CERTIFICATE_EVIDENCE.with(|slot| slot.borrow().clone())
+    CERTIFICATE_EVIDENCE.with_borrow(Clone::clone)
 }
 
-/// Publish a stored evaluation's evidence to an armed capture, replacing what
-/// the window holds (no-op when disarmed). A cache that answers an evaluation
-/// without re-running it calls this, so the certificate reading the answer
-/// stands on the evidence that evaluation published and not on an empty window.
+/// Publish a stored evaluation's evidence to an armed capture, in place of what it holds. A cache
+/// that answers without evaluating calls this, so that the certificate does not judge the answer by
+/// an empty window.
 pub fn republish_certificate_evidence(evidence: &CertificateEvidence) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            *state = evidence.clone();
-        }
-    });
+    if_armed(&CERTIFICATE_EVIDENCE, |held| *held = evidence.clone());
 }
 
 /// The record an evaluation names its outer Hessian's missing terms in: the armed capture's,
 /// or one nobody reads.
 pub fn missing_curvature_record() -> Arc<OnceLock<&'static str>> {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        slot.borrow().as_ref().map_or_else(Arc::default, |state| Arc::clone(&state.missing_curvature))
+    CERTIFICATE_EVIDENCE.with_borrow(|held| {
+        held.as_ref().map_or_else(Arc::default, |held| Arc::clone(&held.missing_curvature))
     })
 }
 
-/// Name an optimum that holds more mass than the one the evaluation priced (no-op when disarmed).
+/// Name an optimum that holds more mass than the one the evaluation priced.
 pub fn record_likelier_optimum(optimum: LikelierOptimum) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.likelier_optimum = Some(Arc::new(optimum));
-        }
-    });
+    if_armed(&CERTIFICATE_EVIDENCE, |held| held.likelier_optimum = Some(Arc::new(optimum)));
 }
 
-/// Whether an outer certificate is listening for the next evaluation's evidence (#2954).
-///
-/// Public so an outer objective outside this crate that memoizes its evaluations knows when an
-/// answer needs its evidence beside it ([`peek_certificate_evidence`],
-/// [`republish_certificate_evidence`]): a certificate that reads an empty window derives no
-/// standard (gam#3331).
+/// Whether a certificate waits for the next evaluation's evidence. An objective of another crate
+/// that stores its evaluations asks this to know when an answer needs its evidence beside it: from
+/// an empty window a certificate derives no standard (gam#3331).
 pub fn certificate_parts_capture_enabled() -> bool {
-    CERTIFICATE_EVIDENCE.with(|slot| slot.borrow().is_some())
+    CERTIFICATE_EVIDENCE.with_borrow(Option::is_some)
 }
 
-/// Publish one evaluation's parts to an armed capture (no-op when disarmed).
-/// Public so an outer objective outside this crate publishes the same channels
-/// the REML engine does (#2954).
+/// Publish an evaluation's gradient parts to an armed capture. Public because objectives of other
+/// crates publish theirs too.
 pub fn record_certificate_parts(parts: &[RhoGradientParts]) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.parts = parts.to_vec();
-        }
-    });
+    if_armed(&CERTIFICATE_EVIDENCE, |held| held.parts = parts.to_vec());
 }
 
-/// Fold the armed capture's per-penalty gradient parts onto the `coordinates`
-/// an objective searches, once per evaluation taken in the penalties' own
-/// coordinates (no-op when disarmed). `to_outer[i]` is the coordinate penalty
-/// `i` is tied to, `None` for a fixed one. Tied parts add, as the gradient does.
+/// Fold the armed capture's parts onto the `coordinates` an objective searches, once per evaluation
+/// taken in the penalties' own coordinates. `to_outer[i]` is the coordinate penalty `i` is tied to,
+/// `None` for a fixed one. Tied parts add, as the gradient does.
 pub fn fold_certificate_parts(to_outer: &[Option<usize>], coordinates: usize) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(state) = slot.as_mut() else { return };
+    if_armed(&CERTIFICATE_EVIDENCE, |held| {
         let mut folded: Vec<RhoGradientParts> = Vec::with_capacity(coordinates);
-        for part in &state.parts {
+        for part in &held.parts {
             let Some(index) = to_outer.get(part.index).copied().flatten() else {
                 continue;
             };
@@ -802,75 +516,46 @@ pub fn fold_certificate_parts(to_outer: &[Option<usize>], coordinates: usize) {
             sum.logdet_s += part.logdet_s;
             sum.total += part.total;
         }
-        state.parts = folded;
+        held.parts = folded;
     });
 }
 
-/// Publish the inner factor an evaluation read `log|H_β|` from to an armed
-/// capture (no-op when disarmed).
 pub(crate) fn record_certificate_inner_factor(factor: InnerFactorCondition) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.inner_factor = Some(factor);
-        }
-    });
+    if_armed(&CERTIFICATE_EVIDENCE, |held| held.inner_factor = Some(factor));
 }
 
-/// Publish the #784 block-local quadrature's error to an armed capture (no-op
-/// when disarmed) (#3004).
-///
-/// Called from the one seam every spliced evaluation passes through, fresh or
-/// cached, so an engaged correction cannot reach the certificate with its error
-/// missing. That is a structural guarantee and not a default: a route that
-/// splices nothing publishes nothing, and `outer_objective_band` charges zero,
-/// which is the exact error of an absent correction.
+/// Called from the one place that every corrected evaluation passes, integrated or stored, so the
+/// correction can't reach a certificate without its error (#3004).
 pub(crate) fn record_certificate_quadrature(charge: QuadratureCharge) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.quadrature = Some(charge);
-        }
-    });
+    if_armed(&CERTIFICATE_EVIDENCE, |held| held.quadrature = Some(charge));
 }
 
-/// Publish the inner-mode error an evaluation's value carries to an armed
-/// capture (no-op when disarmed). Public for the reason
-/// [`record_certificate_parts`] is: without it an outer objective outside this
-/// crate forms no objective band, and every comparison of its values falls back
-/// to the criterion's statistical resolution (#3340).
+/// Publish the error of an evaluation's inner mode. Public because without it an objective of
+/// another crate has no band, and its values are compared at the criterion's statistical resolution
+/// (#3340).
 pub fn record_certificate_inner_residual(charge: InnerResidualCharge) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.inner_residual = Some(charge);
-        }
-    });
+    if_armed(&CERTIFICATE_EVIDENCE, |held| held.inner_residual = Some(charge));
 }
 
-/// Hand the inner residual of an assembly that presents exact KKT to the
-/// evaluation that prices it, for the certificate's band alone (#2954): the
-/// value never reads it. No-op when disarmed.
+/// Hand the inner residual of an assembly that claims an exact mode to the evaluation that prices
+/// it, for the certificate's band alone: the value never reads it.
 pub(crate) fn stash_certificate_band_residual(
     residual: ProjectedKktResidual,
     source: InnerResidualSource,
 ) {
     if certificate_parts_capture_enabled() {
-        CERTIFICATE_BAND_RESIDUAL.with(|slot| *slot.borrow_mut() = Some((residual, source)));
+        CERTIFICATE_BAND_RESIDUAL.set(Some((residual, source)));
     }
 }
 
 /// Take the residual [`stash_certificate_band_residual`] handed over, if any.
 pub(crate) fn take_certificate_band_residual() -> Option<(ProjectedKktResidual, InnerResidualSource)>
 {
-    CERTIFICATE_BAND_RESIDUAL.with(|slot| slot.borrow_mut().take())
+    CERTIFICATE_BAND_RESIDUAL.take()
 }
 
-/// Publish one evaluation's criterion channels to an armed capture (no-op when
-/// disarmed).
 pub(crate) fn record_certificate_criterion(criterion: CertificateCriterion) {
-    CERTIFICATE_EVIDENCE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.criterion = Some(criterion);
-        }
-    });
+    if_armed(&CERTIFICATE_EVIDENCE, |held| held.criterion = Some(criterion));
 }
 
 #[cfg(test)]

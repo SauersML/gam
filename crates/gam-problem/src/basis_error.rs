@@ -140,28 +140,21 @@ pub enum BasisError {
         message: &'static str,
     },
 
-    /// A Duchon spline is not smooth enough for an operator that a fit applies to its radial
-    /// kernel. The operator is finite at the origin only when the spectral order `2(p+s)` exceeds
-    /// the covariate dimension by `margin`.
+    /// The radial kernel of a Duchon spline has values at the origin only when its spectral order
+    /// `2(p+s)` exceeds the covariate dimension.
     #[error(
-        "{}",
-        duchon_smoothness_message(operator, *margin, *spectral_order, *dimension, *nullspace_order, *power, *minimum_power)
+        "Duchon pointwise kernel values: 2*(p+s) > dimension is required; got 2*(p+s)={}, \
+         dimension={dimension}, p={nullspace_order}, s={power}. The operator is finite only \
+         for a smoother spline: raise power to >= {} (or reduce the joint smooth's dimension).",
+        2.0 * (*nullspace_order as f64 + *power),
+        duchon_minimum_power(*dimension, *nullspace_order)
     )]
     DuchonSmoothnessInsufficient {
-        /// The operator that needs the smoothness ("pointwise kernel values",
-        /// "D2 collocation", "collision derivative phi^(4)", ...).
-        operator: String,
-        /// The required excess of `2(p+s)` over the dimension.
-        margin: usize,
-        /// `2(p+s)`.
-        spectral_order: f64,
         dimension: usize,
         /// The Duchon nullspace order `p`.
         nullspace_order: usize,
         /// The Duchon power `s`.
         power: f64,
-        /// The smallest integer power that would admit the operator.
-        minimum_power: usize,
     },
 
     /// A thin-plate basis cannot bend across the bulk of its rows: outlying rows stretch the span
@@ -239,59 +232,21 @@ fn thin_plate_bulk_message(
     )
 }
 
-fn duchon_smoothness_message(
-    operator: &str,
-    margin: usize,
-    spectral_order: f64,
-    dimension: usize,
-    nullspace_order: usize,
-    power: f64,
-    minimum_power: usize,
-) -> String {
-    let bound = if margin == 0 {
-        "dimension".to_string()
-    } else {
-        format!("dimension+{margin}")
-    };
-    format!(
-        "Duchon {operator}: 2*(p+s) > {bound} is required; got 2*(p+s)={spectral_order}, \
-         dimension={dimension}, p={nullspace_order}, s={power}. The operator is finite only \
-         for a smoother spline: raise power to >= {minimum_power} (or reduce the joint \
-         smooth's dimension)."
-    )
+/// The smallest integer `s` with `2(p+s) > dimension`.
+fn duchon_minimum_power(dimension: usize, nullspace_order: usize) -> usize {
+    (dimension / 2 + 1).saturating_sub(nullspace_order)
 }
 
 impl BasisError {
-    /// The Duchon refusal for `operator`, with the smallest power that would admit it.
-    #[must_use]
-    pub fn duchon_smoothness_insufficient(
-        operator: impl Into<String>,
-        margin: usize,
-        dimension: usize,
-        nullspace_order: usize,
-        power: f64,
-    ) -> Self {
-        // `2(p+s) > dimension + margin` ⇔ `s > (dimension + margin)/2 − p`.
-        let minimum_power = ((dimension + margin) / 2 + 1).saturating_sub(nullspace_order);
-        Self::DuchonSmoothnessInsufficient {
-            operator: operator.into(),
-            margin,
-            spectral_order: 2.0 * (nullspace_order as f64 + power),
-            dimension,
-            nullspace_order,
-            power,
-            minimum_power,
-        }
-    }
-
     /// What the user can do about it, if anything. Every front end prints this beside the error; it
     /// follows from the variant, never from the text (#2470).
     #[must_use]
     pub fn advice(&self) -> Option<String> {
         match self {
-            Self::DuchonSmoothnessInsufficient { minimum_power, .. } => Some(format!(
-                "Raise the Duchon smooth's `power=...` to at least {minimum_power}, or reduce \
-                 the joint smooth's dimension."
+            Self::DuchonSmoothnessInsufficient { dimension, nullspace_order, .. } => Some(format!(
+                "Raise the Duchon smooth's `power=...` to at least {}, or reduce the joint \
+                 smooth's dimension.",
+                duchon_minimum_power(*dimension, *nullspace_order)
             )),
             Self::ThinPlateBulkUnresolvable { .. } => Some(THIN_PLATE_BULK_ADVICE.to_string()),
             Self::InvalidDegree(_)
@@ -323,30 +278,18 @@ mod advice_tests {
     use super::*;
 
     #[test]
-    fn duchon_smoothness_refusal_names_the_smallest_admitting_power() {
-        // 2(p+s) > dim + margin with p = 1, dim = 16, margin = 2 needs s ≥ 9.
-        let err = BasisError::duchon_smoothness_insufficient("D2 collocation", 2, 16, 1, 8.0);
-        let BasisError::DuchonSmoothnessInsufficient { minimum_power, spectral_order, .. } = &err
-        else {
-            panic!("expected the typed Duchon refusal, got {err:?}");
-        };
-        assert_eq!(*minimum_power, 9);
-        assert_eq!(*spectral_order, 18.0);
-        let text = err.to_string();
-        assert!(text.contains("2*(p+s) > dimension+2"), "{text}");
-        assert!(text.contains("raise power to >= 9"), "{text}");
-        let advice = err.advice().expect("advice");
-        assert!(advice.contains("at least 9"), "{advice}");
-        // A refusal with no remediation carries none.
+    fn a_duchon_refusal_names_the_smallest_power_that_is_admitted() {
+        let cases = [(16, 1, 7.0, "16", 8), (4, 2, 0.0, "4", 1), (3, 1, 0.5, "3", 1)];
+        for (dimension, nullspace_order, power, order, least) in cases {
+            let refusal = BasisError::DuchonSmoothnessInsufficient { dimension, nullspace_order, power };
+            let text = refusal.to_string();
+            assert!(text.contains("2*(p+s) > dimension is required;"), "{text}");
+            assert!(text.contains(&format!("got 2*(p+s)={order},")), "{text}");
+            assert!(text.contains(&format!("raise power to >= {least} ")), "{text}");
+            let advice = refusal.advice().expect("advice");
+            assert!(advice.contains(&format!("at least {least},")), "{advice}");
+        }
         assert!(BasisError::DegenerateKnots.advice().is_none());
-    }
-
-    #[test]
-    fn a_zero_margin_refusal_states_the_bare_dimension_bound() {
-        let err = BasisError::duchon_smoothness_insufficient("pointwise kernel values", 0, 4, 2, 0.5);
-        let text = err.to_string();
-        assert!(text.contains("2*(p+s) > dimension is required;"), "{text}");
-        assert!(text.contains("2*(p+s)=5"), "{text}");
     }
 }
 

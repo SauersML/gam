@@ -32,7 +32,7 @@ fn a_task_handed_to_the_producer_does_not_wait_for_it() {
                 .collect()
         });
         done_tx
-            .send((values, cache.len()))
+            .send((values, cache.lock().entries.len()))
             .expect("the test waits for both tasks");
     });
     let (values, entries) = done_rx

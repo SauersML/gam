@@ -115,7 +115,7 @@ pub fn create_basis<O: BasisOutputFormat>(
             if data_range.0 == data_range.1 {
                 return Err(BasisError::DegenerateRange(num_internal_knots));
             }
-            internal::generate_full_knot_vector(data_range, num_internal_knots, knot_degree)?
+            generate_full_knot_vector(data_range, num_internal_knots, knot_degree)?
         }
     };
     validate_knots_for_degree(knotvec.view(), knot_degree)?;

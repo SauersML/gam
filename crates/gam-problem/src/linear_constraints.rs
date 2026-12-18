@@ -1,3 +1,4 @@
+use crate::{PRIMAL_FEASIBILITY_TOL, feasibility_quantities_are_finite};
 use ndarray::{Array1, Array2, s};
 use serde::{Deserialize, Serialize};
 
@@ -123,38 +124,116 @@ impl LinearInequalityConstraints {
     }
 
     /// The largest part of the step `direction` from `beta` that stays feasible at
-    /// [`crate::PRIMAL_FEASIBILITY_TOL`], in the unit-row metric.
+    /// [`PRIMAL_FEASIBILITY_TOL`], in the unit-row metric. `1.0` means that no row limits the step.
     ///
     /// With `slack = (a·β − b)/‖a‖` and `drift = a·δ/‖a‖`, a row with `slack + drift ≥ −tol` does
-    /// not limit the step. Any other row allows the fraction `max(slack, 0)/(−drift)`, which stops
-    /// at the constraint itself, not at the tolerance beyond it.
+    /// not limit the step. Any other row allows the fraction `max(slack, 0)/(−drift)`.
     ///
-    /// # Errors
+    /// So a step that is cut short ends on the constraint that cut it, not a little before it. The
+    /// active-set solver takes a row into its working face only when the row is tight at the
+    /// accepted point. A step that always stopped short would never activate the row, and the
+    /// solver would run into it again and again (#2695, #2714).
     ///
-    /// When a precondition fails: see [`crate::ContractFeasibleStepError`].
-    pub fn max_contract_feasible_step(
+    /// `0.0` is an ordinary answer: `β` is on a row, and `δ` points out of it by more than the
+    /// tolerance. The remedy is a projection onto the active face. A shorter `δ` does not help,
+    /// because `0/(−drift)` stays zero (#2719).
+    pub fn feasible_step_fraction(
         &self,
-        beta: ndarray::ArrayView1<'_, f64>,
-        direction: ndarray::ArrayView1<'_, f64>,
-    ) -> Result<crate::ContractFeasibleStep, crate::ContractFeasibleStepError> {
-        if beta.len() != self.a.ncols() || direction.len() != self.a.ncols() {
-            return Err(crate::ContractFeasibleStepError::Dimension {
+        beta: &Array1<f64>,
+        direction: &Array1<f64>,
+    ) -> Result<f64, ContractFeasibleStepError> {
+        let expected = self.a.ncols();
+        if beta.len() != expected || direction.len() != expected {
+            return Err(ContractFeasibleStepError::Dimension {
                 beta: beta.len(),
                 direction: direction.len(),
-                expected: self.a.ncols(),
+                expected,
             });
         }
-        let values = self.a.dot(&beta);
-        let directional = self.a.dot(&direction);
-        crate::constraint_set::contract_feasible_step_over_rows(
-            &values,
-            &directional,
-            |row| Ok(self.b[row]),
-            |row| {
-                let r = self.a.row(row);
-                Ok(r.dot(&r).sqrt())
-            },
-        )
+        let (values, directional) = (self.a.dot(beta), self.a.dot(direction));
+        let mut limit = 1.0_f64;
+        for (row, a) in self.a.rows().into_iter().enumerate() {
+            let (norm, bound) = (a.dot(&a).sqrt(), self.b[row]);
+            let (slack, drift) = ((values[row] - bound) / norm, directional[row] / norm);
+            // Skipping an undecidable row would certify the whole step (#2721). It isn't an
+            // infeasible iterate either, so it has its own variant.
+            if !feasibility_quantities_are_finite(&[norm, bound, values[row], directional[row]]) {
+                return Err(ContractFeasibleStepError::NonFinite {
+                    row,
+                    scaled_slack: slack,
+                    scaled_drift: drift,
+                });
+            }
+            if norm <= 0.0 {
+                // A vacuous row constrains nothing, unless its bound is positive: then the feasible
+                // set is empty and no step fraction exists.
+                if bound > 0.0 {
+                    return Err(ContractFeasibleStepError::InfeasibleIterate {
+                        row,
+                        scaled_slack: f64::NEG_INFINITY,
+                    });
+                }
+                continue;
+            }
+            if slack < -PRIMAL_FEASIBILITY_TOL {
+                return Err(ContractFeasibleStepError::InfeasibleIterate { row, scaled_slack: slack });
+            }
+            if drift < 0.0 && slack + drift < -PRIMAL_FEASIBILITY_TOL {
+                limit = limit.min((slack.max(0.0) / -drift).clamp(0.0, 1.0));
+            }
+        }
+        Ok(limit)
+    }
+}
+
+/// Why [`LinearInequalityConstraints::feasible_step_fraction`] has no answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContractFeasibleStepError {
+    /// The width of `beta` or `direction` differs from the constraints'.
+    Dimension {
+        beta: usize,
+        direction: usize,
+        expected: usize,
+    },
+    /// The current iterate violates a row by more than [`PRIMAL_FEASIBILITY_TOL`], so there is no
+    /// feasible point to step from.
+    InfeasibleIterate { row: usize, scaled_slack: f64 },
+    /// A row norm, bound, `a·β` or `a·δ` is not finite, so the row cannot be decided
+    /// ([`feasibility_quantities_are_finite`]). The slack and drift are as computed, so the
+    /// offending one is visible.
+    NonFinite {
+        row: usize,
+        scaled_slack: f64,
+        scaled_drift: f64,
+    },
+}
+
+impl std::fmt::Display for ContractFeasibleStepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dimension {
+                beta,
+                direction,
+                expected,
+            } => write!(
+                f,
+                "constraint step dimension mismatch: beta={beta}, direction={direction}, constraints={expected}"
+            ),
+            Self::InfeasibleIterate { row, scaled_slack } => write!(
+                f,
+                "current iterate violates constraint row {row}: scaled slack={scaled_slack:.3e} \
+                 below the primal-feasibility contract {PRIMAL_FEASIBILITY_TOL:.3e}"
+            ),
+            Self::NonFinite {
+                row,
+                scaled_slack,
+                scaled_drift,
+            } => write!(
+                f,
+                "constraint row {row} has a non-finite ratio test: scaled slack={scaled_slack:.3e}, \
+                 scaled drift={scaled_drift:.3e}"
+            ),
+        }
     }
 }
 
@@ -224,5 +303,51 @@ mod tests {
         assert!((canon.a[[1, 0]] - 0.6).abs() < 1e-15);
         assert!((canon.a[[1, 1]] - 0.8).abs() < 1e-15);
         assert!((canon.b[1] - 2.0).abs() < 1e-15);
+    }
+
+    fn quadrant() -> LinearInequalityConstraints {
+        LinearInequalityConstraints::new(Array2::eye(2), Array1::zeros(2)).unwrap()
+    }
+
+    /// The next step finds the row tight, so the solver can activate it. It once stopped short of
+    /// the row each time, and one coefficient walked from 1e-3 to 1e-163 in 400 steps (#2695).
+    #[test]
+    fn a_step_that_is_cut_short_ends_on_its_constraint_2695() {
+        for (start, step) in [(1.0, -2.0), (1.0, -2.0e3), (1.0e-3, -1.0e-2)] {
+            let (beta, direction) = (array![start, 1.0], array![step, 0.0]);
+            let fraction = quadrant().feasible_step_fraction(&beta, &direction).unwrap();
+            let landed = beta + fraction * &direction;
+            assert!(fraction > 0.0 && landed[0].abs() <= 1.0e-15, "{fraction}: {landed}");
+            assert_eq!(quadrant().feasible_step_fraction(&landed, &direction), Ok(0.0));
+        }
+    }
+
+    /// From a point on a row, a step out of it by more than the tolerance is blocked, however short
+    /// it is. A step out of it by less is taken whole (#2719), whatever the length of the row.
+    #[test]
+    fn a_step_out_of_an_active_row_is_judged_by_the_tolerance_2719() {
+        for scale in [1.0, 1.0e6] {
+            let a = array![[scale, 0.0], [0.0, 1.0]];
+            let constraints = LinearInequalityConstraints::new(a, Array1::zeros(2)).unwrap();
+            for (drift, fraction) in [(-1.0, 0.0), (-1.5e-8, 0.0), (-0.5e-8, 1.0), (-3.3e-18, 1.0)] {
+                let answer = constraints.feasible_step_fraction(&array![0.0, 1.0], &array![drift, 0.5]);
+                assert_eq!(answer, Ok(fraction), "drift {drift:e}, scale {scale:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_without_an_answer_is_refused_by_the_row_2721() {
+        type Refusal = ContractFeasibleStepError;
+        let step = |beta: Array1<f64>, direction: Array1<f64>| quadrant().feasible_step_fraction(&beta, &direction).unwrap_err();
+        let undecidable = step(array![1.0, 1.0], array![f64::NAN, 0.0]);
+        assert!(matches!(undecidable, Refusal::NonFinite { row: 0, .. }), "{undecidable}");
+        let outside = step(array![1.0, -1.0e-6], array![0.0, 1.0]);
+        assert!(matches!(outside, Refusal::InfeasibleIterate { row: 1, .. }), "{outside}");
+        let wide = step(array![1.0, 1.0], array![1.0]);
+        assert!(matches!(wide, Refusal::Dimension { expected: 2, .. }), "{wide}");
+        let empty = LinearInequalityConstraints::new(Array2::zeros((1, 2)), array![1.0]).unwrap();
+        let empty = empty.feasible_step_fraction(&array![1.0, 1.0], &array![1.0, 0.0]);
+        assert!(matches!(empty, Err(Refusal::InfeasibleIterate { row: 0, .. })), "{empty:?}");
     }
 }

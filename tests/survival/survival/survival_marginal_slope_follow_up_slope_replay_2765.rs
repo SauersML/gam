@@ -198,7 +198,9 @@ fn a_saved_follow_up_varying_slope_replays_the_design_it_was_fitted_against_2765
     let FittedSurvivalBlocks::MarginalSlope(rows) = rows.blocks else {
         panic!("a marginal-slope model has marginal-slope rows");
     };
-    let replayed = rows.slope;
+    let [(replayed, _)] = rows.slopes.as_slice() else {
+        panic!("one score has one slope");
+    };
 
     assert_eq!(
         replayed.ncols(),

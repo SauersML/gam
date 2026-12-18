@@ -64,9 +64,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
         }
         self.rigid_loss(states, 5..=5)?.along_each(&[u, v]).map(Some)
     }
-}
 
-impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMarginalSlopeFamily {
     fn contracted_trace_hessian_directional(
         &self,
         states: &[ParameterBlockState],
@@ -92,7 +90,9 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
         })
         .map(Some)
     }
+}
 
+impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMarginalSlopeFamily {
     fn contracted_trace_hessian_second_directional(
         &self,
         states: &[ParameterBlockState],
@@ -295,20 +295,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 block_states.len()
             ));
         }
-        let (log_likelihood, gradient) = if self.per_z_slope_active() {
-            let (log_likelihood, gradient, _) =
-                self.evaluate_exact_newton_joint_dense_per_z(block_states)?;
-            (log_likelihood, gradient)
-        } else if self.composed() {
-            self.row_composition(block_states)?.joint_gradient()?
-        } else {
-            let (log_likelihood, loss) = self.rigid_second_order(block_states)?;
-            (log_likelihood, -loss.gradient()?)
-        };
-        Ok(Some(ExactNewtonJointGradientEvaluation {
-            log_likelihood,
-            gradient,
-        }))
+        self.joint_gradient(block_states).map(Some)
     }
 
     fn exact_newton_joint_hessian_workspace(

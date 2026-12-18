@@ -93,7 +93,6 @@ impl Fixture {
             &self.cfg,
             Some(vec![2, 2]),
             None,
-            None,
         )
         .expect("Gaussian identity REML state")
     }

@@ -5,8 +5,6 @@ from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 
-pytest.importorskip("gamfit._rust")
-
 from gamfit import errors
 
 CLASSES = [

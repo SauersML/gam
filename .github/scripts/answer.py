@@ -9,7 +9,8 @@ another one. Refs outside refs/heads and refs/tags start no workflow and no clon
 deletes the answer once it is read; what nobody fetched goes after two days.
 
 Questions that measure time are the refs refs/ask/timed/NAME. Only the runner started with TIMED=1 takes them, and it takes nothing
-else: what it keeps built is release-dev, optimized and without debug assertions, which shares nothing with the test build.
+else: what it keeps built is release-dev, optimized and without debug assertions, which shares nothing with the test build. The
+optimized `gam` of the commit is built before the question's own time begins, because a new commit takes up to ten minutes.
 
 A question with a file `verdict` also gets its result written on the commit, as a check run of that name: this is how main gets the
 verdict `builds`, for a crash of the compiler that a check can't see because it generates no code.
@@ -25,6 +26,7 @@ The runner is given back after 20 minutes without a question, before five hours 
 import json, os, re, shutil, signal, subprocess, sys, time, urllib.request
 
 IDLE, LONGEST, ROOM = 20 * 60, 4.6 * 3600, 6e9
+BUILD = 15  # minutes at most for the build before a question that measures time
 START, RUN = time.time(), os.environ.get("GITHUB_RUN_ID", "0")
 ORIGIN = os.environ.get("ORIGIN") or f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
 TEMP = os.environ["RUNNER_TEMP"]
@@ -52,7 +54,7 @@ PRELUDE = r"""tests() {
 """
 
 
-USUAL = """for target in "gam-terms --lib" "gam-solve --lib" "gam-models --lib" "gam-predict --lib" "gam --test suite"
+USUAL = """for target in "gam-terms --lib" "gam-solve --lib" "gam-models --lib" "gam-inference --lib" "gam --test suite"
 do cargo test --locked --no-run -p $target; done"""
 if TIMED: USUAL = USUAL.replace("--no-run", "--no-run --profile release-dev")
 
@@ -95,7 +97,7 @@ def look():
         oid, ref = line.split(); name = ref[len(QUESTIONS) + 1:]; old = taken.get("refs/ask/answers/" + name, "")
         if old:  # someone is at it, unless that runner has died
             mail("fetch", "-q", "--no-tags", ORIGIN, old)
-            try: s = json.loads(mail("show", old + ":state.json").stdout); alive = s["state"] == "started" and time.time() < s["time"] + 60 * s["minutes"] + 600
+            try: s = json.loads(mail("show", old + ":state.json").stdout); alive = s["state"] == "started" and time.time() < s["time"] + 60 * (s["minutes"] + BUILD * TIMED) + 600
             except (ValueError, KeyError): alive = False
             if alive: elsewhere.add(s["sha"]); continue
         found.append((name, oid, old))
@@ -183,6 +185,12 @@ def answer(name, oid, old):
         else:
             with open(TEMP + "/question.sh", "w") as f: f.write(part("question.sh"))
             with open(TEMP + "/prelude.sh", "w") as f: f.write(PRELUDE)
+            if TIMED:
+                start = time.time(); p = subprocess.Popen(asker("cargo", "build", "--locked", "--profile", "release-dev", "-p", "gam-cli"),
+                                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+                try: p.wait(60 * BUILD)
+                except subprocess.TimeoutExpired: pass  # the question goes on from what is there
+                end(p, 1); log.write(f"optimized gam of this commit: {'ready' if p.returncode == 0 else 'NOT BUILT'} after {time.time() - start:.0f} s, not counted in the question's time\n"); log.flush()
             p = subprocess.Popen(asker("bash", TEMP + "/question.sh", OUT=out, TMPDIR=tmp, ASK=name, BASH_ENV=TEMP + "/prelude.sh"),
                                  stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
             try: code = p.wait(60 * minutes)

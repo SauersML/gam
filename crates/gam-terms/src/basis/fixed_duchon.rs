@@ -112,15 +112,6 @@ impl FixedDuchonBasis {
         self.z.ncols() + self.monomials.len()
     }
 
-    /// Whether the kernel has a gradient at its center: near it the kernel is `r^(2(m + s) − d)`,
-    /// or `r^(2m − 1)` along each axis.
-    pub fn is_differentiable(&self) -> bool {
-        match &self.kernel {
-            Kernel::PerAxis(_) => self.order > 1,
-            Kernel::Radial(kernel) => kernel.exponent() > 1.0,
-        }
-    }
-
     /// The matrix `S` with `βᵀSβ` the squared norm of `f = Φ·β` in the kernel's native space, in
     /// which the polynomials are free. In one dimension without a `power` it is `∫ (f⁽ᵐ⁾)²`.
     pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {

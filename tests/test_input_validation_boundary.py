@@ -115,5 +115,12 @@ def test_a_missing_or_infinite_value_is_refused(column: str, value: float, text:
     assert f"column '{column}' has non-finite value {text} at row 10" in _refusal(**data)
 
 
+def test_none_is_a_missing_value() -> None:
+    cells = X.tolist()
+    cells[9] = None
+    message = _refusal(x=cells)
+    assert "'x'" in message and "row 10" in message
+
+
 def test_an_empty_column_is_named() -> None:
     assert "column 'x' has no finite values" in _refusal(x=np.nan * X)

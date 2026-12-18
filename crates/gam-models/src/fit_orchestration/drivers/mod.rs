@@ -1,12 +1,5 @@
-// GAM fit-orchestration drivers, relocated from `gam-terms/src/smooth/`
-// (`design_construction.rs` + `spatial_optimization.rs`) up into `gam-models`
-// per #1521. They were `include!`d into `gam_terms::smooth` (one flat module
-// alongside `prelude.rs` + `term_specs.rs`); to preserve that single-module
-// flat namespace (and the heavy cross-references between the two files) byte
-// for byte, they are `include!`d here as well. The shared import surface that
-// `prelude.rs`/`term_specs.rs` used to provide is reconstructed below with the
-// relocated paths (families now resolve as `crate::*`, the solver as
-// `gam_solve::*`, basis/term machinery as `gam_terms::*`).
+// The fit-orchestration drivers. Each file is `include!`d into this one flat module, so
+// they share the imports below and name each other's items without a path.
 use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
     BasisError, BasisMetadata, BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult,
@@ -98,53 +91,6 @@ include!("constant_curvature_profile.rs");
 // driver file for the same reason.
 include!("basis_adequacy.rs");
 
-#[cfg(test)]
-mod test_support {
-    use super::*;
-
-    /// Test-only default-policy constructor. Production callers must supply the
-    /// fit's intrinsic resource policy through `new_with_policy`; keeping this
-    /// adapter inside the test-support module prevents a permissive constructor
-    /// from entering the library surface.
-    pub(super) trait SingleBlockExactJointDesignCacheTestExt<'d>: Sized {
-        fn new(
-            data: ArrayView2<'d, f64>,
-            spec: TermCollectionSpec,
-            design: TermCollectionDesign,
-            spatial_terms: Vec<usize>,
-            rho_dim: usize,
-            dims_per_term: Vec<usize>,
-        ) -> Result<Self, String>;
-    }
-
-    impl<'d> SingleBlockExactJointDesignCacheTestExt<'d> for SingleBlockExactJointDesignCache<'d> {
-        fn new(
-            data: ArrayView2<'d, f64>,
-            spec: TermCollectionSpec,
-            design: TermCollectionDesign,
-            spatial_terms: Vec<usize>,
-            rho_dim: usize,
-            dims_per_term: Vec<usize>,
-        ) -> Result<Self, String> {
-            let policy = gam_runtime::resource::ResourcePolicy::default_library();
-            Self::new_with_policy(
-                data,
-                spec,
-                design,
-                spatial_terms,
-                rho_dim,
-                dims_per_term,
-                &policy,
-            )
-        }
-    }
-}
-
-// #901 re-home: the end-to-end iso-κ joint REML outer-gradient FD oracles on
-// real Duchon/Matérn smooths. Authored in the pre-#1521 monolith, orphaned out
-// of the build by #1601 (its private driver deps live HERE post-carve, not in
-// `gam_terms::smooth` where the `include!` was commented out). The file is a
-// self-contained `#[cfg(test)] mod`, so it adds nothing to the non-test build.
 include!("iso_kappa_reml_gradient_fd_tests.rs");
 // gam#2760: the incremental realizer's rebuild at the fit's own length scale
 // must BE the collection's realized term — design, penalties, nullities and
@@ -180,10 +126,7 @@ include!("bounded_beside_constraints_tests.rs");
 // — it moves the bound rather than the fit. Self-contained `#[cfg(test)] mod`.
 include!("constant_curvature_kappa_jet_fd_tests.rs");
 
-// #2747: the curvature criterion must identify κ⋆ at a range it was NOT handed.
-// Three planted curvatures × three planted ranges, because the pre-#2747
-// criterion is correct on the one cell where the truth's range IS the auto
-// heuristic's — the cell the acceptance fixture happens to use.
+// #2747: the curvature criterion must identify κ⋆ at a range it was not handed.
 include!("constant_curvature_kappa_box_probe_tests.rs");
 
 // #2953: the n-block exact-joint design cache keeps a realizer's trial refusal

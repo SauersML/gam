@@ -58,8 +58,7 @@ pub enum MatrixError {
     /// dimension contract.  Also covers integer-overflow in dimension products.
     DimensionMismatch { reason: String },
     /// Refused to materialize an operator-backed or sparse design to a dense
-    /// `Array2<f64>` because the active `ResourcePolicy` (size cap or strict
-    /// operator-only mode) forbids it.
+    /// `Array2<f64>` because the process's memory budget has no room for it.
     DensificationRefused { reason: String },
 }
 

@@ -26,7 +26,6 @@ pub fn canonical_standard_fit_options(
     inputs: StandardFitOptionsInputs,
 ) -> FitOptions {
     FitOptions {
-        resource_policy: resolved_resource_policy(config),
         latent_cloglog: inputs.latent_cloglog,
         mixture_link: inputs.mixture_link,
         optimize_mixture: inputs.optimize_mixture,
@@ -132,20 +131,6 @@ fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError
             .map(FitResult::TransformationNormal)
             .map_err(wrap_solver_err),
     }
-}
-
-/// Resolve the [`gam_runtime::resource::ResourcePolicy`] backing term construction
-/// for a given [`FitConfig`] + dataset.
-///
-/// The caller's policy when there is one, else
-/// [`gam_runtime::resource::ResourcePolicy::default_library`].
-pub(crate) fn resolved_resource_policy(
-    config: &FitConfig,
-) -> gam_runtime::resource::ResourcePolicy {
-    config
-        .resource_policy
-        .clone()
-        .unwrap_or_else(gam_runtime::resource::ResourcePolicy::default_library)
 }
 
 /// The training table with every zero-weight row removed.
@@ -647,19 +632,14 @@ mod unread_firth_and_family_refusal_tests {
 #[cfg(test)]
 mod required_device_tests {
     use super::*;
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
 
     /// `gpu="required"` on a host without a device is refused before anything is
     /// fitted, on every route.
     #[test]
     fn a_required_device_that_is_absent_refuses_the_fit() {
         use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
-        let headers = ["x", "y"].map(String::from).to_vec();
-        let rows = (0..60)
-            .map(|i| StringRecord::from(vec![i.to_string(), (i * 37 % 11).to_string()]))
-            .collect();
-        let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        let rows = (0..60).map(|i| [f64::from(i), f64::from(i * 37 % 11)]);
+        let data = gam_data::EncodedDataset::from_rows(["x", "y"], rows);
         if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
             let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
             let refusal = materialize("y ~ s(x)", &data, &config).err().expect("no device");

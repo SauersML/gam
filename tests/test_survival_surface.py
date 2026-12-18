@@ -8,14 +8,11 @@ made the grid coarse (#1717). At time 0 the baseline has no logarithm: predictio
 
 from __future__ import annotations
 
-import importlib
-from typing import Any
+from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
-
-pytest: Any = importlib.import_module("pytest")
-pytest.importorskip("gamfit._rust")
+import pytest
 
 import gamfit
 
@@ -31,11 +28,15 @@ def sample(rng: np.random.Generator, x: NDArray[np.float64], slope: float) -> ND
     "options",
     [
         {"survival_likelihood": "transformation"},
+        # With a baseline that is not linear, no start of the search was once accepted (#392).
+        {"survival_likelihood": "transformation", "baseline_target": "weibull"},
+        {"survival_likelihood": "transformation", "baseline_target": "gompertz"},
+        {"survival_likelihood": "transformation", "baseline_target": "gompertz-makeham"},
         {"survival_likelihood": "weibull"},
         {"survival_likelihood": "location-scale"},
         {"family": "royston-parmar"},
     ],
-    ids=lambda options: next(iter(options.values())),
+    ids=lambda options: "-".join(options.values()),
 )
 def test_a_surface_does_not_depend_on_the_time_in_the_row(options: dict[str, str]) -> None:
     rng = np.random.default_rng(896)
@@ -57,15 +58,54 @@ def test_a_surface_does_not_depend_on_the_time_in_the_row(options: dict[str, str
     assert np.all(survival[:, 0] == 1.0)
     assert np.all(np.asarray(early.cumulative_hazard_at([0.0])) == 0.0)
 
+    # Behind the last time the survival was once 0 and the cumulative hazard finite (#1595).
+    end = np.asarray(early.times)[-1]
+    survival, last = (np.asarray(early.survival_at(at)) for at in (end + [1e-3, 5.0, 20.0], end))
+    np.testing.assert_allclose(survival, np.repeat(last, 3, axis=1), rtol=0, atol=1e-4)
+    cumulative = np.asarray(early.cumulative_hazard_at(end + [1e-3, 5.0, 20.0]))
+    np.testing.assert_allclose(survival, np.exp(-cumulative), rtol=0, atol=1e-4)
+    assert np.all(survival > 0.0)
 
-def test_nobody_has_failed_at_time_zero_from_any_cause() -> None:
+
+@pytest.mark.parametrize("likelihood", ["transformation", "weibull", "location-scale"])
+def test_years_and_days_give_the_same_survival(likelihood: str) -> None:
+    rng = np.random.default_rng(365)
+    x = rng.uniform(0.0, 1.0, 400)
+    failure, censoring = sample(rng, x, 1.0), rng.exponential(6.0, x.size)
+    time, event = np.minimum(failure, censoring), 1.0 * (failure <= censoring)
+    surfaces = []
+    for unit in (1.0, 365.25):
+        data = {"time": unit * time, "event": event, "x": x}
+        model = gamfit.fit(data, "Surv(time, event) ~ x", survival_likelihood=likelihood)
+        rows = {"time": [unit, unit], "event": [1.0, 1.0], "x": [0.2, 0.8]}
+        at = unit * np.array([0.25, 0.5, 1.0, 2.0, 4.0])
+        surfaces.append(np.asarray(model.predict(rows).survival_at(at)))
+    np.testing.assert_allclose(surfaces[1], surfaces[0], rtol=0, atol=1e-3)
+
+
+def test_a_model_does_not_grow_with_the_number_of_lives() -> None:
+    """It once had a coefficient for every row (#385)."""
+    rng = np.random.default_rng(385)
+    x = rng.uniform(0.0, 1.0, 1500)
+    data = {"time": sample(rng, x, 1.0), "event": np.ones(1500), "x": x}
+    few, many = (
+        gamfit.fit({name: values[:n] for name, values in data.items()}, "Surv(time, event) ~ x")
+        for n in (300, 1500)
+    )
+    assert len(few.coefficients) == len(many.coefficients) < 64
+
+
+@pytest.mark.parametrize("likelihood", ["weibull", "transformation"])
+def test_nobody_has_failed_at_time_zero_from_any_cause(likelihood: str, tmp_path: Path) -> None:
     rng = np.random.default_rng(1161)
     x = rng.uniform(0.0, 1.0, 600)
     times = np.stack([rng.exponential(12.0, x.size), sample(rng, x, 1.0), sample(rng, x, -1.0)])
     data = {"time": times.min(axis=0), "event": 1.0 * times.argmin(axis=0), "x": x}
-    model = gamfit.fit(data, "Surv(time, event) ~ x", survival_likelihood="weibull")
-    result = model.predict({"time": [5.0, 5.0], "event": [1.0, 1.0], "x": [0.2, 0.8]})
+    model = gamfit.fit(data, "Surv(time, event) ~ x", survival_likelihood=likelihood)
+    rows = {"time": [5.0, 5.0], "event": [1.0, 1.0], "x": [0.2, 0.8]}
+    result = model.predict(rows)
     assert isinstance(result, gamfit.results.CompetingRisksPrediction)
+    assert result.endpoint_names == ("cause_1", "cause_2") and result.covariance_source is None
     assert np.asarray(result.times)[0] == 0.0
     assert np.all(np.asarray(result.overall_survival)[:, 0] == 1.0)
     for name in ("cif", "hazard", "cumulative_hazard"):
@@ -74,10 +114,30 @@ def test_nobody_has_failed_at_time_zero_from_any_cause() -> None:
     # failed: 0.37, 0.11, 0.63 and 0.89.
     assert np.argsort(np.asarray(result.cif)[:, -1]).tolist() == [1, 0, 2, 3]
 
-    # Intervals take the covariance that is corrected for the smoothing parameters (#2346).
-    result = model.predict({"time": [5.0], "event": [1.0], "x": [0.5]}, interval=0.9)
-    assert result.covariance_source == "smoothing-corrected"
-    assert np.all(np.asarray(result.cif_se)[:, 1:] > 0.0)
+    # The mean time without a failure comes with the time at which it stops to count.
+    mean = result.columns["rmst_overall"]
+    assert result.rmst_tau == result.times[-1] and np.all((0.0 < mean) & (mean < result.rmst_tau))
+
+    # Intervals take the covariance that is corrected for the smoothing parameters (#2346), and
+    # each surface has its own, the share that failed from a cause too (#3560).
+    banded = model.predict(rows, interval=0.9)
+    assert banded.covariance_source == "smoothing-corrected"
+    for name in ("cif", "hazard", "survival", "cumulative_hazard", "overall_survival"):
+        curve, error, lower, upper = (
+            np.asarray(getattr(banded, name + part)) for part in ("", "_se", "_lower", "_upper")
+        )
+        assert np.all((lower <= curve) & (curve <= upper)), name
+        assert np.all(error >= 0.0) and np.any(error > 0.0), name
+    assert np.all(np.asarray(banded.cif_se)[:, 1:] > 0.0)
+    for name in ("cif", "overall_survival"):
+        np.testing.assert_allclose(getattr(banded, name), getattr(result, name))
+
+    # New lives end with one of the causes or are censored. A saved model draws the same ones.
+    lives = np.asarray(model.sample_replicates(rows, 41, seed=2300))
+    assert lives.shape == (41, 2) and set(np.unique(lives)) <= {0.0, 1.0, 2.0}
+    model.save(tmp_path / "causes.gam")
+    saved = gamfit.load(tmp_path / "causes.gam")
+    np.testing.assert_array_equal(saved.sample_replicates(rows, 41, seed=2300), lives)
 
 
 def test_a_latent_score_does_not_move_the_blocks_of_the_terms() -> None:

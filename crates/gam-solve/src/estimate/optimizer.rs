@@ -128,7 +128,6 @@ pub(crate) fn optimize_external_design_with_specs(
         p,
         Arc::clone(&cfg),
         Some(nullspace_dims),
-        None,
         constraints.clone(),
     )?;
     install_shape(&mut state, &cfg);
@@ -600,7 +599,6 @@ fn fit_from(
                 canonical_penalties: state.canonical_penalties(),
                 reparam_invariant: None,
                 p: state.x().ncols(),
-                coefficient_lower_bounds: None,
                 linear_constraints_original: constraints,
             },
             &config,

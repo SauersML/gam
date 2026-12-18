@@ -2,11 +2,10 @@ use super::exact_eval_cache::*;
 use super::expected_information::{ExpectedInformationMotion, InformationSlot};
 use super::family::*;
 use super::residual_repair_kernel::{
-    ResidualDriveKernel, residual_gradient, residual_hessian_directional_derivative,
+    ResidualDriveKernel, residual_hessian_directional_derivative,
     residual_hessian_directional_derivative_all_axes,
     residual_hessian_second_directional_derivative,
     residual_hessian_second_directional_derivative_all_axes,
-    residual_rows_to_second_order,
 };
 use super::hessian_paths::*;
 use super::row_kernel::*;
@@ -137,22 +136,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         crate::custom_family::validate_blockspec_consistency(specs).map_err(|err| {
             format!("BernoulliMarginalSlopeFamily exact Newton joint gradient evaluation: {err}")
         })?;
-        self.validate_exact_monotonicity(block_states)?;
-        let gradient = if self.residual_active() {
-            let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let (log_likelihood, rows) = residual_rows_to_second_order(&kernel)?;
-            ExactNewtonJointGradientEvaluation {
-                log_likelihood,
-                gradient: -residual_gradient(&kernel, &rows),
-            }
-        } else if self.effective_flex_active(block_states)? {
-            let cache = self.build_exact_eval_cache(block_states)?;
-            self.flex_joint_gradient(block_states, &cache)?
-        } else {
-            let (log_likelihood, rows) = RigidRows::new(self, block_states).to_second_order()?;
-            ExactNewtonJointGradientEvaluation { log_likelihood, gradient: -rows.gradient()? }
-        };
-        Ok(Some(gradient))
+        self.joint_gradient(block_states).map(Some)
     }
 
     fn exact_newton_joint_hessian_workspace(

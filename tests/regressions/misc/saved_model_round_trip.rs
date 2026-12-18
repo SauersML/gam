@@ -157,6 +157,7 @@ fn mean_models() {
         ("binary ~ s(x, k=6)", "binomial"),
         ("count ~ s(x, k=6)", "poisson"),
         ("positive ~ s(x, k=6)", "gamma"),
+        ("y ~ s(x, k=6)", "expectile(0.8)"),
     ] {
         round_trips(formula, PredictModelClass::Standard, family(name));
     }
@@ -176,6 +177,9 @@ fn location_scale() {
     ] {
         round_trips(formula, class, FitConfig { noise_formula: Some("x".to_string()), ..family(name) });
     }
+    // Several expectiles are one location-scale fit.
+    let several = family("expectile(0.2, 0.8)");
+    round_trips("y ~ s(x, k=6)", PredictModelClass::GaussianLocationScale, several);
 }
 
 #[test]
@@ -199,18 +203,28 @@ fn transformation_normal() {
 
 #[test]
 fn survival_models() {
-    for likelihood in ["transformation", "weibull", "location-scale"] {
-        round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, survival(likelihood));
+    let gompertz = FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..survival("transformation")
+    };
+    // A precision prior sends a single hazard through the cause-specific fit.
+    let label = "cause_specific_survival_cause_1_penalty_0".to_string();
+    let with_prior = FitConfig {
+        penalty_block_gamma_priors: vec![(label, 2.0, 1.0)],
+        ..survival("transformation")
+    };
+    let [transformation, weibull, location_scale] =
+        ["transformation", "weibull", "location-scale"].map(survival);
+    for config in [transformation, weibull, location_scale, gompertz, with_prior] {
+        round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
     }
 }
 
 #[test]
 fn competing_risks() {
-    round_trips(
-        "Surv(entry, exit, cause) ~ x",
-        PredictModelClass::Survival,
-        survival("transformation"),
-    );
+    for likelihood in ["transformation", "weibull"] {
+        round_trips("Surv(entry, exit, cause) ~ x", PredictModelClass::Survival, survival(likelihood));
+    }
 }
 
 #[test]

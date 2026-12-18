@@ -1,7 +1,7 @@
 //! What a fitted model says about its terms.
 
 use crate::convert::detach_to_py;
-use crate::errors::{detach_py_result, frame_error_to_pyerr, py_value_error};
+use crate::errors::{detach_py_result, py_value_error, workflow_error_to_pyerr};
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
 use crate::table::PyEncodedTable;
@@ -98,7 +98,7 @@ fn model_debiased_functional(
 }
 
 /// A term's partial effect with pointwise and simultaneous bands at `level`,
-/// from `gam_predict::partial_effect::partial_effect` — the function the CLI's
+/// from `gam_inference::predict::partial_effect::partial_effect` — the function the CLI's
 /// `partial-effect` command also reads.
 #[pyfunction]
 fn model_partial_effect<'py>(
@@ -116,7 +116,7 @@ fn model_partial_effect<'py>(
         None => PartialDependenceGrid::TrainingRange { n_points },
     };
     detach_to_py(py, "model_partial_effect", move || {
-        let effect = gam_predict::partial_effect::partial_effect(&model, &term, grid, level)?;
+        let effect = gam_inference::predict::partial_effect::partial_effect(&model, &term, grid, level)?;
         Ok(effect.record())
     })
 }
@@ -137,14 +137,14 @@ fn model_variance_share(
 
 /// Per-term variance share for each non-intercept term block (or the single
 /// `term` when supplied), evaluated by
-/// `gam_predict::term_diagnostics::term_variance_shares` on the model's
+/// `gam_inference::predict::term_diagnostics::term_variance_shares` on the model's
 /// mean-block design at the caller's grid rows.
 fn model_variance_share_impl(
     model: &FittedModel,
     dataset: EncodedDataset,
     term: Option<String>,
 ) -> Result<Vec<(String, f64)>, String> {
-    let x = gam_predict::partial_effect::standard_mean_design(&model, dataset)?;
+    let x = gam_inference::predict::partial_effect::standard_mean_design(&model, dataset)?;
     let fit = gam::families::survival::predict::saved_fit_result(model)?;
     let selected: Vec<(String, std::ops::Range<usize>)> = coefficient_layout(model)?
         .term_blocks
@@ -154,7 +154,7 @@ fn model_variance_share_impl(
         })
         .map(|block| (block.name, block.columns))
         .collect();
-    gam_predict::term_diagnostics::term_variance_shares(x.view(), fit.beta.view(), &selected)
+    gam_inference::predict::term_diagnostics::term_variance_shares(x.view(), fit.beta.view(), &selected)
 }
 
 #[pyfunction]
@@ -175,7 +175,7 @@ fn difference_smooth_rows(
 ) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
     let template = match template {
-        Some(rows) => rows.first_row(&model).map_err(frame_error_to_pyerr)?,
+        Some(rows) => rows.first_row(&model).map_err(workflow_error_to_pyerr)?,
         None => BTreeMap::new(),
     };
     let request = gam::inference::difference_smooth::DifferenceSmoothRequest {
@@ -192,7 +192,7 @@ fn difference_smooth_rows(
         template,
     };
     detach_to_py(py, "difference_smooth_rows", move || {
-        gam_predict::partial_effect::difference_smooth(&model, request)
+        gam_inference::predict::partial_effect::difference_smooth(&model, request)
     })
 }
 
