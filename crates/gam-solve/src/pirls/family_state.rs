@@ -4,6 +4,21 @@
 use super::*;
 use gam_math::edm_row::EdmVariance;
 
+/// Refuses the fit where a row's `value` of this name does not hold what it must.
+#[inline]
+pub(crate) fn require_row(
+    holds: bool,
+    row: usize,
+    quantity: &'static str,
+    eta: f64,
+    value: f64,
+) -> Result<(), EstimationError> {
+    if holds {
+        return Ok(());
+    }
+    Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, value))
+}
+
 #[inline]
 pub(crate) fn finite_row_value(row: usize, quantity: &'static str, eta: f64, value: f64) -> Result<f64, EstimationError> {
     if value.is_finite() {
@@ -117,15 +132,18 @@ pub(crate) fn bernoulli_row_from_jet(
     omm: f64,
 ) -> Result<WorkingRow, EstimationError> {
     let mu = jet.mu;
-    if !((0.0..=1.0).contains(&mu)
-        && (0.0..=1.0).contains(&omm)
-        && jet.d1.is_finite()
-        && jet.d1 >= 0.0
-        && jet.d2.is_finite()
-        && jet.d3.is_finite())
-    {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "inverse-link jet", eta, mu));
-    }
+    require_row(
+        (0.0..=1.0).contains(&mu)
+            && (0.0..=1.0).contains(&omm)
+            && jet.d1.is_finite()
+            && jet.d1 >= 0.0
+            && jet.d2.is_finite()
+            && jet.d3.is_finite(),
+        row,
+        "inverse-link jet",
+        eta,
+        mu,
+    )?;
     let link = [jet.d1, jet.d2, jet.d3];
     if prior_weight == 0.0 {
         return Ok(WorkingRow::weightless(eta, mu, link));
