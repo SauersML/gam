@@ -1,1 +1,1 @@
-{"name": "rate-bound-q_rate", "run": "50383578120", "time": 1797628356, "state": "started", "sha": "f85e563062d06af7c4d94064d44e625ae8da95da", "minutes": 15, "waited": 6509}
+{"name": "rate-bound-q_rate", "run": "50383578120", "time": 1797628358, "state": "answered", "sha": "f85e563062d06af7c4d94064d44e625ae8da95da", "minutes": 15, "waited": 6509, "compiler": "rustc 1.97.1 (8bab26f4f 2026-07-14)", "machine": "4 x AMD EPYC 9V74 80-Core Processor", "exit": 0, "seconds": 733, "busy": 0.97, "built": [], "out": 0, "free": 57571467264}

@@ -1,0 +1,16 @@
+MODEL x | noise x | in time: location 4, scale None: fits after 1 s
+  trial steps without a likelihood: 0
+MODEL x | noise 1 | in time: location 4, scale None: fits after 0 s
+  trial steps without a likelihood: 0
+MODEL s(x) | noise 1 | in time: location 4, scale None: fits after 2 s
+  trial steps without a likelihood: 0
+MODEL x | noise 1 | in time: location 4, scale 4: fits after 2 s
+  trial steps without a likelihood: 203
+    203 times: inner solve refused this trial point: survival location-scale monotonicity violated at row #: d_eta/dt=# <= # (lower_bound=#) (operand_scale=#, roundoff_slack=#)
+    the last one: inner solve refused this trial point: survival location-scale monotonicity violated at row 0: d_eta/dt=-1.042e0 <= 0 (lower_bound=1.000e-6) (operand_scale=1.096e0, roundoff_slack=3.670e-12)
+MODEL nobody fails after 1.5, x | noise x | in time: location 4, scale None: fits after 38 s
+  trial steps without a likelihood: 0
+MODEL nobody fails after 1.5, x | noise 1 | in time: location 4, scale None: fits after 1 s
+  trial steps without a likelihood: 0
+MODEL nobody fails after 1.5, s(x) | noise 1 | in time: location 4, scale None: fits after 5 s
+  trial steps without a likelihood: 0
