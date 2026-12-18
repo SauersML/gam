@@ -3739,7 +3739,7 @@ fn evaluate_joint_reml_outer_eval_at_theta(
     warm_start_beta: Option<ArrayView1<'_, f64>>,
     order: gam_solve::rho_optimizer::OuterEvalOrder,
     design_revision: Option<u64>,
-) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
     evaluator.evaluate_with_order(
         &design.design,
         &design.penalties,

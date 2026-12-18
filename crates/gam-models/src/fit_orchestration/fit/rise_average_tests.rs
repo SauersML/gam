@@ -203,7 +203,7 @@ fn average_over_the_total_rise_has_its_own_derivatives_4593() {
         let (cost, gradient, hessian) = averaged
             .evaluate(&array![rho], OuterEvalOrder::ValueGradientHessian)
             .expect("the average exists");
-        let HessianValue::Dense(hessian) = hessian else {
+        let Some(hessian) = hessian else {
             panic!("the Hessian was asked for");
         };
         (cost, gradient.expect("the gradient was asked for")[0], hessian[[0, 0]])

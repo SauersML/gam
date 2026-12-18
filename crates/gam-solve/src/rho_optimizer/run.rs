@@ -335,10 +335,9 @@ pub(crate) struct OuterConfig {
 ///
 /// Every outer route now ends a stalled search on a progress certificate rather
 /// than a count (#2817):
-/// - The dense ARC and matrix-free trust-region bridges, and the host BFGS
-///   stuck-stall escapes, license another filled cost-stall window only after
-///   resolved descent or a smaller incumbent residual
-///   (`opt::StallMonitor::license_continuation`).
+/// - The ARC bridge and the host BFGS stuck-stall escapes license another filled
+///   cost-stall window only after resolved descent or a smaller incumbent
+///   residual (`opt::StallMonitor::license_continuation`).
 /// - The per-atom walk carries `FixedPointProgress`, which stops at an
 ///   evaluation that buys neither a resolved improvement nor a contraction of its
 ///   step (#3176).
@@ -393,7 +392,7 @@ impl Default for OuterConfig {
 pub struct OuterProblem {
     n_params: usize,
     gradient: Derivative,
-    hessian: DeclaredHessianForm,
+    hessian: Derivative,
     prefer_gradient_only: bool,
     disable_fixed_point: bool,
     psi_dim: usize,
@@ -432,7 +431,7 @@ impl OuterProblem {
         Self {
             n_params,
             gradient: Derivative::Unavailable,
-            hessian: DeclaredHessianForm::Unavailable,
+            hessian: Derivative::Unavailable,
             // Closed-form/test objectives preserve explicit ARC availability;
             // production family-ladder entry points opt into #2359's
             // optimize-3/certify-4 protocol with
@@ -474,7 +473,7 @@ impl OuterProblem {
         self.gradient = d;
         self
     }
-    pub fn with_hessian(mut self, form: DeclaredHessianForm) -> Self {
+    pub fn with_hessian(mut self, form: Derivative) -> Self {
         self.hessian = form;
         self
     }
@@ -1110,9 +1109,6 @@ pub enum OuterResultOrigin {
     /// projected gradient. The search was stopped at its best feasible iterate
     /// (#2817).
     ArcUnprogressingStallCheckpoint,
-    /// The same unprogressing stop on the matrix-free trust-region route, which
-    /// has no stall stop of its own (#2817).
-    OperatorUnprogressingStallCheckpoint,
     /// ARC was stopped at a point its own terminal certificate accepts: the
     /// Newton decrement ½gᵀH⁻¹g of the rail-projected gradient sat at or below
     /// the criterion's resolution under a PSD reduced Hessian (#2817), or a
@@ -1170,13 +1166,7 @@ pub struct OuterResult {
     /// on a satisfied gradient test and still fail certification, or
     /// exhaust its budget and be certified by a later re-measurement.
     ///
-    /// Carried from the solver rather than reconstructed here. Before
-    /// `opt` reported this, `operator_stop_reason` was hand-populated on
-    /// the matrix-free branch alone by matching the coarse
-    /// `OptimizationStatus`, so every other route left it `None` — and
-    /// `None` rendered identically to "there was nothing to say", which
-    /// made #2547's "WHY it stopped is unrecorded" unanswerable without a
-    /// new probe.
+    /// Carried from the solver rather than reconstructed here (#2547).
     ///
     /// `None` here means no `opt` solver produced this result at all (a
     /// cache short-circuit, a synthesized checkpoint, the per-atom
@@ -3121,8 +3111,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         // only means this rung is unavailable, which is exactly the state the
         // pass was already in. Fall through to the un-widened comparison.
         match obj.eval_with_order(&result.rho, OuterEvalOrder::ValueGradientHessian) {
-            Ok(escalated) => match escalated.hessian.materialize_dense() {
-                Ok(Some(hessian))
+            Ok(escalated) => match escalated.hessian {
+                Some(hessian)
                     if layout
                         .validate_hessian_shape(&hessian, "outer certificate Hessian")
                         .is_ok()
@@ -3151,8 +3141,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     };
 
     let analytic_hessian = if wants_analytic_hessian {
-        match evaluation.hessian.materialize_dense() {
-            Ok(Some(hessian)) => {
+        match evaluation.hessian {
+            Some(hessian) => {
                 layout
                     .validate_hessian_shape(&hessian, "outer certificate Hessian")
                     .map_err(|err| {
@@ -3175,19 +3165,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 }
                 Some(hessian)
             }
-            Ok(None) => {
+            None => {
                 return Err(outer_nonconvergence_error(
                     context,
                     "the objective declared analytic curvature but returned none at the final point",
-                    result,
-                    Some(projected_grad_norm),
-                    StationarityBound::from_ladder(stationarity_bound, bound_source),
-                ));
-            }
-            Err(err) => {
-                return Err(outer_nonconvergence_error(
-                    context,
-                    &format!("analytic final Hessian could not be certified: {err}"),
                     result,
                     Some(projected_grad_norm),
                     StationarityBound::from_ladder(stationarity_bound, bound_source),
@@ -3203,7 +3184,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     //
     // The block above closes a gap between two FIDELITIES of one route. The
     // remaining gap is between two ROUTES: a route declaring
-    // `DeclaredHessianForm::Unavailable` has no order-four ladder to spend at
+    // `Derivative::Unavailable` has no order-four ladder to spend at
     // either fidelity, so it can never reach the curvature-resolvability rung
     // and is held to the raw reproducibility band -- the strictest tier in the
     // subsystem, awarded to the route that knows the least. Measured across six
@@ -3223,7 +3204,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // analytic Hessian should acquire one, not have one estimated on its behalf
     // by the code judging it. The named producer -- the constant-curvature outer
     // problem, a ONE-parameter profiled Gaussian REML -- now derives its single
-    // second derivative in closed form and declares `DeclaredHessianForm::Dense`
+    // second derivative in closed form and declares `Derivative::Analytic`
     // (`gam-models/src/fit_orchestration/drivers/spatial_optimization.rs`), so it
     // reaches `CurvatureResolvability` by the ordinary path with the family's own
     // exact curvature. A route that still declares `Unavailable` is held to the
@@ -4300,7 +4281,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             //
             // The second splits again, and one branch is a CONFIGURATION
             // CONTRADICTION rather than anything the optimizer did: a caller can
-            // declare `DeclaredHessianForm::Unavailable` (e.g. a lane that
+            // declare `Derivative::Unavailable` (e.g. a lane that
             // deliberately avoids realizing an O(n) second-order slab) while the
             // same outer problem sets `require_measured_psd`. That combination
             // can never be satisfied by any amount of optimizer work, so say so
@@ -6261,9 +6242,9 @@ pub(crate) fn outer_search_bounds_template(
 /// It is never a resolution by itself. Every test of the decrease left combines it
 /// with the band of the values it judges, through
 /// [`outer_resolution`](super::decrement_bands::outer_resolution) (#3286): the ARC
-/// online stop and the matrix-free model decrement, the curvature-resolvability
-/// rung, the asymptote-rail and large-step flatness certificates, and the
-/// negative-curvature adjudication's falsifiable range. One
+/// online stop, the curvature-resolvability rung, the asymptote-rail and
+/// large-step flatness certificates, and the negative-curvature adjudication's
+/// falsifiable range. One
 /// step's decrease is not the decrease left: the cost-stall guard's
 /// resolved-descent test charges each value its resolution
 /// ([`sample_resolution`](super::bridges::sample_resolution)), and the per-atom

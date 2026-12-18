@@ -39,7 +39,7 @@ fn railed_and_well(rho: f64, side: f64, centre: f64) -> OuterEval {
     OuterEval {
         cost: 1.0 + 0.5 * (1.0 + side * (rho + side * 2.0).tanh()) - 2.0 * well,
         gradient: array![0.5 * side * sech * sech + 2.0 * (rho - centre) * well],
-        hessian: HessianValue::Unavailable,
+        hessian: None,
         inner_beta_hint: None,
     }
 }
@@ -49,7 +49,7 @@ fn railed_and_well(rho: f64, side: f64, centre: f64) -> OuterEval {
 fn problem_with_starts(own: f64, levels: &[f64]) -> (OuterProblem, Vec<f64>) {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_initial_rho(array![own])
         .with_bounds(array![-8.0], array![8.0]);
     (problem, levels.to_vec())
@@ -255,7 +255,7 @@ fn flat_well(rho: f64) -> OuterEval {
     OuterEval {
         cost: excess * excess,
         gradient: array![2.0 * excess * (rho - 6.0).signum()],
-        hessian: HessianValue::Unavailable,
+        hessian: None,
         inner_beta_hint: None,
     }
 }
@@ -974,7 +974,7 @@ fn convex_well(rho: f64) -> OuterEval {
     OuterEval {
         cost: 3.0 + 0.5 * (rho - 2.0).powi(2),
         gradient: array![rho - 2.0],
-        hessian: HessianValue::Dense(array![[1.0]]),
+        hessian: Some(array![[1.0]]),
         inner_beta_hint: None,
     }
 }
@@ -984,7 +984,7 @@ fn convex_well(rho: f64) -> OuterEval {
 fn convex_well_problem(own: f64, n: Option<usize>) -> OuterProblem {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![own])
         .with_bounds(array![-8.0], array![8.0]);
     match n {
@@ -1109,7 +1109,7 @@ fn contradicted_penalty(rho: f64) -> OuterEval {
     OuterEval {
         cost: 0.5 * (4.0 / total + total.ln()),
         gradient: array![-prior * slope],
-        hessian: HessianValue::Dense(array![[prior * slope + prior * prior * bend]]),
+        hessian: Some(array![[prior * slope + prior * prior * bend]]),
         inner_beta_hint: None,
     }
 }
@@ -1122,7 +1122,7 @@ fn contradicted_penalty(rho: f64) -> OuterEval {
 fn a_multistart_follows_the_criterion_once_from_its_winner() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_problem_size(100_000, 1)
         .with_initial_rho(array![28.0])
         .with_bounds(array![-30.0], array![30.0]);
@@ -1242,7 +1242,7 @@ fn admitted_after(floor: Option<f64>, script: Vec<OuterEval>) -> bool {
     }
 }
 
-fn scripted(cost: f64, gradient: f64, hessian: HessianValue) -> OuterEval {
+fn scripted(cost: f64, gradient: f64, hessian: Option<Array2<f64>>) -> OuterEval {
     OuterEval {
         cost,
         gradient: array![gradient],
@@ -1256,7 +1256,7 @@ fn scripted(cost: f64, gradient: f64, hessian: HessianValue) -> OuterEval {
 /// above the quorum's floor. Every scripted evaluation is at `ρ = 0`.
 #[test]
 fn a_seed_is_released_only_when_its_own_evidence_stays_above_the_quorum_3325() {
-    let dense = |h: f64| HessianValue::Dense(array![[h]]);
+    let dense = |h: f64| Some(array![[h]]);
     // Model minimum 1.5 − ½·0.01 = 1.495 above the floor: released.
     assert!(!admitted_after(Some(1.0), vec![scripted(1.5, 0.1, dense(1.0))]));
     // No quorum yet: never released.
@@ -1277,7 +1277,7 @@ fn a_seed_is_released_only_when_its_own_evidence_stays_above_the_quorum_3325() {
     // No analytic Hessian bounds nothing: keeps searching.
     assert!(admitted_after(
         Some(1.0),
-        vec![scripted(1.5, 0.1, HessianValue::Unavailable)]
+        vec![scripted(1.5, 0.1, None)]
     ));
     // Its incumbent's model reaches below the floor, though its latest does not.
     assert!(admitted_after(
@@ -1419,7 +1419,7 @@ fn two_wells(rho: f64) -> OuterEval {
     OuterEval {
         cost,
         gradient: array![slope],
-        hessian: HessianValue::Dense(array![[bend]]),
+        hessian: Some(array![[bend]]),
         inner_beta_hint: None,
     }
 }
@@ -1427,7 +1427,7 @@ fn two_wells(rho: f64) -> OuterEval {
 fn search_two_wells(start: f64) -> Result<OuterResult, EstimationError> {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_problem_size(300, 1)
         .with_initial_rho(array![start])
         .with_bounds(array![-8.0], array![8.0]);

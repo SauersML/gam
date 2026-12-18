@@ -10,7 +10,7 @@
 //! directional curvature is `+121.6`.
 //!
 //! The block had **no gate at all** — the only tests reaching this evaluator
-//! ask for `ValueAndGradient` and carry `hessian: HessianValue::Unavailable`, so
+//! ask for `ValueAndGradient` and carry `hessian: None`, so
 //! a structurally-zero block cost nothing, produced no NaN and failed no
 //! finiteness check. This module is that gate: it central-differences the
 //! analytic θ-gradient of the same evaluator at the same point and compares the
@@ -138,13 +138,8 @@ fn analytic_hessian_at(base: [f64; 3]) -> Array2<f64> {
         )
         .expect("the SAS link-ext criterion must evaluate with a Hessian");
     match evaluation.hessian {
-        gam_problem::HessianValue::Dense(hessian) => hessian,
-        gam_problem::HessianValue::Operator(_) => panic!(
-            "this gate needs a DENSE analytic outer Hessian on the link-ext path; got an \
-             operator. A gate that cannot obtain the matrix it audits passes by not \
-             running, which is the failure mode that produced #2665."
-        ),
-        gam_problem::HessianValue::Unavailable => panic!(
+        Some(hessian) => hessian,
+        None => panic!(
             "the link-ext evaluator returned no Hessian in ValueGradientHessian mode. A gate \
              that cannot obtain the matrix it audits passes by not running, which is the \
              failure mode that produced #2665."

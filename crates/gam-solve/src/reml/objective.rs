@@ -1742,7 +1742,7 @@ impl<'a> RemlState<'a> {
         }
         let rho_key = self.rhokey_sanitized(p);
         if let Some(eval) = self.cached_outer_eval_at(p, &rho_key)? {
-            let cache_satisfies_request = !allow_second_order || eval.hessian.is_analytic();
+            let cache_satisfies_request = !allow_second_order || eval.hessian.is_some();
             if cache_satisfies_request {
                 let gnorm = eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
                 log::trace!(
@@ -1831,7 +1831,7 @@ impl<'a> RemlState<'a> {
         let hessian = if allow_second_order {
             result.hessian
         } else {
-            HessianValue::Unavailable
+            None
         };
 
         // Cost, gradient, and optional Hessian are projections of the same

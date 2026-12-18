@@ -1255,11 +1255,11 @@ pub(super) fn run_two_block_exact_joint_optimize(
                     eval_mode,
                     gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian
                 ) {
-                    gam_problem::HessianValue::Dense(Array2::zeros((
+                    Some(Array2::zeros((
                         theta_dim, theta_dim,
                     )))
                 } else {
-                    gam_problem::HessianValue::Unavailable
+                    None
                 },
                 mode: (),
             })
@@ -1379,7 +1379,6 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
             None,
         )
         .expect("outer evaluation");
-        let hessian = hessian.materialize_dense().expect("dense Hessian");
         (cost, gradient, hessian)
     };
     let cases = [
@@ -1917,16 +1916,8 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 .fold(0.0_f64, f64::max);
             assert!(grad_diff <= 1e-9, "gradient mismatch: {grad_diff}");
 
-            let reused_hess = reused_eval
-                .2
-                .materialize_dense()
-                .unwrap_or_else(|e| panic!("{} failed: {:?}", "reused hessian materializes", e))
-                .expect("reused hessian present");
-            let fresh_hess = fresh_eval
-                .2
-                .materialize_dense()
-                .unwrap_or_else(|e| panic!("{} failed: {:?}", "fresh hessian materializes", e))
-                .expect("fresh hessian present");
+            let reused_hess = reused_eval.2.expect("reused hessian present");
+            let fresh_hess = fresh_eval.2.expect("fresh hessian present");
             let hess_diff = max_abs_diff_matrix(&reused_hess, &fresh_hess);
             assert!(hess_diff <= 1e-9, "hessian mismatch: {hess_diff}");
         };

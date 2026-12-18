@@ -120,7 +120,7 @@ impl CustomFamilyWarmStart {
 pub struct CustomFamilyJointHyperResult {
     pub objective: f64,
     pub gradient: Array1<f64>,
-    pub outer_hessian: gam_problem::HessianValue,
+    pub outer_hessian: Option<Array2<f64>>,
     /// Exact non-rho coordinates used to realize this evaluation.
     pub hyper_values: Array1<f64>,
     pub warm_start: CustomFamilyWarmStart,
@@ -157,7 +157,7 @@ pub(crate) struct OuterObjectiveEvalResult {
     pub(crate) objective: f64,
     pub(crate) criterion_components: [f64; 4],
     pub(crate) gradient: Array1<f64>,
-    pub(crate) outer_hessian: gam_problem::HessianValue,
+    pub(crate) outer_hessian: Option<Array2<f64>>,
     pub(crate) warm_start: ConstrainedWarmStart,
     pub(crate) inner_converged: bool,
     pub(crate) hyper_values: Array1<f64>,

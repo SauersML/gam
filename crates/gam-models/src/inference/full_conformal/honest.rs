@@ -1570,7 +1570,7 @@ fn refit_at(
     s: f64,
     required: usize,
 ) -> Result<RefitCheck, String> {
-    use gam_problem::{Derivative, HessianValue, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::estimate::EstimationError;
     use gam_solve::rho_optimizer::OuterProblem;
 
@@ -1601,7 +1601,7 @@ fn refit_at(
     let problem = OuterProblem::new(1)
         .with_problem_size(basis.n + 1, basis.p)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(Array1::from_elem(1, lower), Array1::from_elem(1, upper));
     let mut objective = problem.build_objective(
         (),
@@ -1611,7 +1611,7 @@ fn refit_at(
             Ok(OuterEval {
                 cost: value,
                 gradient: Array1::from_vec(vec![grad]),
-                hessian: HessianValue::Dense(Array2::from_elem((1, 1), hess)),
+                hessian: Some(Array2::from_elem((1, 1), hess)),
                 inner_beta_hint: None,
             })
         },

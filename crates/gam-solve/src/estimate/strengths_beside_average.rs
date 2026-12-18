@@ -27,7 +27,7 @@ use super::reml::reml_outer_engine::{
 use super::rho_domain::resolvability_domain_from_gram_blocks;
 use super::{EstimationError, PValueUnavailable, PenaltyCoordinate, PenaltySpec};
 use crate::rho_optimizer::{
-    DeclaredHessianForm, Derivative, FallbackPolicy, OuterEval, OuterProblem,
+    Derivative, FallbackPolicy, OuterEval, OuterProblem,
 };
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_terms::construction::{CanonicalPenalty, canonicalize_penalty_spec};
@@ -310,7 +310,7 @@ impl RandomEffects {
         let start = Array1::from_shape_fn(count, |k| 0.0_f64.max(lower[k]).min(upper[k]));
         let problem = OuterProblem::new(count)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(DeclaredHessianForm::Dense)
+            .with_hessian(Derivative::Analytic)
             .with_disable_fixed_point(true)
             .with_fallback_policy(FallbackPolicy::Disabled)
             .with_problem_size(self.rows, self.columns.len())
@@ -329,7 +329,7 @@ impl RandomEffects {
         let rho = optimum.rho();
         let own = objective.state;
         let (at, beta) = own.outer(rho)?;
-        let gam_problem::HessianValue::Dense(curvature) = &at.hessian else {
+        let Some(curvature) = &at.hessian else {
             return Err(EstimationError::InvalidInput("no curvature at the optimum".to_string()));
         };
         let railed = optimum.criterion_certificate().lambdas_railed.as_slice();
