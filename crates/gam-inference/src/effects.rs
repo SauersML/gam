@@ -118,6 +118,20 @@ pub(crate) struct EffectReport {
     pub critical: f64,
 }
 
+impl EffectReport {
+    /// `NaN` throughout, for a curve that has no band.
+    pub(crate) fn missing(rows: usize) -> Self {
+        let none = Array1::from_elem(rows, f64::NAN);
+        Self {
+            center: none.clone(),
+            se: none.clone(),
+            lower: none.clone(),
+            upper: none,
+            critical: f64::NAN,
+        }
+    }
+}
+
 /// Typed failures of the construction of an effect band.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EffectError {
@@ -342,6 +356,27 @@ pub struct EffectBands {
     pub simulations: usize,
     /// The random seed behind `simultaneous_critical`.
     pub seed: u64,
+}
+
+impl EffectBands {
+    /// The curve `fit` where no band can be given. The rest is `NaN`, and nothing was drawn.
+    pub(crate) fn missing(fit: Array1<f64>, level: f64) -> Result<Self, EffectError> {
+        let seed = SimultaneousBandOptions::at_level(level)?.seed;
+        let none = Array1::from_elem(fit.len(), f64::NAN);
+        Ok(Self {
+            fit,
+            se: none.clone(),
+            lower: none.clone(),
+            upper: none.clone(),
+            simultaneous_lower: none.clone(),
+            simultaneous_upper: none,
+            level,
+            pointwise_critical: f64::NAN,
+            simultaneous_critical: f64::NAN,
+            simulations: 0,
+            seed,
+        })
+    }
 }
 
 /// Compute [`EffectBands`] for contrast design `C`, coefficients `beta`, and

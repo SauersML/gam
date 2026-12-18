@@ -290,121 +290,6 @@ fn is_recoverable_trial_point_error(err: &EstimationError) -> bool {
     matches!(err, EstimationError::BasisError(_)) || err.is_trial_point_infeasible()
 }
 
-#[cfg(test)]
-mod spatial_trial_recovery_tests {
-    use super::*;
-
-    #[test]
-    fn nonfinite_frequentist_covariance_is_recoverable_trial_point() {
-        // Exactly what `validate_all_finite_trial_point` produces, including
-        // the unchanged message text.
-        let err = EstimationError::TrialPointRefused {
-            reason: "fit_result.beta_covariance_frequentist[0] must be finite, got NaN".to_string(),
-        };
-
-        assert!(
-            is_recoverable_trial_point_error(&err),
-            "singular trial-point curvature should make spatial κ retreat, not abort"
-        );
-        // The same text as an `InvalidInput` is not recoverable: the variant decides.
-        assert!(
-            !is_recoverable_trial_point_error(&EstimationError::InvalidInput(
-                "fit_result.beta_covariance_frequentist[0] must be finite, got NaN".to_string(),
-            )),
-            "recoverability must come from the producer's variant, not from the message"
-        );
-    }
-
-    #[test]
-    fn a_trial_inner_non_convergence_still_retreats_and_only_a_fit_ending_one_is_fatal_2943() {
-        // A κ trial whose inner solve did not certify is valley escape: the
-        // producer's refusal, now carrying its budget and carrying block, must
-        // still make the spatial driver retreat to another κ.
-        let refusal = gam_problem::CustomFamilyError::InnerSolveNotConverged {
-            cycles: 8,
-            terminal: None,
-            kkt_residual: Some(1.081e3),
-            kkt_tol: Some(5.352e-2),
-            theta_dim: 2,
-            rho_dim: 2,
-            psi_dim: 0,
-            cycle_budget: Some(8),
-            carrying_block: Some("slope_surface".to_string()),
-        };
-        assert!(
-            is_recoverable_trial_point_error(&EstimationError::CustomFamily(refusal.clone())),
-            "an uncertified trial must let the spatial κ search retreat, not abort the fit"
-        );
-        // The fit-ending form is minted only where a fit is handed to its caller,
-        // with no search left above it; the driver must not treat it as a trial.
-        let ended = gam_problem::CustomFamilyError::fit_ended_without_certified_inner_mode(refusal);
-        assert!(
-            !is_recoverable_trial_point_error(&EstimationError::CustomFamily(ended)),
-            "a fit that has ended is not a trial point"
-        );
-    }
-
-    #[test]
-    fn arbitrary_invalid_input_remains_fatal_trial_point_error() {
-        let err = EstimationError::InvalidInput("outer rho bounds are invalid".to_string());
-
-        assert!(
-            !is_recoverable_trial_point_error(&err),
-            "the spatial κ recovery gate must not mask unrelated invalid inputs"
-        );
-    }
-
-    #[test]
-    fn spatial_value_probe_classifier_matches_derivative_lane() {
-        // The two lanes agree: the value-probe lane answers with a typed refusal, a
-        // variant `is_trial_point_infeasible` recognizes and that carries its reason, on
-        // exactly the errors the derivative lane calls recoverable, and propagates every
-        // other error unchanged. No +∞ cost: a sentinel names no reason (#2735). The
-        // table has the same prose in both variants, since only the variant decides
-        // (#2593).
-        let nonfinite_covariance =
-            "fit_result.beta_covariance_frequentist[0] must be finite, got NaN";
-        let unrelated = "outer rho bounds are invalid";
-        let cases = [
-            EstimationError::TrialPointRefused {
-                reason: nonfinite_covariance.to_string(),
-            },
-            // A design that cannot be built at this trial hyperparameter — the
-            // other half of `is_recoverable_trial_point_error`'s verdict.
-            EstimationError::BasisError(gam_problem::BasisError::DegenerateRange(8)),
-            EstimationError::InvalidInput(nonfinite_covariance.to_string()),
-            EstimationError::InvalidInput(unrelated.to_string()),
-        ];
-
-        for error in cases {
-            let message = error.to_string();
-            let derivative_lane_recovers = is_recoverable_trial_point_error(&error);
-            let typed = classify_spatial_value_probe_failure(error);
-            if derivative_lane_recovers {
-                assert!(
-                    typed.is_trial_point_infeasible(),
-                    "the value probe must carry {message:?} as a typed refusal the outer \
-                     consumers retreat from; got {typed}"
-                );
-                assert!(
-                    typed.to_string().contains(&message),
-                    "the refusal must keep its reason: {message:?} became {typed}"
-                );
-            } else {
-                assert!(
-                    !typed.is_trial_point_infeasible(),
-                    "the value probe turned the fatal {message:?} into a refusal"
-                );
-                assert_eq!(
-                    typed.to_string(),
-                    message,
-                    "a fatal failure must be propagated unchanged, not reworded"
-                );
-            }
-        }
-    }
-}
-
 fn external_opts_for_design(
     family: &LikelihoodSpec,
     design: &TermCollectionDesign,
@@ -482,174 +367,187 @@ fn collection_gauge_placement_error(
     }
 }
 
+/// Which failure at a trial point the search steps away from, and which ends the fit.
 #[cfg(test)]
-mod refit_seed_2902_tests {
+mod trial_point_failure_tests {
+    use super::*;
+    use gam_problem::{BasisError, CustomFamilyError};
+
+    /// The producer decides by its choice of variant: the same text stands in both here (#2593). A
+    /// failure to step away from keeps its reason, which an infinite value would not (#2735). Any
+    /// other comes back unchanged.
+    #[test]
+    fn the_variant_of_a_failure_decides_whether_the_search_steps_away_2593_2943() {
+        let text = || "beta_covariance_frequentist[0] must be finite, got NaN".to_string();
+        let unsolved = CustomFamilyError::InnerSolveNotConverged {
+            cycles: 8,
+            terminal: None,
+            kkt_residual: Some(1.081e3),
+            kkt_tol: Some(5.352e-2),
+            theta_dim: 2,
+            rho_dim: 2,
+            psi_dim: 0,
+            cycle_budget: Some(8),
+            carrying_block: Some("slope_surface".to_string()),
+        };
+        // Where a fit is handed to its caller, no search is left that could step away (#2943).
+        let ended = CustomFamilyError::fit_ended_without_certified_inner_mode(unsolved.clone());
+        let cases = [
+            (EstimationError::TrialPointRefused { reason: text() }, true),
+            (EstimationError::BasisError(BasisError::DegenerateRange(8)), true),
+            (EstimationError::CustomFamily(unsolved), true),
+            (EstimationError::CustomFamily(ended), false),
+            (EstimationError::InvalidInput(text()), false),
+        ];
+        for (failure, steps_away) in cases {
+            let message = failure.to_string();
+            let answer = classify_spatial_value_probe_failure(failure);
+            assert_eq!(answer.is_trial_point_infeasible(), steps_away, "{message}: {answer}");
+            let answer = answer.to_string();
+            let kept = if steps_away { answer.contains(&message) } else { answer == message };
+            assert!(kept, "{message:?} became {answer:?}");
+        }
+    }
+}
+
+/// Where a refit starts, and the spec it returns.
+#[cfg(test)]
+mod refit_tests {
+    use super::term_fixtures::{matern, model, smooth};
     use super::*;
     use gam_solve::estimate::outer_eval_capture::{
         OuterSeedLayout, OuterSeedProbe, observe_next_outer_seed,
     };
     use gam_terms::basis::{
         BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
+        MaternLengthScale,
     };
-    use std::sync::{Arc, Mutex};
+    use gam_test_support::rng::TestRng;
 
-    /// A refit returns the spec a saved model can replay: rebuilt on part of the
-    /// training rows, it gives the rows of the fitted design. Moving a contrast
-    /// marks the spec's chart stale, and a stale chart re-centres every column on
-    /// the rows it is built from.
-    #[test]
-    fn a_refit_ships_the_spec_frozen_from_its_own_design() {
-        let n = 160usize;
-        let mut state = 0x5EED_0000_0017_u64;
-        let mut unit = move || {
-            ((gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-        };
-        let rows = (0..n)
-            .map(|_| {
-                let (x1, x2) = (unit(), 3.0 * unit());
-                let y = (5.0 * x1).sin() + 0.4 * x2 + 0.3 * (unit() - 0.5);
-                csv::StringRecord::from([x1, x2, y].map(|value| format!("{value:.17e}")).to_vec())
-            })
-            .collect();
-        let headers = ["x1", "x2", "y"].map(String::from).to_vec();
-        let data = gam_data::encode_recordswith_inferred_schema(headers, rows)
-            .expect("encode the surface");
-        let config = crate::fit_orchestration::FitConfig {
-            scale_dimensions: true,
-            ..Default::default()
-        };
-        let materialized =
-            crate::fit_orchestration::materialize("y ~ matern(x1, x2)", &data, &config)
-                .expect("materialize the surface");
-        let crate::fit_orchestration::FitRequest::Standard(request) = materialized.request else {
-            panic!("expected a standard request");
-        };
-        let frame = request.data.view();
-        let first = fit_term_collection_forspec(
-            frame,
-            request.y.view(),
-            request.weights.view(),
-            request.offset.view(),
-            &request.spec,
-            request.family.clone(),
-            &request.options,
-        )
-        .expect("the first fit");
-        let mut moved = freeze_term_collection_from_design(&request.spec, &first.design)
-            .expect("freeze the first fit");
-        set_spatial_aniso_log_scales(&mut moved, 0, vec![0.4, -0.4]).expect("move the contrast");
-        let refit = refit_term_collection_at_fitted_strengths(
-            frame,
-            request.y.view(),
-            request.weights.view(),
-            request.offset.view(),
-            &moved,
-            &first.fit,
-            request.family.clone(),
-            &request.options,
-        )
-        .expect("the refit");
-        let half = s![..n / 2, ..];
-        let fitted_rows = refit.design.design.to_dense().slice(half).to_owned();
-        let largest = |values: ndarray::ArrayD<f64>| {
-            values.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
-        };
-        // The largest gap in the design, and in the predictions against the fitted values.
-        let replay_gaps = |spec: &TermCollectionSpec| {
-            let rebuilt = build_term_collection_design(frame.slice(half), spec)
-                .expect("rebuild on half of the rows")
-                .design
-                .to_dense();
-            let gap = &rebuilt - &fitted_rows;
-            let predicted = gap.dot(&refit.fit.beta);
-            (largest(gap.into_dyn()), largest(predicted.into_dyn()))
-        };
-        let (design, predicted) = replay_gaps(&refit.resolvedspec);
-        let (stale_design, stale_predicted) = replay_gaps(&moved);
-        eprintln!(
-            "[refit spec] largest gap in the design {design:.3e} (stale {stale_design:.3e}), \
-             in the predictions {predicted:.3e} (stale {stale_predicted:.3e})"
-        );
-        assert!(design <= 1e-9, "the shipped spec replays another design: {design:.3e}");
-        assert!(predicted <= 1e-9, "a training row is not predicted as fitted: {predicted:.3e}");
-        assert!(stale_design > 1e-4, "the moved spec must be stale for this test to mean anything");
+    struct Sample {
+        data: Array2<f64>,
+        y: Array1<f64>,
+        spec: TermCollectionSpec,
+        family: LikelihoodSpec,
     }
 
-    /// Far below the distance of its centers a Matérn smooth records the scales of its tension
-    /// and its third-order penalty as zero, and no strength is known through them. A refit then
-    /// starts these where a first fit does, and not at `NaN`.
+    impl Sample {
+        fn fit(&self, options: &FitOptions) -> Result<FittedTermCollection, EstimationError> {
+            fit_term_collection_forspec(
+                self.data.view(),
+                self.y.view(),
+                Array1::ones(self.y.len()).view(),
+                Array1::zeros(self.y.len()).view(),
+                &self.spec,
+                self.family.clone(),
+                options,
+            )
+        }
+
+        fn refit(
+            &self,
+            spec: &TermCollectionSpec,
+            fitted: &UnifiedFitResult,
+        ) -> FittedTermCollectionWithSpec {
+            refit_term_collection_at_fitted_strengths(
+                self.data.view(),
+                self.y.view(),
+                Array1::ones(self.y.len()).view(),
+                Array1::zeros(self.y.len()).view(),
+                spec,
+                fitted,
+                self.family.clone(),
+                &FitOptions::default(),
+            )
+            .expect("a refit")
+        }
+    }
+
+    /// The first seed of the outer search in `fit`, and what `fit` returns.
+    fn with_first_seed<T>(fit: impl FnOnce() -> T) -> (OuterSeedLayout, T) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        observe_next_outer_seed(
+            0,
+            Box::new(move |probe: &mut dyn OuterSeedProbe| -> Result<(), EstimationError> {
+                sender.send(probe.layout().clone()).expect("the test waits for the seed");
+                Ok(())
+            }),
+        );
+        let fitted = fit();
+        (receiver.try_recv().expect("the outer search entered a seed"), fitted)
+    }
+
+    fn largest<'a>(values: impl IntoIterator<Item = &'a f64>) -> f64 {
+        values.into_iter().fold(0.0_f64, |top, value| top.max(value.abs()))
+    }
+
+    /// A saved model replays this spec: built on half of the training rows, it gives their rows of
+    /// the fitted design. Another contrast makes the chart of a frozen spec stale, and a stale
+    /// chart centres every column on the rows it is built from.
+    #[test]
+    fn a_refit_returns_the_spec_of_its_own_design() {
+        let (n, mut rng) = (160, TestRng::new(0x5EED_0017));
+        let data = Array2::from_shape_fn((n, 2), |(_, axis)| [1.0, 3.0][axis] * rng.unit());
+        let y = Array1::from_shape_fn(n, |i| {
+            (5.0 * data[[i, 0]]).sin() + 0.4 * data[[i, 1]] + 0.3 * (rng.unit() - 0.5)
+        });
+        let mut surface = matern(&[0, 1], 12, 1.0);
+        if let SmoothBasisSpec::Matern { spec, .. } = &mut surface {
+            spec.aniso_log_scales = Some(vec![0.0, 0.0]);
+        }
+        let spec = model(vec![], vec![smooth("surface", surface)]);
+        let sample = Sample { data, y, spec, family: LikelihoodSpec::gaussian_identity() };
+        let first = sample.fit(&FitOptions::default()).expect("a first fit");
+        let mut moved = freeze_term_collection_from_design(&sample.spec, &first.design)
+            .expect("the spec of the first fit");
+        set_spatial_aniso_log_scales(&mut moved, 0, vec![0.4, -0.4]).expect("another contrast");
+        let refit = sample.refit(&moved, &first.fit);
+
+        let half = s![..n / 2, ..];
+        let fitted = refit.design.design.to_dense().slice(half).to_owned();
+        // The largest gap in the design, and in what it predicts.
+        let replay = |spec: &TermCollectionSpec| {
+            let rebuilt = build_term_collection_design(sample.data.slice(half), spec)
+                .expect("a design of half of the rows");
+            let gap = rebuilt.design.to_dense() - &fitted;
+            [largest(&gap), largest(&gap.dot(&refit.fit.beta))]
+        };
+        let (returned, stale) = (replay(&refit.resolvedspec), replay(&moved));
+        assert!(returned.iter().all(|&gap| gap <= 1e-9), "off by {returned:?}");
+        assert!(stale[0] > 1e-4, "the moved spec is not stale, so this shows nothing: {stale:?}");
+    }
+
+    /// Far below the distance of its centers a Matérn smooth records the scales of its tension and
+    /// its third-order penalty as zero, and no strength is known through them. A refit starts these
+    /// where a first fit does, and not at `NaN`.
     #[test]
     fn a_refit_carries_no_start_through_a_scale_recorded_as_zero() {
         let sites = ndarray::array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [1.4, 1.5], [2.2, 0.4]];
-        let n = 60;
-        let data = Array2::from_shape_fn((n, 2), |(row, axis)| sites[[row % 5, axis]]);
-        let y = Array1::from_shape_fn(n, |row| (row % 5) as f64 + 0.1 * (row as f64).sin());
-        let (weights, offset) = (Array1::<f64>::ones(n), Array1::<f64>::zeros(n));
-        let spec = TermCollectionSpec {
-            linear_terms: vec![],
-            random_effect_terms: vec![],
-            smooth_terms: vec![SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: "matern".to_string(),
-                basis: SmoothBasisSpec::Matern {
-                    feature_cols: vec![0, 1],
-                    spec: gam_terms::basis::MaternBasisSpec {
-                        periodic: None,
-                        center_strategy: gam_terms::basis::CenterStrategy::UserProvided(sites),
-                        length_scale: gam_terms::basis::MaternLengthScale::fixed(1e-6),
-                        nu: gam_terms::basis::MaternNu::FiveHalves,
-                        include_intercept: false,
-                        identifiability: gam_terms::basis::MaternIdentifiability::CenterSumToZero,
-                        aniso_log_scales: None,
-                    },
-                    input_scale: None,
-                },
-                shape: ShapeConstraint::None.into(),
-            }],
-            level: Default::default(),
-        };
-        let design = build_term_collection_design(data.view(), &spec).expect("a Matérn design");
+        let data = Array2::from_shape_fn((60, 2), |(row, axis)| sites[[row % 5, axis]]);
+        let y = Array1::from_shape_fn(60, |row| (row % 5) as f64 + 0.1 * (row as f64).sin());
+        let mut surface = matern(&[0, 1], 5, 1.0);
+        if let SmoothBasisSpec::Matern { spec, .. } = &mut surface {
+            spec.center_strategy = CenterStrategy::UserProvided(sites);
+            spec.length_scale = MaternLengthScale::fixed(1e-6);
+        }
+        let spec = model(vec![], vec![smooth("surface", surface)]);
+        let sample = Sample { data, y, spec, family: LikelihoodSpec::gaussian_identity() };
+        let design =
+            build_term_collection_design(sample.data.view(), &sample.spec).expect("a design");
         // Every penalty has a start of its own, so none can take another's unnoticed.
         let own = |place: usize| 1.0 / (place + 1) as f64;
-        let strengths: Vec<f64> = design
-            .penaltyinfo
-            .iter()
-            .enumerate()
-            .map(|(place, block)| own(place) - block.penalty.normalization_scale.ln())
-            .collect();
+        let scales = design.penaltyinfo.iter().map(|block| block.penalty.normalization_scale);
+        let strengths: Vec<f64> =
+            scales.enumerate().map(|(place, scale)| own(place) - scale.ln()).collect();
         assert!(strengths.contains(&f64::INFINITY), "a scale must be zero here: {strengths:?}");
         assert!(strengths.iter().any(|value| value.is_finite()), "none is known: {strengths:?}");
-        let start_of = |start_log_strengths: Option<Vec<f64>>| {
-            let seen: Arc<Mutex<Option<OuterSeedLayout>>> = Arc::new(Mutex::new(None));
-            let sink = Arc::clone(&seen);
-            observe_next_outer_seed(
-                0,
-                Box::new(
-                    move |probe: &mut dyn OuterSeedProbe| -> Result<(), EstimationError> {
-                        *sink.lock().expect("the observer sink lock is not poisoned") = Some(probe.layout().clone());
-                        Ok(())
-                    },
-                ),
-            );
-            let fitted = fit_term_collection_forspec(
-                data.view(),
-                y.view(),
-                weights.view(),
-                offset.view(),
-                &spec,
-                LikelihoodSpec::new(
-                    ResponseFamily::Gaussian,
-                    InverseLink::Standard(StandardLink::Identity),
-                ),
-                &FitOptions { start_log_strengths, ..FitOptions::default() },
-            );
-            let layout = seen
-                .lock().expect("the observer sink lock is not poisoned")
-                .take()
-                .expect("the outer search entered a seed");
-            (layout.native_seed.to_vec(), fitted.is_ok())
+
+        let start = |start_log_strengths: Option<Vec<f64>>| {
+            let options = FitOptions { start_log_strengths, ..FitOptions::default() };
+            let (seed, fitted) = with_first_seed(|| sample.fit(&options));
+            (seed.native_seed, fitted.is_ok())
         };
-        let ((cold, cold_ends), (carried, ends)) = (start_of(None), start_of(Some(strengths.clone())));
+        let ((cold, cold_ends), (carried, ends)) = (start(None), start(Some(strengths.clone())));
         assert_eq!((ends, carried.len()), (cold_ends, strengths.len()));
         for (place, strength) in strengths.iter().enumerate() {
             let expected = if strength.is_finite() { own(place) } else { cold[place] };
@@ -658,114 +556,37 @@ mod refit_seed_2902_tests {
         }
     }
 
-    /// #2902 row 9: a refit seeded from a converged fit starts the outer search at
-    /// that fit's own `ρ*`, bit for bit and strictly inside the declared domain.
-    /// The spatial refits after κ selection passed the physical `lambdas`, which
-    /// the outer search reads as log strengths, so the refit started at
-    /// `clamp(e^{ρ*})` instead.
+    /// The search reads log strengths. The refits that follow a search over length scales once
+    /// passed the strengths themselves, and started at `e^ρ` clamped to the box.
     #[test]
-    fn a_refit_from_a_converged_fit_starts_at_its_log_strengths_2902() {
-        let n = 120usize;
-        let mut data = Array2::<f64>::zeros((n, 1));
-        let mut y = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            let x = i as f64 / (n as f64 - 1.0);
-            data[[i, 0]] = x;
-            y[i] = (0.4 + 1.2 * (2.0 * std::f64::consts::PI * x).sin())
-                .exp()
-                .round();
-        }
-        let weights = Array1::<f64>::ones(n);
-        let offset = Array1::<f64>::zeros(n);
-        let spec = TermCollectionSpec {
-            linear_terms: vec![],
-            random_effect_terms: vec![],
-            smooth_terms: vec![SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: "s".to_string(),
-                basis: SmoothBasisSpec::BSpline1D {
-                    feature_col: 0,
-                    spec: BSplineBasisSpec {
-                        degree: 3,
-                        penalty_order: 2,
-                        knotspec: BSplineKnotSpec::Generate {
-                            data_range: (0.0, 1.0),
-                            num_internal_knots: 8,
-                        },
-                        double_penalty: false,
-                        identifiability: BSplineIdentifiability::WeightedSumToZero {
-                            weights: None,
-                        },
-                        boundary_conditions: BSplineBoundaryConditions::default(),
-                    },
+    fn a_refit_starts_at_the_log_strengths_of_the_fit_2902() {
+        let n = 120;
+        let data = Array2::from_shape_fn((n, 1), |(i, _)| i as f64 / (n as f64 - 1.0));
+        let y = data.column(0).mapv(|x| {
+            (0.4 + 1.2 * (std::f64::consts::TAU * x).sin()).exp().round()
+        });
+        let spline = SmoothBasisSpec::BSpline1D {
+            feature_col: 0,
+            spec: BSplineBasisSpec {
+                degree: 3,
+                penalty_order: 2,
+                knotspec: BSplineKnotSpec::Generate {
+                    data_range: (0.0, 1.0),
+                    num_internal_knots: 8,
                 },
-                shape: ShapeConstraint::None.into(),
-            }],
-            level: Default::default(),
+                double_penalty: false,
+                identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
+                boundary_conditions: BSplineBoundaryConditions::default(),
+            },
         };
-        let family = LikelihoodSpec::new(
-            ResponseFamily::Poisson,
-            InverseLink::Standard(StandardLink::Log),
-        );
-        let options = FitOptions::default();
-        let converged = fit_term_collection_forspec(
-            data.view(),
-            y.view(),
-            weights.view(),
-            offset.view(),
-            &spec,
-            family.clone(),
-            &options,
-        )
-        .expect("the Poisson s(x) fixture fits");
-        let rho_star = converged.fit.log_lambdas.clone();
-
-        let seen: Arc<Mutex<Option<OuterSeedLayout>>> = Arc::new(Mutex::new(None));
-        let sink = Arc::clone(&seen);
-        observe_next_outer_seed(
-            0,
-            Box::new(
-                move |probe: &mut dyn OuterSeedProbe| -> Result<(), EstimationError> {
-                    *sink.lock().expect("the observer sink lock is not poisoned") = Some(probe.layout().clone());
-                    Ok(())
-                },
-            ),
-        );
-        let refit = refit_term_collection_at_fitted_strengths(
-            data.view(),
-            y.view(),
-            weights.view(),
-            offset.view(),
-            &spec,
-            &converged.fit,
-            family,
-            &options,
-        );
-        assert!(
-            refit.is_ok(),
-            "the refit at the converged strengths must fit: {:?}",
-            refit.err()
-        );
-        let layout = seen
-            .lock().expect("the observer sink lock is not poisoned")
-            .take()
-            .expect("the refit's outer search entered a seed");
-        let bits = |values: &Array1<f64>| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert_eq!(
-            bits(&layout.seed),
-            bits(&rho_star),
-            "the refit's first seed {:?} is not the converged log strengths {:?}",
-            layout.seed,
-            rho_star
-        );
-        for index in 0..rho_star.len() {
-            assert!(
-                layout.lower[index] < rho_star[index] && rho_star[index] < layout.upper[index],
-                "rho* {} must sit strictly inside the domain [{}, {}] on coordinate {index}",
-                rho_star[index],
-                layout.lower[index],
-                layout.upper[index]
-            );
+        let spec = model(vec![], vec![smooth("s", spline)]);
+        let sample = Sample { data, y, spec, family: LikelihoodSpec::poisson_log() };
+        let fitted = sample.fit(&FitOptions::default()).expect("a first fit").fit;
+        let seed = with_first_seed(|| sample.refit(&sample.spec, &fitted)).0;
+        assert_eq!(seed.seed, fitted.log_lambdas, "to the last bit");
+        for (place, &strength) in fitted.log_lambdas.iter().enumerate() {
+            let (low, high) = (seed.lower[place], seed.upper[place]);
+            assert!(low < strength && strength < high, "{place}: {strength} in [{low}, {high}]");
         }
     }
 }

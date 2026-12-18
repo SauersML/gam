@@ -145,6 +145,61 @@ fn a_residual_that_never_moves_ends_the_solve_979() {
     }
 }
 
+/// A solve that no step leaves says what the family found wrong with the last one.
+#[test]
+fn a_solve_that_no_step_leaves_names_the_last_refusal() {
+    #[derive(Clone)]
+    struct OnlyAtItsStart;
+    impl CustomFamily for OnlyAtItsStart {
+        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+            if states[0].beta[0] != 0.0 {
+                return Err("row 7 has a negative rate".to_string());
+            }
+            Ok(FamilyEvaluation {
+                log_likelihood: 0.0,
+                blockworking_sets: vec![exact_newton_block(array![1.0], array![[1.0]])],
+            })
+        }
+    }
+    let inner = inner_blockwise_fit(
+        &OnlyAtItsStart,
+        &[free_block("x", array![0.0])],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions::default(),
+        None,
+    )
+    .expect("the last iterate and no error");
+    assert!(!inner.converged);
+    let said = inner.terminal_convergence_state.expect("a reason").to_string();
+    assert!(said.contains("row 7 has a negative rate"), "{said}");
+}
+
+/// `x + y ≥ 1` over two blocks of one coefficient each holds the mode as a row of one block does,
+/// also beside one. The start breaks it.
+#[test]
+fn a_row_over_two_blocks_holds_the_mode() {
+    for (lower, mode, face) in
+        [(None, [0.25, 0.75], vec![0]), (Some(0.4), [0.4, 0.6], vec![0, 2])]
+    {
+        let family = Quadratic {
+            lower,
+            total: Some(1.0),
+            ..Quadratic::new(array![0.0, 0.0], array![[2.0, 0.5], [0.5, 1.0]])
+        };
+        let specs = ["first", "second"].map(|name| free_block(name, array![0.0]));
+        let strengths = [Array1::zeros(0), Array1::zeros(0)];
+        let options = BlockwiseFitOptions { inner_tol: 1e-11, ..Default::default() };
+        let inner =
+            inner_blockwise_fit(&family, &specs, &strengths, &options, None).expect("a mode");
+        assert!(inner.converged, "{lower:?}: {:?}", inner.terminal_convergence_state);
+        for (state, expected) in inner.block_states.iter().zip(mode) {
+            assert!((state.beta[0] - expected).abs() < 1e-9, "{lower:?}: {}", state.beta);
+        }
+        let active = inner.active_constraints.expect("the mode is on its rows");
+        assert_eq!(active.sources, Some(face), "{lower:?}");
+    }
+}
+
 /// `¼(x² − 1)²` from its saddle at zero, where every trial farther than `1e-9` is refused until
 /// one near step is accepted. The radius those refusals leave is too small for an escape to show
 /// in the objective, and it says nothing about the point reached, which is no mode.

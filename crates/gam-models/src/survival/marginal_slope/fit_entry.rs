@@ -2,7 +2,6 @@
 
 use super::fit_certificates::{
     SurvivalReSolve, certify_closed_form, certify_compression, certify_moving_law,
-    conditioning_is_reproducible,
 };
 use super::fit_problem::SurvivalFitProblem;
 use super::fit_search::SurvivalFitSearch;
@@ -217,8 +216,12 @@ fn solve_once(
             ));
         }
     };
-    let latent_conditioning_reproducible =
-        conditioning_is_reproducible(&problem, &solved.designs[0])?;
+    let conditional = latent.joint.as_ref().is_some_and(|law| law.conditional.is_some())
+        || latent
+            .calibration
+            .per_score
+            .iter()
+            .any(|calibration| !matches!(calibration, crate::bms::LatentMeasureCalibration::None));
     // The solve read the calibrated score as known, so its covariance leaves out the
     // first stage's estimation error and is too narrow until corrected (gam#2768).
     if let Some(calibration) = latent.calibration.primary_conditional() {
@@ -244,6 +247,7 @@ fn solve_once(
     let gaussian_frailty_sd = family.gaussian_frailty_sd;
     let SurvivalFitProblem {
         spec,
+        marginal_spec,
         slope_surface_specs,
         baseline_slope,
         latent,
@@ -271,7 +275,7 @@ fn solve_once(
         declared_latent_law,
         latent_law_consumed: consumed,
         latent_z_calibrations: latent.calibration.per_score,
-        latent_conditioning_reproducible,
+        latent_conditioning_spec: conditional.then_some(marginal_spec),
         score_covariance: latent.covariance.pooled_covariance().to_dense(),
         joint_latent_law: latent.joint,
         time_wiggle_degree: spec.timewiggle_block.as_ref().map(|wiggle| wiggle.degree),

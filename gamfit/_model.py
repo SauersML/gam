@@ -758,9 +758,10 @@ class Model:
         training range.
 
         The result has one row per point of ``view`` and pair of levels, as a table of the
-        kind the model was fitted on, or of ``return_type``.
+        kind the model was fitted on, or of ``return_type``. Where the data say too little
+        for a band, its columns are ``NaN`` and a warning gives the reason.
         """
-        rows = rust_module().difference_smooth_rows(
+        reply = rust_module().difference_smooth_rows(
             self._prediction_model,
             view,
             group,
@@ -774,7 +775,12 @@ class Model:
             group_means,
             None if data is None else self._table(data)[0],
         )
-        columns = {name: [row[name] for row in rows] for name in rows[0]}
+        if reply["band_missing"]:
+            emit_inference_warnings([reply["band_missing"]])
+        rows = reply["rows"]
+        columns = {
+            name: [np.nan if row[name] is None else row[name] for row in rows] for name in rows[0]
+        }
         return self._output_table(columns, "", return_type, None, None)
 
     def save(self, path: str | Path) -> None:
@@ -951,7 +957,10 @@ class Model:
         raw = rust_module().model_partial_effect(
             self._prediction_model, term, grid_matrix, int(n_points), float(level)
         )
-        return PartialEffect._from_rust(raw)
+        effect = PartialEffect._from_rust(raw)
+        if effect.band_missing:
+            emit_inference_warnings([effect.band_missing])
+        return effect
 
     def plot_terms(
         self,

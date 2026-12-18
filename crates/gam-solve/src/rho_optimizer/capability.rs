@@ -58,16 +58,7 @@ impl OuterThetaLayout {
         theta: &Array1<f64>,
         context: &str,
     ) -> Result<(), ObjectiveEvalError> {
-        if theta.len() != self.n_params {
-            return Err(ObjectiveEvalError::fatal(format!(
-                "{context}: outer theta length mismatch: got {}, expected {} (rho_dim={}, psi_dim={})",
-                theta.len(),
-                self.n_params,
-                self.rho_dim(),
-                self.psi_dim
-            )));
-        }
-        Ok::<(), _>(())
+        self.validate_shape(theta.shape(), "theta", context)
     }
 
     pub(crate) fn validate_gradient_len(
@@ -75,16 +66,7 @@ impl OuterThetaLayout {
         gradient: &Array1<f64>,
         context: &str,
     ) -> Result<(), ObjectiveEvalError> {
-        if gradient.len() != self.n_params {
-            return Err(ObjectiveEvalError::fatal(format!(
-                "{context}: outer gradient length mismatch: got {}, expected {} (rho_dim={}, psi_dim={})",
-                gradient.len(),
-                self.n_params,
-                self.rho_dim(),
-                self.psi_dim
-            )));
-        }
-        Ok::<(), _>(())
+        self.validate_shape(gradient.shape(), "gradient", context)
     }
 
     pub(crate) fn validate_hessian_shape(
@@ -92,18 +74,26 @@ impl OuterThetaLayout {
         hessian: &Array2<f64>,
         context: &str,
     ) -> Result<(), ObjectiveEvalError> {
-        if hessian.nrows() != self.n_params || hessian.ncols() != self.n_params {
-            return Err(ObjectiveEvalError::fatal(format!(
-                "{context}: outer Hessian shape mismatch: got {}x{}, expected {}x{} (rho_dim={}, psi_dim={})",
-                hessian.nrows(),
-                hessian.ncols(),
-                self.n_params,
-                self.n_params,
-                self.rho_dim(),
-                self.psi_dim
-            )));
+        self.validate_shape(hessian.shape(), "Hessian", context)
+    }
+
+    /// Every side of `shape` has one entry for each outer coordinate.
+    fn validate_shape(
+        &self,
+        shape: &[usize],
+        what: &str,
+        context: &str,
+    ) -> Result<(), ObjectiveEvalError> {
+        if shape.iter().all(|&side| side == self.n_params) {
+            return Ok(());
         }
-        Ok::<(), _>(())
+        Err(ObjectiveEvalError::fatal(format!(
+            "{context}: outer {what} has shape {shape:?}, expected {} on each side (rho_dim={}, \
+             psi_dim={})",
+            self.n_params,
+            self.rho_dim(),
+            self.psi_dim
+        )))
     }
 }
 

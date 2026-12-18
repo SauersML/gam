@@ -110,40 +110,33 @@ impl std::fmt::Display for CriterionRank {
 /// What the outer search over smoothing parameters asks of a model.
 ///
 /// - `capability()` gives the same answer at every call.
-/// - `eval()` may return no Hessian at a single trial even where `capability().hessian` is
+/// - An evaluation may return no Hessian at a single trial even where `capability().hessian` is
 ///   `Analytic`. `opt` then takes that step to first order, and nobody has to make up a Hessian.
 /// - A trial that isn't feasible is an `Err` for which `EstimationError::is_trial_point_infeasible`
 ///   is true, such as `EstimationError::TrialPointRefused`. Its reason reaches the log, and
 ///   everybody reads the variant (#2735). Any other `Err` means that the evaluation itself can't be
 ///   done; it ends all starts and is never taken for a failed trial. An infinite cost
 ///   (`OuterEval::infeasible()`) is infeasible too, but names no reason.
-/// - `eval_cost()` serves the searches that only need a value, `eval()` all others.
 /// - `reset()` brings the state back to where it was before the first start.
 pub trait OuterObjective {
     /// Declare what this objective can compute analytically.
     fn capability(&self) -> OuterCapability;
-
-    /// Evaluate cost only for cost-based optimization paths.
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError>;
-
-    /// Evaluate cost + gradient + (if capable) Hessian.
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError>;
 
     /// Evaluate with the derivatives of `order`, or more of them.
     fn eval_with_order(
         &mut self,
         rho: &Array1<f64>,
         order: OuterEvalOrder,
-    ) -> Result<OuterEval, EstimationError> {
-        match order {
-            OuterEvalOrder::Value => {
-                let cost = self.eval_cost(rho)?;
-                Ok(OuterEval::value_only(cost, rho.len(), None))
-            }
-            OuterEvalOrder::ValueAndGradient | OuterEvalOrder::ValueGradientHessian => {
-                self.eval(rho)
-            }
-        }
+    ) -> Result<OuterEval, EstimationError>;
+
+    /// The value alone.
+    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
+        Ok(self.eval_with_order(rho, OuterEvalOrder::Value)?.cost)
+    }
+
+    /// The value with every derivative that the objective declares.
+    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
+        self.eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
     }
 
     /// The criterion's limit where the strengths in `face` go to infinity (#2348).
@@ -304,14 +297,6 @@ where
 {
     fn capability(&self) -> OuterCapability {
         self.cap.clone()
-    }
-
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        Ok(self.eval_with_order(rho, OuterEvalOrder::Value)?.cost)
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        self.eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
     }
 
     fn eval_with_order(
@@ -909,17 +894,6 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
 
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
         self.inner.terminal_eval_order()
-    }
-
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        let native = self.to_native(rho);
-        self.inner.eval_cost(&native)
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        let native = self.to_native(rho);
-        let eval = self.inner.eval(&native)?;
-        Ok(self.eval_to_canonical(eval))
     }
 
     fn eval_with_order(

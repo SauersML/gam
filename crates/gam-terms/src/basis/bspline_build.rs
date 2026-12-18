@@ -885,9 +885,8 @@ pub(crate) fn ridge_on_values(
 
 /// The free directions of `primary` as orthonormal columns, `None` where there are none.
 ///
-/// A declared frame overrides the rank (#2445). The null space of a curvature is a theorem, and the
-/// penalty of a Duchon spline has a ridge of `√ε` on just those directions (gam#880, #1816). A rank
-/// would let that ridge decide, on a frame that turns with the length scale (#2444).
+/// A declared frame overrides the rank (#2445). The null space of a curvature is a theorem, and a
+/// frame found from the matrix would turn with the length scale (#2444).
 /// [`ConstructiveQuadratic::restricted`] carries the frame into every chart.
 pub(crate) fn free_functions(
     primary: &ConstructiveQuadratic,

@@ -141,14 +141,6 @@ where
         self.capability.clone()
     }
 
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        self.eval_with_order(rho, OuterEvalOrder::Value).map(|told| told.cost)
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        self.eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
-    }
-
     fn eval_with_order(
         &mut self,
         rho: &Array1<f64>,
@@ -207,7 +199,7 @@ pub(crate) fn first_order_bridge(
         layout: OuterThetaLayout::new(n_params, 0),
         first_order_evals: 0,
         last_value_grad_rho: None,
-        value_probe_cache: Vec::new(),
+        last_refusal: None,
         cost_stall: None,
         cost_stall_bounds: None,
         accepted_steps: Arc::default(),
@@ -256,10 +248,8 @@ pub(crate) fn guarded_bridge<'a>(
 
 /// Report the trial just evaluated as accepted, as [`OuterAcceptObserver`] does (#3017), by a step
 /// whose model predicted no decrease (#3018).
-pub(crate) fn report_accepted_trial_3017(ledger: &AcceptedStepLedger, iter: usize) {
+pub(crate) fn report_accepted_trial_3017(ledger: &AcceptedStepLedger) {
     ledger.push(AcceptedOuterStep {
-        iter,
-        step_norm: 0.0,
         actual_decrease: 0.0,
         predicted_decrease: 0.0,
     });
@@ -271,10 +261,9 @@ pub(crate) fn eval_accepted_hessian_3017(
     bridge: &mut OuterSecondOrderBridge<'_>,
     ledger: &AcceptedStepLedger,
     x: &Array1<f64>,
-    iter: usize,
 ) -> Result<SecondOrderSample, ObjectiveEvalError> {
     let sample = SecondOrderObjective::eval_hessian(bridge, x)?;
-    report_accepted_trial_3017(ledger, iter);
+    report_accepted_trial_3017(ledger);
     bridge.settle_pending_trial().map_or(Ok(sample), Err)
 }
 

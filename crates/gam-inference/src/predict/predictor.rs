@@ -16,7 +16,10 @@ use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::ConstrainedProjectionLaw;
 use gam_solve::model_types::UnifiedFitResult;
-use gam_solve::quadrature::{GhqValue, QuadratureContext, normal_expectation_2d_projected_result};
+use gam_solve::quadrature::{
+    GhqValue, QuadratureContext, normal_expectation_2d_projected_result,
+    normal_expectation_nd_adaptive_result,
+};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
@@ -277,6 +280,31 @@ pub(crate) fn bivariate_expectations<R: GhqValue + Send>(
             [first[row], second[row]],
             from_fn(|a| from_fn(|b| joint[a][b][row])),
             |a, b| integrand(row, a, b),
+        )
+    })
+}
+
+/// [`bivariate_expectations`] where the expectation over the first predictor is known in closed
+/// form: `given(row, b, m, sd)` is `E[f(a, b) | b]` with `a | b ~ N(m, sd²)`.
+pub(crate) fn expectations_given_second(
+    covariance: &PredictionCovarianceBackend<'_>,
+    centres: [&Array1<f64>; 2],
+    gradients: impl Fn(Range<usize>) -> Result<[Array2<f64>; 2], EstimationError> + Sync,
+    given: impl Fn(usize, f64, f64, f64) -> Result<f64, EstimationError> + Sync,
+) -> Result<Vec<f64>, EstimationError> {
+    let [first, second] = centres;
+    let joint = rowwise_covariances(&[covariance], first.len(), gradients)?.swap_remove(0);
+    over_rows(first.len(), |row| {
+        let (cross, spread) = (joint[0][1][row], joint[1][1][row]);
+        // A second predictor that is certain says nothing about the first.
+        let slope = if spread > 0.0 { cross / spread } else { 0.0 };
+        let sd = (joint[0][0][row] - slope * cross).max(0.0).sqrt();
+        normal_expectation_nd_adaptive_result(
+            &QUADRATURE,
+            [second[row]],
+            [[spread]],
+            51,
+            |[b]| given(row, b, first[row] + slope * (b - second[row]), sd),
         )
     })
 }

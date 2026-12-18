@@ -11,8 +11,8 @@ use crate::custom_family::options::{
 use crate::custom_family::psi_design::{CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
-    BlockWorkingSet, CustomFamilyError, ExactNewtonJointPsiWorkspace, ParameterBlockSpec,
-    ParameterBlockState, PseudoLogdetMode,
+    BlockWorkingSet, CustomFamilyError, ExactNewtonJointPsiWorkspace, LinearInequalityConstraints,
+    ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -648,6 +648,58 @@ pub trait CustomFamily {
             "block linear constraints",
         );
         Ok(block_spec.linear_constraints.clone().map(ConstraintSet::Dense))
+    }
+
+    /// The inequality rows `A·β ≥ b` that read several blocks, over the coefficients of all of them
+    /// in block order. They bind beside the rows of [`Self::block_linear_constraints`], and by
+    /// default there are none.
+    ///
+    /// A family with such rows calls every block they read
+    /// [`CoefficientCoordinate::Structural`] in [`Self::block_coefficient_coordinate`], which
+    /// keeps the block at its own width. A block they don't read can have lost columns, so the
+    /// widths are those of `specs`.
+    fn joint_linear_constraints(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        assert_states_match_specs(block_states, specs, "joint linear constraints");
+        Ok(None)
+    }
+
+    /// The rate `(Ȧ, ḃ)` of the rows of [`Self::joint_linear_constraints`] along design axis
+    /// `psi_index`, counted over the whole layout, in the order of the rows. `None` says that they
+    /// do not move.
+    fn joint_linear_constraints_psi_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index: usize,
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        const CONTEXT: &str = "joint linear constraint psi derivative";
+        assert_states_match_specs(block_states, specs, CONTEXT);
+        assert_hyper_layout_matches_specs(hyper_layout, specs, CONTEXT);
+        assert_psi_index_in_layout(hyper_layout, psi_index, CONTEXT);
+        Ok(None)
+    }
+
+    /// The second derivative `(Ä, b̈)` of the same rows along a pair of design axes. `None` says
+    /// that they are affine in the two.
+    fn joint_linear_constraints_psi_second_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        const CONTEXT: &str = "joint linear constraint psi second derivative";
+        assert_states_match_specs(block_states, specs, CONTEXT);
+        assert_hyper_layout_matches_specs(hyper_layout, specs, CONTEXT);
+        assert_psi_index_in_layout(hyper_layout, psi_index_i, CONTEXT);
+        assert_psi_index_in_layout(hyper_layout, psi_index_j, CONTEXT);
+        Ok(None)
     }
 
     /// The rate of the rows of [`Self::block_linear_constraints`] along design axis `psi_index`,

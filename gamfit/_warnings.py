@@ -25,7 +25,8 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 
 
 class GamInferenceWarning(UserWarning):
-    """A fit produced a model that differs from what was literally requested.
+    """A fit produced a model that differs from what was literally requested, or a
+    curve comes without its band.
 
     Subclasses :class:`UserWarning` so it is shown by default (the whole point
     is that the adjustment must not be silent), and so callers can route it with
