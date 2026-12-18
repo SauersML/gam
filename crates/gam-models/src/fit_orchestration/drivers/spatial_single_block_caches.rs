@@ -64,19 +64,16 @@ struct SingleBlockExactJointDesignCache<'d> {
 }
 
 impl<'d> SingleBlockExactJointDesignCache<'d> {
-    fn new_with_policy(
+    fn new(
         data: ArrayView2<'d, f64>,
         spec: TermCollectionSpec,
         design: TermCollectionDesign,
         spatial_terms: Vec<usize>,
         rho_dim: usize,
         dims_per_term: Vec<usize>,
-        policy: &gam_runtime::resource::ResourcePolicy,
     ) -> Result<Self, String> {
         Ok(Self {
-            realizer: FrozenTermCollectionIncrementalRealizer::new_with_policy(
-                data, spec, design, policy,
-            )?,
+            realizer: FrozenTermCollectionIncrementalRealizer::new(data, spec, design)?,
             current_theta: None,
             memo: EvalMemo::default(),
             cached_hyper_dirs: None,

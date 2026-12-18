@@ -122,8 +122,8 @@ type StandardBaseFit = crate::fit_orchestration::drivers::FittedTermCollectionWi
 
 /// Run the base standard fit.
 ///
-/// `realized_design` is the design already realized from `request.spec`,
-/// `request.data` and `options.resource_policy`, when a caller holds one.
+/// `realized_design` is the design already realized from `request.spec` and
+/// `request.data`, when a caller holds one.
 fn fit_standard_base(
     request: &StandardFitRequest<'_>,
     mut realized_design: Option<TermCollectionDesign>,
@@ -142,10 +142,9 @@ fn fit_standard_base(
         // The labels of the priors name the penalties of the design.
         let design = match realized_design {
             Some(design) => design,
-            None => gam_terms::smooth::build_term_collection_design_with_policy(
+            None => gam_terms::smooth::build_term_collection_design(
                 request.data.view(),
                 &request.spec,
-                &options.resource_policy,
             )?,
         };
         options.rho_prior =
