@@ -1,11 +1,12 @@
-//! Fits of a few rows, and of data that break one assumption each. A refusal is a good
-//! answer to most of them; a panic or a number that is not finite never is.
+//! Fits of a few rows, and of data that break one assumption each. A refusal that names what is
+//! wrong with the data is a good answer to most of them. A panic, a number that is not finite and
+//! a search that fails never are.
 
 use crate::common::{config, dataset, eta_at, fit_standard, grid, numbers, table};
 use gam::families::fit_orchestration::WorkflowError;
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
-use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
+use gam::{ErrorCategory, FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use std::f64::consts::TAU;
 
 const MODELS: [(&str, &str); 12] = [
@@ -92,8 +93,9 @@ fn same(one: &StandardFitResult, other: &FitResult) -> bool {
     one.len() == other.len() && one.iter().zip(other).all(|(a, b)| (a - b).abs() < 1e-6)
 }
 
-/// Forty rows without a defect must be fitted. Each model must be fitted at least once, and
-/// a second fit of the same rows must be the first one.
+/// Forty rows without a defect must be fitted. Fewer rows or a defect may be refused, but only for
+/// a reason in the data or in what the formula asks of them. Each model must be fitted at least
+/// once, and a second fit of the same rows must be the first one.
 #[test]
 fn small_fits_are_finite_and_repeatable() {
     let mut faults = Vec::new();
@@ -112,12 +114,18 @@ fn small_fits_are_finite_and_repeatable() {
                 let columns = sample(family, defect, two, n, seed);
                 let one = match fit(terms, family, &columns) {
                     Ok(FitResult::Standard(one)) => one,
-                    Err(error) if n == 40 && defect == Defect::None => {
-                        faults.push(format!("{what}: refused, {error}"));
+                    Ok(_) => {
+                        faults.push(format!("{what}: not the standard fit"));
                         continue;
                     }
-                    // Fewer rows or a defect may be refused.
-                    Ok(_) | Err(_) => continue,
+                    Err(error) => {
+                        let category = error.error_category();
+                        let reason = [ErrorCategory::Data, ErrorCategory::Formula];
+                        if !reason.contains(&category) || (n == 40 && defect == Defect::None) {
+                            faults.push(format!("{what}: refused, {category:?}, {error}"));
+                        }
+                        continue;
+                    }
                 };
                 fitted += 1;
                 faults.extend(fault(&one, &columns).map(|why| format!("{what}: {why}")));
