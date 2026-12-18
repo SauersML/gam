@@ -38,17 +38,13 @@ use crate::rho_optimizer::{
 use ndarray::Array1;
 use opt::{BacktrackConfig, backtracking_line_search};
 
-/// Smallest ρ-dimension at which the per-atom decoupled EFS primary outranks
-/// the dense quasi-Newton path.
+/// Smallest ρ-dimension at which the per-atom decoupled EFS primary takes over from the dense
+/// search: none.
 ///
-/// Below this the dense ARC/BFGS outer is affordable (its O(K²) Hessian is
-/// `≤ 64² = 4096` entries) and its exact second-order geometry is preferable.
-/// At or above it the dense path's per-step factorization dominates the inner
-/// solve cost, and the per-atom decoupled fixed point — one inner solve plus an
-/// embarrassingly parallel O(K) step assembly — is the only path that scales to
-/// the `10^4`–`10^5` ARD-per-atom regime. The threshold is auto-derived from
-/// the coordinate count alone; there is no flag.
-pub(crate) const PER_ATOM_EFS_MIN_RHO_DIM: usize = 64;
+/// It took over at 64. In five simulated additive models with 64 to 200 strengths it gave no model:
+/// twice it stopped before an optimum and three times it was not done after four minutes. The dense
+/// search fitted four of them, the one with 64 strengths in 1 s and a Gaussian one with 200 in 9 s.
+pub(crate) const PER_ATOM_EFS_MIN_RHO_DIM: usize = usize::MAX;
 
 /// Auto-switch threshold predicate: is this problem in the frontier ρ-scaling
 /// regime where the per-atom decoupled EFS primary should take over from the
