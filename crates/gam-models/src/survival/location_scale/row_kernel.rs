@@ -2184,24 +2184,24 @@ impl SurvivalLocationScaleFamily {
             .into());
         }
 
-        let threshold_exit = self.x_threshold.to_dense_cow();
+        let threshold_exit = self.x_threshold.to_dense_arc();
         let threshold_entry = self
             .x_threshold_entry
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
+            .map(DesignMatrix::to_dense_arc);
         let threshold_deriv = self
             .x_threshold_deriv
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
-        let log_sigma_exit = self.x_log_sigma.to_dense_cow();
+            .map(DesignMatrix::to_dense_arc);
+        let log_sigma_exit = self.x_log_sigma.to_dense_arc();
         let log_sigma_entry = self
             .x_log_sigma_entry
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
+            .map(DesignMatrix::to_dense_arc);
         let log_sigma_deriv = self
             .x_log_sigma_deriv
             .as_ref()
-            .map(DesignMatrix::to_dense_cow);
+            .map(DesignMatrix::to_dense_arc);
 
         let designs: [Option<&Array2<f64>>; SLS_ROW_K] = [
             Some(&dynamic.time_jac_entry),

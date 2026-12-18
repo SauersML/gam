@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
+  prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
+  events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
+  posterior, as in every other fit with a curved mean, and the prior counts in it.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
@@ -19,6 +23,9 @@
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
+- **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
+  differ in their last digit became one group, where the same table as CSV had two. `-0.0` and `0.0` are now
+  one level.
 - **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
   web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
   In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best

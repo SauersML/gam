@@ -1155,9 +1155,7 @@ pub(super) fn should_use_sparse_native_pirls(
         return dense_reject("design_not_sparse", None);
     };
     let nnz_x = Some(x_sparse.val().len());
-    let Ok(stats) = SparsePenalizedSystemStats::new(x_sparse, &s_lambda()) else {
-        return dense_reject("sparse_stats_failed", nnz_x);
-    };
+    let stats = SparsePenalizedSystemStats::new(x_sparse, &s_lambda());
     let (path, reason) = if stats.density <= SPARSE_NATIVE_MAX_H_DENSITY {
         (PirlsLinearSolvePath::SparseNative, "sparse_native_eligible")
     } else {

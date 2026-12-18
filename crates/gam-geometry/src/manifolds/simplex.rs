@@ -33,8 +33,7 @@ pub fn closure(points: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
         if scale <= 0.0 {
             return Err("simplex rows must have positive total mass".to_string());
         }
-        // Closure is homogeneous of degree zero. Scaling first keeps a finite
-        // positive row normalizable even when its unscaled sum overflows.
+        // Scaling first keeps a row normalizable even when its plain sum overflows.
         let total = points.row(row).iter().map(|v| v / scale).sum::<f64>();
         for col in 0..d {
             out[[row, col]] = (points[[row, col]] / scale) / total;
@@ -84,8 +83,8 @@ pub fn simplex_frechet_mean(
     Ok(out)
 }
 
-/// Centered log-ratio coordinates: `clr(x)_j = ln x_j - mean_k ln x_k` after
-/// closure. Requires strictly positive compositions.
+/// Centred log-ratio coordinates `clr(x)_j = ln x_j − mean_k ln x_k`, for strictly positive
+/// compositions.
 pub fn clr(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
     validate_simplex_array(values)?;
     require_positive(values, "CLR coordinates")?;
@@ -94,8 +93,8 @@ pub fn clr(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
     for row in 0..n {
         let mut sum_log = 0.0_f64;
         for col in 0..d {
-            // The closure's common log normalizer cancels under centering.
-            // Taking logs first also preserves parts that underflow on closure.
+            // Without closure: its common factor cancels under centring, and a part that would
+            // underflow on closure keeps its digits.
             let lg = values[[row, col]].ln();
             out[[row, col]] = lg;
             sum_log += lg;

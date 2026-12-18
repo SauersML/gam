@@ -146,16 +146,6 @@ impl DesignBlock {
             }
         }
     }
-
-    /// Materialize this block as a dense (n, p_k) matrix.
-    fn to_dense(&self) -> Array2<f64> {
-        match self {
-            Self::Dense(d) => d.to_dense(),
-            Self::Sparse(s) => s.to_dense_arc().as_ref().clone(),
-            Self::RandomEffect(op) => op.to_dense(),
-            Self::Intercept(n) => Array2::ones((*n, 1)),
-        }
-    }
 }
 
 /// Horizontally-composed design operator: X = [B₀ | B₁ | … | Bₖ].
@@ -389,7 +379,7 @@ impl DenseDesignOperator for BlockDesignOperator {
     fn sparse_factor(&self) -> Option<SparseFactor> {
         let parts = self.blocks.iter().map(|block| match block {
             DesignBlock::Dense(design) => design.sparse_factor(),
-            DesignBlock::Sparse(design) => SparseFactor::sparse(design),
+            DesignBlock::Sparse(design) => Some(SparseFactor::sparse(design)),
             DesignBlock::RandomEffect(levels) => Some(SparseFactor::levels(Arc::clone(levels))),
             DesignBlock::Intercept(n) => Some(SparseFactor::ones(*n)),
         });
@@ -400,24 +390,6 @@ impl DenseDesignOperator for BlockDesignOperator {
         self.blocks.iter().fold(None, |policy, block| {
             merge_operator_materialization_policies(policy, block.materialization_policy())
         })
-    }
-
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        if weights.len() != self.n || y.len() != self.n {
-            return Err(format!(
-                "BlockDesignOperator::compute_xtwy dimension mismatch: weights={}, y={}, nrows={}",
-                weights.len(),
-                y.len(),
-                self.n
-            ));
-        }
-        certify_signed_weights("BlockDesignOperator::compute_xtwy", weights, self.n)?;
-        let mut wy = Array1::<f64>::zeros(self.n);
-        ndarray::Zip::from(&mut wy)
-            .and(weights)
-            .and(y)
-            .par_for_each(|o, &w, &yi| *o = w * yi);
-        Ok(self.apply_transpose(&wy))
     }
 
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
@@ -489,14 +461,6 @@ impl DenseDesignOperator for BlockDesignOperator {
             block.row_chunk_into(rows.clone(), out.slice_mut(s![.., self.columns(idx)]))?;
         }
         Ok(())
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.n, self.total_cols));
-        for (idx, block) in self.blocks.iter().enumerate() {
-            out.slice_mut(s![.., self.columns(idx)]).assign(&block.to_dense());
-        }
-        out
     }
 }
 

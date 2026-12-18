@@ -4587,16 +4587,8 @@ pub(crate) fn build_tensor_bspline_basis(
         Some(margins) => DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
             tensor_product_design_from_sparse_marginals(&margins)?,
         )),
-        None => {
-            let margins = marginal_designs
-                .iter()
-                .map(|margin| Arc::new(margin.to_dense()))
-                .collect();
-            let operator = TensorProductDesignOperator::new(margins).map_err(|e| {
-                BasisError::InvalidInput(format!("TensorProductDesignOperator build failed: {e}"))
-            })?;
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator)))
-        }
+        None => tensor_product_design(marginal_designs.clone())
+            .map_err(|error| BasisError::InvalidInput(format!("tensor product design: {error}")))?,
     };
     let mut candidates = Vec::<PenaltyCandidate>::new();
     if marginal_function_grams.len() != marginalnum_basis.len() {

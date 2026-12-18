@@ -2,10 +2,11 @@
 //!
 //! The formula surface accepts exactly one spelling for each smooth type,
 //! option key, option value and term function. The tables below list the
-//! other spellings that once meant the same thing, each paired with its
-//! canonical spelling. They are not accepted: parsing refuses them with an
-//! error that names the canonical spelling, so a user who types one learns
-//! the single supported form instead of getting a silent alias.
+//! other spellings that once meant the same thing, or mean it in mgcv or
+//! pyGAM, each paired with its canonical spelling. They are not accepted:
+//! parsing refuses them with an error that names the canonical spelling, so a
+//! user who types one learns the single supported form instead of getting a
+//! silent alias.
 
 use std::collections::BTreeMap;
 
@@ -67,6 +68,9 @@ pub(crate) const SMOOTH_OPTION_KEYS: &[RemovedSpelling] = &[
     ("l_max", "lmax"),
     ("p", "power"),
     ("nullspace_order", "order"),
+    ("n_splines", "k"),
+    ("spline_order", "degree"),
+    ("constraints", "shape"),
 ];
 
 /// Smooth options that said in two keys, or for one end, what other options say,
@@ -78,6 +82,21 @@ const REPLACED_SMOOTH_OPTIONS: &[(&[&str], &str)] = &[
     ),
     (&["side"], "use `bc_left` or `bc_right`"),
     (&["units"], "angles are in degrees unless radians=true"),
+    (
+        &["sp", "fx", "lam"],
+        "REML chooses how smooth every term is; k= limits how far it can bend",
+    ),
+    (
+        &["d"],
+        "every margin of te() has one variable; duchon(x, y, t, scale_dims=true) takes them \
+         together and learns how much each one matters",
+    ),
+    (
+        &["pc"],
+        "a curve averages to zero over the rows; bc_left=anchored or bc_right=anchored fixes \
+         it at one end",
+    ),
+    (&["xt"], "write the options of a basis in the term itself"),
     (
         &["id"],
         "every smooth has its own smoothing parameters; s(x, g, bs=\"fs\") shares them between \
@@ -267,6 +286,12 @@ mod tests {
                  starts, e.g. period=24, origin=0",
             ),
             (&[("side", "left")], "unknown option `side` in s(); use `bc_left` or `bc_right`"),
+            (&[("n_splines", "20")], "unknown option `n_splines` in s(); use `k`"),
+            (
+                &[("fx", "true")],
+                "unknown option `fx` in s(); REML chooses how smooth every term is; k= limits how \
+                 far it can bend",
+            ),
             (
                 &[("id", "1")],
                 "unknown option `id` in s(); every smooth has its own smoothing parameters; \

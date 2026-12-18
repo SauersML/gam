@@ -1,32 +1,28 @@
-//! The bivariate standard normal distribution function
-//! `Φ₂(h, k; ρ) = P(X ≤ h, Y ≤ k)`, for standard normal `X, Y` with correlation
-//! `ρ`, together with its analytic partials (#2946).
+//! The bivariate standard normal distribution function `Φ₂(h, k; ρ) = P(X ≤ h, Y ≤ k)`, for
+//! standard normal `X, Y` with correlation `ρ`, and its analytic partials (#2946).
 //!
-//! # One route
-//!
-//! Every value of `Φ₂` comes from the apex tree of `apex_form` (#3158, #3253): exact branches for infinite bounds and
-//! `ρ ∈ {−1, 0, 1}`, then an exact reduction onto leaves `Φ₂ = c·φ₂·K` whose integrands never cancel. Each value
-//! carries an a-priori bound on its error at the computed arguments, so [`bivariate_normal_cdf`],
-//! [`bivariate_normal_cdf_with_complement`] and [`bivariate_normal_interval_probability`] all return a
-//! [`BoundedProbability`].
+//! Every value of `Φ₂` comes from the apex tree of `apex_form` (#3158, #3253): exact branches
+//! for infinite bounds and `ρ ∈ {−1, 0, 1}`, then an exact reduction onto leaves `Φ₂ = c·φ₂·K`
+//! whose integrands never cancel.
 //!
 //! # Contract
 //!
-//! - **Error bound.** The bound scales with the value however small it is (#3226). The tree's `exp`, Mills-ratio and
-//!   `Φ` contracts, and the one difference it takes, at `ρ > 0` with its minuend below twice the value, are stated in
-//!   `apex_form`. [`BivariateNormalPartials`] carries a per-evaluation rounding bound next to each partial. Neither
-//!   includes the caller's own argument error.
-//! - **Rounding model.** Under round-to-nearest every `+ − × ÷ √` errs by at most `u = ε/2` of its result. The
-//!   partials add one ulp, `2u`, per libm `exp` or `erfc`, which is assumed of the platform's libm. A count of `k`
-//!   rounded operations is carried as Wilkinson's `γ_k` ([`accumulation_growth`]), which sits above the first-order
-//!   `k·u` and agrees with it to `O(u²)`.
-//! - **Exact branches.** Infinite bounds and `ρ ∈ {−1, 0, 1}` are exact special cases.
-//! - **Correlation input.** A caller who resolves `1 − ρ²` more finely than `ρ` passes it to the `_with_complement`
-//!   entry points. Every `1 ∓ ρ` is then derived from it, and the input conditioning `φ₂·δρ` of a rounded `ρ`
-//!   near `±1` never enters. From `ρ` alone, `1 − ρ² = (1 − ρ)(1 + ρ)` is formed in binary64, and the bound charges
-//!   that rounding.
-//! - **Projection.** Every result is projected onto `[0, 1]`, which contains the truth, so the projection never
-//!   increases the error.
+//! - **Error bound.** Each value carries an a-priori bound on its error at the computed
+//!   arguments ([`BoundedProbability`]), which scales with the value however small it is
+//!   (#3226). The tree's `exp`, Mills-ratio and `Φ` contracts, and the one difference it takes,
+//!   at `ρ > 0` with its minuend below twice the value, are stated in `apex_form`.
+//!   [`BivariateNormalPartials`] carries a rounding bound next to each partial. Neither includes
+//!   the caller's own argument error.
+//! - **Rounding model.** Under round-to-nearest every `+ − × ÷ √` errs by at most `u = ε/2` of
+//!   its result. The partials add one ulp, `2u`, per libm `exp` or `erfc`, which is assumed of
+//!   the platform's libm. A count of `k` rounded operations is carried as Wilkinson's `γ_k`
+//!   ([`accumulation_growth`]).
+//! - **Correlation input.** A caller who resolves `1 − ρ²` more finely than `ρ` passes it to the
+//!   `_with_complement` entry points. Every `1 ∓ ρ` is then derived from it, and the input
+//!   conditioning `φ₂·δρ` of a rounded `ρ` near `±1` never enters. From `ρ` alone,
+//!   `1 − ρ² = (1 − ρ)(1 + ρ)` is formed in binary64, and the bound charges that rounding.
+//! - **Projection.** Every result is projected onto `[0, 1]`, which contains the truth, so the
+//!   projection never increases the error.
 
 mod apex_form;
 
@@ -79,20 +75,22 @@ impl From<BivariateNormalError> for String {
     }
 }
 
-/// The analytic partials of `Φ₂(h, k; ρ)`, each with a first-order bound on its absolute rounding at the computed
-/// arguments. The model is the module's (Contract), and the caller's argument error is not included.
+/// The analytic partials of `Φ₂(h, k; ρ)`, each with a first-order bound on its absolute rounding
+/// at the computed arguments (module docs, Contract).
 /// - `∂_h Φ₂ = φ(h) Φ(t)`, with `t = (k − ρh)/√(1 − ρ²)`, and symmetrically for `k`.
-///   - The numerator `(k − h) + h(1 − ρ)` errs by `u|num| + u|k − h| + 3u|h(1 − ρ)|`, and `√(1 − ρ²)` by `3u`. So `t`
-///     errs by at most `6u|t| + 4u|h|√((1 − ρ)/(1 + ρ)) ≤ 6u|t| + 4u|h|` (mirrored for `ρ < 0`).
+///   - The numerator `(k − h) + h(1 − ρ)` errs by `u|num| + u|k − h| + 3u|h(1 − ρ)|`, and
+///     `√(1 − ρ²)` by `3u`. So `t` errs by at most
+///     `6u|t| + 4u|h|√((1 − ρ)/(1 + ρ)) ≤ 6u|t| + 4u|h|` (mirrored for `ρ < 0`).
 ///   - `Φ(t)` adds `2uΦ + 2u|t|φ(t)`, `φ(h)` adds `5u` of itself and the product `u`.
-///   - The bound is `u·(8 ∂_hΦ₂ + φ(h)·φ(t)·(8|t| + 4|h|√((1 − ρ)/(1 + ρ))))`, with the computed `φ(t)`. It scales with the
-///     partial: for `t ≤ 0` it is at most `u·(8 + (|t| + 1)(8|t| + 4|h|))` of it, because `φ(t)/Φ(t) ≤ |t| + 1` there.
+///   - The bound is `u·(8 ∂_hΦ₂ + φ(h)·φ(t)·(8|t| + 4|h|√((1 − ρ)/(1 + ρ))))`, with the computed
+///     `φ(t)`. It scales with the partial: for `t ≤ 0` it is at most
+///     `u·(8 + (|t| + 1)(8|t| + 4|h|))` of it, because `φ(t)/Φ(t) ≤ |t| + 1` there.
 /// - `∂_ρ Φ₂ = φ₂(h, k; ρ) = exp(−E)/(2π√(1 − ρ²))` (Plackett).
-///   - The exponent `E = a/(1 − ρ²) + b/(1 ± ρ)` errs by `8uE`: `a` by `3u`, `b` by `u`, `1 − ρ²` by `3u`, the factor
-///     by `2u`, the quotients and the addition.
+///   - The exponent `E = a/(1 − ρ²) + b/(1 ± ρ)` errs by `8uE`: `a` by `3u`, `b` by `u`, `1 − ρ²`
+///     by `3u`, the factor by `2u`, the quotients and the addition.
 ///   - `exp` adds `2u`, the scale `4.5u` and the division `u`, so the bound is `u·φ₂·(8 + 8E)`.
-/// - Gradual underflow quantizes a result by at most the smallest subnormal `2^−1074`, and a vanished `exp(−E)` by that
-///   over the scale. Each bound adds it.
+/// - Gradual underflow quantizes a result by at most the smallest subnormal `2^−1074`, and a
+///   vanished `exp(−E)` by that over the scale. Each bound adds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BivariateNormalPartials {
     pub d_h: f64,
@@ -128,15 +126,15 @@ fn validate_complement(complement: f64) -> Result<(), BivariateNormalError> {
     Ok(())
 }
 
-/// A correlation with its singular factors `1 − ρ` and `1 + ρ`, their product `1 − ρ²`, and a bound on that product's
-/// relative error against `1 − ρ²` at the stored `ρ`.
+/// A correlation with its singular factors `1 − ρ` and `1 + ρ`, their product `1 − ρ²`, and a
+/// bound on that product's relative error against `1 − ρ²` at the stored `ρ`.
 ///
-/// - From `ρ` alone, each factor is formed directly, and is exact near its own singular end. The product rounds three
-///   times: `(1 − ρ)(1 + ρ)` is within `γ₃` of `1 − ρ²`.
-/// - From a caller's `1 − ρ²`, the product is the caller's value itself, taken as exact, and the vanishing factor is
-///   `(1 − ρ²)/(1 + |ρ|)`. So a correlation that rounds to `±1` still carries the complement the caller resolved. A
-///   complement whose vanishing factor underflows, such as the smallest subnormal at `|ρ| = 1`, keeps a nonzero
-///   determinant instead of collapsing to `0·2`.
+/// - From `ρ` alone, each factor is formed directly, and is exact near its own singular end. The
+///   product rounds three times: `(1 − ρ)(1 + ρ)` is within `γ₃` of `1 − ρ²`.
+/// - From a caller's `1 − ρ²`, the product is the caller's value, taken as exact, and the
+///   vanishing factor is `(1 − ρ²)/(1 + |ρ|)`. So a correlation that rounds to `±1` keeps the
+///   complement the caller resolved. A complement whose vanishing factor underflows, such as the
+///   smallest subnormal at `|ρ| = 1`, keeps a nonzero determinant instead of `0·2`.
 #[derive(Clone, Copy)]
 struct Correlation {
     rho: f64,
@@ -185,19 +183,19 @@ impl Correlation {
     }
 }
 
-/// `Φ₂(h, k; ρ) = P(X ≤ h, Y ≤ k)` through the apex tree, with a bound on its error at the computed arguments. Bounds
-/// may be infinite, and `ρ ∈ [−1, 1]`. The bound charges the rounding of `1 − ρ²` formed from `ρ` (module docs).
+/// `Φ₂(h, k; ρ) = P(X ≤ h, Y ≤ k)`, with a bound on its error at the computed arguments, which
+/// charges the rounding of `1 − ρ²` formed from `ρ`. Bounds may be infinite, and `ρ ∈ [−1, 1]`.
 pub fn bivariate_normal_cdf(h: f64, k: f64, rho: f64) -> Result<BoundedProbability, BivariateNormalError> {
     validate(&[("h", h), ("k", k)], rho)?;
     Ok(apex_form::orthant(h, k, Correlation::from_rho(rho)))
 }
 
-/// `Φ₂(h, k; ρ)` for a caller who resolves `1 − ρ²` more finely than `ρ` itself, such as `Δ/(AB)` with
-/// `Δ = AB − r²` formed by fma, through the apex tree, with a bound on its error at the computed arguments.
+/// [`bivariate_normal_cdf`] for a caller who resolves `1 − ρ²` more finely than `ρ` itself, such
+/// as `Δ/(AB)` with `Δ = AB − r²` formed by fma.
 ///
-/// Every `1 ∓ ρ` is derived from `complement`, so a correlation rounded to `±1` keeps the complement's digits.
-/// `complement == 0` selects the singular branch by the sign of `ρ`. `complement` must be `1 − ρ²` of the same
-/// correlation, to rounding: the bound takes it as exact and does not include the caller's argument error.
+/// `complement == 0` selects the singular branch by the sign of `ρ`. `complement` must be
+/// `1 − ρ²` of the same correlation, to rounding: the bound takes it as exact and does not
+/// include the caller's argument error.
 pub fn bivariate_normal_cdf_with_complement(
     h: f64,
     k: f64,
@@ -215,10 +213,10 @@ pub fn bivariate_normal_cdf_with_complement(
 
 /// `P(X ≤ h, lower ≤ Y ≤ upper)`, with a bound on its error at the computed arguments.
 ///
-/// A finite interval is a difference of two orthants of the apex tree taken on the tail side of zero: the reflection
-/// `Y → −Y` when `lower ≥ 0`. So a small interval in the upper tail keeps its mass instead of being subtracted from
-/// `Φ(h)`. A half-infinite interval is one orthant, with the bound of [`bivariate_normal_cdf`]. A difference's bound is
-/// the sum of its orthants' plus the subtraction's rounding.
+/// A finite interval is a difference of two orthants taken on the tail side of zero, by the
+/// reflection `Y → −Y` when `lower ≥ 0`. So a small interval in the upper tail keeps its mass
+/// instead of being subtracted from `Φ(h)`. Its bound is the sum of its orthants' plus the
+/// subtraction's rounding. A half-infinite interval is one orthant.
 pub fn bivariate_normal_interval_probability(
     h: f64,
     lower: f64,
@@ -258,9 +256,9 @@ pub fn bivariate_normal_interval_probability(
     })
 }
 
-/// `φ₂(h, k; ρ)` for `|ρ| < 1`, with its rounding bound (derived at [`BivariateNormalPartials`]). The quadratic
-/// form is carried with non-negative terms, `a = (|h| − |k|)²/2` over `1 − ρ²` and `b = |hk|` over `1 + σρ`, with
-/// `σ = sign(hk)`, so it never cancels and never forms `∞ − ∞`.
+/// `φ₂(h, k; ρ)` for `|ρ| < 1`, with its rounding bound (derived at [`BivariateNormalPartials`]).
+/// The quadratic form is carried with non-negative terms, `a = (|h| − |k|)²/2` over `1 − ρ²` and
+/// `b = |hk|` over `1 + σρ`, with `σ = sign(hk)`, so it never cancels and never forms `∞ − ∞`.
 fn density(h: f64, k: f64, correlation: Correlation) -> (f64, f64) {
     if h.is_infinite() || k.is_infinite() {
         return (0.0, 0.0);
@@ -277,7 +275,8 @@ fn density(h: f64, k: f64, correlation: Correlation) -> (f64, f64) {
     let exponent = a / determinant + b / signed_factor;
     let scale = 2.0 * PI * determinant.sqrt();
     let value = (-exponent).exp() / scale;
-    // A positive value has a finite exponent. A vanished one errs by at most the smallest subnormal over the scale.
+    // A positive value has a finite exponent. A vanished one errs by at most the smallest
+    // subnormal over the scale.
     let relative = if value > 0.0 {
         accumulation_growth(8) * value * (1.0 + exponent)
     } else {
@@ -286,8 +285,9 @@ fn density(h: f64, k: f64, correlation: Correlation) -> (f64, f64) {
     (value, relative + SMALLEST_SUBNORMAL * (1.0 + scale.recip()))
 }
 
-/// `φ(x) Φ((y − ρx)/√(1 − ρ²))`. The numerator is `(y − x) + x(1 − ρ)` for `ρ ≥ 0` and `(y + x) − x(1 + ρ)`
-/// for `ρ < 0`, so it keeps its digits as `|ρ| → 1`. Its rounding bound is derived at [`BivariateNormalPartials`].
+/// `φ(x) Φ((y − ρx)/√(1 − ρ²))` with its rounding bound (derived at [`BivariateNormalPartials`]).
+/// The numerator is `(y − x) + x(1 − ρ)` for `ρ ≥ 0` and `(y + x) − x(1 + ρ)` for `ρ < 0`, so it
+/// keeps its digits as `|ρ| → 1`.
 fn conditional_partial(x: f64, y: f64, correlation: Correlation) -> (f64, f64) {
     let weight = normal_pdf(x);
     if weight == 0.0 {
@@ -300,7 +300,8 @@ fn conditional_partial(x: f64, y: f64, correlation: Correlation) -> (f64, f64) {
     };
     let t = numerator / correlation.complement().sqrt();
     let value = weight * normal_cdf(t);
-    // `Φ(t)` moves by `φ(t)` per unit of the argument's rounding. An infinite argument gives `Φ` exactly.
+    // `Φ(t)` moves by `φ(t)` per unit of the argument's rounding. An infinite argument gives
+    // `Φ` exactly.
     let argument = if t.is_finite() {
         let (near, far) = if correlation.rho >= 0.0 {
             (correlation.one_minus, correlation.one_plus)

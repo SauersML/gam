@@ -47,16 +47,12 @@ impl SchemaColumn {
             .collect()
     }
 
-    /// The source label of one present encoded cell of this column: the level
-    /// name of a categorical code, `"0"`/`"1"` for a binary cell, the value
-    /// itself for a continuous one.
+    /// The source label of one present encoded cell: the level name of a categorical code,
+    /// `"0"`/`"1"` for a binary cell, the value itself for a continuous one.
     ///
-    /// Generic ingestion keeps an absent categorical or binary cell as NaN
-    /// because it cannot know whether the model consumes the column, and an
-    /// unseen level can be encoded one past the last level. Neither names a
-    /// label, so both are refused with the column and 1-based row instead of
-    /// being cast: `NaN as usize` is `0`, which relabels a missing cell as
-    /// the column's first level.
+    /// An absent cell is NaN, and an unseen level can be encoded one past the last one. Neither
+    /// names a label, so both are refused with the column and 1-based row: `NaN as usize` is `0`,
+    /// which would make a missing cell the column's first level.
     pub fn present_cell_label(&self, value: f64, row: usize) -> Result<String, String> {
         let row = row + 1;
         if !value.is_finite() {
@@ -192,29 +188,19 @@ impl EncodedDataset {
         Ok(())
     }
 
-    /// Validate the table at the common formula-fit boundary.
+    /// Validate the table a fit is about to read. It sits below the formula, where library, CLI
+    /// and Python fits all pass, so they refuse the same tables.
     ///
-    /// This deliberately lives below formula materialization: library, CLI,
-    /// and Python fits all carry an `EncodedDataset` through that seam, so a
-    /// degenerate design can never acquire frontend-specific behaviour.
+    /// The checks of the table (columns, duplicate names, rows, width) cover all of it. The checks
+    /// of a column (a factor with fewer than two levels, a single non-missing value, a non-finite
+    /// cell) cover only `consumed`, the columns the fit reads: another column cannot block a fit.
     ///
-    /// The table-level checks (columns, duplicate names, observations, width)
-    /// cover the whole table. The column checks (a factor with fewer than two
-    /// levels, a single non-missing value, a non-finite cell) cover only
-    /// `consumed`, the columns the fit reads (`fit_required_columns`): a column
-    /// no term, response, weight or offset reads cannot refuse, change or block
-    /// a fit, just as `gam fit` never loads it.
+    /// A missing value in a consumed column is an error with the column and 1-based row, as in
+    /// scikit-learn. Dropping the row silently would change which observations the fit describes.
     ///
-    /// Missing values are rejected, not dropped: a NaN or infinite cell in a
-    /// consumed column is an error naming the column and its 1-based row, the
-    /// same policy scikit-learn applies. Silently dropping rows would change
-    /// which observations the fit describes without the caller saying so.
-    ///
-    /// Constancy is NOT a boundary rule: a constant column is legitimate input
-    /// for many designs (an all-zero left-truncation entry time, an event
-    /// indicator, a scalar term the model prunes) and the layers that judge it
-    /// carry the specific message (an all-zero count response, #2255; a
-    /// constant calibrated score column in a marginal-slope fit).
+    /// A constant column is NOT refused: it is legitimate in many designs (an all-zero
+    /// left-truncation entry time, an event indicator, a term the model prunes), and the layers
+    /// that judge it have the specific message (an all-zero count response, #2255).
     pub fn validate_fit_boundary(
         &self,
         consumed: &std::collections::BTreeSet<String>,
@@ -286,11 +272,8 @@ impl EncodedDataset {
             .collect()
     }
 
-    /// Per-column finite (min, max) of the training values, parallel to
-    /// `headers`. Columns with no finite values default to (0.0, 0.0) so that
-    /// downstream clipping is a no-op for them. Used to populate
-    /// `training_feature_ranges` so prediction can clip out-of-hull inputs
-    /// to the training bounding box.
+    /// Finite (min, max) of each column, parallel to `headers`, to which prediction clips its
+    /// inputs. A column without finite values gives (0.0, 0.0).
     pub fn feature_ranges(&self) -> Vec<(f64, f64)> {
         self.scan_columns(
             (f64::INFINITY, f64::NEG_INFINITY),
@@ -306,9 +289,8 @@ impl EncodedDataset {
         .collect()
     }
 
-    /// Fold each column's cells, all columns in one pass over the rows. The
-    /// rows are folded in blocks, in parallel, and the blocks joined in row
-    /// order, so the result does not depend on the number of threads.
+    /// Fold each column's cells in one pass over the rows. Blocks of rows are folded in parallel
+    /// and joined in row order, so the result does not depend on the number of threads.
     fn scan_columns<T: Clone + Send + Sync>(
         &self,
         start: T,
@@ -340,14 +322,9 @@ impl EncodedDataset {
         whole
     }
 
-    /// The table made of the rows `keep` (in that order), encoded exactly as
-    /// that sub-table would have been encoded on its own.
-    ///
-    /// Everything the encoder derives from the rows is re-derived from the kept
-    /// rows: a numeric column's kind is re-inferred (a column that is binary on
-    /// the kept rows is `Binary`), and a categorical column keeps only the
-    /// levels a kept row carries, in canonical order, with its codes remapped.
-    /// A row absent from `keep` therefore leaves no trace in the result.
+    /// The rows `keep`, in that order, encoded as that sub-table would have been on its own: a
+    /// numeric column's kind is inferred again, and a categorical column keeps only the levels a
+    /// kept row carries, in canonical order. A row absent from `keep` leaves no trace.
     pub fn select_rows(&self, keep: &[usize]) -> Result<EncodedDataset, DataError> {
         let n = self.values.nrows();
         if let Some(&row) = keep.iter().find(|&&row| row >= n) {
@@ -416,27 +393,20 @@ impl EncodedDataset {
     }
 }
 
-/// Is this numeric cell a binary code?
+/// Whether a numeric cell is a binary code.
 ///
-/// A column is `Binary` only when every present cell is exactly `0` or `1`, and a
-/// `Binary` schema column refuses any other cell. The test is exact on purpose: a
-/// cell a rounding error away from `0` or `1` is a measurement, and typing it as an
-/// indicator would store that measurement as a code. Every front door types and
-/// checks binary cells through this one rule, so the same numbers make the same
-/// column whether they arrive as text, as Arrow, or as a NumPy matrix.
+/// The test is exact: a cell a rounding error away from `0` or `1` is a measurement, and an
+/// indicator would store it as a code. Every reader types and checks binary cells through this
+/// rule, so the same numbers make the same column as text, as Arrow, or as a NumPy matrix.
 pub fn is_binary_value(value: f64) -> bool {
     value == 0.0 || value == 1.0
 }
 
-/// The kind of a numeric column read from an in-memory matrix: `Binary` when it
-/// holds at least one value and every value [`is_binary_value`], otherwise
-/// `Continuous`.
+/// The kind of a numeric column: `Binary` when it holds a finite value and each of them
+/// [`is_binary_value`], otherwise `Continuous`.
 ///
-/// A non-finite cell is a missing value, not a measurement, so it neither
-/// makes nor breaks a binary column. This is the rule the text and Arrow
-/// encoders apply (they skip missing cells and require one observed value), so
-/// `[0, 1, NaN]` is `Binary` whether it arrives as a CSV, an Arrow table or a
-/// NumPy vector.
+/// A non-finite cell is a missing value, so `[0, 1, NaN]` is `Binary`, as in the text and Arrow
+/// readers.
 pub fn infer_numeric_column_kind(values: impl IntoIterator<Item = f64>) -> ColumnKindTag {
     let mut observed = false;
     for value in values.into_iter().filter(|value| value.is_finite()) {
@@ -452,20 +422,15 @@ pub fn infer_numeric_column_kind(values: impl IntoIterator<Item = f64>) -> Colum
     }
 }
 
-/// Re-encode an already-typed table against a frozen training schema.
+/// Encode an already-typed table (Parquet here, Arrow and NumPy through gam-pyffi) against a
+/// training schema. The caller has selected the columns the model reads.
 ///
-/// This is the one projection for tables that arrive typed: Parquet files here,
-/// and Arrow and NumPy tables through gam-pyffi. The caller selects the columns
-/// the model consumes, so every cell here is one the model will read. A column
-/// the schema names takes the schema's kind. A string column cannot fill a
-/// numeric schema column, and a numeric column cannot fill a categorical one. A
-/// numeric column refuses a missing or non-finite cell, naming the row and the
-/// column, as the delimited reader refuses a literal `nan` or `inf`. A binary
-/// column also refuses a value that is not [`is_binary_value`]. A categorical
-/// column is re-coded by level label onto the training levels; a label the
-/// training data never had, or a missing label, takes the policy's unseen code
-/// or is refused, because a missing label is not a level. A column the schema
-/// does not name keeps its inferred kind.
+/// A column the schema names takes the schema's kind; another keeps its inferred kind.
+/// * Text cannot fill a numeric column, nor numbers a categorical one.
+/// * A numeric column refuses a missing or non-finite cell, as the delimited reader refuses a
+///   literal `nan` or `inf`, and a binary one also a value that is not [`is_binary_value`].
+/// * A categorical column is coded by label onto the training levels. A label the training data
+///   never had, or a missing one, takes the policy's unseen code or is refused.
 pub fn project_encoded_to_schema(
     inferred: EncodedDataset,
     schema: &DataSchema,

@@ -1,124 +1,93 @@
-//! Host-wide memory pool: one [`MemoryGovernor`](crate::resource::MemoryGovernor)
-//! budget shared by every gam process of one user on a host that has no binding
-//! cgroup ceiling.
+//! Host-wide memory pool: one [`MemoryGovernor`](crate::resource::MemoryGovernor) budget
+//! shared by every gam process of one user on a host without a binding cgroup limit.
 //!
 //! # Why
 //!
-//! The governor's budget is 3/4 of this process's stationary *capacity*, not of
-//! free memory, so that a reservation verdict never depends on what the rest of
-//! the box is doing (#2684, #2702). Under a job scheduler that is exactly right:
-//! the job's cgroup hard limit is the capacity, and the cgroup bounds the *sum*
-//! of every process in the job. With no cgroup ceiling (macOS always, bare Linux
-//! workstations) capacity is the whole host, and nothing bounds the sum: each
-//! of N parallel processes (nextest runs up to `num_cpus` test binaries) may
-//! reserve 3/4 of RAM. Measured: three test processes on a 64 GiB Mac held
-//! 8.1 + 5.5 + 4.2 GB beside a build and the machine froze.
+//! The governor's budget is 3/4 of the process's *capacity*, not of free memory, so that a
+//! verdict never depends on what else the machine is doing (#2684, #2702). Under a job
+//! scheduler the cgroup limit is the capacity, and it bounds the *sum* of the job's processes.
+//! Without a cgroup limit (macOS always, bare Linux workstations) capacity is the whole host
+//! and nothing bounds the sum: each of N parallel processes may reserve 3/4 of RAM, and a few
+//! of them freeze the machine.
 //!
 //! # What
 //!
-//! When capacity is the host's own total, the governor keeps its per-process
-//! ledger (which alone decides verdicts, exactly as before) and additionally
-//! *covers* its live reservations with a lease on one pool shared by all gam
-//! processes of the user: the same 3/4-of-capacity budget, held in a small JSON
-//! ledger next to an OS file lock in the user's runtime/temp directory. Each
-//! holder record is `(pid, start time, ticket, held, pending, label)`.
+//! The governor keeps its per-process ledger, which alone decides verdicts, and *covers* its
+//! live reservations with a lease on one pool of the same size: a small JSON ledger beside an
+//! OS file lock in the user's temp directory.
 //!
-//! * **Verdicts do not move (#2702).** A request is refused iff this process's
-//!   own live reservations plus the request exceed the budget — the per-process
-//!   ledger's verdict, computed before the pool is consulted. An admissible
-//!   request therefore fits an *empty* pool (the lease target is clamped to the
-//!   budget), and if the pool is currently full it **waits** instead of being
-//!   refused. Neighbours change only when a reservation is granted, never
-//!   whether.
-//! * **Order, not timeouts (SPEC 20).** A process entry gets a monotone ticket
-//!   when it first holds or waits, and keeps it until it holds nothing and waits
-//!   for nothing. A request is granted by fit only if it also leaves room for
-//!   every *more senior* waiter's pending bytes (conservative backfill), so a
-//!   large senior request cannot be starved by a stream of small junior ones.
-//!   One quantum (1/1024 of the budget) per process is outside this order and
-//!   always granted: a small process never waits behind a large request.
-//!   Nothing sleeps or polls: a waiter blocks on its own datagram "bell",
-//!   which every transaction that changes the ledger rings for every other
-//!   waiter, and which a watcher thread rings when a holder the waiter is
-//!   stuck behind ends its record or dies. A waiter asks once more after it has
-//!   bound its bell, so no ring that could admit it is lost.
-//! * **Optional memory never waits.** A cache entry or an idle scratch buffer is
-//!   kept only if the pool and the host have room for it at once.
-//! * **Other programs count too.** The budget is a share of the host's capacity,
-//!   part of which other programs may be using. A request the pool admits still
-//!   waits while the host has fewer bytes free than it asks for, but only as long
-//!   as running gam processes hold enough to make up the difference. Memory of
-//!   other programs is never waited for: no gam process can release it, so such a
-//!   wait might never end. The waiter asks again whenever a gam process changes
-//!   what it holds.
-//! * **Crashed holders are reclaimed.** A process holds an exclusive OS lock
-//!   on its own presence file (named by pid *and* start time) for as long as
-//!   its record exists. The kernel drops that lock when the process dies, so
-//!   whenever a request does not fit, a record whose presence lock can be
-//!   taken shared is dead and is removed; a recycled pid has another start
-//!   time, hence another presence file, and never inherits a dead holder's
-//!   bytes. The ledger lock is the same kind of lock, so a crash never wedges
-//!   the ledger either. Unix only (the bell is a Unix datagram socket);
-//!   elsewhere the governor stays process-local.
+//! * **Verdicts do not move (#2702).** A request is refused iff this process's own live
+//!   reservations plus the request exceed the budget. An admissible request therefore fits an
+//!   *empty* pool (the lease target is clamped to the budget), and if the pool is full it
+//!   **waits**. Neighbours change when a reservation is granted, never whether.
+//! * **Order, not timeouts (SPEC 20).** A process gets a monotone ticket when it first holds or
+//!   waits, and keeps it until it does neither. A request is granted by fit only if it also
+//!   leaves room for the pending bytes of every *more senior* waiter, so small junior requests
+//!   cannot starve a large senior one. One quantum (1/1024 of the budget) per process is outside
+//!   this order and always granted: a small process never waits behind a large request.
+//! * **Nothing polls.** A waiter blocks on its own datagram "bell". Every transaction that
+//!   changes the ledger rings every other waiter, and a watcher thread rings when a holder ends
+//!   its record or dies. A waiter asks once more after it has bound its bell, so no ring that
+//!   could admit it is lost.
+//! * **Optional memory never waits.** A cache entry or an idle scratch buffer is kept only if
+//!   the pool and the host have room for it at once.
+//! * **Other programs count too.** A request the pool admits still waits while the host has
+//!   fewer bytes free than it asks for, but only as long as running gam processes hold enough to
+//!   make up the difference. Memory of other programs is never waited for: no gam process can
+//!   release it, so the wait might never end.
+//! * **Crashed holders are reclaimed.** A process holds an exclusive OS lock on its presence
+//!   file, named by pid *and* start time, for as long as its record exists. The kernel drops the
+//!   lock when the process dies, so whenever a request does not fit, a record whose presence
+//!   lock can be taken shared is dead and is removed. A recycled pid has another start time and
+//!   never inherits a dead holder's bytes. The ledger lock is of the same kind, so a crash never
+//!   wedges the ledger. Unix only (the bell is a Unix datagram socket); elsewhere the governor
+//!   stays process-local.
 //!
 //! # Deadlock freedom
 //!
-//! Waiting while holding is the Coffman condition that makes a shared pool
-//! deadlock: process P holds `a` and waits for `b`, Q holds `c` and waits for
-//! `d`, and neither fits until the other releases. The alternatives are:
+//! Waiting while holding can deadlock a shared pool: P holds `a` and waits for `b`, Q holds `c`
+//! and waits for `d`, and neither fits until the other releases. Two ways out are rejected:
 //!
-//! 1. **Refuse the holding waiter.** Its per-process ledger would have granted
-//!    the request, so a refusal here makes the verdict a function of the
-//!    neighbours — precisely the #2702 defect (kilobyte refusals that pass in
-//!    one test subset and fail in another). Rejected.
-//! 2. **Banker's algorithm.** Every process's maximum claim is the whole
-//!    budget, so the only safe states hold one process at a time: full
-//!    host-wide serialization of every governed allocation. Rejected.
-//! 3. **Detect the stall and break it by ordering.** Adopted.
+//! * **Refuse the waiter that holds.** Its own ledger would have granted the request, so the
+//!   verdict would depend on the neighbours (#2702).
+//! * **Banker's algorithm.** Every process's maximum claim is the whole budget, so the only safe
+//!   states hold one process at a time: all governed allocations of the host in series.
 //!
-//! A holder record is *blocked* if it is waiting (`pending > 0`) or it is an
-//! OS ancestor of a waiting process (a test or driver waiting on the `gam`
-//! child it spawned cannot release until that child finishes). The pool is
-//! **stalled** when every record that holds bytes is blocked: nothing will ever
-//! be released, so waiting longer cannot help. In a stall, and only then:
+//! Instead a stall is detected and broken by order. A record is *blocked* if it is waiting
+//! (`pending > 0`) or is an OS ancestor of a waiting process: a driver that waits on the `gam`
+//! child it spawned cannot release before the child ends. The pool is **stalled** when every
+//! record that holds bytes is blocked, for then nothing will ever be released. In a stall, and
+//! only then:
 //!
-//! * the most senior waiter whose request fits the pool as it stands (ignoring
-//!   seniority reservations) is granted — this resolves the common case where a
-//!   senior waits for a junior holder's release while the junior waits behind
-//!   the senior's reservation;
-//! * if no waiter fits even that, the most senior waiter is granted **beyond
-//!   the pool** and a warning names the holders.
+//! * the most senior waiter whose request fits the pool as it stands, seniority aside, is
+//!   granted. This resolves the common case, a senior that waits for a junior's release while
+//!   the junior waits behind the senior's pending bytes;
+//! * if none fits, the most senior waiter is granted **beyond the pool**, with a warning that
+//!   names the holders.
 //!
-//! Every waiter evaluates the same predicate on the same locked ledger, and the
-//! first grant clears its `pending`, which ends the stall, so exactly one waiter
-//! breaks it. The most senior waiter always progresses (it fits, or a stall
-//! grants it), so every waiter eventually becomes the most senior: no deadlock
-//! and no starvation, with no deadline anywhere.
+//! Every waiter evaluates the same predicate on the same locked ledger, and the first grant
+//! clears its `pending` and so ends the stall: exactly one waiter breaks it. The most senior
+//! waiter always progresses, and every waiter becomes the most senior in time, so there is
+//! neither deadlock nor starvation, without a deadline.
 //!
-//! The price is a bounded overdraw that occurs only in a true hold-and-wait
-//! cycle. Every grant outside a stall-overdraw leaves the pool within budget,
-//! so juniors' leases sum to at most the budget; without ancestor holders the
-//! overdraw recipient is the most senior record (every holder is waiting, so
-//! the most senior waiter is the most senior holder), whose own lease is at most
-//! the budget. Total held is therefore at most twice the budget, and equal to
-//! the budget whenever no stall is in progress — against `N` times the budget
-//! with independent per-process ledgers.
+//! The price is an overdraw in a true hold-and-wait cycle. Every other grant leaves the pool
+//! within budget, so the juniors' leases sum to at most the budget. Without ancestor holders the
+//! one overdrawn is the most senior record (every holder waits, so the most senior waiter is the
+//! most senior holder), and its own lease is at most the budget. The total is thus at most twice
+//! the budget, and at most the budget while no stall is in progress, against `N` budgets with
+//! independent ledgers.
 //!
-//! What the pool cannot see is a holder that is alive but idle (an interactive
-//! session keeping a cache warm). Its bytes are really resident, so a request
-//! that needs them waits for them; the wait is announced with the dominant
-//! holders so the cause is visible.
+//! A holder that is alive but idle (an interactive session with a warm cache) is not visible as
+//! such. Its bytes are resident, so a request that needs them waits, and the wait is announced
+//! with the largest holders.
 //!
 //! # Cost
 //!
-//! Governed allocations include small, hot cache entries (cell-moment memos
-//! reserve per entry inside `par_iter`), so a file transaction per reservation
-//! is not affordable. The process instead leases from the pool in quanta of
-//! 1/1024 of the budget: a reservation that stays within the current lease is
-//! one atomic load, and the lease is returned (with one quantum of hysteresis)
-//! as the process's own reservations shrink, entirely when they reach zero.
-//! Unused lease is at most two quanta per process, i.e. N/512 of the budget for
-//! N processes.
+//! Governed allocations include small, hot cache entries that reserve inside a `par_iter`, too
+//! many for a file transaction each. The process therefore leases in quanta of 1/1024 of the
+//! budget: a reservation within the lease is one atomic load. The lease shrinks with the
+//! process's own reservations, with one quantum of hysteresis, and ends when they reach zero.
+//! Unused lease is at most two quanta per process, N/512 of the budget for N processes.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -128,15 +97,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Bumped when the ledger's on-disk shape changes; a ledger of another version
-/// is discarded and rebuilt by its live holders (each rewrites its own absolute
-/// lease on its next transaction).
+/// Bumped when the ledger's on-disk shape changes. A ledger of another version is discarded and
+/// rebuilt by its live holders, each writing its own lease on its next transaction.
 const LEDGER_FORMAT_VERSION: u32 = 1;
 
-/// The one on-disk ledger. Every field of a [`HolderRecord`] is owned by the
-/// process it describes and written as an absolute value, so a ledger rebuilt
-/// from scratch heals as holders touch it; other processes only ever delete
-/// records whose process is gone.
+/// The ledger on disk. A [`HolderRecord`] is written only by the process it describes, as
+/// absolute values, so a ledger rebuilt from nothing heals as holders touch it. Other processes
+/// only delete records whose process is gone.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LedgerFile {
     version: u32,
@@ -148,27 +115,24 @@ pub(crate) struct LedgerFile {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HolderRecord {
     pid: u32,
-    /// Seconds since the epoch, as the OS reports it: `(pid, start_time)` names
-    /// one process, so a recycled pid is not mistaken for a dead holder.
+    /// Seconds since the epoch. `(pid, start_time)` names one process, also when a pid is
+    /// recycled.
     start_time: u64,
-    /// Seniority. Assigned when the record is created and kept until the
-    /// process holds nothing and waits for nothing.
+    /// Seniority: assigned with the record, kept until the process holds nothing and waits
+    /// for nothing.
     ticket: u64,
     held_bytes: u64,
-    /// Bytes this process is waiting to add to `held_bytes`; zero when it is
-    /// not waiting.
+    /// Bytes this process waits to add to `held_bytes`; zero when it does not wait.
     pending_bytes: u64,
     label: String,
-    /// While waiting: this process's OS ancestor chain. An ancestor that holds
-    /// bytes is presumed to be waiting on this process and counts as blocked.
+    /// The OS ancestors of this process while it waits. One that holds bytes is presumed to
+    /// wait on this process and counts as blocked.
     waiting_ancestors: Vec<u32>,
 }
 
-/// Answers, for each `(pid, start_time)`, whether that exact process still
-/// holds its record.
+/// Whether each `(pid, start_time)` still holds its record.
 pub(crate) type LivenessProbe<'probe> = dyn FnMut(&[(u32, u64)]) -> Vec<bool> + 'probe;
 
-/// One process, as the pool identifies it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ProcessIdentity {
     pub(crate) pid: u32,
@@ -178,18 +142,18 @@ pub(crate) struct ProcessIdentity {
 /// Outcome of one ledger transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Settlement {
-    /// The record now holds exactly the requested target.
+    /// The record holds exactly the target.
     Settled {
         /// Granted by breaking a stall beyond the pool's budget.
         beyond_budget: bool,
     },
-    /// The target does not fit yet; the record is marked pending.
+    /// The target does not fit yet; the record is pending.
     Waiting,
     /// The target does not fit and the caller does not wait; nothing changed.
     Full,
 }
 
-/// A read of the host-wide pool for diagnostics: who holds what, and who waits.
+/// The pool for diagnostics: who holds what, and who waits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostPoolSnapshot {
     pub budget_bytes: u64,
@@ -243,8 +207,7 @@ impl std::fmt::Display for HostPoolSnapshot {
             self.budget_bytes,
             self.holders.len()
         )?;
-        // The largest few holders are the ones whose release would change the
-        // wait; the rest are summarized by the total above.
+        // The few largest holders are the ones whose release would change the wait.
         for (index, holder) in self.holders.iter().take(4).enumerate() {
             f.write_str(if index == 0 { "; largest: " } else { ", " })?;
             write!(
@@ -272,8 +235,8 @@ fn total_held(ledger: &LedgerFile) -> u64 {
         .fold(0u64, |sum, record| sum.saturating_add(record.held_bytes))
 }
 
-/// Would `need` more bytes for record `index` fit the pool? With `seniority`,
-/// every more-senior waiter's pending bytes are kept free as well.
+/// Would `need` more bytes for record `index` fit the pool? With `seniority`, the pending bytes
+/// of every more senior waiter stay free as well.
 fn fits(ledger: &LedgerFile, index: usize, need: u64, seniority: bool) -> bool {
     let ticket = ledger.holders[index].ticket;
     let seniors_pending = if seniority {
@@ -303,8 +266,7 @@ fn blocked(ledger: &LedgerFile, record: &HolderRecord) -> bool {
         })
 }
 
-/// Every record that holds bytes is blocked. Nothing held will be released, so no
-/// wait can end by release.
+/// Every record that holds bytes is blocked, so no wait can end by a release.
 fn stalled(ledger: &LedgerFile) -> bool {
     ledger
         .holders
@@ -313,9 +275,8 @@ fn stalled(ledger: &LedgerFile) -> bool {
         .all(|record| blocked(ledger, record))
 }
 
-/// Would waiting give record `index`, which waits under `ancestors`, the
-/// `shortfall` bytes the host lacks? Only if the other processes that can still
-/// release memory hold that much.
+/// Do the other processes that can still release memory hold the `shortfall` bytes the host
+/// lacks for record `index`, which waits under `ancestors`? If not, waiting is no use.
 fn release_covers(ledger: &LedgerFile, index: usize, ancestors: &[u32], shortfall: u64) -> bool {
     ledger
         .holders
@@ -334,14 +295,12 @@ fn grant(record: &mut HolderRecord, target: u64) {
     record.waiting_ancestors.clear();
 }
 
-/// One transaction: move `me`'s record to hold exactly `target` bytes if the
-/// pool admits it now. Otherwise mark it waiting, with `waiting_ancestors` as the
-/// chain it waits under, or leave the ledger alone when the caller passes none.
-/// `host_free` is what the host has available. Pure over the ledger, that number and
-/// the liveness oracle, so the policy is unit-testable without processes.
+/// One transaction: move `me`'s record to exactly `target` bytes if the pool admits it.
+/// Otherwise mark it waiting under `waiting_ancestors`, or leave the ledger alone when the
+/// caller passes none. `host_free` is what the host has available. Pure over its arguments, so
+/// the policy can be tested without processes.
 ///
-/// `alive` answers, for each `(pid, start_time)`, whether that exact process
-/// still exists; it is consulted only when a request does not fit.
+/// `alive` is consulted only when a request does not fit.
 pub(crate) fn settle(
     ledger: &mut LedgerFile,
     me: ProcessIdentity,
@@ -351,8 +310,7 @@ pub(crate) fn settle(
     host_free: u64,
     alive: &mut LivenessProbe<'_>,
 ) -> Settlement {
-    // A record with this pid but another start time belongs to a dead
-    // predecessor whose pid was recycled to this process.
+    // The same pid with another start time is a dead predecessor of this process.
     ledger
         .holders
         .retain(|record| record.pid != me.pid || record.start_time == me.start_time);
@@ -462,9 +420,8 @@ pub(crate) fn settle(
     Settlement::Waiting
 }
 
-/// The pool this process attaches to: where its files live and who this
-/// process is in it. Cheap to clone; all mutable state is on disk or in the
-/// [`HostLease`] that owns the session.
+/// The pool this process attaches to: where its files live and who the process is in it. All
+/// mutable state is on disk or in the [`HostLease`].
 #[derive(Clone, Debug)]
 pub(crate) struct HostMemoryPool {
     directory: PathBuf,
@@ -476,15 +433,14 @@ pub(crate) struct HostMemoryPool {
 }
 
 impl HostMemoryPool {
-    /// The pool of this user on this host for `budget_bytes`, in the temp
-    /// directory (per-user on macOS; the file name carries the uid on a shared
-    /// Linux `/tmp`, and a file another user squatted is refused).
+    /// The pool of this user for `budget_bytes`, in the temp directory. The file name carries
+    /// the uid because Linux shares `/tmp`; a file that another user squatted is refused.
     pub(crate) fn open_default(budget_bytes: u64) -> std::io::Result<Self> {
         let stem = format!("gam-host-memory-pool-uid{}-{budget_bytes}", this_user_id()?);
         Self::open_in(&std::env::temp_dir(), &stem, budget_bytes)
     }
 
-    /// A pool whose ledger lives at `directory/stem.{lock,json}`.
+    /// A pool with its ledger at `directory/stem.{lock,json}`.
     pub(crate) fn open_in(directory: &Path, stem: &str, budget_bytes: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(directory)?;
         let lock_path = directory.join(format!("{stem}.lock"));
@@ -506,31 +462,26 @@ impl HostMemoryPool {
         self.budget_bytes
     }
 
-    /// The file a live record's owner keeps exclusively locked for as long as
-    /// its record exists. The kernel drops the lock when the owner dies, so a
-    /// shared lock that can be taken means the record is dead; the name carries
-    /// the start time, so a recycled pid never answers for a dead holder.
+    /// The file the owner of a live record keeps locked; see the module's header on crashed
+    /// holders.
     fn presence_path(&self, who: ProcessIdentity) -> PathBuf {
         self.directory
             .join(format!("gmp{}-{}.presence", who.pid, who.start_time))
     }
 
-    /// The datagram socket a waiting process blocks on. Short, because a Unix
-    /// socket path is limited to about a hundred bytes.
+    /// The socket a waiter blocks on. The name is short because a Unix socket path is limited
+    /// to about a hundred bytes.
     fn bell_path(&self, who: ProcessIdentity) -> PathBuf {
         self.directory
             .join(format!("gmp{}-{}.bell", who.pid, who.start_time))
     }
 
-    /// Run `edit` on the ledger under the pool's exclusive lock, writing it back
-    /// if it changed, and return what `edit` returned with every other record's
-    /// identity. The ledger is replaced by rename, so a crash mid-write leaves
-    /// the previous ledger intact.
+    /// Run `edit` on the ledger under the pool's exclusive lock, write it back if it changed,
+    /// and return `edit`'s result with every other record's identity. The ledger is replaced by
+    /// rename, so a crash in mid-write leaves the last one intact.
     ///
-    /// `presence` is this process's presence lock: taken before its record
-    /// first becomes visible, released only after the record is gone. Every
-    /// waiter but this process is rung after a change, so a waiter never sleeps
-    /// through the transaction that could admit it.
+    /// `presence` is this process's presence lock: taken before its record becomes visible,
+    /// released only after the record is gone. After a change every other waiter is rung.
     fn transact<R>(
         &self,
         presence: &mut Option<File>,
@@ -562,8 +513,7 @@ impl HostMemoryPool {
                 file.write_all(&bytes)?;
             }
             std::fs::rename(&staging, &self.ledger_path)?;
-            // A record of another process that this transaction removed was
-            // reclaimed as dead: its files go with it.
+            // A record of another process that is gone was reclaimed as dead: its files go too.
             for gone in before
                 .holders
                 .iter()
@@ -608,8 +558,7 @@ impl HostMemoryPool {
                     Ok(file) => match file.try_lock_shared() {
                         Ok(()) => false,
                         Err(std::fs::TryLockError::WouldBlock) => true,
-                        // Unknown: presumed alive, so a live holder is never
-                        // robbed; the next contender asks again.
+                        // Unknown: presumed alive, so a live holder is never robbed.
                         Err(std::fs::TryLockError::Error(error)) => {
                             log::debug!("host memory pool presence probe for pid {pid}: {error}");
                             true
@@ -620,8 +569,8 @@ impl HostMemoryPool {
             .collect()
     }
 
-    /// The ledger on disk, or an empty one when it is missing, unreadable, of
-    /// another format version, or for another budget.
+    /// The ledger on disk, or an empty one when it is missing, unreadable, or of another
+    /// version or budget.
     fn read_ledger(&self) -> LedgerFile {
         let fresh = LedgerFile {
             version: LEDGER_FORMAT_VERSION,
@@ -672,7 +621,7 @@ impl HostMemoryPool {
         })
     }
 
-    /// Who holds the pool now. Read-only: never writes, never rings.
+    /// Who holds the pool. Never writes, never rings.
     pub(crate) fn snapshot(&self) -> std::io::Result<HostPoolSnapshot> {
         let lock = open_lock_file(&self.lock_path)?;
         lock.lock_shared()?;
@@ -682,8 +631,8 @@ impl HostMemoryPool {
     }
 }
 
-/// A file this process no longer needs; its absence is the goal, so a missing
-/// file is success and any other failure only litters the temp directory.
+/// Remove a file this process no longer needs. A missing file is success, and any other failure
+/// only litters the temp directory.
 fn remove_quietly(path: &Path) {
     if let Err(error) = std::fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
@@ -701,8 +650,8 @@ fn open_lock_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// Ring the bell at `path`: one datagram, never blocking. A bell that is gone
-/// (its waiter was granted) or full (a wake is already queued) needs nothing.
+/// Send one datagram to the bell at `path`, never blocking. A bell that is gone (its waiter was
+/// granted) or full (a wake is queued) needs nothing.
 fn ring(path: &Path) {
     if let Err(error) = bell::ring(path) {
         log::trace!("host memory pool bell {}: {error}", path.display());
@@ -714,8 +663,7 @@ mod bell {
     use std::os::unix::net::UnixDatagram;
     use std::path::{Path, PathBuf};
 
-    /// A waiter's doorbell: a bound datagram socket that every ledger change
-    /// and every holder's death rings.
+    /// A waiter's bound datagram socket.
     #[derive(Debug)]
     pub(super) struct Bell {
         socket: UnixDatagram,
@@ -761,8 +709,8 @@ mod bell {
     }
 }
 
-/// Without Unix datagram sockets there is no doorbell, so the pool is not
-/// joined ([`this_user_id`] refuses first) and the ledger stays process-local.
+/// Without Unix datagram sockets the pool is not joined ([`this_user_id`] refuses first) and
+/// the ledger stays process-local.
 #[cfg(not(unix))]
 mod bell {
     use std::path::Path;
@@ -806,8 +754,8 @@ fn this_user_id() -> std::io::Result<u32> {
     ))
 }
 
-/// A pool file another user created (a squatted name in a shared `/tmp`) must
-/// not be joined: its owner could hold this user's budget hostage.
+/// Refuse a pool file another user created (a squatted name in a shared `/tmp`): its owner could
+/// hold this user's budget hostage.
 #[cfg(unix)]
 fn ensure_owned_by_this_user(file: &File) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -869,7 +817,7 @@ fn this_process_ancestors() -> Vec<u32> {
             break;
         };
         let parent_pid = parent.as_u32();
-        // A cycle or pid 0 ends the chain (init's parent, or a torn read).
+        // A cycle (a torn read) or pid 0 ends the chain.
         if parent_pid == 0 || ancestors.contains(&parent_pid) {
             break;
         }
@@ -879,8 +827,7 @@ fn this_process_ancestors() -> Vec<u32> {
     ancestors
 }
 
-/// One warning per process when the pool cannot be used; the ledger then
-/// proceeds process-locally, which is the pre-pool behaviour.
+/// Warn once per process that the pool cannot be used and the ledger is process-local.
 pub(crate) fn warn_host_pool_unusable(error: &std::io::Error) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -891,33 +838,28 @@ pub(crate) fn warn_host_pool_unusable(error: &std::io::Error) {
     }
 }
 
-/// The mutable side of this process's membership, one transaction at a time.
+/// The mutable side of this process's membership.
 #[derive(Debug)]
 struct PoolSession {
     presence: Option<File>,
     ancestors: Option<Vec<u32>>,
-    /// Holders a watcher thread is already blocked on. Shared with those
-    /// threads, which remove themselves when their holder's record ends.
+    /// Holders a watcher thread is blocked on. Each thread removes its holder when that
+    /// record ends.
     watched: Arc<Mutex<HashSet<ProcessIdentity>>>,
 }
 
-/// This process's lease on the host-wide pool: bytes it holds there, always at
-/// least its own reserved bytes once a reservation has returned.
-///
-/// Leasing in quanta of 1/1024 of the budget keeps a reservation that stays
-/// inside the lease at one atomic load (hot cache inserts reserve per entry),
-/// while the unused lease stays under two quanta per process.
+/// This process's lease on the pool: bytes it holds there, at least its own reserved bytes once
+/// a reservation has returned. Why in quanta: see the module's header, "Cost".
 #[derive(Debug)]
 pub(crate) struct HostLease {
     pool: HostMemoryPool,
     quantum: usize,
     budget_bytes: usize,
     leased: AtomicUsize,
-    /// A thread of this process is blocked in the pool; a local release rings
-    /// its bell so it can re-read what it still needs.
+    /// A thread of this process is blocked in the pool. A local release rings its bell, so
+    /// that it asks again for what it still needs.
     waiting: AtomicBool,
-    /// One pool transaction per process at a time, so this process has at most
-    /// one pending request in the pool.
+    /// One transaction at a time, so the process has at most one pending request.
     session: Mutex<PoolSession>,
 }
 
@@ -938,17 +880,15 @@ impl HostLease {
         }
     }
 
-    /// The lease covering `own` reserved bytes: rounded up to a quantum, never
-    /// beyond the budget (an admitted `own` never exceeds it, so every target
-    /// fits an empty pool).
+    /// The lease that covers `own` reserved bytes: rounded up to a quantum, never beyond the
+    /// budget, which an admitted `own` never exceeds.
     fn target_for(&self, own: usize) -> usize {
         own.div_ceil(self.quantum)
             .saturating_mul(self.quantum)
             .min(self.budget_bytes)
     }
 
-    /// Block until the lease covers `own_after`, the ledger total this
-    /// reservation produced. The verdict is already taken; this only waits.
+    /// Block until the lease covers `own_after`, the ledger total with this reservation.
     pub(crate) fn cover(&self, own_after: usize, reserved: &AtomicUsize, context: &str) {
         if own_after <= self.leased.load(Ordering::SeqCst) {
             return;
@@ -963,8 +903,7 @@ impl HostLease {
             let target = self.target_for(reserved.load(Ordering::SeqCst));
             if target <= leased {
                 if bell.is_some() {
-                    // This process's own releases covered the request while it
-                    // waited.
+                    // Releases of this process covered the request while it waited.
                     self.stop_waiting(&mut session, leased);
                 }
                 return;
@@ -1002,13 +941,12 @@ impl HostLease {
                             target - leased,
                             self.snapshot_text()
                         );
-                        // The ancestor chain lets the pool see a driver that waits on
-                        // this process.
+                        // The chain lets the pool see a driver that waits on this process.
                         if session.ancestors.is_none() {
                             session.ancestors = Some(this_process_ancestors());
                         }
-                        // From here on every release, in this process or another, rings.
-                        // One that came earlier is seen by asking again.
+                        // From here on every release, in this process or another, rings. An earlier
+                        // one is seen by asking again.
                         self.waiting.store(true, Ordering::SeqCst);
                         bell::Bell::bind(&self.pool.bell_path(self.pool.me))
                             .map(|bound| bell = Some(bound))
@@ -1056,11 +994,9 @@ impl HostLease {
         }
     }
 
-    /// Make sure a thread is blocked on each other holder's presence lock: it
-    /// returns when that holder's record ends or the holder dies (the kernel
-    /// drops the lock), and rings this process's bell. A holder that dies
-    /// changes no ledger, so without this a waiter could sleep through the one
-    /// event that admits it.
+    /// Keep a thread blocked on each other holder's presence lock. It returns when the record
+    /// ends or the holder dies, and rings this process's bell. A death changes no ledger, so
+    /// without the thread a waiter could sleep through the one event that admits it.
     fn watch_holders(&self, session: &PoolSession, others: &[ProcessIdentity]) {
         let mut watched = session
             .watched
@@ -1100,14 +1036,12 @@ impl HostLease {
         }
     }
 
-    /// Return lease this process no longer needs: all of it once nothing is
-    /// reserved, otherwise whatever exceeds the covering target by more than a
-    /// quantum. Never blocks: if a transaction is in flight it leaves the lease
-    /// covering the ledger, and a later release trims the rest.
+    /// Return the lease this process no longer needs: all of it once nothing is reserved,
+    /// otherwise what exceeds the target by more than a quantum. Never blocks: while another
+    /// transaction runs the lease stays, and a later release trims it.
     pub(crate) fn release_excess(&self, reserved: &AtomicUsize) {
         if self.waiting.load(Ordering::SeqCst) {
-            // A thread of this process waits in the pool; what it needs may
-            // just have shrunk.
+            // A waiting thread may need less now.
             ring(&self.pool.bell_path(self.pool.me));
         }
         let own = reserved.load(Ordering::SeqCst);
@@ -1129,8 +1063,8 @@ impl HostLease {
         let leased = self.leased.load(Ordering::SeqCst);
         let mut keep = self.target_for(reserved.load(Ordering::SeqCst)).min(leased);
         self.leased.store(keep, Ordering::SeqCst);
-        // A reservation that read the old lease before the store is visible
-        // here (both sides are SeqCst), so the lease never drops below it.
+        // A reservation that read the old lease before the store is visible here (both sides are
+        // SeqCst), so the lease never drops below it.
         let needed = self.target_for(reserved.load(Ordering::SeqCst)).min(leased);
         if needed > keep {
             keep = needed;

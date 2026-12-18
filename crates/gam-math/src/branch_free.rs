@@ -1,9 +1,11 @@
-//! Row loops that compile to packed instructions, and `e^x − 1`, `e^x`,
-//! `ln(1 + x)` and `ln Φ` without branches or tables for them to inline.
+//! Row loops that compile to packed instructions, and `e^x − 1`, `e^x`, `ln(1 + x)` and `ln Φ`
+//! without branches or tables for them to inline: a call to the library function keeps a loop
+//! scalar.
 //!
-//! The library functions are calls, which keep a loop scalar. Every polynomial
-//! but [`SCALED_TAIL`] is the function's own Taylor series, cut where its next term is below
-//! half a unit roundoff on the reduced argument.
+//! Every polynomial but [`SCALED_TAIL`] is the function's own Taylor series, cut where its next
+//! term is below half a unit roundoff on the reduced argument.
+
+use crate::roundoff::CompensatedSum;
 
 /// Rows evaluated together.
 const LANES: usize = 8;
@@ -22,30 +24,11 @@ pub trait RowKernel<const P: usize, const I: usize, const O: usize, const S: usi
     fn at(row: Row<P, I, O>) -> ([f64; O], [f64; S]);
 }
 
-/// A sum with the rounding of every addition carried beside it (Knuth's
-/// TwoSum), so its error has no factor of the term count.
-#[derive(Clone, Copy, Default)]
-struct Compensated {
-    sum: f64,
-    lost: f64,
-}
-
-impl Compensated {
-    #[inline(always)]
-    fn add(self, term: f64) -> Self {
-        let sum = self.sum + term;
-        let added = sum - self.sum;
-        let lost = (self.sum - (sum - added)) + (term - added);
-        Self { sum, lost: self.lost + lost }
-    }
-}
-
-/// Run `K` over every row, writing the outputs in place, and return the
-/// compensated sums of its terms. All slices have one length.
+/// Run `K` over every row, writing the outputs in place, and return the compensated sums of its
+/// terms. All slices have one length.
 ///
-/// On x86-64 the sweep is compiled for `fma,avx2` too and that copy is picked
-/// where the CPU has them. The words are the same either way: an FMA is an FMA,
-/// and the lanes keep their order.
+/// On x86-64 the sweep is compiled for `fma,avx2` too and that copy is picked where the CPU has
+/// them. The words are the same either way: an FMA is an FMA, and the lanes keep their order.
 pub fn sweep_rows<K, const P: usize, const I: usize, const O: usize, const S: usize>(
     parameters: [f64; P],
     inputs: [&[f64]; I],
@@ -88,7 +71,7 @@ where
     let n = lengths.next().unwrap_or(0);
     assert!(lengths.all(|length| length == n), "a row sweep reads slices of one length");
     let whole = n - n % LANES;
-    let mut sums = [[Compensated::default(); LANES]; S];
+    let mut sums = [[CompensatedSum::default(); LANES]; S];
     for start in (0..whole).step_by(LANES) {
         let mut x = [[0.0; LANES]; I];
         for (x, input) in x.iter_mut().zip(&inputs) {
@@ -108,7 +91,7 @@ where
                 y[lane] = value;
             }
             for (sum, term) in sums.iter_mut().zip(terms) {
-                sum[lane] = sum[lane].add(term);
+                sum[lane].add(term);
             }
         }
         for (y, output) in y.iter().zip(outputs.iter_mut()) {
@@ -116,10 +99,11 @@ where
         }
     }
     let mut totals = sums.map(|lanes| {
-        lanes.into_iter().fold(Compensated::default(), |total, lane| {
-            let total = total.add(lane.sum);
-            Compensated { sum: total.sum, lost: total.lost + lane.lost }
-        })
+        let mut total = CompensatedSum::default();
+        for lane in lanes {
+            total.merge(lane);
+        }
+        total
     });
     for i in whole..n {
         let (written, terms) = K::at(Row {
@@ -131,10 +115,10 @@ where
             output[i] = value;
         }
         for (total, term) in totals.iter_mut().zip(terms) {
-            *total = total.add(term);
+            total.add(term);
         }
     }
-    totals.map(|total| total.sum + total.lost)
+    totals.map(CompensatedSum::value)
 }
 
 /// The largest `|x|` at which [`exp_m1_exp`] is accurate: `e^x` and its

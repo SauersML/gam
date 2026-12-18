@@ -2,6 +2,7 @@
 
 use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
 use crate::error::DataError;
+use crate::levels::canonical_level_bits;
 use crate::load::{projected_headers, resolve_requested_columns};
 use crate::table::{
     ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, check_names,
@@ -18,11 +19,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
-/// The type of a column's values, whatever dictionaries they are stored in.
-///
-/// Dictionary encoding is a *storage* detail, not a semantic type: pyarrow
-/// dictionary-encodes low-cardinality columns by default, including numeric
-/// ones (integer factor levels, small enums stored as ints).
+/// The type of a column's values, whatever dictionaries they are stored in. A dictionary says
+/// nothing about the kind: pyarrow uses them for low-cardinality columns, numeric ones included.
 fn value_type(data_type: &DataType) -> &DataType {
     match data_type {
         DataType::Dictionary(_, values) => value_type(values),
@@ -47,10 +45,9 @@ fn reads_of(data_type: &DataType, is_factor: bool) -> Reads<'static> {
     }
 }
 
-/// Encode one column of a batch into the `cells` of its row block. A missing
-/// cell is NaN in either kind of column: which columns the model reads is not
-/// known here, and the fit and prediction boundaries refuse a missing value in
-/// one it does.
+/// Encode one column of a batch into the `cells` of its row block. A missing cell is NaN in either
+/// kind of column: which columns the model reads is not known here, and the fit and prediction
+/// boundaries refuse a missing value in one it does.
 fn encode_column<'v>(
     column: &ArrayRef,
     name: &str,
@@ -88,6 +85,13 @@ fn encode_column<'v>(
                 *cell = encode_label(scan, i, label)?;
             }
         }
+        // A whole number's level is its digits. `f64` would make one level of IDs above 2^53.
+        whole if whole.is_integer() && matches!(reads, Reads::Labels) => {
+            let digits = cast(&column, &DataType::Utf8).map_err(undecodable)?;
+            for ((_, cell), label) in cells.zip(digits.as_string::<i32>()) {
+                *cell = label.map_or(f64::NAN, |label| scan.levels.intern(label) as f64);
+            }
+        }
         number if number.is_numeric() || *number == DataType::Boolean => {
             let numbers = cast(&column, &DataType::Float64).map_err(undecodable)?;
             let numbers = numbers.as_primitive::<Float64Type>();
@@ -95,15 +99,17 @@ fn encode_column<'v>(
                 let mut codes = HashMap::<u64, f64>::new();
                 for ((_, cell), value) in cells.zip(numbers) {
                     *cell = match value.filter(|value| value.is_finite()) {
+                        // Adding zero turns -0 into 0, which is the same level.
                         Some(value) => *codes
-                            .entry(value.to_bits())
-                            .or_insert_with(|| scan.levels.intern(&value.to_string()) as f64),
+                            .entry(canonical_level_bits(value))
+                            .or_insert_with(|| {
+                                scan.levels.intern(&(value + 0.0).to_string()) as f64
+                            }),
                         None => f64::NAN,
                     };
                 }
             } else {
-                // A non-finite value is kept as it is, so the fit boundary can
-                // name `inf` as every other source's does.
+                // A non-finite value stays as it is, so the fit boundary can name `inf`.
                 for ((_, cell), value) in cells.zip(numbers) {
                     let value = value.unwrap_or(f64::NAN);
                     if value.is_finite() {
@@ -147,16 +153,20 @@ fn encode_batch(
     Ok(block)
 }
 
-/// Infer and encode an Arrow record-batch stream into gam's native dataset.
+/// Encode an Arrow record-batch stream.
 ///
-/// `headers` supplies the already-normalized public column names in record-
-/// batch column order. The Arrow schema supplies only physical types: integer,
-/// unsigned integer, floating-point, decimal and boolean columns remain
-/// numeric, while `Utf8`, `LargeUtf8`, `Utf8View` (Polars' string layout), and
-/// string-valued dictionaries become categorical.
-pub fn encode_arrow_record_batch_reader_with_inferred_schema(
+/// `headers` are the normalized public names in the order of the columns. Arrow's schema supplies
+/// only the types: `Utf8`, `LargeUtf8`, `Utf8View` (Polars' strings) and dictionaries of strings are
+/// categorical, and integer, floating-point, decimal and boolean columns are numeric.
+///
+/// A numeric column named in `factors` is read as a factor, so that whole numbers which are one
+/// number in `f64` stay two levels. These are the factors of the formula, or for a prediction the
+/// categorical columns of the model's schema. A name without a column is ignored here; the formula
+/// reports it.
+pub fn encode_arrow_table(
     reader: &mut dyn RecordBatchReader,
     headers: Vec<String>,
+    factors: &HashSet<&str>,
 ) -> Result<EncodedDataset, DataError> {
     check_names(&headers)?;
     let schema = reader.schema();
@@ -169,8 +179,12 @@ pub fn encode_arrow_record_batch_reader_with_inferred_schema(
             ),
         });
     }
-    let reads: Vec<_> =
-        schema.fields().iter().map(|field| reads_of(field.data_type(), false)).collect();
+    let reads: Vec<_> = schema
+        .fields()
+        .iter()
+        .zip(&headers)
+        .map(|(field, name)| reads_of(field.data_type(), factors.contains(name.as_str())))
+        .collect();
 
     let mut table = TableBuilder::new(headers.len());
     let wave_rows = 4 * BLOCK_ROWS * gam_runtime::parallel::num_threads();

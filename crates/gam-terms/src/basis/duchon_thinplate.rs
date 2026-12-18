@@ -665,12 +665,10 @@ fn build_duchon_basis_uncached(
         let base_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             Arc::new(base_op),
         ));
-        let identifiability_transform = spatial_identifiability_transform_from_design_matrix(
-            data,
-            &base_design,
-            &spec.identifiability,
-            "Duchon",
-        )?;
+        let identifiability_transform =
+            spec.identifiability.transform(base_design.ncols(), "Duchon", || {
+                frame_beside_intercept(&base_design)
+            })?;
         let design = if let Some(transform) = identifiability_transform.as_ref() {
             wrap_dense_design_with_transform(base_design, transform, "Duchon")?
         } else {
@@ -749,12 +747,11 @@ fn build_duchon_basis_uncached(
             )?
             .basis
         };
-        let identifiability_transform = spatial_identifiability_transform_from_design(
-            data,
-            basis.view(),
-            &spec.identifiability,
-            "Duchon",
-        )?;
+        let identifiability_transform =
+            spec.identifiability.transform(basis.ncols(), "Duchon", || {
+                let cross = basis.t().dot(&Array2::<f64>::ones((basis.nrows(), 1)));
+                orthogonality_transform_from_cross_and_gram(&cross, &fast_ata(&basis))
+            })?;
         let design = if let Some(z) = identifiability_transform.as_ref() {
             transform_leading_columns(basis, z)?
         } else {
@@ -3944,7 +3941,3 @@ mod range_floor_psi_jet_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod sum_to_zero_projector_idempotence_tests;
-

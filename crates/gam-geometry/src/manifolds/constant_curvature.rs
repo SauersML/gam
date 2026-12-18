@@ -36,17 +36,12 @@ use ndarray::{Array1, Array2, ArrayView1};
 use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold};
 use gam_math::jet_tower::Tower2;
 
-/// Where the series for `T` ends and the closed forms begin. Its terms shrink geometrically
-/// up to here, by at most 0.54 per term (the first step of slot 2), so a term that no longer
-/// moves the sum ends it.
+/// Where the series for `T` ends and the closed forms begin. Up to here each term is at most 0.54
+/// times the one before it, so a term that no longer moves the sum ends it.
 const T_SERIES_W_MAX: f64 = 0.25;
 
-/// Order-≤2 derivative stack `[T, T′, T″]` (in `w`) of
-/// `T(w) = atan(√w)/√w | artanh(√−w)/√−w` — the *exact* prefix the
-/// second-order κ-jets consume. Defined for `w > −1`.
-///
-/// Each slot `j` is its own series, and the closed-form recurrence advances one slot at a
-/// time.
+/// `[T, T′, T″]` in `w` of `T(w) = atan(√w)/√w | artanh(√−w)/√−w`, for `w > −1`. Each is its own
+/// series near zero; the closed forms follow the recurrence.
 pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
     if w.abs() <= T_SERIES_W_MAX {
         let mut t = [0.0; 3];
@@ -91,8 +86,7 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
     }
 }
 
-/// The unified constant-curvature manifold `M_κ` in the κ-stereographic
-/// chart. See the module documentation for the model and conventions.
+/// The constant-curvature manifold `M_κ` in the κ-stereographic chart.
 #[derive(Clone, Debug)]
 pub struct ConstantCurvature {
     /// Sectional curvature κ: any real number.
@@ -117,9 +111,8 @@ impl ConstantCurvature {
         Ok(())
     }
 
-    /// `1 + κ‖x‖²` — the reciprocal half-conformal factor `2/λ_x`. Must be
-    /// positive for the point to lie in the chart (automatic for κ ≥ 0,
-    /// the open-ball constraint for κ < 0).
+    /// `1 + κ‖x‖² = 2/λ_x`. It is positive in the chart: always for κ ≥ 0, inside the open ball for
+    /// κ < 0.
     fn chart_gauge(&self, x: ArrayView1<'_, f64>) -> GeometryResult<f64> {
         let xx = x.dot(&x);
         let gauge = 1.0 + self.kappa * xx;
@@ -135,13 +128,12 @@ impl ConstantCurvature {
         Ok(gauge)
     }
 
-    /// Conformal factor λ_x = 2 / (1 + κ‖x‖²).
+    /// `λ_x = 2 / (1 + κ‖x‖²)`.
     pub fn conformal_factor(&self, x: ArrayView1<'_, f64>) -> GeometryResult<f64> {
         Ok(2.0 / self.chart_gauge(x)?)
     }
 
-    /// Möbius addition `x ⊕_κ y` — the chart realization of geodesic
-    /// translation. Rational in κ (hence trivially κ-differentiable):
+    /// Möbius addition, geodesic translation in the chart:
     ///
     /// ```text
     ///   x ⊕_κ y = [(1 − 2κ⟨x,y⟩ − κ‖y‖²)·x + (1 + κ‖x‖²)·y]
@@ -230,9 +222,7 @@ impl ConstantCurvature {
         let cross = 2.0 * self.kappa * x.dot(&y);
         let product = self.kappa * self.kappa * x.dot(&x) * y.dot(&y);
         let denominator = 1.0 + cross + product;
-        // Three rounded terms built from `d`-term dot products: a denominator inside
-        // that accumulation's rounding band is the κ > 0 antipodal singularity (the
-        // one point the stereographic chart misses) to working precision.
+        // The antipodal singularity, as in `mobius_add`.
         let band = gam_linalg::roundoff::accumulation_band(
             2 * x.len() + 3,
             1.0 + cross.abs() + product,
@@ -275,7 +265,7 @@ impl RiemannianManifold for ConstantCurvature {
         Ok(self.separation(x, y)?.distance)
     }
 
-    /// `exp_x(v) = x ⊕_κ [ tn_κ(λ_x‖v‖/2) · v̂ ]` — exact geodesic flow.
+    /// `exp_x(v) = x ⊕_κ [ tn_κ(λ_x‖v‖/2) · v̂ ]`.
     fn exp_map(
         &self,
         point: ArrayView1<'_, f64>,
@@ -335,33 +325,18 @@ impl RiemannianManifold for ConstantCurvature {
         Ok(tangent.mapv(|value| value * scale))
     }
 
-    /// Euclidean reverse-mode VJP of `y = exp_x(v)` w.r.t. BOTH `x` and `v`,
-    /// returned as `(x̄, v̄)` for an incoming cotangent `ḡ = grad_output`.
-    ///
-    /// A curved manifold MUST NOT inherit the trait's flat identity VJP — that
-    /// default is the exact Jacobian only when `exp_p(v) = p + v`, and using it
-    /// on a curved member would silently return wrong reverse-mode gradients
-    /// (the exact objective↔gradient-desync the trait doc warns against).
-    ///
-    /// This is the exact reverse-mode of the explicit `exp_map` formula
-    /// `exp_x(v) = x ⊕_κ [ tn_κ(λ_x‖v‖/2) · v̂ ]` (with `mobius_add` inlined),
-    /// differentiated line-for-line, so it is correct-by-construction for both
-    /// arguments and matches the forward value exactly:
+    /// The reverse mode of `exp_map` with `mobius_add` inlined, in both arguments:
     ///
     /// ```text
     ///   gauge = 1 + κ‖x‖²,  n = ‖v‖,  t = n/gauge,  τ = tn_κ(t),
     ///   step = (τ/n)·v,  y = x ⊕_κ step  (Möbius),  tn′(t) = 1 + κτ².
     /// ```
     ///
-    /// The reverse walks back through Möbius addition, `step = scale·v`,
-    /// `scale = τ/n`, `τ = tn_κ(t)`, `t = n/gauge`, `gauge = 1 + κ‖x‖²` and
-    /// `n = ‖v‖`. At `κ = 0` (doubled-gauge flat space, `exp_p(v) = p + v`)
-    /// both Jacobians are the identity and the reverse reduces to `(ḡ, ḡ)`,
-    /// matched by the early return. At `v = 0` the differential of `exp_x` is
-    /// the identity in both slots, so we return `(ḡ, ḡ)` there too (mirroring
-    /// the `n = 0` short-circuit in `exp_map`). The conjugate-point
-    /// guard (`tn` errors at `cos(√κ t)=0`) and the Möbius antipodal-denominator
-    /// guard propagate exactly as in the forward map.
+    /// At `κ = 0`, where `exp_x(v) = x + v`, and at `v = 0` both Jacobians are the identity.
+    ///
+    /// # Errors
+    ///
+    /// At a conjugate point and at the antipode, as the forward map.
     fn exp_map_vjp(
         &self,
         point: ArrayView1<'_, f64>,
@@ -376,18 +351,15 @@ impl RiemannianManifold for ConstantCurvature {
         )?;
         let k = self.kappa;
         if k == 0.0 {
-            // Doubled-gauge flat space: exp is the chart translation x + v, so
-            // both Jacobians are the identity and the VJP is the cotangent itself.
             return Ok((grad_output.to_owned(), grad_output.to_owned()));
         }
         let d = point.len();
         let n = tangent_vec.dot(&tangent_vec).sqrt();
         if n == 0.0 {
-            // At v = 0 the differential of exp_x is the identity in both slots.
             return Ok((grad_output.to_owned(), grad_output.to_owned()));
         }
 
-        // ── Forward (mirrors `exp_map` with `mobius_add` inlined). ──────────
+        // Forward, as in `exp_map`.
         let gauge = self.chart_gauge(point)?; // 1 + κ‖x‖²
         let t = n / gauge; // λ_x‖v‖/2
         let tau = self.tn(t)?; // generalized tangent (errors at conjugate point)
@@ -414,7 +386,7 @@ impl RiemannianManifold for ConstantCurvature {
             y[i] = (a * point[i] + b * step[i]) / denom;
         }
 
-        // ── Reverse. ────────────────────────────────────────────────────────
+        // Reverse.
         let g = grad_output;
         let yx = g.dot(&point); // ḡ·x
         let ys = g.dot(&step); // ḡ·step

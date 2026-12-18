@@ -17,14 +17,13 @@
 
 use super::dense_design::DenseDesignMatrix;
 use super::design::DesignMatrix;
-use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, certify_signed_weights};
+use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, certify_signed_weights, sparse_row};
 use super::operator::{
     DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, certified_quadratic_form_diag,
 };
 use super::random_effect::RandomEffectOperator;
 use super::sparse_design::SparseDesignMatrix;
 use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av};
-use faer::sparse::SparseRowMat;
 use gam_runtime::resource::{Governed, MatrixMaterializationError, MemoryGovernor};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2, Axis, s};
 use rayon::prelude::*;
@@ -51,7 +50,7 @@ enum FactorColumns {
     /// One column of ones.
     Ones(usize),
     Dense(Arc<Array2<f64>>),
-    Sparse(Arc<SparseRowMat<usize, f64>>),
+    Sparse(SparseDesignMatrix),
     Levels(Arc<RandomEffectOperator>),
     Runs(Arc<Governed<RunRows>>),
 }
@@ -98,8 +97,8 @@ impl SparseFactor {
         Self::leaf(FactorColumns::Levels(x))
     }
 
-    pub(super) fn sparse(x: &SparseDesignMatrix) -> Option<Self> {
-        x.to_csr_arc().map(|csr| Self::leaf(FactorColumns::Sparse(csr)))
+    pub(super) fn sparse(x: &SparseDesignMatrix) -> Self {
+        Self::leaf(FactorColumns::Sparse(x.clone()))
     }
 
     fn raw_ncols(&self) -> usize {
@@ -326,10 +325,9 @@ impl<'a> RowSource<'a> {
             match block {
                 FactorColumns::Ones(_) | FactorColumns::Dense(_) => {}
                 FactorColumns::Sparse(x) => {
-                    let symbolic = x.symbolic();
-                    for entry in symbolic.row_ptr()[row]..symbolic.row_ptr()[row + 1] {
-                        out.push((columns[symbolic.col_idx()[entry]], x.val()[entry]));
-                    }
+                    let (stored, values) = sparse_row(x.by_rows(), row);
+                    let columns = stored.iter().map(|&column| columns[column]);
+                    out.extend(columns.zip(values.iter().copied()));
                 }
                 FactorColumns::Levels(x) => {
                     out.extend(x.group_ids[row].map(|level| (columns[level], 1.0)));
@@ -782,13 +780,6 @@ impl DenseDesignOperator for SparseFactorDesign {
         out: ArrayViewMut2<'_, f64>,
     ) -> Result<(), MatrixMaterializationError> {
         self.rows_times(rows, &self.transformed(rhs), out)
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.rows.n, self.ncols()));
-        self.rows_times(0..self.rows.n, &self.transform, out.view_mut())
-            .expect("the output has the shape of the design");
-        out
     }
 }
 

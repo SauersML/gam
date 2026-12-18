@@ -76,7 +76,7 @@ pub fn unpenalized_directions(specs: &[ParameterBlockSpec]) -> Result<Array2<f64
         }
         let mut moved = Array2::<f64>::zeros((spec.design.nrows(), kernel.ncols()));
         for (mut direction, mut image) in kernel.columns_mut().into_iter().zip(moved.columns_mut()) {
-            spec.design.apply_view_into(direction.view(), image.view_mut());
+            image.assign(&spec.design.apply_view(direction.view()));
             // Units first: the Gram matrix below then holds correlations.
             let size = image.dot(&image).sqrt();
             if size > 0.0 {
