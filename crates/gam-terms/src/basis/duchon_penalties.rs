@@ -141,8 +141,7 @@ pub(crate) fn duchon_center_kernel_matrix(
         Some(_) => duchon_hybrid_s_order(power)?,
         None => duchon_power_to_usize(power),
     };
-    let pure = length_scale.is_none();
-    let pure_poly_coeff = if pure {
+    let pure_poly_coeff = if length_scale.is_none() {
         Some(PolyharmonicBlockCoeff::new(
             pure_duchon_block_order(p_order, power),
             dim,
@@ -152,7 +151,7 @@ pub(crate) fn duchon_center_kernel_matrix(
     };
     let coeffs = length_scale
         .map(|ls| {
-            duchon_inverse_length_scale(ls, "periodic Duchon center kernel")
+            duchon_inverse_length_scale(ls, "Duchon center kernel")
                 .map(|kappa| duchon_partial_fraction_coeffs(p_order, s_int, kappa))
         })
         .transpose()?;
@@ -167,12 +166,8 @@ pub(crate) fn duchon_center_kernel_matrix(
         pure_poly_coeff.as_ref(),
     );
     let axis_scales = aniso_log_scales.map(aniso_axis_scales);
-    // The reduction is defined on the partial-fraction blocks. The
-    // `duchon_hybrid_stable_integral_applies` orders evaluate the kernel
-    // through the radial profile instead, and keep the value — see the closing
-    // note on [`duchon_hybrid_kernel_nullspace_reduced`].
-    let reduce_hybrid_head = form == DuchonCenterKernelForm::NullspaceReduced
-        && !pure
+    // The value of the other orders comes from the radial profile, already without `φ(0)`.
+    let reduced = form == DuchonCenterKernelForm::NullspaceReduced
         && !duchon_hybrid_stable_integral_applies(p_order, s_int, dim);
 
     // K_CC: kernel value at every center pair (anisotropic distance when set).
@@ -189,20 +184,9 @@ pub(crate) fn duchon_center_kernel_matrix(
             // lose, so the projection reads it at full relative precision and
             // there is nothing for the reduction to remove.
             Ok(ppc.eval(r))
-        } else if reduce_hybrid_head {
-            let length_scale = length_scale.ok_or_else(|| {
-                BasisError::InvalidInput(
-                    "Duchon null-space-reduced center kernel requires a hybrid length scale"
-                        .to_string(),
-                )
-            })?;
-            let coeffs = coeffs.as_ref().ok_or_else(|| {
-                BasisError::InvalidInput(
-                    "Duchon null-space-reduced center kernel requires partial-fraction \
-                     coefficients"
-                        .to_string(),
-                )
-            })?;
+        } else if let (true, Some(length_scale), Some(coeffs)) =
+            (reduced, length_scale, coeffs.as_ref())
+        {
             duchon_hybrid_kernel_nullspace_reduced(r, length_scale, p_order, s_int, dim, coeffs)
         } else {
             duchon_matern_kernel_general_from_distance(
@@ -1020,8 +1004,7 @@ mod hybrid_high_dim_psd_tests {
     //! alternating partial-fraction sum whose individually-huge polyharmonic /
     //! Matérn blocks cancelled to the float noise floor; for d=16, p=2, s=7 the
     //! constrained spectrum was λ_min ≈ −0.264 after normalization. The
-    //! cancellation-free single-integral kernel evaluation
-    //! (`duchon_hybrid_kernel_stable_integral`) restores genuine PSD-ness.
+    //! single integral of `DuchonHybridEvaluator` has no such cancellation.
     use super::*;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
