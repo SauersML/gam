@@ -113,6 +113,27 @@ fn a_coupled_quadratic_takes_one_step() {
     assert!(inner.active_constraints.is_none());
 }
 
+/// A start far off the kernel of a penalty of strength `e³⁰` is one step from the rest. In the
+/// metric of the curvature that step is 1e7 long, and beside the penalty's curvature the
+/// likelihood's own is weak. A radius that starts at 1 and doubles would need 24 steps.
+#[test]
+fn a_strong_penalty_does_not_hold_up_a_start_off_its_kernel() {
+    let family = Quadratic::new(array![1.0, 0.0], Array2::eye(2));
+    let spec = ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(array![[1.0, -1.0], [-1.0, 1.0]])],
+        initial_log_lambdas: array![30.0],
+        ..free_block("level and difference", array![3.0, -1.0])
+    };
+    let options = BlockwiseFitOptions::default();
+    let inner = inner_blockwise_fit(&family, &[spec], &[array![30.0]], &options, None)
+        .expect("a mode");
+    assert!(inner.converged);
+    assert!(inner.cycles <= 8, "{} cycles", inner.cycles);
+    for &level in &inner.block_states[0].beta {
+        assert!((level - 0.5).abs() < 1e-5, "{level}");
+    }
+}
+
 /// Blocks may differ in length, as a survival model's stacked time block and its scale block do.
 #[test]
 fn blocks_of_different_length_each_reach_their_optimum() {

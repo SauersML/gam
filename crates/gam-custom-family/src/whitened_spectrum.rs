@@ -189,6 +189,16 @@ impl WhitenedHessianSpectrum {
         self.decrement(|curvature| curvature <= self.null_cutoff)
     }
 
+    /// The length of Newton's step along the identified modes, a negative curvature taken as its
+    /// size.
+    pub(crate) fn identified_step_length(&self) -> f64 {
+        self.resolved()
+            .filter(|(_, gamma, _)| gamma.abs() > self.null_cutoff)
+            .map(|(_, gamma, c)| (c / gamma).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }
+
     fn decrement(&self, in_set: impl Fn(f64) -> bool) -> f64 {
         let twice: f64 = self
             .resolved()

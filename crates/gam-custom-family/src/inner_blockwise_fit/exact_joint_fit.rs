@@ -461,6 +461,7 @@ mod descending_ray_reading_4592_tests {
                     objective: between(718.6, end),
                     convex: true,
                     cut,
+                    radius: 1.0,
                 };
                 window.stalls(now, &targets, 1200 - 8 - cycle, 1e-10)
             })
@@ -468,6 +469,30 @@ mod descending_ray_reading_4592_tests {
         assert!(refused(550.2, true).is_none());
         assert!(refused(550.2, false).is_some());
         assert!(refused(718.43, true).is_some());
+    }
+
+    /// A start whose objective of 6e15 is all penalty: every step was cut, and the radius doubled
+    /// from 1 to 65536 in a window. The fall of the window reaches the mode only if it is
+    /// extended with the radius, and a radius that stands still does not reach it.
+    #[test]
+    fn a_growing_radius_is_progress() {
+        let refused = |grows: bool| {
+            let mut window = Window::default();
+            (0..=RATE_WINDOW).find_map(|cycle| {
+                let doubled = 2.0_f64.powi(cycle as i32);
+                let objective = 6.026e15 - 9.05e7 * (doubled - 1.0);
+                let now = Reading {
+                    measures: [1.059e16, objective, 1.08e4],
+                    objective,
+                    convex: true,
+                    cut: true,
+                    radius: if grows { doubled } else { 1.0 },
+                };
+                window.stalls(now, &[1.06e5, 2.24e3, 1.71e2], 1200 - cycle, 1.7e2)
+            })
+        };
+        assert!(refused(true).is_none());
+        assert!(refused(false).is_some());
     }
 
     /// Newton in one coefficient from `start`, on the value, gradient and curvature that `at` gives.
@@ -628,6 +653,8 @@ struct Reading {
     convex: bool,
     /// Whether the trust radius cut the step that led here.
     cut: bool,
+    /// The trust radius for the next step.
+    radius: f64,
 }
 
 /// The readings of the last cycles.
@@ -642,7 +669,8 @@ impl Window {
     /// basin. Elsewhere the falling `F` is the progress (gam#4592). Over a window with an
     /// indefinite model in it any fall counts, because the solve may have left one basin for
     /// another. Where the trust radius cut a step, the fall has to reach the decrease that the
-    /// decrements still predict in the cycles left.
+    /// decrements still predict in the cycles left. A step that is cut falls in proportion to the
+    /// radius, so the next window falls by as many times more as the radius grew over this one.
     fn stalls(
         &mut self,
         now: Reading,
@@ -659,7 +687,8 @@ impl Window {
         let indefinite = self.0.iter().any(|reading| !reading.convex);
         let cut = self.0.iter().skip(1).any(|reading| reading.cut);
         let predicted = now.measures[1] + now.measures[2];
-        let arrives = fall * remaining_cycles as f64 >= predicted * RATE_WINDOW as f64;
+        let growth = (now.radius / oldest.radius).max(1.0);
+        let arrives = fall * growth * remaining_cycles as f64 >= predicted * RATE_WINDOW as f64;
         if fall > resolution && (indefinite || cut && arrives) {
             return None;
         }
@@ -1387,6 +1416,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             objective,
             convex: !spectrum.has_resolvable_negative_curvature(),
             cut: search.cut,
+            radius: search.radius,
         };
         if let Some((rate, distance)) =
             window.stalls(now, &targets, inner_max_cycles - cycle, floor)
@@ -1410,12 +1440,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
 
         // ---- the step
         let step_within = |radius: f64| model.step(&beta, constraints.as_ref(), radius);
-        // The first radius admits the whole step, unless a null mode sets its length.
-        if cycle == 0 && nullity == 0 {
-            let whole = model.length(&step_within(f64::INFINITY)?);
-            if whole.is_finite() {
-                search.radius = search.radius.max(whole);
-            }
+        // The first radius admits Newton's step along the identified modes. The metric holds the
+        // penalties' curvature, so a step that only takes a strong penalty off its start is long.
+        // A weakly identified mode gets what they leave: rounding can set the length of its step.
+        if cycle == 0 {
+            let whole = spectrum.identified_step_length();
+            search.radius = search.radius.max(whole).min(JOINT_TRUST_RADIUS_CEILING);
         }
         let mut refusals = [0usize; 4];
         let accepted = loop {
