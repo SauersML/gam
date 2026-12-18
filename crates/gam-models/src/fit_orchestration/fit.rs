@@ -569,6 +569,7 @@ pub(crate) fn fit_standard_model(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
+        learned_link_rows: None,
     };
 
     let Some(wiggle) = request.wiggle else {
@@ -649,6 +650,7 @@ pub(crate) fn fit_standard_model(
     result.wiggle_knots = Some(solved.wiggle_knots);
     result.wiggle_degree = Some(solved.wiggle_degree);
     result.wiggle_penalty_metadata = Some(wiggle_penalty_metadata);
+    result.learned_link_rows = Some(solved.index_rows);
     Ok(result)
 }
 

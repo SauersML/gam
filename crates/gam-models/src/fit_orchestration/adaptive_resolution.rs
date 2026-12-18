@@ -333,12 +333,11 @@ fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
 /// The working response of smooth `term` around the converged `result`, the other terms held
 /// where the fit left them, and the weighted sum of squares that the fit misses of it.
 fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f64>, f64)> {
-    let mode = result.fit.artifacts.pirls.as_ref()?;
+    let (missed, weights) = (result.working_misses()?, result.working_weights()?);
     let columns = result.design.column_layout().smooth_ranges[term].1.clone();
-    let mut own = Array1::<f64>::zeros(result.fit.beta.len());
+    let mut own = Array1::<f64>::zeros(result.design.design.ncols());
     own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
-    let missed = &mode.solveworking_response - &mode.final_eta;
-    let misfit = (&missed * &missed).dot(&mode.solveweights);
+    let misfit = (&missed * &missed).dot(&weights);
     Some((result.design.design.apply(&own) + missed, misfit))
 }
 
@@ -360,10 +359,9 @@ fn working_data<'a>(
     result: &'a StandardFitResult,
     response: &'a Array1<f64>,
 ) -> Option<gam_terms::smooth::WorkingData<'a>> {
-    let mode = result.fit.artifacts.pirls.as_ref()?;
     Some(gam_terms::smooth::WorkingData {
         response: response.view(),
-        weights: mode.solveweights.view(),
+        weights: result.working_weights()?,
         scale: working_scale(result),
     })
 }
@@ -1357,6 +1355,40 @@ mod adaptive_spatial_resolution_tests {
             assert_eq!(size.resolution, copy.resolution);
             assert!((size.loss - copy.loss).abs() < 0.01 * (1.0 + copy.loss), "{size:?} {copy:?}");
         }
+    }
+
+    /// Beside a learned link the sizes are scored on the rows of its index: a wave that the first
+    /// basis follows asks for no refit, and a faster one for the size that carries it.
+    #[test]
+    fn a_smooth_beside_a_learned_link_asks_for_the_size_it_needs() {
+        let asked = |waves: f64| {
+            let rows = (0..2000).map(|i| {
+                let x = (f64::from(i) + 0.5) / 2000.0;
+                let odds = (2.0 * (std::f64::consts::TAU * waves * x).sin()).exp();
+                let drawn = (f64::from(i) + 1.0) * 0.618_033_988_749_894_9 % 1.0;
+                let y = u8::from(drawn < odds / (1.0 + odds));
+                StringRecord::from(vec![y.to_string(), x.to_string()])
+            });
+            let headers = ["y", "x"].map(String::from).to_vec();
+            let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+                .expect("encode the waves");
+            let config = FitConfig {
+                family: Some("binomial".to_string()),
+                adaptive_resolution: Some(Vec::new()),
+                evidence_only: true,
+                ..FitConfig::default()
+            };
+            let formula = "y ~ s(x) + link(type=flexible(probit))";
+            let outcome = fit_once(formula, &data, &config).expect("the waves fit");
+            let fit = standard_result(&outcome).expect("a standard fit");
+            assert!(!fit.evidence_only, "the fit has its posterior already");
+            let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
+            let found = found.expect("a matching term list");
+            found.first().and_then(|refinement| refinement.proposed.scalar())
+        };
+        assert_eq!(asked(1.0), None);
+        let size = asked(12.0);
+        assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
     }
 
     /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score

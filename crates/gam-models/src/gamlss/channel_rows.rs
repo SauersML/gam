@@ -137,6 +137,17 @@ impl<'a> Channels<'a> {
             .map(|(design, range)| fast_av(*design, &u.slice(s![range.clone()])))
             .collect())
     }
+
+    /// `X_c F` on `rows`, for every channel.
+    fn on_rows(&self, rows: &Range<usize>, factor: &Array2<f64>) -> Vec<Array2<f64>> {
+        self.designs
+            .iter()
+            .zip(&self.ranges)
+            .map(|(design, range)| {
+                fast_ab(&design.slice(s![rows.clone(), ..]), &factor.slice(s![range.clone(), ..]))
+            })
+            .collect()
+    }
 }
 
 /// One row of channel values.
@@ -820,5 +831,103 @@ impl SharedChannels {
         self.congruence::<K, R>(2, row_factor, |i| {
             Ok(row(i)?.curvature_along_both(&at(&along_u, i), &at(&along_v, i)))
         })
+    }
+
+    /// `tr(Fᵀ (D_u H + D_b D_a H) F)` for every pair `(a, b)` of columns of `directions`, where `u`
+    /// is the pair's column of `second_modes`.
+    ///
+    /// At one row each of these matrices is `Xᵀ M X`, so its trace is the product of `M` with
+    /// `G = (X F)(X F)ᵀ`. `M` is linear in `X u`, and linear in `X a` and in `X b`: the products of
+    /// `G` with `T[e_c]` and `F[e_c, e_d]` serve every pair. One walk over the rows leaves a vector
+    /// over the coefficients and a matrix over the directions, where an operator for each pair
+    /// walks them twice.
+    pub(crate) fn second_correction_traces<const K: usize, R: ChannelRow<K>>(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+        row_factor: Option<&Array1<f64>>,
+        row: impl Fn(usize) -> Result<R, String> + Sync,
+    ) -> Result<Array1<f64>, String> {
+        let channels = self.channels();
+        let total = channels.coefficient_count();
+        for matrix in [factor, second_modes, directions] {
+            if matrix.nrows() != total {
+                return Err(GamlssError::DimensionMismatch {
+                    reason: format!(
+                        "traces of second corrections: {} coefficients, the channels read {total}",
+                        matrix.nrows()
+                    ),
+                }
+                .into());
+            }
+        }
+        // The two slots that `G` fills supply at most one derivative in `q0` each.
+        let counts = |order: i32| order <= 2;
+        let unit = |c: usize| -> [f64; K] { std::array::from_fn(|d| f64::from(u8::from(c == d))) };
+        let n = channels.designs[0].nrows();
+        let width = directions.ncols();
+        let chunk = chunk_rows(channels.designs.len() * (factor.ncols() + 2 * width));
+        let mut slope = Array1::<f64>::zeros(total);
+        let mut curvature = Array2::<f64>::zeros((width, width));
+        for start in (0..n).step_by(chunk) {
+            let rows = start..(start + chunk).min(n);
+            let projected = channels.on_rows(&rows, factor);
+            let moved = channels.on_rows(&rows, directions);
+            let contracted = rows
+                .clone()
+                .into_par_iter()
+                .map(|i| {
+                    let (mut third, mut fourth) = ([0.0; K], [[0.0; K]; K]);
+                    let weight = row_factor.map_or(1.0, |row_factor| row_factor[i]);
+                    if weight == 0.0 {
+                        return Ok((third, fourth));
+                    }
+                    let mut gram = [[0.0; K]; K];
+                    for (c, left) in projected.iter().enumerate() {
+                        for (d, right) in projected[..=c].iter().enumerate() {
+                            gram[c][d] = weight * left.row(i - start).dot(&right.row(i - start));
+                            gram[d][c] = gram[c][d];
+                        }
+                    }
+                    let against = |matrix: [[f64; K]; K]| {
+                        finite(i, gram.iter().zip(&matrix).map(|(g, m)| dot(g, m)).sum())
+                    };
+                    let row = row(i)?;
+                    for c in 0..projected.len() {
+                        if counts(R::TAYLOR_ORDER[c]) {
+                            third[c] = against(row.curvature_along(&unit(c)))?;
+                        }
+                        for d in c..projected.len() {
+                            if counts(R::TAYLOR_ORDER[c] + R::TAYLOR_ORDER[d]) {
+                                let value = against(row.curvature_along_both(&unit(c), &unit(d)))?;
+                                fourth[c][d] = value;
+                                fourth[d][c] = value;
+                            }
+                        }
+                    }
+                    Ok((third, fourth))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            for (c, design) in channels.designs.iter().enumerate() {
+                let third: Array1<f64> = contracted.iter().map(|(third, _)| third[c]).collect();
+                let mut slope_c = slope.slice_mut(s![channels.ranges[c].clone()]);
+                slope_c += &fast_atv(&design.slice(s![rows.clone(), ..]), &third);
+                let mut weighted = Array2::<f64>::zeros((rows.len(), width));
+                for (d, moved) in moved.iter().enumerate() {
+                    let lines = weighted.rows_mut().into_iter().zip(moved.rows());
+                    for ((mut line, moved), (_, fourth)) in lines.zip(&contracted) {
+                        line.scaled_add(fourth[c][d], &moved);
+                    }
+                }
+                curvature += &fast_atb(&moved[c], &weighted);
+            }
+        }
+        Ok(pairs
+            .iter()
+            .zip(second_modes.columns())
+            .map(|(&(a, b), mode)| slope.dot(&mode) + curvature[[a, b]])
+            .collect())
     }
 }

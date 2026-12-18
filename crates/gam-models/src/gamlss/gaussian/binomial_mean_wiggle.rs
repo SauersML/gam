@@ -23,6 +23,13 @@ pub struct BinomialMeanWiggleFamily {
     pub(crate) straight: bool,
 }
 
+/// The least squares model of a fit's rows in its linear predictor.
+pub struct WorkingRows {
+    /// What the working response lies above the predictor by.
+    pub missed: Array1<f64>,
+    pub weights: Array1<f64>,
+}
+
 impl MonotoneWiggleFamily for BinomialMeanWiggleFamily {
     fn wiggle_knots(&self) -> &Array1<f64> {
         self.warp.knots()
@@ -185,6 +192,30 @@ impl ChannelRowFamily<5> for BinomialMeanWiggleFamily {
 impl BinomialMeanWiggleFamily {
     pub const BLOCK_ETA: usize = 0;
     pub(crate) const BLOCK_WIGGLE: usize = 1;
+
+    /// The rows in the index at `states`, with the warp held as it is there. The weights are the
+    /// expected ones, which no link makes negative. A row without information has weight zero.
+    pub(crate) fn index_rows(&self, states: &[ParameterBlockState]) -> Result<WorkingRows, String> {
+        validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, states.len())?;
+        let index = &states[Self::BLOCK_ETA].eta;
+        let warp = &states[Self::BLOCK_WIGGLE].beta;
+        let slopes = self.wiggle_dq_dq0(index.view(), warp.view())?;
+        let q = index + &self.wiggle_design(index.view())?.dot(warp);
+        let rows = (0..self.y.len()).into_par_iter().map(|i| {
+            let jet = inverse_link_jet_for_inverse_link(&self.link_kind, q[i])
+                .map_err(|e| format!("a learned link's inverse at row {i}: {e}"))?;
+            let slope = jet.d1 * slopes[i];
+            let weight = self.weights[i] * slope * slope / (jet.mu * (1.0 - jet.mu));
+            Ok(if weight.is_finite() && weight > 0.0 {
+                ((self.y[i] - jet.mu) / slope, weight)
+            } else {
+                (0.0, 0.0)
+            })
+        });
+        let (missed, weights): (Vec<f64>, Vec<f64>) =
+            rows.collect::<Result<Vec<_>, String>>()?.into_iter().unzip();
+        Ok(WorkingRows { missed: missed.into(), weights: weights.into() })
+    }
 
     /// Derivatives one to four of a row's loss in the index, at index `q`. The
     /// fourth is there only if `fourth` asks for it.
@@ -849,6 +880,57 @@ mod learned_link_tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// One walk over the rows gives each pair the trace that its two operators give, for the whole
+    /// rows, for those of the criterion, and with rows outside the sample.
+    #[test]
+    fn one_walk_over_the_rows_answers_the_traces_of_every_pair() {
+        use crate::gamlss::channel_rows::SharedChannels;
+        use gam_problem::HyperOperator;
+        let mut draw = random_rows();
+        for straight in [false, true] {
+            let rows: Vec<MeanWiggleRow> =
+                (0..60).map(|_| MeanWiggleRow { straight, ..draw().0 }).collect();
+            let row = |i: usize| Ok::<_, String>(rows[i]);
+            let mut matrix =
+                |lines: usize, columns: usize| Array2::from_shape_fn((lines, columns), |_| draw().1[0]);
+            let block = SharedDesign::new(matrix(60, 3));
+            let wiggle = (0..4).map(|_| matrix(60, 4)).collect();
+            let channels = SharedChannels::new(vec![block], wiggle);
+            let (factor, second_modes, directions) = (matrix(7, 5), matrix(7, 6), matrix(7, 3));
+            let sample = matrix(60, 1).column(0).mapv(|value| value.max(0.0));
+            let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
+            let traces = channels
+                .second_correction_traces::<5, MeanWiggleRow>(
+                    &factor,
+                    &second_modes,
+                    &directions,
+                    &pairs,
+                    Some(&sample),
+                    row,
+                )
+                .expect("the traces of all pairs");
+            for (index, &(a, b)) in pairs.iter().enumerate() {
+                let u = second_modes.column(index).to_owned();
+                let (a, b) = (directions.column(a).to_owned(), directions.column(b).to_owned());
+                let first = channels
+                    .hessian_along::<5, MeanWiggleRow>(&u, Some(&sample), row)
+                    .expect("the drift along the second mode");
+                let second = channels
+                    .hessian_along_both::<5, MeanWiggleRow>(&a, &b, Some(&sample), row)
+                    .expect("the drift along both directions");
+                let parts = [first, second].map(|part| part.trace_projected_factor(&factor));
+                let expected: f64 = parts.iter().sum();
+                let scale = parts[0].abs() + parts[1].abs();
+                assert!(scale > 0.0, "pair {index} compares nothing");
+                assert!(
+                    (traces[index] - expected).abs() <= 1e-10 * scale,
+                    "straight {straight}, pair {index}: {:e} for {expected:e}",
+                    traces[index]
+                );
             }
         }
     }

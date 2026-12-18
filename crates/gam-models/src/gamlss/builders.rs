@@ -882,6 +882,8 @@ pub(crate) struct BlockwiseTermWiggleFitResult {
 
 pub(crate) struct BinomialMeanWiggleTermFitResult {
     pub fit: UnifiedFitResult,
+    /// [`BinomialMeanWiggleFamily::index_rows`] at the fit.
+    pub index_rows: WorkingRows,
     pub resolvedspec: TermCollectionSpec,
     pub design: TermCollectionDesign,
     pub wiggle_knots: Array1<f64>,
@@ -1068,7 +1070,7 @@ fn fit_binomial_mean_wiggle(
     eta_block: ParameterBlockInput,
     wiggle_block: ParameterBlockInput,
     options: &BlockwiseFitOptions,
-) -> Result<UnifiedFitResult, String> {
+) -> Result<(UnifiedFitResult, WorkingRows), String> {
     let blocks = mean_wiggle_specs(eta_block, wiggle_block)?;
     let mut fit = fit_custom_family(family, &blocks, options).map_err(|e| e.to_string())?;
     // The solver does not know the family. Prediction needs its response scale (#2748).
@@ -1076,7 +1078,8 @@ fn fit_binomial_mean_wiggle(
         .map_err(|error| error.to_string())?;
     fit.likelihood_scale = likelihood.default_scale_metadata();
     fit.likelihood_family = Some(likelihood);
-    Ok(fit)
+    let index_rows = family.index_rows(&fit.block_states)?;
+    Ok((fit, index_rows))
 }
 
 /// The blocks of a learned link. The warp ranks below the index: a direction that both can
@@ -2267,8 +2270,10 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     let spatial_terms = spatial_length_scale_term_indices(pilot_spec);
     if spatial_terms.is_empty() {
         let eta_block = eta_block(pilot_design, pilot_log_lambdas);
+        let (fit, index_rows) = fit_binomial_mean_wiggle(&family, eta_block, wiggle_block, options)?;
         return Ok(BinomialMeanWiggleTermFitResult {
-            fit: fit_binomial_mean_wiggle(&family, eta_block, wiggle_block, options)?,
+            fit,
+            index_rows,
             resolvedspec: pilot_spec.clone(),
             design: pilot_design.clone(),
             wiggle_knots,
@@ -2534,8 +2539,10 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     let resolvedspec =
         freeze_term_collection_from_design(&resolvedspec, &design).map_err(|e| e.to_string())?;
     let (eta_block, wiggle_block) = blocks_at(&theta_star, &design);
+    let (fit, index_rows) = fit_binomial_mean_wiggle(&family, eta_block, wiggle_block, options)?;
     Ok(BinomialMeanWiggleTermFitResult {
-        fit: fit_binomial_mean_wiggle(&family, eta_block, wiggle_block, options)?,
+        fit,
+        index_rows,
         resolvedspec,
         design,
         wiggle_knots,
