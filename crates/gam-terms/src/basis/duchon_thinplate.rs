@@ -178,14 +178,8 @@ fn duchon_spectral_kernel_chart(
     leading.truncate(rank);
     let selected = eigenvectors.select(Axis(1), &leading);
 
-    let mut centers_centered = centers.to_owned();
-    for axis in 0..centers.ncols() {
-        let mean = centers.column(axis).sum() / centers.nrows() as f64;
-        centers_centered
-            .column_mut(axis)
-            .mapv_inplace(|value| value - mean);
-    }
-    let polynomial = polynomial_block_from_order(centers_centered.view(), nullspace_order);
+    let polynomial =
+        polynomial_block_from_order(from_mean_of(centers, centers).view(), nullspace_order);
     let polynomial_in_eigenspace = fast_atb(&selected, &polynomial);
     let spectral_constraint =
         kernel_constraint_nullspace_from_matrix(polynomial_in_eigenspace.view())?;
@@ -464,18 +458,10 @@ fn build_duchon_basis_uncached(
         } else {
             None
         };
-        // The polynomials are centered at the mean of the centers, as in the dense path and in `Z`
-        // (#1375).
-        let center_mean: Vec<f64> = (0..d)
-            .map(|c| centers.column(c).sum() / (centers.nrows().max(1) as f64))
-            .collect();
-        let mut data_centered = data.to_owned();
-        for c in 0..d {
-            let mu = center_mean[c];
-            data_centered.column_mut(c).mapv_inplace(|v| v - mu);
-        }
-        let poly_block =
-            polynomial_block_from_order(data_centered.view(), spec.nullspace_order);
+        let poly_block = polynomial_block_from_order(
+            from_mean_of(centers.view(), data).view(),
+            spec.nullspace_order,
+        );
         let kernel_amp = duchon_kernel_amplification(
             centers.view(),
             length_scale,
@@ -1698,19 +1684,8 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         crate::bail_invalid_basis!("thin-plate length_scale must be finite and positive");
     }
 
-    // Data and knots are taken from the mean of the knots. The kernel reads differences alone, but
-    // the polynomials do not: far from zero `1` and `x` are nearly parallel, and a shift of a
-    // covariate moved a fit by 1 % of its range (#1269).
-    let knot_mean: Vec<f64> = (0..d)
-        .map(|c| knots.column(c).sum() / (k.max(1) as f64))
-        .collect();
-    let mut data_centered = data.to_owned();
-    let mut knots_centered = knots.to_owned();
-    for c in 0..d {
-        let mu = knot_mean[c];
-        data_centered.column_mut(c).mapv_inplace(|v| v - mu);
-        knots_centered.column_mut(c).mapv_inplace(|v| v - mu);
-    }
+    let data_centered = from_mean_of(knots, data);
+    let knots_centered = from_mean_of(knots, knots);
     // This centers the knots itself. It gets them as they are, like everybody who has only those a
     // saved smooth holds, and shares one cache entry with them.
     let (order, z) = thin_plate_side_conditions(knots, &mut workspace.cache)?;
