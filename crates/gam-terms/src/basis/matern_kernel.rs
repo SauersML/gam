@@ -1777,46 +1777,16 @@ pub(crate) fn symmetrize(matrix: &Array2<f64>) -> Array2<f64> {
     gam_linalg::matrix::symmetrize(matrix)
 }
 
-/// Centered design Gram: `(D − 1 μ')^T (D − 1 μ')` where `μ_j` is the
-/// column mean of `D` across rows. The constant direction (intercept basis
-/// = column of ones) sits in the exact null space because its centered
-/// column is identically zero. Used as the spring-measure mass penalty on
-/// the scale-free Duchon path so the magnitude term penalizes deviations
-/// from the function's row-mean rather than absolute level — the intercept
-/// is genuinely unpenalized regardless of what the row-mean is.
-pub(crate) fn centered_design_gram(d: &Array2<f64>) -> Array2<f64> {
-    let n_rows = d.nrows();
-    let n_cols = d.ncols();
-    if n_rows == 0 || n_cols == 0 {
-        return Array2::<f64>::zeros((n_cols, n_cols));
+/// `D − 1μᵀ` with `μ` the means of the columns of `D`: the factor of the energy `Σ(f − f̄)²`, which
+/// a constant does not have.
+///
+/// Its Gram is not negative however many digits the subtraction loses. `DᵀD − n·μμᵀ` is the same in
+/// exact arithmetic, and lost twelve digits and its sign on nearly constant columns (#2627).
+pub(crate) fn centered_columns(d: &Array2<f64>) -> Array2<f64> {
+    match d.mean_axis(Axis(0)) {
+        Some(means) => d - &means,
+        None => d.clone(),
     }
-    // (D − 1μ')'(D − 1μ') = D'D − N μ μ' holds in exact arithmetic, and the
-    // right-hand form used to be what this function computed. That form is the
-    // textbook unstable one: its cancellation error is `ε·‖D'D‖`, set by the
-    // UNcentered energy and independent of how small the centered energy is.
-    // A design whose columns are nearly constant therefore loses
-    // `log10(‖D'D‖ / ‖D_c'D_c‖)` significant digits, and what survives is no
-    // longer PSD — which the `try_from_dense_psd` bridge downstream reports as
-    // `IndefinitePenalty`, blaming the penalty for an arithmetic choice made
-    // here. Read off the #2627 16-D order-0 power-9 24-center CTN bootstrap
-    // design: the reported cutoff `4.819e-26 = n_cols·10⁻¹⁰·max|λ|` pins
-    // `max|λ| ≈ 2.0e-17` against a minimum eigenvalue of `-2.99e-20`, i.e.
-    // -1.5e-3 RELATIVE — twelve of sixteen digits gone, exactly the ratio
-    // `‖D'D‖ / ‖D_c'D_c‖ ≈ 7e12` that this subtraction cancels away.
-    //
-    // Centering FIRST and forming `D_c' D_c` is PSD BY CONSTRUCTION: it is a
-    // genuine Gram of the *computed* factor, so its spectrum is non-negative to
-    // the rounding of that one product no matter how much accuracy the
-    // subtraction `D − 1μ'` itself lost. The value is the same quantity; only
-    // the arithmetic order changes. `centered_operator_gram_and_psi_derivatives`
-    // directly below has always centered first — this site was the drifted copy.
-    let inv_n = 1.0 / n_rows as f64;
-    let means = d.sum_axis(Axis(0)).mapv(|v| v * inv_n);
-    let mut centered = d.clone();
-    for mut row in centered.rows_mut() {
-        row -= &means;
-    }
-    fast_ata(&centered)
 }
 
 pub(crate) fn centered_operator_gram_and_psi_derivatives(
@@ -1824,22 +1794,11 @@ pub(crate) fn centered_operator_gram_and_psi_derivatives(
     d_psi: &Array2<f64>,
     d_psi_psi: &Array2<f64>,
 ) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
-    let center_columns = |mat: &Array2<f64>| {
-        let n_rows = mat.nrows();
-        if n_rows == 0 || mat.ncols() == 0 {
-            return mat.clone();
-        }
-        let means = mat.sum_axis(Axis(0)).mapv(|v| v / n_rows as f64);
-        let mut centered = mat.clone();
-        for mut row in centered.rows_mut() {
-            row -= &means;
-        }
-        centered
-    };
-    let d_centered = center_columns(d);
-    let d_psi_centered = center_columns(d_psi);
-    let d_psi_psi_centered = center_columns(d_psi_psi);
-    gram_and_psi_derivatives_from_operator(&d_centered, &d_psi_centered, &d_psi_psi_centered)
+    gram_and_psi_derivatives_from_operator(
+        &centered_columns(d),
+        &centered_columns(d_psi),
+        &centered_columns(d_psi_psi),
+    )
 }
 
 /// Frobenius-normalize a penalty and return it with its norm as the scale.
