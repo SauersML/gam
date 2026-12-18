@@ -78,14 +78,16 @@ pub(crate) struct FaceModel {
     steps: Array2<f64>,
     /// `Wᵀ`, from a slope in the coefficients to `w`. Its transpose takes a step in `w` back.
     slopes: Array2<f64>,
+    /// The whole curvature, and the one of the face.
+    full: Array2<f64>,
     hessian: Array2<f64>,
+    /// `−∇F`, and how far rounding can move each entry.
     rhs: Array1<f64>,
+    band: Array1<f64>,
     /// `rhs` without the multipliers of the pinned rows, and how far rounding can move each entry.
     tangent: Array1<f64>,
     tangent_band: Array1<f64>,
     pinned: Vec<usize>,
-    /// The curvature before the projection, when rows are pinned.
-    unprojected: Option<Array2<f64>>,
     pub(crate) spectrum: WhitenedHessianSpectrum,
 }
 
@@ -156,27 +158,52 @@ impl FaceModel {
             Some(constraints) => pinned_rows(constraints, beta, &rhs, &slopes)?,
             None => (Vec::new(), Array2::zeros((0, p))),
         };
+        Self::on_face(steps, slopes, hessian, rhs, band, pinned, &normals)
+    }
+
+    /// The model of the curvature `full` on the face of the rows `pinned`, which are `normals` in
+    /// its coordinates.
+    fn on_face(
+        steps: Array2<f64>,
+        slopes: Array2<f64>,
+        full: Array2<f64>,
+        rhs: Array1<f64>,
+        band: Array1<f64>,
+        pinned: Vec<usize>,
+        normals: &Array2<f64>,
+    ) -> Result<Self, CustomFamilyError> {
+        let mut hessian = full.clone();
         let (mut tangent, mut tangent_band) = (rhs.clone(), band.clone());
-        let unprojected = if pinned.is_empty() {
-            None
-        } else {
-            let full = hessian.clone();
-            project_onto_tangent(&mut hessian, &mut tangent, &mut tangent_band, &normals)?;
-            Some(full)
-        };
+        if !pinned.is_empty() {
+            project_onto_tangent(&mut hessian, &mut tangent, &mut tangent_band, normals)?;
+        }
         // The modes lie in the tangent, so the band of the whole right-hand side bounds theirs.
         let spectrum = WhitenedHessianSpectrum::decompose(&hessian, &tangent, &band)?;
         Ok(Self {
             steps,
             slopes,
+            full,
             hessian,
             rhs,
+            band,
             tangent,
             tangent_band,
             pinned,
-            unprojected,
             spectrum,
         })
+    }
+
+    /// The same model seen from `way` away, on the face of the rows `pinned`.
+    fn moved(
+        &self,
+        way: &Array1<f64>,
+        pinned: Vec<usize>,
+        constraints: &ConstraintSet,
+    ) -> Result<Self, CustomFamilyError> {
+        let rhs = &self.rhs - &self.full.dot(&self.steps.dot(way));
+        let normals = fast_abt(&constraints.gather_rows(&pinned)?.a, &self.slopes);
+        let (steps, slopes) = (self.steps.clone(), self.slopes.clone());
+        Self::on_face(steps, slopes, self.full.clone(), rhs, self.band.clone(), pinned, &normals)
     }
 
     /// `−∇F` in the coefficients.
@@ -200,8 +227,13 @@ impl FaceModel {
         self.steps.t().dot(&resolved)
     }
 
-    /// Minimize the model within `radius` and the constraints at `beta`, the
-    /// point the model was built at.
+    /// Lower the model within `radius` and the constraints at `beta`, the point the model was
+    /// built at: to its minimum where it curves up along the face.
+    ///
+    /// Where it curves down, the step goes along the free one to the first wall, along which the
+    /// model falls all the way, and on from there with that wall pinned. A shift that made the
+    /// model convex would stand for the wall instead, and would damp every other direction by the
+    /// negative curvature: beside a wall 1e-6 away a solve went on for 1200 cycles (gam#2765).
     pub(crate) fn step(
         &self,
         beta: &Array1<f64>,
@@ -211,41 +243,53 @@ impl FaceModel {
         // A step inside the ball up to the rounding of its own norm is interior:
         // a multiplier solved for at that boundary would perturb Newton's step.
         let radius = radius * (1.0 + accumulation_growth(beta.len() + 2));
-        let free = self.spectrum.trust_region_step(radius);
-        let delta = self.slopes.t().dot(&free.delta);
         let Some(constraints) = constraints else {
-            return Ok(delta);
+            return Ok(self.slopes.t().dot(&self.spectrum.trust_region_step(radius).delta));
         };
-        if feasible_fraction(constraints, beta, &delta)?.0 == 1.0 {
-            return onto_bounds(delta, beta, constraints, &self.pinned, &self.slopes);
-        }
-        let (mut best, mut face) =
-            self.step_against_walls(beta, constraints, radius, &delta, free.trust_region_shift)?;
-        // The convexified step is blind to a negative direction the right-hand
-        // side does not excite, so a saddle is left along that direction itself,
-        // on whichever side the walls leave open.
-        if self.spectrum.has_resolvable_negative_curvature() {
-            let mut best_reduction = self.reduction(&best);
-            for length in [radius, -radius] {
-                let mut ray = self.most_negative_direction() * length;
-                let (fraction, wall) = feasible_fraction(constraints, beta, &ray)?;
-                ray *= fraction;
-                let reduction = self.reduction(&ray);
-                if reduction > best_reduction {
-                    best = ray;
-                    best_reduction = reduction;
-                    face = self.pinned.iter().copied().chain(wall).collect();
+        let mut gone = Array1::<f64>::zeros(beta.len());
+        let mut moved: Option<Self> = None;
+        // Every round but the last pins one more independent row.
+        let face = loop {
+            let model = moved.as_ref().unwrap_or(self);
+            let at = beta + &gone;
+            let room = radius - self.length(&gone);
+            let free = model.spectrum.trust_region_step(room);
+            let delta = self.slopes.t().dot(&free.delta);
+            let (fraction, wall) = feasible_fraction(constraints, &at, &delta)?;
+            let (mut way, mut stop) = (&delta * fraction, wall);
+            if wall.is_some() {
+                if !model.spectrum.has_resolvable_negative_curvature() {
+                    let shift = free.trust_region_shift;
+                    let (rest, rows) =
+                        model.step_against_walls(&at, constraints, room, &delta, shift)?;
+                    gone += &rest;
+                    break rows;
+                }
+                // The free step may take the side of a saddle that a wall closes.
+                for length in [room, -room] {
+                    let ray = model.most_negative_direction() * length;
+                    let (fraction, wall) = feasible_fraction(constraints, &at, &ray)?;
+                    let ray = ray * fraction;
+                    if model.reduction(&ray) > model.reduction(&way) {
+                        (way, stop) = (ray, wall);
+                    }
                 }
             }
-        }
-        onto_bounds(best, beta, constraints, &face, &self.slopes)
+            gone += &way;
+            let rows: Vec<usize> = model.pinned.iter().copied().chain(stop).collect();
+            if stop.is_none() || reaches_trust_boundary(self.length(&gone), radius) {
+                break rows;
+            }
+            moved = Some(model.moved(&way, rows, constraints)?);
+        };
+        onto_bounds(gone, beta, constraints, &face, &self.slopes)
     }
 
-    /// `H + λD`, with `D` the metric of the region, is strictly convex once λ clears the most
-    /// negative curvature. It clears it by that curvature's own size, or by the spectrum's
-    /// resolution if that is larger, so the step stays bounded at any radius. A curvature resolved
-    /// as positive needs no λ, however weak it is. The right-hand side is the full one: a wall is
-    /// left only when that pays for its multiplier. The rows the step ends on come with it.
+    /// The minimum of a model without negative curvature, within `radius` and the constraints at
+    /// `beta`. `H + λD`, with `D` the metric of the region, is strictly convex once λ clears the
+    /// flat directions, so the step stays bounded at any radius. A curvature resolved as positive
+    /// needs no λ, however weak it is. The right-hand side is the full one: a wall is left only
+    /// when that pays for its multiplier. The rows the step ends on come with it.
     ///
     /// The length of the constrained minimizer falls as λ grows, because δ = 0 is feasible, so
     /// one λ takes a step that is too long to the boundary of the region. A step `δ` along one
@@ -270,11 +314,10 @@ impl FaceModel {
             .iter()
             .copied()
             .fold(f64::INFINITY, f64::min);
-        let clearance = self.spectrum.negative_curvature_fill_bar().max(-lowest);
         let smallest = if lowest > self.spectrum.numerical_floor {
             free_shift
         } else {
-            free_shift.max(clearance - lowest)
+            free_shift.max(self.spectrum.negative_curvature_fill_bar() - lowest)
         };
         let unit = free.dot(free).sqrt();
         let walls = constraints
@@ -341,9 +384,8 @@ impl FaceModel {
 
     /// How far the model falls along `delta`, across the pinned walls as well as along them.
     pub(crate) fn reduction(&self, delta: &Array1<f64>) -> f64 {
-        let hessian = self.unprojected.as_ref().unwrap_or(&self.hessian);
         let step = self.steps.dot(delta);
-        self.rhs.dot(&step) - 0.5 * step.dot(&hessian.dot(&step))
+        self.rhs.dot(&step) - 0.5 * step.dot(&self.full.dot(&step))
     }
 
     /// How far `F` falls along `delta`, where it falls at the rate `end` at its end: the mean of
@@ -929,6 +971,22 @@ mod tests {
                 );
                 assert_close(&step, &[side * radius, 0.0], 1e-12);
             }
+        }
+    }
+
+    /// A wall 1e-6 away closes the direction of a strong negative curvature. The step ends on it
+    /// and goes all the way along it, as far as without that curvature (gam#2765).
+    #[test]
+    fn a_wall_before_a_negative_curvature_does_not_shorten_the_rest_2765() {
+        let set = walls(array![[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], array![0.0, -0.25]);
+        let hessian = array![[-1e6, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let beta = array![1e-6, 0.0, 0.0];
+        for (rhs, expected) in [
+            (array![-3.0, 1.0, 0.1], [-1e-6, 1.0, 0.1]),
+            (array![-3.0, 1.0, 2.0], [-1e-6, 1.0, 0.25]),
+        ] {
+            let (_, step) = solve(&hessian, &rhs, &Array1::ones(3), &beta, &set, 3.0);
+            assert_close(&step, &expected, 1e-9);
         }
     }
 

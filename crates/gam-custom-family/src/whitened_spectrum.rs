@@ -500,8 +500,11 @@ mod tests {
     #[test]
     fn rounding_along_a_gauge_is_no_slope() {
         const ROWS: usize = 200;
+        // The sine alone would leave the columns of a design in a plane.
         let noise = |seed: usize, i: usize, j: usize| {
-            (((seed * 911 + i) * 37 + j * 1009 + 1) as f64 * 12.9898).sin()
+            let place = ((seed * 911 + i) * 37 + j * 1009 + 1) as f64 * 12.9898;
+            let place = place.sin() * 43758.5453;
+            2.0 * (place - place.floor()) - 1.0
         };
         let mut gauges = 0;
         for seed in 0..200 {
