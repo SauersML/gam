@@ -1,5 +1,5 @@
-use super::channel_rows::WiggleChannels;
 use super::*;
+use crate::gamlss::channel_rows::{ChannelRow, Channels};
 use gam_problem::ConstraintSet;
 use opt::{BacktrackConfig, backtracking_line_search, constants};
 use std::convert::Infallible;
@@ -543,14 +543,14 @@ impl SurvivalLocationScaleFamily {
 
     /// The observed joint information `H`, its row quantities divided by `exp(log_scale)`.
     ///
-    /// A link wiggle's coefficients meet the location and the scale within the row, so its rows
-    /// have a program of their own ([`SurvivalLsWiggleRow`]).
+    /// A wiggle's coefficients meet the index that they bend within the row, so its rows have a
+    /// program of their own ([`SurvivalLsWiggleRow`]).
     pub(crate) fn joint_hessian(
         &self,
         dynamic: &SurvivalDynamicGeometry,
         log_scale: f64,
     ) -> Result<Array2<f64>, String> {
-        if self.x_link_wiggle.is_some() {
+        if self.has_wiggle() {
             let (channels, rows) = self.wiggle_channels(dynamic, log_scale)?;
             return Ok(channels.hessian::<SLS_WIGGLE_K, _>(&rows)?.to_dense());
         }
@@ -569,8 +569,8 @@ impl SurvivalLocationScaleFamily {
         log_scale: f64,
         d: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
-        if self.x_link_wiggle.is_some() {
-            return wiggle_hessian_along(&self.wiggle_channels(dynamic, log_scale)?, d);
+        if self.has_wiggle() {
+            return hessian_along::<SLS_WIGGLE_K, _>(&self.wiggle_channels(dynamic, log_scale)?, d);
         }
         let d = self.joint_direction("joint Hessian directional derivative", d)?;
         let kernel = self.survival_ls_row_kernel_rescaled(dynamic, log_scale);
@@ -585,8 +585,9 @@ impl SurvivalLocationScaleFamily {
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
-        if self.x_link_wiggle.is_some() {
-            return wiggle_hessian_along_pair(&self.wiggle_channels(dynamic, log_scale)?, u, v);
+        if self.has_wiggle() {
+            let at_mode = self.wiggle_channels(dynamic, log_scale)?;
+            return hessian_along_pair::<SLS_WIGGLE_K, _>(&at_mode, u, v);
         }
         let u = self.joint_direction("joint Hessian second directional derivative u", u)?;
         let v = self.joint_direction("joint Hessian second directional derivative v", v)?;
@@ -849,13 +850,14 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             return Ok(None);
         }
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        if self.row_kernel_directional_supported() {
+        if !self.has_wiggle() {
             let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
             return crate::row_kernel::row_kernel_directional_derivative_all_axes(&kernel)
                 .map(Some);
         }
         let at_mode = self.wiggle_channels(&dynamic, 0.0)?;
-        at_mode.0.along_every_axis(|axis| wiggle_hessian_along(&at_mode, axis)).map(Some)
+        let along = |axis: &Array1<f64>| hessian_along::<SLS_WIGGLE_K, _>(&at_mode, axis);
+        at_mode.0.along_every_axis(along).map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -895,36 +897,36 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             d_beta_u_flat,
         )?;
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        if self.row_kernel_directional_supported() {
+        if !self.has_wiggle() {
             let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
             return crate::row_kernel::row_kernel_second_directional_derivative_all_axes(&kernel, u)
                 .map(Some);
         }
         let at_mode = self.wiggle_channels(&dynamic, 0.0)?;
-        let along = |axis: &Array1<f64>| wiggle_hessian_along_pair(&at_mode, d_beta_u_flat, axis);
+        let along = |axis: &Array1<f64>| {
+            hessian_along_pair::<SLS_WIGGLE_K, _>(&at_mode, d_beta_u_flat, axis)
+        };
         at_mode.0.along_every_axis(along).map(Some)
     }
 
-    /// On the non-wiggle row kernel the family contracts `I''[δ, e_a]` against the Jeffreys
-    /// drift's kernels in one pass (#2668). The link-wiggle lowering has no fixed-width row
-    /// kernel and provides none.
+    /// Without a wiggle the family contracts `I''[δ, e_a]` against the Jeffreys drift's
+    /// kernels in one pass (#2668).
     fn jeffreys_axis_contractions(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysAxisContractions> {
-        if self.row_kernel_directional_supported() {
+        if !self.has_wiggle() {
             Some(self)
         } else {
             None
         }
     }
 
-    /// On the non-wiggle row kernel the family forms the rotated first information rows from
-    /// its projected channel rows (#2668). The link-wiggle lowering has no fixed-width row
-    /// kernel and provides none.
+    /// Without a wiggle the family forms the rotated first information rows from its
+    /// projected channel rows (#2668).
     fn jeffreys_rotated_first_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysRotatedFirstDerivative> {
-        if self.row_kernel_directional_supported() {
+        if !self.has_wiggle() {
             Some(self)
         } else {
             None
@@ -938,8 +940,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
     /// coefficient pair in a single row fold. Without it the exact Jeffreys
     /// completion assembles `p(p+1)/2` full-data `I''[e_a, e_b]` passes on every
     /// armed inner-Newton endgame cycle, and the outer mode response never receives
-    /// the completion at all (#2668, #2106). The link-wiggle runtime lowering has no
-    /// fixed-width row kernel and keeps the pairwise route.
+    /// the completion at all (#2668, #2106). The rows with a wiggle keep the pairwise route.
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -950,7 +951,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             specs,
             "SurvivalLocationScaleFamily joint Jeffreys contracted trace Hessian",
         )?;
-        if !self.row_kernel_directional_supported() {
+        if self.has_wiggle() {
             return Ok(None);
         }
         let dynamic = self.build_dynamic_geometry(block_states)?;
@@ -959,12 +960,12 @@ impl CustomFamily for SurvivalLocationScaleFamily {
     }
 
     /// The fifth likelihood derivative lowers through `sls_row_program`'s
-    /// three-seed directional surface. The link-wiggle runtime lowering carries no
-    /// fifth order.
+    /// three-seed directional surface. The rows with a wiggle end at the fourth
+    /// order.
     fn jeffreys_third_information_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        if self.row_kernel_directional_supported() {
+        if !self.has_wiggle() {
             Some(self)
         } else {
             None
@@ -1011,10 +1012,10 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         let (ll, block_gradients) =
             self.evaluate_log_likelihood_and_block_gradients(block_states)?;
 
-        // The packed lowering forms only the blocks asked for. The link wiggle's kernel has the
+        // The packed lowering forms only the blocks asked for. The rows with a wiggle give the
         // whole matrix, and its blocks are cut out.
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        let block_hessians = if self.x_link_wiggle.is_some() {
+        let block_hessians = if self.has_wiggle() {
             let dense = self.joint_hessian(&dynamic, 0.0)?;
             let offsets = self.joint_block_offsets();
             offsets
@@ -1297,7 +1298,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             return self.link_param_joint_psihessian_directional_derivative(
                 block_states,
                 axis,
-                direction,
+                d_beta_flat,
             );
         }
         self.baseline_theta_joint_psihessian_directional_derivative(
@@ -1460,23 +1461,22 @@ impl CustomFamily for SurvivalLocationScaleFamily {
     }
 }
 
-/// `D_β H[d]` with a link wiggle.
-fn wiggle_hessian_along(
-    (channels, rows): &WiggleChannels,
+/// `D_β H[d]` of the rows that read `channels`.
+pub(super) fn hessian_along<const K: usize, R: ChannelRow<K> + Sync>(
+    (channels, rows): &(Channels, Vec<R>),
     d: &Array1<f64>,
 ) -> Result<Array2<f64>, String> {
-    let along = channels.hessians_along::<SLS_WIGGLE_K, _>(std::slice::from_ref(d), rows)?;
+    let along = channels.hessians_along::<K, R>(std::slice::from_ref(d), rows)?;
     Ok(along[0].to_dense())
 }
 
-/// `D²_β H[u, v]` with a link wiggle.
-fn wiggle_hessian_along_pair(
-    (channels, rows): &WiggleChannels,
+/// `D²_β H[u, v]` of the rows that read `channels`.
+fn hessian_along_pair<const K: usize, R: ChannelRow<K> + Sync>(
+    (channels, rows): &(Channels, Vec<R>),
     u: &Array1<f64>,
     v: &Array1<f64>,
 ) -> Result<Array2<f64>, String> {
-    let pair = (u.clone(), v.clone());
-    let along = channels.hessians_along_both::<SLS_WIGGLE_K, _>(&[pair], rows)?;
+    let along = channels.hessians_along_both::<K, R>(&[(u.clone(), v.clone())], rows)?;
     Ok(along[0].to_dense())
 }
 

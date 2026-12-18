@@ -36,12 +36,13 @@ impl<R: Sync> LikelihoodRows<R> {
     }
 
     /// The channels of these rows where a block may bring several: each of `designs`
-    /// reads the coefficients from its block's start on, the wiggle's bases those of
-    /// the block after them.
+    /// reads its own coefficients of its block, the wiggle's bases those of the block
+    /// after them.
     pub(crate) fn reading(&self, designs: &[ChannelDesign], starts: &[usize]) -> Channels {
         let blocks = designs.iter().map(|channel| channel.block + 1).max().unwrap_or(0);
         let predictors = designs.iter();
-        let predictors = predictors.map(|channel| (starts[channel.block], channel.design.clone()));
+        let predictors = predictors
+            .map(|channel| (starts[channel.block] + channel.first, channel.design.clone()));
         let wiggle = self.basis.iter();
         let wiggle = wiggle.map(|basis| (starts[blocks], SharedDesign::new(basis.clone())));
         Channels::reading(predictors.chain(wiggle))
@@ -99,12 +100,13 @@ impl<R: Sync> LikelihoodRows<R> {
     }
 }
 
-/// The design one channel reads and the block whose coefficients it takes. A
-/// block's ψ derivatives may stack several copies of the data's rows; `copy` is
-/// the channel's among those `copies`.
+/// The design one channel reads and the block whose coefficients it takes, from the
+/// `first` on. A block's ψ derivatives may stack several copies of the data's rows;
+/// `copy` is the channel's among those `copies`.
 pub(crate) struct ChannelDesign {
     pub(crate) design: SharedDesign,
     pub(crate) block: usize,
+    pub(crate) first: usize,
     pub(crate) copy: usize,
     pub(crate) copies: usize,
 }
@@ -143,6 +145,7 @@ pub(crate) trait ChannelRowFamily<const K: usize>:
                 Ok(ChannelDesign {
                     design: SharedDesign::new(design),
                     block,
+                    first: 0,
                     copy: 0,
                     copies: 1,
                 })
