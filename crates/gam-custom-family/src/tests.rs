@@ -179,20 +179,21 @@ fn penalized_line(name: &str) -> ParameterBlockSpec {
 }
 
 /// `ℓ(β) = −½(β − c)ᵀH(β − c)` over blocks of any widths, with every coefficient at or above
-/// `lower` where there is one. The family may be wrong about itself: it reports `score` times its
-/// score and `model` times its curvature.
+/// `lower` where there is one, and their sum at or above `total`. The family may be wrong about
+/// itself: it reports `score` times its score and `model` times its curvature.
 #[derive(Clone)]
 struct Quadratic {
     center: Array1<f64>,
     curvature: Array2<f64>,
     lower: Option<f64>,
+    total: Option<f64>,
     score: f64,
     model: f64,
 }
 
 impl Quadratic {
     fn new(center: Array1<f64>, curvature: Array2<f64>) -> Self {
-        Self { center, curvature, lower: None, score: 1.0, model: 1.0 }
+        Self { center, curvature, lower: None, total: None, score: 1.0, model: 1.0 }
     }
 }
 
@@ -244,6 +245,16 @@ impl CustomFamily for Quadratic {
         };
         let width = spec.design.ncols();
         block_face(states, block, spec, Array2::eye(width), Array1::from_elem(width, lower))
+    }
+
+    fn joint_linear_constraints(
+        &self,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        assert_eq!(states.len(), specs.len());
+        let row = Array2::ones((1, self.center.len()));
+        self.total.map(|total| LinearInequalityConstraints::new(row, array![total])).transpose()
     }
 }
 
