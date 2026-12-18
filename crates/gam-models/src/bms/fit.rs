@@ -1182,8 +1182,9 @@ impl<'a> FitProblem<'a> {
         width: usize,
     ) -> Result<(Array2<f64>, Option<Array2<f64>>), FitFailure> {
         let states = &converged.fit.block_states;
-        let slope = self.fitted_slope_design(&self.designs[1]).map_err(FitFailure::invariant)?;
-        let family = self.family([&self.designs[0], &slope], converged.sigma);
+        // On the designs the search ended on: the covariance is theirs. Only the first stage reads
+        // the span the score was standardised on, which the search can have left.
+        let family = self.converged_family(converged)?;
         if self.score_warp.is_some() || self.link_dev.is_some() {
             let channels =
                 family.flex_score_zeta_channels(states, width).map_err(FitFailure::numerical)?;
@@ -1619,5 +1620,126 @@ mod score_units_tests {
         assert_eq!(to_zeta.slope_beta, None);
         assert_eq!(to_zeta.score_warp_beta, None);
         assert_eq!(to_zeta.marginal_beta, converged.marginal_beta);
+    }
+}
+
+#[cfg(test)]
+mod converged_design_tests {
+    use super::*;
+    use gam_terms::basis::{
+        CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu,
+    };
+    use gam_terms::smooth::{ShapeConstraint, SmoothBasisSpec, SmoothTermSpec};
+    use gam_test_support::rng::TestRng;
+
+    /// A length-scale search moves the marginal design after the score was standardised on it. The
+    /// covariance is the one at the design the search ended on, so a row's sensitivity in the
+    /// marginal block has to be a multiple of its row of that design.
+    #[test]
+    fn a_score_is_corrected_on_the_design_the_search_ended_on() {
+        const ROWS: usize = 400;
+        let mut rng = TestRng::new(0x0905_0001);
+        let mut x = Array2::<f64>::zeros((ROWS, 1));
+        let [mut y, mut z] = [(); 2].map(|()| Array1::<f64>::zeros(ROWS));
+        for i in 0..ROWS {
+            let at = 2.0 * rng.unit() - 1.0;
+            let e = rng.normal();
+            x[[i, 0]] = at;
+            z[i] = 0.8 * at + e;
+            let index = -0.3 + (4.0 * at).sin() + 0.8 * e;
+            y[i] = f64::from(rng.unit() < gam_math::probability::normal_cdf(index));
+        }
+        let level = TermCollectionSpec {
+            linear_terms: vec![],
+            random_effect_terms: vec![],
+            smooth_terms: vec![],
+            level: Default::default(),
+        };
+        let mut surface = level.clone();
+        surface.smooth_terms.push(SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: "surface".to_string(),
+            basis: SmoothBasisSpec::Matern {
+                feature_cols: vec![0],
+                spec: MaternBasisSpec {
+                    periodic: None,
+                    center_strategy: CenterStrategy::EqualMass { num_centers: 10 },
+                    length_scale: MaternLengthScale::auto_resolved(2.0),
+                    nu: MaternNu::FiveHalves,
+                    include_intercept: false,
+                    identifiability: MaternIdentifiability::CenterSumToZero,
+                    aniso_log_scales: None,
+                },
+                input_scale: None,
+            },
+            shape: ShapeConstraint::None.into(),
+        });
+        let spec = BernoulliMarginalSlopeTermSpec {
+            y,
+            weights: Array1::ones(ROWS),
+            z,
+            base_link: InverseLink::Standard(StandardLink::Probit),
+            marginalspec: surface,
+            slopespec: level,
+            marginal_offset: Array1::zeros(ROWS),
+            slope_offset: Array1::zeros(ROWS),
+            frailty: FrailtySpec::None,
+            score_warp: None,
+            link_dev: None,
+            latent_measure: LatentMeasureSpec::StandardNormal,
+            residual: None,
+            outer_start_levels: None,
+            declared_latent_law: None,
+        };
+        let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
+        // The closed form on a standardised score: its sensitivity is a row's own, with no part
+        // through the nodes of an estimated law.
+        let closed_form = || {
+            LatentMeasureDecision::uncalibrated(
+                LatentMeasureKind::StandardNormal,
+                LatentLawConsumed::DeclaredFiniteLaw { nodes: 1 },
+            )
+        };
+        let new = |decision| {
+            FitProblem::new(x.view(), spec.clone(), &options, Some(decision), false)
+                .expect("the problem is well posed")
+                .0
+        };
+        let span = new(closed_form()).designs[0].design.to_dense();
+        let calibration =
+            fit_conditional_latent_calibration(&spec.z, &spec.weights, span.view(), false)
+                .expect("the score's mean moves with x");
+        let problem = new(LatentMeasureDecision {
+            calibration: LatentMeasureCalibration::ConditionalLocationScale(calibration),
+            ..closed_form()
+        });
+        let converged = problem
+            .search(
+                &SpatialLengthScaleOptimizationOptions::default(),
+                &ThetaHints::default(),
+                &RefCell::new(None),
+            )
+            .expect("the search converges");
+
+        let end = converged.designs[0].design.to_dense();
+        let largest = |m: &Array2<f64>| m.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+        assert!(
+            largest(&(&end - &span)) > 1.0e-2 * largest(&end),
+            "the search has to move the design for this test to say anything"
+        );
+        let (sensitivity, _) = problem
+            .score_sensitivity_to_zeta(&converged, None, converged.fit.beta.len())
+            .expect("the closed form has a sensitivity");
+        for (i, row) in end.rows().into_iter().enumerate() {
+            let by_design = sensitivity.slice(s![i, ..end.ncols()]);
+            let norm = row.dot(&row);
+            let factor = by_design.dot(&row) / norm;
+            for (&got, &column) in by_design.iter().zip(row) {
+                assert!(
+                    (got - factor * column).abs() <= 1.0e-10 * factor.abs() * norm.sqrt(),
+                    "row {i}: {got} against {factor} times {column}"
+                );
+            }
+        }
     }
 }
