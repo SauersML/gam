@@ -7,15 +7,13 @@
 
 // `#[cfg(test)]` tells clippy that helpers in these modules are test code.
 #[cfg(test)]
-mod autodiff;
-#[cfg(test)]
-mod basis_smooth;
-#[cfg(test)]
 mod common;
+#[cfg(test)]
+mod derivatives;
 #[cfg(test)]
 mod device;
 #[cfg(test)]
-mod glm;
+mod families;
 #[cfg(test)]
 mod identifiability;
 #[cfg(test)]
@@ -23,14 +21,12 @@ mod inference;
 #[cfg(test)]
 mod manifolds;
 #[cfg(test)]
-mod misc;
-#[cfg(test)]
-mod pathological;
-#[cfg(test)]
-mod perf_scale;
+mod marginal_slope;
 #[cfg(test)]
 mod prediction;
 #[cfg(test)]
-mod regressions;
+mod search;
+#[cfg(test)]
+mod smooths;
 #[cfg(test)]
 mod survival;

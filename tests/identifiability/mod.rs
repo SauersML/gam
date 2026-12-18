@@ -1,3 +1,3 @@
-mod families;
-pub(crate) mod misc;
-pub(crate) mod smooths;
+mod flexible_blocks;
+mod order_of_blocks;
+mod shared_basis;

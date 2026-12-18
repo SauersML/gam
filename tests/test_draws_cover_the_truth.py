@@ -6,7 +6,7 @@ covered 94.7 % (#3398).
 
 The coverage of 95 % is an average over curves as rough as the prior expects. Smooth curves like
 these are covered more often, so there is no upper limit here; how wide a band may be is tested in
-``tests/inference/misc/interval_coverage.rs``.
+``tests/inference/interval_coverage.rs``.
 """
 
 from statistics import NormalDist

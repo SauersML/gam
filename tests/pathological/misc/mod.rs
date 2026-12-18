@@ -1,2 +1,0 @@
-mod curves_with_a_known_truth;
-mod small_and_degenerate_fits;

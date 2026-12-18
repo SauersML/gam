@@ -1,5 +1,5 @@
 """``Model.debiased_functional``: its value at a point, its averages and their options. The numbers
-of the averages are checked in ``tests/inference/misc/debiased_functional.rs``.
+of the averages are checked in ``tests/inference/debiased_functional.rs``.
 """
 
 import numpy as np
