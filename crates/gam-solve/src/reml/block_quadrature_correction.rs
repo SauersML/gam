@@ -130,6 +130,11 @@ impl<'a> RemlState<'a> {
         *self.block_correction_decision_guard() = BlockCorrectionDecision::DeferredToOptimum;
     }
 
+    /// Decide the correction's admission at the next evaluation, for a caller without a search.
+    pub(crate) fn admit_block_correction_at_first_evaluation(&self) {
+        *self.block_correction_decision_guard() = BlockCorrectionDecision::AtFirstEngagedEvaluation;
+    }
+
     /// Whether this fit's criterion carries the #784 correction.
     pub(crate) fn block_correction_latched(&self) -> bool {
         self.block_correction_admission
