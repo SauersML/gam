@@ -156,7 +156,7 @@ impl TotalRise {
         found: &CustomFamilyJointHyperModeSelection,
     ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
         let (places, _) = self.places(family, blocks, options, rho, layout, found)?;
-        average_of_held_modes(family, blocks, places, found.result.objective)
+        average_of_held_modes(family, blocks, None, places, found.result.objective)
     }
 
     /// The fits held at places around `found`, each with its share, and the criterion of their

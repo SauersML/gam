@@ -20,7 +20,7 @@ use crate::survival::location_scale::{
 };
 use crate::survival::lognormal_kernel::HazardLoading;
 use crate::survival::marginal_slope::DEFAULT_SURVIVAL_MARGINAL_SLOPE_DERIVATIVE_GUARD;
-use crate::wiggle::{monotone_wiggle_basis_with_derivative_order, split_wiggle_penalty_orders};
+use crate::wiggle::split_wiggle_penalty_orders;
 use gam_linalg::matrix::{
     DenseDesignMatrix, DesignMatrix, SparseDesignMatrix, symmetrize_in_place,
 };
@@ -2897,23 +2897,6 @@ pub(crate) fn build_latent_survival_baseline_offsets(
 // ---------------------------------------------------------------------------
 // Time wiggle construction
 // ---------------------------------------------------------------------------
-
-pub fn build_survival_timewiggle_derivative_design(
-    eta_exit: &Array1<f64>,
-    derivative_exit: &Array1<f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-) -> Result<Array2<f64>, String> {
-    let mut design_derivative_exit =
-        monotone_wiggle_basis_with_derivative_order(eta_exit.view(), knots, degree, 1)?;
-    for i in 0..design_derivative_exit.nrows() {
-        let chain = derivative_exit[i];
-        for j in 0..design_derivative_exit.ncols() {
-            design_derivative_exit[[i, j]] *= chain;
-        }
-    }
-    Ok(design_derivative_exit)
-}
 
 /// Build the dynamic "baseline as prior" timewiggle runtime.
 ///

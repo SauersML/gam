@@ -1,7 +1,7 @@
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
-use gam_problem::{OuterEval, PsiDerivative};
+use gam_problem::{CustomFamilyPsiDerivativeOperator, OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -31,8 +31,8 @@ pub mod reml_outer_engine;
 mod rho_key;
 mod sparse_exact_penalty;
 
-pub(crate) use firth::FirthDesignFactor;
-pub use firth::{FirthDenseOperator, JeffreysHalfLogDet};
+pub(crate) use firth::{FirthDenseOperator, FirthDesignFactor};
+pub use firth::JeffreysHalfLogDet;
 pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
 
 #[cfg(test)]
@@ -81,12 +81,13 @@ macro_rules! storage_dispatch {
     };
 }
 
-/// Lazy implicit operator storage: delegates matvecs to the
-/// `ImplicitDesignPsiDerivative` and materializes dense form only on demand.
+/// A derivative that an operator has: products go to it, and the dense form is made only on demand.
 #[derive(Clone)]
 pub(crate) struct ImplicitDerivativeOp {
-    pub(crate) operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
+    pub(crate) operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
     pub(crate) derivative: PsiDerivative,
+    /// How many coordinates the operator has.
+    pub(crate) axes: usize,
     pub(crate) global_range: Range<usize>,
     pub(crate) total_dim: usize,
     /// The dense matrix, made when something first needs all of it. A streaming basis fills it on
@@ -255,7 +256,7 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
         self.materialize_dense().clone()
     }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
-        Some(self.operator.n_axes())
+        Some(self.axes)
     }
 
     fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
@@ -315,15 +316,19 @@ impl HyperDesignDerivative {
         )))
     }
 
-    pub fn from_implicit(
-        operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
+    /// One of the derivatives of `operator`, which has `axes` coordinates and the columns
+    /// `global_range`.
+    pub fn from_operator(
+        operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
         derivative: PsiDerivative,
+        axes: usize,
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
         Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
             operator,
             derivative,
+            axes,
             global_range,
             total_dim: total_cols,
             cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),

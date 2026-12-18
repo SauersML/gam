@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The search for a length scale prices the model it hands over.** In `y ~ matern(x) + matern(x, z)`, or with any
+  smooth beside a wider one that contains its variables, the wider one leaves out what the first can do. The
+  search kept the columns to leave out from its start, while the fit that followed left out those at the length
+  scale found. So the reported criterion belonged to a slightly different design, by up to 0.13, and the length
+  scale was not quite the best one. Now the wider smooth follows at every step, and the slopes of the search
+  count its motion.
 - **The criterion no longer steps beside a very strong smoothing penalty.** In a model with several predictors, one
   strongly smoothed term could hide a coefficient that the data determine only weakly. The criterion then left
   that coefficient out at one strength and counted it at the next. In a yes/no marginal slope on 600 rows it
@@ -30,12 +36,11 @@
   For a slope three standard errors above its limit the corrected error came out between 0.045 and 0.059,
   depending on the unit; it is 0.048. Fits with shape
   constraints use the same calculation.
-- **Event histories with a latent factor are right just after an event.** When events of one person follow each
-  other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
-  that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
-  by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
-  error is now 0.002 at the same grid and 0.000007 at the next finer one. With a loading near 9 such a
-  density could also gain mass without limit, and the search for factors went to a finer grid for nothing.
+- **Event histories with a latent factor are far more exact for people with many events.** The density of the
+  factor was held on points chosen by a person's history so far. Later events could move the person to the edge
+  of these points or past it. The points now follow the whole history. For a person with twelve events the
+  log-likelihood was off by 0.05; it is now off by 0.000004 at the same number of points. For two events in a
+  row its curvature was wrong by a factor of twenty, and small cohorts could be refused as not converging.
 - **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
   with several predictors, the rounding of a penalty near the top of its range covered the information in the
   data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
@@ -49,6 +54,12 @@
   covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
   for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
   unchanged.
+- **A saved yes/no marginal slope standardises its score as its fit did, also after a search for a length
+  scale.** When the score depends on the covariates, the fit standardises it on the columns its search starts
+  from. The saved model did it on the columns the search ended on, and its coefficients do not belong to that
+  score. Predictions, their errors, leave-one-out results and the conditional residual of such models change.
+  The saved file now carries the first columns as well, so models saved before have to be fitted again. Fits
+  without such a search predict as before.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.
@@ -102,6 +113,10 @@
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
   posterior, as in every other fit with a curved mean, and the prior counts in it.
+- **Draws of a separated fit with a noise formula or a marginal slope, and of a separated location-scale or
+  latent survival fit, follow their exact posterior.** Such a fit has the Jeffreys prior, for which the draws
+  fell back to a normal law. A location-scale survival fit did not even say that it has that prior, and its
+  draws left it out.
 - **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
   the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
 - **Constraints can stand beside `bounded()`.** `linear(x, min=0)`, `nonnegative(x)` and smooths with a
@@ -168,8 +183,8 @@
 - **`sample()` draws from the exact posterior of a model with a `noise_formula` and of a location-scale
   survival model.** These models drew from a normal approximation, cut at their constraints. They now
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
-  low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
-  separated by a covariate keeps the approximation, and so does a joint expectile fit.
+  low, because its center ignores what the mean took from the residuals. A joint expectile fit keeps the
+  approximation.
 - **`sample()` draws from the exact posterior of a marginal-slope model.** For a yes/no response and
   for survival times the draws came from a normal approximation, cut at the constraints of the model.
   They now come from the model's own likelihood, with `method == "hmc"`. A yes/no model without a

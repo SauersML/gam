@@ -170,6 +170,11 @@ impl Predictor for BernoulliMarginalSlopePredictor {
         Ok((mean, Some(derivative)))
     }
 
+    /// The mean over `(q, b)` has the joint covariance of the two instead.
+    fn mean_reads_standard_error(&self) -> bool {
+        !anchored(self)
+    }
+
     fn posterior_moments(
         &self,
         posterior: &EtaPosterior<'_>,
@@ -194,7 +199,6 @@ mod tests {
     use gam_models::bms::LatentMeasureKind;
     use gam_models::inference::model::SavedLatentZNormalization;
     use gam_math::probability::{normal_pdf, standard_normal_quantile};
-    use gam_models::inference::predict_io::LatentConditioningSpan;
     use gam_problem::{InverseLink, StandardLink};
     use ndarray::array;
 
@@ -214,7 +218,7 @@ mod tests {
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
-            latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
+            prepared_law: Default::default(),
             residual_repair: None,
             beta_residual: None,
             latent_z_conditional_calibration: None,

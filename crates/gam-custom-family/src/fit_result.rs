@@ -206,6 +206,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         reported_beta,
         improper_penalty_null_posterior,
         likelihood,
+        curvature_beside_penalties,
     } = compute_joint_posterior(family, specs, &inner, options)
     .map_err(|error| refused("terminal posterior", error.to_string()))?;
     // A family's own curvature may have a term with the sign of the residuals, which can take away
@@ -310,6 +311,12 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     )?;
     fit.artifacts.coefficient_mode_selection = coefficient_mode_selection;
     fit.artifacts.improper_penalty_null_posterior = improper_penalty_null_posterior;
+    fit.artifacts.curvature_beside_penalties = curvature_beside_penalties;
+    if family.joint_jeffreys_term_required() {
+        let width: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+        let span = build_joint_jeffreys_subspace(family, specs)?;
+        fit.artifacts.jeffreys_span = Some(span.unwrap_or_else(|| Array2::zeros((width, 0))));
+    }
     Ok(fit)
 }
 

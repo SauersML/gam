@@ -84,7 +84,7 @@ fn log_hazard_alo(
     entry_at_origin: &Array1<bool>,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let LogHazardRows { causes, log_hazard } = rows;
+    let LogHazardRows { causes, log_hazard, .. } = rows;
     let fit = fitted(model)?;
     let events = event_codes(observations, causes.len())?;
     let fitted_values: Vec<[Array1<f64>; 3]> = causes

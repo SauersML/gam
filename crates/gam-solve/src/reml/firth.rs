@@ -316,23 +316,44 @@ impl FirthDesignFactor {
     }
 }
 
-/// The Jeffreys log-density `½log|I(η)|` of one unit-weight design under one inverse link.
-///
-/// It evaluates the value [`FirthDenseOperator`] carries without what only the derivatives need:
-/// a Metropolis ratio reads nothing more.
+/// The Jeffreys log-density `½log|I(η)|` of one design under one inverse link, at any linear
+/// predictor.
 pub struct JeffreysHalfLogDet {
     design: Arc<FirthDesignFactor>,
     link: InverseLink,
 }
 
 impl JeffreysHalfLogDet {
-    pub fn new(link: &InverseLink, x_dense: &Array2<f64>) -> Result<Self, EstimationError> {
-        Ok(Self {
-            design: FirthDenseOperator::build_design_factor_with_observation_weights(x_dense, None)?,
-            link: link.clone(),
-        })
+    pub fn new(
+        link: &InverseLink,
+        x_dense: &Array2<f64>,
+        observation_weights: Option<ndarray::ArrayView1<'_, f64>>,
+    ) -> Result<Self, EstimationError> {
+        let design = FirthDenseOperator::build_design_factor_with_observation_weights(
+            x_dense,
+            observation_weights,
+        )?;
+        Ok(Self { design, link: link.clone() })
     }
 
+    /// The value and its slopes in the coefficients, for a density of them. `None` where the
+    /// weights leave a direction of the design without information. The term of a fit leaves such a
+    /// direction out, but Jeffreys' density goes to zero with its information. Without that, the
+    /// posterior of separated data would be level out there and have no finite mass.
+    pub fn with_slopes(
+        &self,
+        eta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, EstimationError> {
+        let term = match FirthDenseOperator::build_from_design_factor(&self.design, &self.link, eta)
+        {
+            Err(EstimationError::InnerSolveUnresolvedAtRho { .. }) => return Ok(None),
+            term => term?,
+        };
+        let informed = term.fisher.rows.ncols() == self.design.basis.ncols();
+        Ok(informed.then(|| term.jeffreys_logdet_and_beta_gradient()))
+    }
+
+    /// The value without what only the slopes need.
     pub fn at(&self, eta: &Array1<f64>) -> Result<f64, EstimationError> {
         self.design.check_rows(eta)?;
         let mut w = Array1::<f64>::zeros(eta.len());
@@ -349,7 +370,7 @@ impl JeffreysHalfLogDet {
 
 /// The Jeffreys term at one linear predictor. Its case-weighted hat diagonal is
 /// `mᵢ = |uᵢ|²` for the rows `uᵢ` that whiten the Fisher information.
-pub struct FirthDenseOperator {
+pub(crate) struct FirthDenseOperator {
     design: Arc<FirthDesignFactor>,
     pub(super) fisher: WhitenedRows,
     /// `∂³w/∂η³` and `∂⁴w/∂η⁴`.
@@ -379,16 +400,7 @@ pub(super) fn inner(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
 }
 
 impl FirthDenseOperator {
-    pub fn build_for_link(
-        link: &InverseLink,
-        x_dense: &Array2<f64>,
-        eta: &Array1<f64>,
-    ) -> Result<Self, EstimationError> {
-        let design = Self::build_design_factor_with_observation_weights(x_dense, None)?;
-        Self::build_from_design_factor(&design, link, eta)
-    }
-
-    pub fn build_with_observation_weights_for_link(
+    pub(crate) fn build_with_observation_weights_for_link(
         link: &InverseLink,
         x_dense: &Array2<f64>,
         eta: &Array1<f64>,
@@ -487,7 +499,7 @@ impl FirthDenseOperator {
         fast_atv(self.x(), &self.pirls_jeffreys_eta_score())
     }
 
-    pub fn jeffreys_logdet_and_beta_gradient(&self) -> (f64, Array1<f64>) {
+    pub(crate) fn jeffreys_logdet_and_beta_gradient(&self) -> (f64, Array1<f64>) {
         (self.jeffreys_logdet(), self.jeffreys_beta_gradient())
     }
 
@@ -669,11 +681,26 @@ mod tests {
             }
             let link = InverseLink::Standard(link);
             for x in &designs {
-                let term = FirthDenseOperator::build_for_link(&link, x, &eta).expect("a term");
-                let alone = JeffreysHalfLogDet::new(&link, x).expect("a design").at(&eta);
-                assert_eq!(alone.expect("its value"), term.jeffreys_logdet());
+                let prior = JeffreysHalfLogDet::new(&link, x, None).expect("a design");
+                let (value, _) = prior.with_slopes(&eta).expect("a term").expect("a density");
+                assert_eq!(prior.at(&eta).expect("its value"), value);
             }
         }
+    }
+
+    /// Along a slope that separates the rows, the weights fall like `e^{−|η|}` at different rates.
+    #[test]
+    fn the_density_falls_until_a_direction_has_no_information() {
+        let x = array![[1.0, -1.0], [1.0, -0.4], [1.0, 0.5], [1.0, 1.1]];
+        let prior = JeffreysHalfLogDet::new(&InverseLink::Standard(StandardLink::Logit), &x, None)
+            .expect("a design");
+        let at = |slope: f64| prior.with_slopes(&(slope * &x.column(1))).expect("a term");
+        let values: Vec<f64> = [5.0, 10.0, 20.0, 40.0]
+            .map(|slope| at(slope).expect("a density").0)
+            .to_vec();
+        assert!(values.windows(2).all(|pair| pair[1] < pair[0] - 1.0), "{values:?}");
+        assert!(at(400.0).is_none());
+        assert!(at(4000.0).is_none());
     }
 
     #[test]

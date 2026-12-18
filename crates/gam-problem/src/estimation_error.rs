@@ -854,6 +854,19 @@ impl EstimationError {
         }
     }
 
+    /// Whether this failure says only that the likelihood has no value at the coefficients it was
+    /// asked at, or none that `f64` holds. The inner solve damps a step that ends there, and a
+    /// posterior has no density there. Every other failure leaves open what the value is.
+    #[must_use]
+    pub fn is_outside_the_likelihood(&self) -> bool {
+        matches!(
+            self,
+            Self::InverseLinkDomainViolation { .. }
+                | Self::PirlsRowGeometryUnrepresentable { .. }
+                | Self::ParameterConstraintViolation(_)
+        )
+    }
+
     /// Wrap a failure that made an outer evaluation impossible. A refusal of a trial point must
     /// be returned as a finite outcome (`+inf`, `OuterEval::infeasible`) and never get here: an
     /// `Err` is not retried at another point. A failure that is already wrapped is not wrapped

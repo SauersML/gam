@@ -124,8 +124,6 @@ mod wiggle_geometry;
 mod wiggle_row;
 
 #[cfg(test)]
-mod smoothing_corrected_tests;
-#[cfg(test)]
 mod tests;
 
 // Flatten every concern submodule back into the module root so the historical

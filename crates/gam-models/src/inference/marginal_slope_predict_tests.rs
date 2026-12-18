@@ -14,12 +14,13 @@ use crate::bms::gradient_paths::empirical_intercept;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
 use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{
-    BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
+    BernoulliMarginalSlopePredictor, PredictInput, marginal_slope_auxiliary,
 };
+use crate::latent_anchor::{AnchorGridOwned, anchor_first_derivatives, solve_anchor};
 use crate::probability::normal_cdf;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::InverseLink;
-use ndarray::{Array1, Array2, array};
+use ndarray::{Array1, Array2, Axis, array};
 
 #[test]
 fn bernoulli_marginal_slope_rigid_gaussian_frailty_uses_scaled_closed_form() {
@@ -37,7 +38,7 @@ fn bernoulli_marginal_slope_rigid_gaussian_frailty_uses_scaled_closed_form() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -113,7 +114,7 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -165,7 +166,7 @@ fn bernoulli_marginal_slope_predictor_rejects_nonprobit_base_link_scale() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -186,44 +187,19 @@ fn bernoulli_marginal_slope_predictor_rejects_nonprobit_base_link_scale() {
     assert!(err.to_string().contains("requires link(type=probit)"));
 }
 
-/// The predictor must rebuild the conditional calibration's conditioning span
-/// `a(C)` from the block the FIT conditioned on, not from whatever the primary
-/// design happens to be (gam#2768).
-///
-/// The two marginal-slope hosts package the primary design differently: the
-/// Bernoulli predictor's IS the marginal design, while the survival predictor's
-/// is the q-design `[time | timewiggle | marginal]`, because `q` is a function
-/// of follow-up time as well as of the covariates. Conditioning on the time
-/// columns would be a different map — i.e. a different model from the one the
-/// coefficients were fitted under — so the span is named explicitly and this
-/// gate is what holds the two hosts to their own choice.
+/// The score is calibrated on the columns the fit conditioned it on (gam#2768), which lead
+/// `auxiliary_matrix`. The primary design is the same surface after the search over its length
+/// scales, and conditioning on that would be another map than the one the coefficients were fitted
+/// under.
 #[test]
-fn conditional_latent_calibration_conditions_on_the_named_design_block() {
-    use crate::bms::LatentZConditionalCalibration;
-    use ndarray::{Array2, array};
-
-    // `m(C) = 0.25 + 0.5·x`, `v(C) ≡ 0.64` (mean-only correction, so `√v = 0.8`).
-    let calibration = LatentZConditionalCalibration {
-        mean_coeffs: vec![0.25, 0.5],
-        log_var_coeffs: Vec::new(),
-        basis_ncols: 1,
-        homoskedastic_var: 0.64,
-        post_mean: 0.0,
-        post_sd: 1.0,
-        theta1_cov: Array2::<f64>::zeros((3, 3)),
-    };
+fn the_score_is_calibrated_on_the_span_the_fit_conditioned_it_on() {
+    let (q, b) = (0.3, 0.7);
     let x = array![-1.0, 0.0, 2.0];
     let z = array![0.75, 0.25, 1.25];
-    // Expected: ζ = (z − (0.25 + 0.5x)) / 0.8.
-    let expected = array![
-        (0.75 - (0.25 - 0.5)) / 0.8,
-        (0.25 - 0.25) / 0.8,
-        (1.25 - (0.25 + 1.0)) / 0.8,
-    ];
-
-    let predictor_with = |span: LatentConditioningSpan| BernoulliMarginalSlopePredictor {
-        beta_marginal: array![0.0],
-        beta_slope: array![0.0],
+    let surface = x.mapv(|x: f64| (3.0 * x).cos());
+    let predictor = BernoulliMarginalSlopePredictor {
+        beta_marginal: array![q],
+        beta_slope: array![b],
         beta_score_warp: None,
         beta_link_dev: None,
         base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
@@ -235,57 +211,37 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_conditioning_span: span,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
-        latent_z_conditional_calibration: Some(calibration.clone()),
+        // m(C) = 0.25 + 0.5·x and v(C) = 0.64.
+        latent_z_conditional_calibration: Some(crate::bms::LatentZConditionalCalibration {
+            mean_coeffs: vec![0.25, 0.5],
+            log_var_coeffs: Vec::new(),
+            basis_ncols: 1,
+            homoskedastic_var: 0.64,
+            post_mean: 0.0,
+            post_sd: 1.0,
+            theta1_cov: Array2::zeros((3, 3)),
+        }),
     };
-    // Bernoulli host: the primary design IS `a(C)`.
-    let mut marginal_only = Array2::<f64>::zeros((3, 1));
-    marginal_only.column_mut(0).assign(&x);
-    let bernoulli = predictor_with(LatentConditioningSpan::PrimaryDesign)
-        .latent_score_map()
-        .apply(&z, &DesignMatrix::from(marginal_only.clone()), "conditioning span")
-        .expect("bernoulli conditioning span");
-
-    // Survival host: the same `a(C)`, behind two leading time columns whose
-    // values are deliberately large — conditioning on them instead would move
-    // every ζ far from the expected value rather than subtly.
-    let mut q_design = Array2::<f64>::zeros((3, 3));
-    q_design.column_mut(0).assign(&array![7.0, -4.0, 11.0]);
-    q_design.column_mut(1).assign(&array![-9.0, 6.0, 3.0]);
-    q_design.column_mut(2).assign(&x);
-    let survival = predictor_with(LatentConditioningSpan::PrimaryDesignTail { ncols: 1 })
-        .latent_score_map()
-        .apply(&z, &DesignMatrix::from(q_design.clone()), "conditioning span")
-        .expect("survival conditioning span");
-
+    let input = |span: Option<Array2<f64>>| PredictInput {
+        design: DesignMatrix::from(surface.clone().insert_axis(Axis(1))),
+        offset: Array1::zeros(3),
+        design_noise: Some(DesignMatrix::from(Array2::ones((3, 1)))),
+        offset_noise: None,
+        auxiliary_scalar: Some(z.clone()),
+        auxiliary_matrix: marginal_slope_auxiliary(span, None, None).expect("one block"),
+    };
+    let eta = |span| predictor.final_eta_from_theta(&input(span), &predictor.theta());
+    let found = eta(Some(x.clone().insert_axis(Axis(1)))).expect("a linear predictor");
     for row in 0..3 {
-        assert!(
-            (bernoulli[row] - expected[row]).abs() < 1e-12,
-            "bernoulli host row {row}: got {}, expected {}",
-            bernoulli[row],
-            expected[row]
-        );
-        assert!(
-            (survival[row] - expected[row]).abs() < 1e-12,
-            "survival host row {row}: got {}, expected {} — the tail block is the fitted \
-             conditioning span, the leading time columns are not",
-            survival[row],
-            expected[row]
-        );
+        let zeta = (z[row] - 0.25 - 0.5 * x[row]) / 0.8;
+        let expected = (1.0 + b * b).sqrt() * q * surface[row] + b * zeta;
+        assert!((found[row] - expected).abs() < 1e-12, "row {row}: {} {expected}", found[row]);
     }
-
-    // Naming the wrong block is refused, not silently mis-conditioned: the
-    // calibration's own `basis_ncols` is the cross-check.
-    let wrong = predictor_with(LatentConditioningSpan::PrimaryDesign)
-        .latent_score_map()
-        .apply(&z, &DesignMatrix::from(q_design.clone()), "conditioning span")
-        .expect_err("a 3-column span against a 1-column calibration must be refused");
-    assert!(
-        wrong.to_string().contains("basis columns"),
-        "the refusal must name the width mismatch; got {wrong}"
-    );
+    let refusal = eta(None).expect_err("a score without its conditioning span");
+    assert!(refusal.to_string().contains("conditioned on"), "{refusal}");
 }
 
 /// Under a declared empirical law the intercept root of a row with a small
@@ -338,7 +294,7 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -427,4 +383,82 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
         refusals.len(),
         refusals.join("\n")
     );
+}
+
+/// A law that all rows share answers with the root of the calibration equation and its partials,
+/// inside the charts of its anchor and outside them, and a row gets the same bits alone as beside
+/// others.
+#[test]
+fn a_shared_law_answers_with_the_solved_root_whatever_the_other_rows() {
+    // Skewed, so that some of the charts leave the root to a solve.
+    let raw: Vec<f64> = (0..65).map(|k| -(1.0 - (f64::from(k) + 0.5) / 65.0).ln()).collect();
+    let mean = raw.iter().sum::<f64>() / 65.0;
+    let sd = (raw.iter().map(|z| (z - mean).powi(2)).sum::<f64>() / 65.0).sqrt();
+    let grid = EmpiricalZGrid {
+        nodes: raw.iter().map(|z| (z - mean) / sd).collect(),
+        weights: vec![1.0 / 65.0; 65],
+    };
+    let law = AnchorGridOwned::from_grid(&grid);
+    let predictor = || BernoulliMarginalSlopePredictor {
+        beta_marginal: array![1.0],
+        beta_slope: array![1.0],
+        beta_score_warp: None,
+        beta_link_dev: None,
+        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
+        z_column: "z".to_string(),
+        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
+        latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
+        baseline_marginal: 0.0,
+        baseline_slope: 0.0,
+        score_warp_runtime: None,
+        link_deviation_runtime: None,
+        gaussian_frailty_sd: None,
+        prepared_law: Default::default(),
+        residual_repair: None,
+        beta_residual: None,
+        latent_z_conditional_calibration: None,
+    };
+    // At a score of zero the index is the anchor.
+    let input = |points: &[(f64, f64)]| PredictInput {
+        design: DesignMatrix::from(Array2::from_shape_fn((points.len(), 1), |(row, _)| points[row].0)),
+        offset: Array1::zeros(points.len()),
+        design_noise: Some(DesignMatrix::from(Array2::from_shape_fn((points.len(), 1), |(row, _)| {
+            points[row].1
+        }))),
+        offset_noise: None,
+        auxiliary_scalar: Some(Array1::zeros(points.len())),
+        auxiliary_matrix: None,
+    };
+    // The charts end at a slope of 4.
+    let points: Vec<(f64, f64)> = (0..13)
+        .flat_map(|i| (0..12).map(move |j| (-5.3 + 0.88 * f64::from(i), -4.7 + 0.85 * f64::from(j))))
+        .collect();
+    let together = predictor();
+    let table = input(&points);
+    let (eta, gradient) = together
+        .final_eta_and_gradient_from_theta(&table, &together.theta(), true)
+        .expect("a prediction");
+    let gradient = gradient.expect("a gradient");
+    let kernels = together.anchored_row_kernels(&table).expect("kernels");
+    for (row, &(q, b)) in points.iter().enumerate() {
+        let marginal = crate::bms::bernoulli_marginal_link_map(&together.base_link, q).expect("a link");
+        let root = solve_anchor(marginal.q, b, law.view()).expect("a root");
+        let (by_q, by_b) = anchor_first_derivatives(root, marginal.q, b, law.view()).expect("partials");
+        let near = |found: f64, expected: f64, tolerance: f64| {
+            let error = (found - expected).abs() / (1.0 + root.abs().max(expected.abs()));
+            assert!(error <= tolerance, "q={q}, b={b}: {found} for {expected}");
+        };
+        near(eta[row], root, 1e-12);
+        near(kernels[row].eta(q, b).expect("an index"), root, 1e-12);
+        let (_, found_q, found_b) = kernels[row].eta_and_partials(q, b).expect("partials");
+        near(found_q, by_q * marginal.q1, 1e-10);
+        near(found_b, by_b, 1e-10);
+
+        let alone = predictor();
+        let (own, own_gradient) = alone
+            .final_eta_and_gradient_from_theta(&input(&[(q, b)]), &alone.theta(), true)
+            .expect("a prediction");
+        assert_eq!(own[0].to_bits(), eta[row].to_bits());
+        assert_eq!(own_gradient.expect("a gradient").row(0), gradient.row(row));
+    }
 }

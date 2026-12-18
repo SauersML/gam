@@ -289,8 +289,6 @@ pub fn build_duchon_basis_log_kappa_aniso_derivatives(
         .map(|axis| (as_derivatives(axis.1), as_derivatives(axis.2)))
         .unzip();
     Ok(AnisoBasisPsiDerivatives {
-        design_first: Vec::new(),
-        design_second_diag: Vec::new(),
         penalties_first,
         penalties_second_diag,
         penalties_cross_pairs: Vec::new(),

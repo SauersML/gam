@@ -651,6 +651,13 @@ fn insert_coefficient_into_saved_fit(
     if let Some(cov) = fit.covariance_corrected.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;
     }
+    // The new level has a penalty and no rows, so neither of these reaches it.
+    if let Some(span) = fit.artifacts.jeffreys_span.as_mut() {
+        *span = insert_zero_row(span, reduced_index)?;
+    }
+    if let Some(curvature) = fit.artifacts.curvature_beside_penalties.as_mut() {
+        *curvature = insert_symmetric_array2(curvature, reduced_index, 0.0)?;
+    }
     let variance_diag = variance;
     if let Some(inference) = fit.inference.as_mut() {
         // Boundary adapter: `penalized_hessian` is the `UnscaledPrecision`
@@ -845,6 +852,8 @@ mod unseen_level_prior_scale_tests {
                 firth_bias_reduction: false,
                 covariance_declined: None,
                 jeffreys_arming_evidence: None,
+                jeffreys_span: None,
+                curvature_beside_penalties: None,
                 improper_penalty_null_posterior: None,
                 criterion_correction_trace: None,
                 outer_warm_start: None,

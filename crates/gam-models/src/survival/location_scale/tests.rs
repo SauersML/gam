@@ -1,37 +1,52 @@
 #![cfg(test)]
+//! The location-scale survival family against closed forms and against slopes of its own
+//! likelihood. `gamlss/derivative_tests.rs` holds the chain of its derivatives along the
+//! coefficients and the designs.
 
 use super::*;
-use crate::custom_family::BlockWorkingSet;
-use gam_problem::{BetaLogisticState, LinkComponent, MixtureLinkSpec};
+use gam_math::probability::normal_logsf;
+use gam_problem::test_support::spec_from_dense;
+use gam_problem::{BetaLogisticState, EvalMode, LinkComponent, MixtureLinkSpec};
 use gam_solve::mixture_link::state_fromspec;
 use ndarray::{Array1, array};
 
-fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
-    SurvivalLocationScaleFamily {
+mod fits;
+mod time_axis;
+mod wiggle_rows;
+
+type Family = SurvivalLocationScaleFamily;
+
+fn probit() -> InverseLink {
+    InverseLink::Standard(StandardLink::Probit)
+}
+
+fn beta_logistic(shape: [f64; 2]) -> InverseLink {
+    InverseLink::BetaLogistic(BetaLogisticState::at(shape[0], shape[1]))
+}
+
+fn columns(values: &[f64]) -> Array2<f64> {
+    Array1::from(values.to_vec()).insert_axis(Axis(1))
+}
+
+/// Three rows and one coefficient in each block. The time coefficient has the bound zero.
+fn family(inverse_link: InverseLink) -> Family {
+    Family {
         n: 3,
         y: array![1.0, 0.0, 1.0],
         w: array![1.0, 0.8, 1.2],
-        inverse_link: residual_distribution_inverse_link(ResidualDistribution::Gaussian),
+        inverse_link,
         derivative_guard: 1e-8,
-        x_time_entry: Arc::new(array![[1.0], [1.0], [1.0]]),
-        x_time_exit: Arc::new(array![[1.2], [0.9], [1.4]]),
-        x_time_deriv: Arc::new(array![[1.0], [1.0], [1.0]]),
+        x_time_entry: Arc::new(columns(&[1.0, 1.0, 1.0])),
+        x_time_exit: Arc::new(columns(&[1.2, 0.9, 1.4])),
+        x_time_deriv: Arc::new(columns(&[1.0, 1.0, 1.0])),
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         time_linear_constraints: lower_bound_constraints(&array![0.0]),
-        x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [0.4],
-            [-0.6]
-        ])),
+        x_threshold: DesignMatrix::from(columns(&[1.0, 0.4, -0.6])),
         x_threshold_entry: None,
         x_threshold_deriv: None,
-        x_log_sigma: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0],
-            [-0.3],
-            [0.5]
-        ])),
+        x_log_sigma: DesignMatrix::from(columns(&[1.0, -0.3, 0.5])),
         x_log_sigma_entry: None,
         x_log_sigma_deriv: None,
         x_link_wiggle: None,
@@ -44,2608 +59,374 @@ fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
     }
 }
 
-fn survival_exact_newton_test_states(
-    family: &SurvivalLocationScaleFamily,
-    beta_t: f64,
-    beta_thr: f64,
-    beta_ls: f64,
-) -> Vec<ParameterBlockState> {
-    let n = family.n;
-    // Stacked time eta layout is `[entry; exit; deriv]` (gam#1396): the entry
-    // channel occupies `0..n`, the exit channel `n..2n`, matching the solver
-    // design's `MultiChannelOperator` stacking and `validate_joint_states`.
-    let mut eta_time = Array1::<f64>::zeros(3 * n);
-    for i in 0..n {
-        eta_time[i] = family.x_time_entry[[i, 0]] * beta_t;
-        eta_time[n + i] = family.x_time_exit[[i, 0]] * beta_t;
-        eta_time[2 * n + i] = family.x_time_deriv[[i, 0]] * beta_t;
+/// Time at entry, at exit and its rate, then the location and the log-scale at exit, at entry
+/// and their rates, for four rows.
+const CHANNELS: [[f64; SLS_ROW_K]; 4] = [
+    [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
+    [-0.4, 0.5, 0.9, -0.8, -0.5, 0.4, -0.25, 0.35, 0.3],
+    [1.4, 2.1, 0.8, -1.1, -0.9, 0.2, 0.45, 0.55, -0.35],
+    [0.1, 0.6, 1.0, 0.3, 0.2, -0.3, -0.2, 0.15, 0.25],
+];
+
+/// The rows of [`CHANNELS`], whose location and scale vary along follow-up. Each block has one
+/// coefficient, and the channels are its designs.
+fn varying_family(inverse_link: InverseLink, event: [f64; 4]) -> Family {
+    let channel = |k: usize| columns(&CHANNELS.map(|row| row[k]));
+    let design = |k: usize| DesignMatrix::from(channel(k));
+    Family {
+        n: 4,
+        y: Array1::from_iter(event),
+        w: array![1.0, 0.8, 1.2, 1.1],
+        x_time_entry: Arc::new(channel(0)),
+        x_time_exit: Arc::new(channel(1)),
+        x_time_deriv: Arc::new(channel(2)),
+        x_threshold: design(3),
+        x_threshold_entry: Some(design(4)),
+        x_threshold_deriv: Some(design(5)),
+        x_log_sigma: design(6),
+        x_log_sigma_entry: Some(design(7)),
+        x_log_sigma_deriv: Some(design(8)),
+        entry_active: Arc::from(vec![true; 4]),
+        ..family(inverse_link)
     }
-    let eta_thr =
-        Array1::from_iter((0..n).map(|i| family.x_threshold.dot_row(i, &array![beta_thr])));
-    let eta_ls = Array1::from_iter((0..n).map(|i| family.x_log_sigma.dot_row(i, &array![beta_ls])));
-    vec![
-        ParameterBlockState {
-            beta: array![beta_t],
-            eta: eta_time,
-        },
-        ParameterBlockState {
-            beta: array![beta_thr],
-            eta: eta_thr,
-        },
-        ParameterBlockState {
-            beta: array![beta_ls],
-            eta: eta_ls,
-        },
-    ]
 }
 
-/// #3413: the baseline θ hyper terms are the partials of the family's own row
-/// program along the offset tangent. Shifting the stacked `[entry; exit;
-/// deriv]` time predictor by `h·t_k` is the offset move of axis `k`, so central
-/// differences of `−ℓ`, `∇_β(−ℓ)`, the observed information and its drift along
-/// `u` reproduce `objective_psi`, `score_psi`, `hessian_psi` and the mixed
-/// drift, for a location-only and a beta-logistic link.
+/// The number of functions in the basis of a wiggle.
+fn wiggle_width(knots: &Array1<f64>, degree: usize) -> usize {
+    monotone_wiggle_basis_with_derivative_order(array![0.0].view(), knots, degree, 0)
+        .expect("a wiggle's basis")
+        .ncols()
+}
+
+/// Give the link a wiggle. Its design is zero: the family has the basis at the rows' own indices.
+fn with_link_wiggle(family: Family, knots: &Array1<f64>, degree: usize) -> Family {
+    let design = Array2::<f64>::zeros((family.n, wiggle_width(knots, degree)));
+    Family {
+        x_link_wiggle: Some(DesignMatrix::from(design)),
+        wiggle_knots: Some(knots.clone()),
+        wiggle_degree: Some(degree),
+        ..family
+    }
+}
+
+/// The blocks at the coefficients `beta`. The time block stacks entry, exit and rate, and a block
+/// that varies along follow-up exit, entry and rate (#1396).
+fn states_at(family: &Family, beta: &Array1<f64>) -> Vec<ParameterBlockState> {
+    let stacked = |exit: &DesignMatrix, others: [&Option<DesignMatrix>; 2]| {
+        let others = others.into_iter().flatten();
+        std::iter::once(exit).chain(others).map(|design| design.to_dense()).collect::<Vec<_>>()
+    };
+    let time = [&family.x_time_entry, &family.x_time_exit, &family.x_time_deriv];
+    let mut designs = vec![
+        time.map(|design| design.as_ref().clone()).to_vec(),
+        stacked(&family.x_threshold, [&family.x_threshold_entry, &family.x_threshold_deriv]),
+        stacked(&family.x_log_sigma, [&family.x_log_sigma_entry, &family.x_log_sigma_deriv]),
+    ];
+    designs.extend(family.x_link_wiggle.iter().map(|design| vec![design.to_dense()]));
+    let offsets = family.joint_block_offsets();
+    designs
+        .iter()
+        .zip(offsets.windows(2))
+        .map(|(designs, ends)| {
+            let beta = beta.slice(s![ends[0]..ends[1]]).to_owned();
+            let eta = designs.iter().flat_map(|design| design.dot(&beta)).collect();
+            ParameterBlockState { beta, eta }
+        })
+        .collect()
+}
+
+/// `ℓ = Σ w·[d(log φ(u₁) + log g) + (1 − d)·log S(u₁) − log S(u₀)]` with `u = (h − η_t)/σ` and
+/// `g = ḣ/σ`. The scale divides the time transform too, without which a scale that varies is not
+/// identified, and a row that entered at the origin has no entry term (#2695).
 #[test]
-fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
+fn the_likelihood_is_that_of_a_truncated_normal_with_its_own_scale_2695() {
+    for active in [[true; 3], [false, true, false]] {
+        for beta in [array![0.6, 0.2, -0.3], array![0.6, -0.4, 0.7]] {
+            let family = Family { entry_active: Arc::from(active), ..family(probit()) };
+            let states = states_at(&family, &beta);
+            let [time, location, log_sigma] = [0, 1, 2].map(|block| &states[block].eta);
+            let row = |i: usize| {
+                let scale = (-log_sigma[i]).exp();
+                let [entry, exit] = [i, 3 + i].map(|at| (time[at] - location[i]) * scale);
+                let density = -0.5 * (exit * exit + std::f64::consts::TAU.ln());
+                let event = density + (time[6 + i] * scale).ln();
+                let entered = if active[i] { normal_logsf(entry) } else { 0.0 };
+                family.w[i]
+                    * (family.y[i] * event + (1.0 - family.y[i]) * normal_logsf(exit) - entered)
+            };
+            let exact: f64 = (0..3).map(row).sum();
+            let found = family.log_likelihood_only(&states).expect("a log-likelihood");
+            let band = 128.0 * f64::EPSILON * (1.0 + exact.abs());
+            assert!((found - exact).abs() <= band, "{active:?} at {beta}: {found:e} for {exact:e}");
+        }
+    }
+}
+
+#[test]
+fn an_event_that_is_no_share_is_refused() {
+    let family = Family { y: array![1.5, 0.0, 1.0], ..family(probit()) };
+    let refusal = family.log_likelihood_only(&states_at(&family, &array![0.1, 0.2, -0.15]));
+    let refusal = refusal.expect_err("1.5 events");
+    assert!(refusal.contains("event target must lie in [0,1]"), "{refusal}");
+}
+
+/// The rate of an event is a difference of two numbers of one size, and on a bound that it may
+/// touch it can round to just below zero. The continued logarithm charges such a row more than the
+/// guard itself. A rate that is really negative is refused (#1396, #2695).
+#[test]
+fn a_rate_that_rounds_below_zero_is_charged_and_a_negative_one_refused_1396() {
+    let guard = DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD;
+    let family = Family { derivative_guard: guard, ..family(probit()) };
+    let row = |slope: f64| {
+        let state = survival_predictor_state(0.1, 0.2, 1.0, -0.3, -0.3, slope, 0.0, true);
+        (state.g, family.exact_row_kernel(0, state))
+    };
+    let (rate, kernel) = row(-(1.0 + 2.0e-7));
+    assert!(rate < 0.0 && -rate < guard, "the rate is {rate:e}");
+    // The row has the weight and the event indicator one.
+    let log_rate = -kernel.expect("the row is taken").expect("the row has a weight").g[0];
+    assert!((log_rate - guarded_log_jet(rate, guard)[0]).abs() <= 1e-12, "{log_rate}");
+    assert!(log_rate < guard.ln(), "{log_rate}");
+    let refusal = row(-1.5).1.expect_err("a rate of one half below zero");
+    assert!(refusal.contains("monotonicity violated"), "{refusal}");
+}
+
+/// The working sets of the blocks are the joint gradient's and the joint Hessian's own blocks.
+#[test]
+fn the_working_sets_are_blocks_of_the_joint_derivatives() {
+    let family = varying_family(probit(), [1.0, 0.0, 1.0, 1.0]);
+    let states = states_at(&family, &Array1::ones(3));
+    let loss = family.derivatives(&states).expect("the rows");
+    let gradient = loss.gradient().expect("the gradient");
+    let hessian = loss.hessian().expect("the Hessian");
+    let sets = family.evaluate(&states).expect("the working sets").blockworking_sets;
+    assert_eq!(sets.len(), 3);
+    for (block, set) in sets.iter().enumerate() {
+        let BlockWorkingSet::ExactNewton { gradient: own, hessian: curvature } = set else {
+            panic!("block {block} has its exact gradient and Hessian");
+        };
+        let curvature = curvature.to_dense()[[0, 0]];
+        for (found, joint) in [(own[0], -gradient[block]), (curvature, hessian[[block, block]])] {
+            let band = 1e-12 * (1.0 + joint.abs());
+            assert!((found - joint).abs() <= band, "block {block}: {found} for {joint}");
+        }
+    }
+}
+
+/// Far out in the tail the indices at entry and at exit are both 4e150 and differ by the scaled
+/// time between them alone, which the score of the scale must keep (#2342). The censored row's
+/// index is beyond the largest number, and the row has no weight.
+#[test]
+fn the_derivatives_in_the_scale_hold_in_the_far_tail_2342() {
+    let family = Family { w: array![1.0, 0.0, 1.2], ..family(probit()) };
+    let location = 0.1 * crate::sigma_link::safe_exp(700.0);
+    let ladder = |log_sigma: f64| {
+        let states = states_at(&family, &array![0.2, location, log_sigma]);
+        let evaluation = family.evaluate(&states).expect("the working sets");
+        match &evaluation.blockworking_sets[Family::BLOCK_LOG_SIGMA] {
+            BlockWorkingSet::ExactNewton { gradient, hessian } => {
+                [evaluation.log_likelihood, gradient[0], -hessian.to_dense()[[0, 0]]]
+            }
+            _ => panic!("the block has its exact gradient and Hessian"),
+        }
+    };
+    let h = 1e-4;
+    let [here, above, below] = [0.0, h, -h].map(|step| ladder(701.0 + step));
+    for (order, share) in [(1, 1e-8), (2, 1e-6)] {
+        let (exact, slope) = (here[order], (above[order - 1] - below[order - 1]) / (2.0 * h));
+        let agree = (exact - slope).abs() <= share * slope.abs().max(1.0);
+        assert!(agree && exact.signum() == slope.signum(), "order {order}: {exact} for {slope}");
+    }
+}
+
+/// `−ℓ`, its gradient, its Hessian and the Hessian's derivative along `u`, in one row.
+fn loss_and_derivatives(
+    family: &Family,
+    states: &[ParameterBlockState],
+    u: &Array1<f64>,
+) -> Vec<f64> {
+    let loss = family.derivatives(states).expect("the rows");
+    let mut all = vec![-family.log_likelihood_only(states).expect("a log-likelihood")];
+    all.extend(loss.gradient().expect("the gradient"));
+    all.extend(loss.hessian().expect("the Hessian"));
+    all.extend(loss.hessian_along(u).expect("the Hessian's derivative"));
+    all
+}
+
+/// The terms of a hyperparameter are the slopes in it of what [`loss_and_derivatives`] gives.
+fn assert_slopes(
+    what: &str,
+    terms: &ExactNewtonJointPsiTerms,
+    drift: &Array2<f64>,
+    moved: impl Fn(f64) -> Vec<f64>,
+) {
+    let mut exact = vec![terms.objective_psi];
+    exact.extend(terms.score_psi.iter().chain(&terms.hessian_psi).chain(drift));
+    let h = 1.0e-4;
+    let (above, below) = (moved(h), moved(-h));
+    assert_eq!(exact.len(), above.len(), "{what}");
+    for (slot, exact) in exact.into_iter().enumerate() {
+        let slope = (above[slot] - below[slot]) / (2.0 * h);
+        let band = 1.0e-6 * slope.abs().max(1.0);
+        assert!((exact - slope).abs() <= band, "{what}, slot {slot}: {exact:.9e} for {slope:.9e}");
+    }
+}
+
+/// The shape of a parametric baseline moves the offsets of the time block (#3413).
+#[test]
+fn the_terms_of_a_baselines_shape_are_slopes_3413() {
     let tangents = Arc::new(SurvivalBaselineThetaTangents {
         entry: array![[0.3, -0.2], [0.0, 0.0], [-0.5, 0.4]],
         exit: array![[0.7, 0.1], [-0.4, 0.6], [0.2, -0.3]],
         deriv: array![[0.15, -0.05], [0.25, 0.1], [-0.1, 0.2]],
     });
-    let beta_logistic =
-        InverseLink::BetaLogistic(BetaLogisticState::at(0.15, -0.25));
-    let gaussian = survival_exact_newton_test_family().inverse_link;
-    for link in [gaussian, beta_logistic] {
-        let mut family = survival_exact_newton_test_family();
-        family.inverse_link = link;
-        family.baseline_theta_tangents = Some(tangents.clone());
-        let states = survival_exact_newton_test_states(&family, 0.35, 0.3, -0.1);
-        let n = family.n;
-        let shifted = |axis: usize, step: f64| {
-            let mut out = states.clone();
-            let eta = &mut out[SurvivalLocationScaleFamily::BLOCK_TIME].eta;
-            for i in 0..n {
-                eta[i] += step * tangents.entry[[i, axis]];
-                eta[n + i] += step * tangents.exit[[i, axis]];
-                eta[2 * n + i] += step * tangents.deriv[[i, axis]];
-            }
-            out
-        };
-        let nll_and_gradient = |at: &[ParameterBlockState]| {
-            let (ll, gradient) = family.log_likelihood_and_gradient(at).expect("gradient");
-            (-ll, -gradient)
-        };
-        let hessian_at = |at: &[ParameterBlockState]| {
-            CustomFamily::exact_newton_joint_hessian(&family, at)
-                .expect("joint hessian")
-                .expect("exact joint hessian")
-        };
-        let direction = array![0.4, -0.7, 0.25];
-        let drift_at = |at: &[ParameterBlockState]| {
-            family
-                .derivatives(at)
-                .and_then(|loss| loss.hessian_along(&direction))
-                .expect("observed-information drift")
-        };
-        let close = |analytic: f64, fd: f64, what: &str| {
-            assert!(
-                (analytic - fd).abs() <= 1e-5 * fd.abs().max(1.0),
-                "{what}: analytic={analytic}, fd={fd}"
-            );
-        };
-        let h = 1e-6;
+    let u = array![0.4, -0.7, 0.25];
+    for link in [probit(), beta_logistic([0.15, -0.25])] {
+        let family =
+            Family { baseline_theta_tangents: Some(tangents.clone()), ..family(link.clone()) };
+        let states = states_at(&family, &array![0.35, 0.3, -0.1]);
         for axis in 0..tangents.axis_count() {
-            let terms = family
-                .baseline_theta_joint_psi_terms(&states, axis)
-                .expect("baseline θ psi terms")
-                .expect("baseline θ axis");
-            let drift = family
-                .baseline_theta_joint_psihessian_directional_derivative(&states, axis, &direction)
-                .expect("baseline θ mixed drift")
-                .expect("baseline θ axis");
-            let (plus, minus) = (shifted(axis, h), shifted(axis, -h));
-            let (nll_plus, gradient_plus) = nll_and_gradient(&plus);
-            let (nll_minus, gradient_minus) = nll_and_gradient(&minus);
-            close(
-                terms.objective_psi,
-                (nll_plus - nll_minus) / (2.0 * h),
-                &format!("axis {axis} objective_psi"),
+            let terms = family.baseline_theta_joint_psi_terms(&states, axis);
+            let drift =
+                family.baseline_theta_joint_psihessian_directional_derivative(&states, axis, &u);
+            let parts = [&tangents.entry, &tangents.exit, &tangents.deriv];
+            let along: Array1<f64> =
+                parts.into_iter().flat_map(|part| part.column(axis).to_owned()).collect();
+            assert_slopes(
+                &format!("{link:?}, axis {axis}"),
+                &terms.expect("the terms").expect("a shape axis"),
+                &drift.expect("the drift").expect("a shape axis"),
+                |step| {
+                    let mut states = states.clone();
+                    states[Family::BLOCK_TIME].eta.scaled_add(step, &along);
+                    loss_and_derivatives(&family, &states, &u)
+                },
             );
-            let fd_score = (&gradient_plus - &gradient_minus) / (2.0 * h);
-            for (a, fd) in terms.score_psi.iter().zip(fd_score.iter()) {
-                close(*a, *fd, &format!("axis {axis} score_psi"));
-            }
-            let fd_hessian = (&hessian_at(&plus) - &hessian_at(&minus)) / (2.0 * h);
-            assert!(
-                fd_hessian.iter().any(|v| v.abs() > 1e-6),
-                "axis {axis}: the hessian_psi is not exercised"
-            );
-            for (a, fd) in terms.hessian_psi.iter().zip(fd_hessian.iter()) {
-                close(*a, *fd, &format!("axis {axis} hessian_psi"));
-            }
-            let fd_drift = (&drift_at(&plus) - &drift_at(&minus)) / (2.0 * h);
-            assert!(
-                fd_drift.iter().any(|v| v.abs() > 1e-6),
-                "axis {axis}: the mixed drift is not exercised"
-            );
-            for (a, fd) in drift.iter().zip(fd_drift.iter()) {
-                close(*a, *fd, &format!("axis {axis} mixed drift"));
+        }
+    }
+}
+
+/// The shape of the link, also with rows that entered at the origin, which have no entry term for
+/// the link to change, and with a time wiggle (#2904).
+#[test]
+fn the_terms_of_a_links_shape_are_slopes_2904() {
+    let mixture = |shape: [f64; 2]| {
+        let spec = MixtureLinkSpec {
+            components: vec![LinkComponent::Probit, LinkComponent::Logit, LinkComponent::CLogLog],
+            initial_rho: Array1::from_iter(shape),
+        };
+        InverseLink::Mixture(state_fromspec(&spec).expect("a mixture"))
+    };
+    let links: [(fn([f64; 2]) -> InverseLink, [f64; 2]); 3] =
+        [(beta_logistic, [0.15, -0.25]), (beta_logistic, [0.05, 0.1]), (mixture, [0.4, -0.3])];
+    for (link, shape) in links {
+        for time_wiggle in [false, true] {
+            let family_at = |shape: [f64; 2]| {
+                let entry_active = Arc::from([true, false, false]);
+                let family = Family { entry_active, ..family(link(shape)) };
+                if time_wiggle { wiggle_rows::with_time_wiggle(family) } else { family }
+            };
+            let family = family_at(shape);
+            let bend = (0..family.time_wiggle_ncols).map(|c| 0.05 - 0.01 * c as f64);
+            let beta = [0.35].into_iter().chain(bend.clone()).chain([0.3, -0.1]).collect();
+            let u = [0.4].into_iter().chain(bend.map(|c| 6.0 * c)).chain([-0.7, 0.25]).collect();
+            let states = states_at(&family, &beta);
+            for axis in 0..2 {
+                let terms = family.link_param_joint_psi_terms(&states, axis);
+                let drift =
+                    family.link_param_joint_psihessian_directional_derivative(&states, axis, &u);
+                assert_slopes(
+                    &format!("{:?}, time wiggle {time_wiggle}, axis {axis}", link(shape)),
+                    &terms.expect("the terms").expect("a shape axis"),
+                    &drift.expect("the drift").expect("a shape axis"),
+                    |step| {
+                        let mut shape = shape;
+                        shape[axis] += step;
+                        loss_and_derivatives(&family_at(shape), &states, &u)
+                    },
+                );
             }
         }
     }
 }
 
-/// #2904: the exact-joint LAML gradient along the shape axes of the link is the
-/// derivative of the LAML value. The family serves the shape as family-owned
-/// hyper coordinates evaluated gradient-only, and a central difference of the
-/// profiled objective over each parameter, at the same ρ and warm-started from
-/// the base mode, reproduces the analytic component.
+/// The criterion's gradient in the three strengths and the two shapes of the link is its slope
+/// (#2904). A ridge on every block keeps the inner solve from stalling.
 #[test]
-fn survival_location_scale_outer_link_shape_gradient_matches_finite_difference_2904() {
-    let (epsilon0, log_delta0) = (0.15, -0.25);
-    let family_at = |epsilon: f64, log_delta: f64| {
-        survival_exact_newton_test_familywith_inverse_link(InverseLink::BetaLogistic(
-            BetaLogisticState::at(epsilon, log_delta),
-        ))
+fn the_criterions_gradient_in_the_links_shape_is_its_slope_2904() {
+    let block = |name: &str, design: &[f64], start: f64| ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
+        initial_log_lambdas: array![0.0],
+        initial_beta: Some(array![start]),
+        ..spec_from_dense(name, columns(design))
     };
-    let layout_at = |epsilon: f64, log_delta: f64| {
-        crate::custom_family::CustomFamilyHyperLayout::new(
-            vec![Vec::new(), Vec::new(), Vec::new()],
-            vec![0, 1],
-            array![epsilon, log_delta],
+    let specs = [
+        block("time_transform", &[1.0, 1.0, 1.0, 1.2, 0.9, 1.4, 1.0, 1.0, 1.0], 0.2),
+        block("threshold", &[1.0, 0.4, -0.6], 0.35),
+        block("log_sigma", &[1.0, -0.3, 0.5], -0.15),
+    ];
+    let options = BlockwiseFitOptions { compute_covariance: false, ..Default::default() };
+    let evaluate = |theta: &Array1<f64>, warm_start: Option<&_>, mode: EvalMode| {
+        let (rho, shape) = theta.view().split_at(Axis(0), 3);
+        let family = family(beta_logistic([shape[0], shape[1]]));
+        let layout = CustomFamilyHyperLayout::new(vec![Vec::new(); 3], vec![0, 1], shape.to_owned())
+            .expect("the shapes' layout");
+        let rho = rho.to_owned();
+        let point = evaluate_custom_family_joint_hyper_owned(
+            &family, &specs, &options, &rho, &layout, warm_start, mode,
         )
-        .expect("shape-axis hyper layout")
-    };
-    // Every block carries a ridge. With the threshold and log-σ blocks unpenalized,
-    // a run measured the base inner solve stalling after 20 cycles at residual
-    // 19.6 against a tolerance of 5e-6, so no gradient was ever compared.
-    let mut specs = survival_outergradient_testspecs();
-    for spec in specs.iter_mut().skip(1) {
-        spec.penalties = vec![PenaltyMatrix::Dense(Array2::eye(1))];
-        spec.initial_log_lambdas = array![0.0];
-    }
-    let rho = array![0.0, 0.0, 0.0];
-    let options = crate::custom_family::BlockwiseFitOptions {
-        compute_covariance: false,
-        ..crate::custom_family::BlockwiseFitOptions::default()
-    };
-    let base = crate::custom_family::evaluate_custom_family_joint_hyper_owned(
-        &family_at(epsilon0, log_delta0),
-        &specs,
-        &options,
-        &rho,
-        &layout_at(epsilon0, log_delta0),
-        None,
-        gam_problem::EvalMode::ValueAndGradient,
-    )
-    .expect("exact-joint LAML value and gradient over the shape axes")
-    .result;
-    assert!(base.inner_converged, "the base inner solve did not converge");
-    assert_eq!(base.gradient.len(), rho.len() + 2);
-    let value_at = |epsilon: f64, log_delta: f64, rho: &Array1<f64>| {
-        let probe = crate::custom_family::evaluate_custom_family_joint_hyper_owned(
-            &family_at(epsilon, log_delta),
-            &specs,
-            &options,
-            rho,
-            &layout_at(epsilon, log_delta),
-            Some(&base.warm_start),
-            gam_problem::EvalMode::ValueOnly,
-        )
-        .expect("exact-joint LAML value over the shape axes")
+        .expect("the criterion")
         .result;
-        assert!(probe.inner_converged, "a probe inner solve did not converge");
-        probe.objective
+        assert!(point.inner_converged, "no inner mode at {theta}");
+        point
     };
-    // The base point again, warm-started from the base mode, value-only and with
-    // the gradient. An objective or gradient that moves under a warm re-solve came
-    // from a state the base solve had not settled; a value-only objective that
-    // differs from the value-and-gradient objective at the same mode is a value
-    // path that disagrees with the gradient path.
-    // The fixture bounds its one time coefficient below at 0. A base mode on that
-    // bound evaluates the Laplace criterion on the active face's tangent, so the
-    // face this pin differentiates across is printed before anything is asserted.
-    let base_time_coefficient = base
-        .warm_start
-        .block_beta_view(0)
-        .expect("the time block's coefficients")[0];
-    eprintln!(
-        "[2695] base time coefficient={base_time_coefficient:.12e} (lower bound 0; on the bound: {})",
-        base_time_coefficient <= f64::EPSILON
-    );
-    let warm_value = value_at(epsilon0, log_delta0, &rho);
-    let warm = crate::custom_family::evaluate_custom_family_joint_hyper_owned(
-        &family_at(epsilon0, log_delta0),
-        &specs,
-        &options,
-        &rho,
-        &layout_at(epsilon0, log_delta0),
-        Some(&base.warm_start),
-        gam_problem::EvalMode::ValueAndGradient,
-    )
-    .expect("warm exact-joint LAML value and gradient at the base point")
-    .result;
-    eprintln!(
-        "[2695] base objective={:.12e}, warm value-only={:.12e}, warm value+gradient={:.12e} \
-         (base converged {}, warm converged {})",
-        base.objective, warm_value, warm.objective, base.inner_converged, warm.inner_converged
-    );
-    for k in 0..base.gradient.len() {
-        eprintln!(
-            "[2695] component {k}: base gradient={:.9e}, warm re-solve gradient={:.9e}",
-            base.gradient[k], warm.gradient[k]
-        );
-    }
-    // Component by component. The base point is evaluated again with the rho outer
-    // audit armed, which records every rho coordinate's gradient split into the
-    // criterion's parts; each ± value probe is armed for the criterion's four value
-    // components. Each part is printed beside the central difference of its own
-    // component before anything is asserted, so the misdifferentiated component is
-    // named. The part count is printed first: an audit that records nothing shows.
-    {
-        use gam_solve::estimate::outer_eval_capture::{
-            enable_rho_outer_audit, take_rho_outer_audit,
-        };
-        enable_rho_outer_audit();
-        crate::custom_family::evaluate_custom_family_joint_hyper_owned(
-            &family_at(epsilon0, log_delta0),
-            &specs,
-            &options,
-            &rho,
-            &layout_at(epsilon0, log_delta0),
-            Some(&base.warm_start),
-            gam_problem::EvalMode::ValueAndGradient,
-        )
-        .expect("audited exact-joint LAML value and gradient at the base point");
-        let audit = take_rho_outer_audit().expect("rho outer audit armed");
-        eprintln!(
-            "[2695] audit: {} rho gradient parts recorded, criterion recorded: {}",
-            audit.parts.len(),
-            audit.criterion.is_some()
-        );
-        let components_at = |rho_probe: &Array1<f64>| {
-            enable_rho_outer_audit();
-            value_at(epsilon0, log_delta0, rho_probe);
-            take_rho_outer_audit()
-                .and_then(|probe_audit| probe_audit.criterion)
-                .map(|(cost, components)| (cost, components))
-        };
-        // Raw values, not only their differences: whether each probe's inner solve
-        // moved the coefficients off the base mode, and what the kkt and logdet_h
-        // components are at the base and at each probe.
-        let beta_at = |rho_probe: &Array1<f64>| -> [f64; 3] {
-            let probe = crate::custom_family::evaluate_custom_family_joint_hyper_owned(
-                &family_at(epsilon0, log_delta0),
-                &specs,
-                &options,
-                rho_probe,
-                &layout_at(epsilon0, log_delta0),
-                Some(&base.warm_start),
-                gam_problem::EvalMode::ValueOnly,
-            )
-            .expect("coefficient probe")
-            .result;
-            let coefficient = |block: usize| {
-                probe.warm_start.block_beta_view(block).expect("block coefficients")[0]
-            };
-            [coefficient(0), coefficient(1), coefficient(2)]
-        };
-        let base_beta = [0, 1, 2].map(|block| {
-            base.warm_start.block_beta_view(block).expect("block coefficients")[0]
+    let theta = array![0.0, 0.0, 0.0, 0.15, -0.25];
+    let base = evaluate(&theta, None, EvalMode::ValueAndGradient);
+    assert_eq!(base.gradient.len(), theta.len());
+    let h = 1e-4;
+    let slopes = Array1::from_shape_fn(theta.len(), |k| {
+        let [above, below] = [h, -h].map(|step| {
+            let mut moved = theta.clone();
+            moved[k] += step;
+            evaluate(&moved, Some(&base.warm_start), EvalMode::ValueOnly).objective
         });
-        let base_components = audit.criterion.map_or([f64::NAN; 4], |(_, components)| components);
-        eprintln!(
-            "[2695] base components fixed_beta={:.12e} logdet_h={:.12e} logdet_s={:.12e} \
-             kkt={:.12e}; base beta={:.12e},{:.12e},{:.12e}",
-            base_components[0],
-            base_components[1],
-            base_components[2],
-            base_components[3],
-            base_beta[0],
-            base_beta[1],
-            base_beta[2]
-        );
-        let step = 1e-4;
-        for part in &audit.parts {
-            let k = part.index;
-            if k >= rho.len() {
-                continue;
-            }
-            let mut plus = rho.clone();
-            plus[k] += step;
-            let mut minus = rho.clone();
-            minus[k] -= step;
-            match (components_at(&plus), components_at(&minus)) {
-                (Some((cost_plus, plus_components)), Some((cost_minus, minus_components))) => {
-                    let plus_beta = beta_at(&plus);
-                    let minus_beta = beta_at(&minus);
-                    eprintln!(
-                        "[2695] rho {k} values: kkt base={:.12e} plus={:.12e} minus={:.12e}; \
-                         logdet_h plus={:.12e} minus={:.12e}; beta plus-base={:.3e},{:.3e},{:.3e} \
-                         minus-base={:.3e},{:.3e},{:.3e}",
-                        base_components[3],
-                        plus_components[3],
-                        minus_components[3],
-                        plus_components[1],
-                        minus_components[1],
-                        plus_beta[0] - base_beta[0],
-                        plus_beta[1] - base_beta[1],
-                        plus_beta[2] - base_beta[2],
-                        minus_beta[0] - base_beta[0],
-                        minus_beta[1] - base_beta[1],
-                        minus_beta[2] - base_beta[2]
-                    );
-                    let fd = |idx: usize| (plus_components[idx] - minus_components[idx]) / (2.0 * step);
-                    let analytic_kkt = part.total - (part.fixed_beta + part.logdet_h + part.logdet_s);
-                    eprintln!(
-                        "[2695] rho {k}: total analytic={:.9e} fd={:.9e}; fixed_beta analytic={:.9e} \
-                         fd={:.9e}; logdet_h analytic={:.9e} (frozen {:.9e}, mode response {:.9e}) \
-                         fd={:.9e}; logdet_s analytic={:.9e} fd={:.9e}; kkt analytic={:.9e} fd={:.9e}",
-                        part.total,
-                        (cost_plus - cost_minus) / (2.0 * step),
-                        part.fixed_beta,
-                        fd(0),
-                        part.logdet_h,
-                        part.frozen_logdet_h,
-                        part.mode_response_logdet_h,
-                        fd(1),
-                        part.logdet_s,
-                        fd(2),
-                        analytic_kkt,
-                        fd(3)
-                    );
-                }
-                _ => eprintln!(
-                    "[2695] rho {k}: a probe recorded no criterion components; analytic \
-                     total={:.9e} fixed_beta={:.9e} logdet_h={:.9e} (frozen {:.9e}, mode \
-                     response {:.9e}) logdet_s={:.9e}",
-                    part.total,
-                    part.fixed_beta,
-                    part.logdet_h,
-                    part.frozen_logdet_h,
-                    part.mode_response_logdet_h,
-                    part.logdet_s
-                ),
-            }
-        }
-    }
-    // Discriminator: the rho 0 central difference with probes solved to a
-    // tolerance tight enough that no one-step KKT correction remains to price.
-    // With r → 0 the difference needs neither IFT correction term, so it is the
-    // profiled derivative the analytic gradient must equal.
-    {
-        use gam_solve::estimate::outer_eval_capture::{
-            enable_rho_outer_audit, take_rho_outer_audit,
-        };
-        let tight_options = crate::custom_family::BlockwiseFitOptions {
-            inner_tol: 1e-12,
-            outer_tol: 1e-12,
-            ..options.clone()
-        };
-        let tight_at = |rho_probe: &Array1<f64>, mode: gam_problem::EvalMode| {
-            enable_rho_outer_audit();
-            let probe = crate::custom_family::evaluate_custom_family_joint_hyper_owned(
-                &family_at(epsilon0, log_delta0),
-                &specs,
-                &tight_options,
-                rho_probe,
-                &layout_at(epsilon0, log_delta0),
-                Some(&base.warm_start),
-                mode,
-            )
-            .expect("tight exact-joint LAML evaluation")
-            .result;
-            let kkt = take_rho_outer_audit()
-                .and_then(|probe_audit| probe_audit.criterion)
-                .map_or(f64::NAN, |(_, components)| components[3]);
-            (probe.objective, kkt, probe.inner_converged, probe.gradient)
-        };
-        let (tight_base_value, tight_base_kkt, tight_base_converged, tight_base_gradient) =
-            tight_at(&rho, gam_problem::EvalMode::ValueAndGradient);
-        for step in [1e-4, 1e-3] {
-            let mut plus = rho.clone();
-            plus[0] += step;
-            let mut minus = rho.clone();
-            minus[0] -= step;
-            let (plus_value, plus_kkt, plus_converged, plus_gradient) =
-                tight_at(&plus, gam_problem::EvalMode::ValueOnly);
-            let (minus_value, minus_kkt, minus_converged, minus_gradient) =
-                tight_at(&minus, gam_problem::EvalMode::ValueOnly);
-            eprintln!(
-                "[2695] tight rho 0 h={step:e}: fd={:.9e} (kkt plus={:.3e} minus={:.3e}, \
-                 converged {} {}, gradient lengths {} {}); tight base value={:.12e} kkt={:.3e} \
-                 converged {}, analytic rho 0={:.9e}",
-                (plus_value - minus_value) / (2.0 * step),
-                plus_kkt,
-                minus_kkt,
-                plus_converged,
-                minus_converged,
-                plus_gradient.len(),
-                minus_gradient.len(),
-                tight_base_value,
-                tight_base_kkt,
-                tight_base_converged,
-                tight_base_gradient.get(0).copied().unwrap_or(f64::NAN)
-            );
-        }
-    }
-    let shape_difference = |axis: usize, h: f64| {
-        let (plus, minus) = if axis == 0 {
-            ((epsilon0 + h, log_delta0), (epsilon0 - h, log_delta0))
-        } else {
-            ((epsilon0, log_delta0 + h), (epsilon0, log_delta0 - h))
-        };
-        (value_at(plus.0, plus.1, &rho) - value_at(minus.0, minus.1, &rho)) / (2.0 * h)
-    };
-    let rho_difference = |k: usize, h: f64| {
-        let mut plus = rho.clone();
-        plus[k] += h;
-        let mut minus = rho.clone();
-        minus[k] -= h;
-        (value_at(epsilon0, log_delta0, &plus) - value_at(epsilon0, log_delta0, &minus)) / (2.0 * h)
-    };
-    // Every component is printed before anything is asserted. The ρ components go
-    // through the same evaluation path as the shape components, so they separate a
-    // shape-axis defect from an evaluation-path defect. Each difference is taken at
-    // two steps, so a step-size artefact shows as disagreement between them.
-    let h = 1e-4;
-    let mut mismatches = Vec::new();
-    for k in 0..rho.len() + 2 {
-        let (label, finite_difference, coarse) = if k < rho.len() {
-            ("rho", rho_difference(k, h), rho_difference(k, 10.0 * h))
-        } else {
-            let axis = k - rho.len();
-            (
-                "shape",
-                shape_difference(axis, h),
-                shape_difference(axis, 10.0 * h),
-            )
-        };
-        let analytic = base.gradient[k];
-        eprintln!(
-            "[2904] {label} component {k}: outer gradient={analytic:.9e}, finite difference \
-             h={h:e} {finite_difference:.9e}, h={:e} {coarse:.9e}",
-            10.0 * h
-        );
-        if (analytic - finite_difference).abs() > 1e-4 * finite_difference.abs().max(1.0) {
-            mismatches.push(format!(
-                "{label} component {k}: outer gradient={analytic}, finite difference={finite_difference}"
-            ));
-        }
-    }
-    assert!(mismatches.is_empty(), "outer gradient mismatches: {mismatches:?}");
-}
-
-/// Build a single-row survival LS family with the production default
-/// derivative guard (1e-6) for monotonicity-floor probes.
-fn survival_ls_default_guard_unit_family() -> SurvivalLocationScaleFamily {
-    SurvivalLocationScaleFamily {
-        n: 1,
-        y: array![1.0],
-        w: array![1.0],
-        inverse_link: residual_distribution_inverse_link(ResidualDistribution::Gaussian),
-        derivative_guard: DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD,
-        x_time_entry: Arc::new(array![[1.0]]),
-        x_time_exit: Arc::new(array![[1.0]]),
-        x_time_deriv: Arc::new(array![[1.0]]),
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        time_linear_constraints: lower_bound_constraints(&array![0.0]),
-        x_threshold: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[
-            1.0
-        ]])),
-        x_threshold_entry: None,
-        x_threshold_deriv: None,
-        x_log_sigma: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[
-            1.0
-        ]])),
-        x_log_sigma_entry: None,
-        x_log_sigma_deriv: None,
-        x_link_wiggle: None,
-        wiggle_knots: None,
-        wiggle_degree: None,
-        location_log_time: None,
-        entry_active: Arc::from(vec![true; 1]),
-        jeffreys_armed: true,
-        baseline_theta_tangents: None,
-    }
-}
-
-/// #1396 regression: the event Jacobian `g = d_raw + qdot` is formed as a
-/// compensated subtraction of two near-equal-magnitude, opposite-sign operands
-/// (the constrained `d_raw` and the unconstrained threshold/log-σ `qdot`). At a
-/// feasible monotone boundary that cancellation can tip the reconstructed `g` a
-/// hair below zero — strictly smaller in magnitude than the derivative guard —
-/// which the monotonicity check must FLOOR to the guard rather than rejecting as
-/// a non-monotone state (the `heart_failure_structural_time_small` abort). A
-/// genuinely non-monotone state (g negative by far more than the guard) must
-/// still hard-error.
-#[test]
-fn survival_ls_monotonicity_floors_near_cancellation_negative_velocity() {
-    let family = survival_ls_default_guard_unit_family();
-    let guard = family.derivative_guard;
-
-    // A near-cancellation that lands g just barely negative: d_raw and qdot are
-    // O(1) and opposite-signed, differing only at the ~1e-7 level — exactly the
-    // boundary-cancellation regime. `survival_predictor_state` forms
-    // g = compensated_difference(d_raw, -qdot1) = d_raw + qdot1.
-    let d_raw = 1.0_f64;
-    let qdot1 = -(1.0_f64 + 2.0e-7); // g = d_raw + qdot1 = -2.0e-7, within the guard band
-    let state = survival_predictor_state(0.1, 0.2, d_raw, -0.3, -0.3, qdot1, 0.0, true);
-    assert!(
-        state.g < 0.0 && state.g.abs() < guard,
-        "fixture must produce a tiny-negative velocity inside the guard band: g={}, guard={guard}",
-        state.g,
-    );
-    let kernel = family
-        .exact_row_kernel(0, state)
-        .expect("near-cancellation negative velocity must be floored, not rejected")
-        .expect("positive-weight row");
-    // The #1396 property is that the row is ACCEPTED with a finite `log g`.
-    // Since gam#2695 the guarded branch is the continued logarithm rather than
-    // a substitution of `guard` for `g`, so the value is finite and BELOW
-    // `log(guard)` — the whole point of the continuation is that leaving the
-    // feasible region costs something instead of being free — and it is the
-    // guarded channel's own value at this `g`, not at a different one.
-    let expected = guarded_log_jet(state.g, guard)[0];
-    // The row has the weight and the event indicator one.
-    let log_g = -kernel.g[0];
-    assert!(
-        log_g.is_finite() && (log_g - expected).abs() <= 1e-12,
-        "a near-cancellation negative velocity must be admitted with the guarded \
-         channel's own value: log_g={log_g}, expected {expected}",
-    );
-    assert!(
-        log_g < guard.ln(),
-        "the continued branch must charge for g={} being below guard={guard}: \
-         log_g={log_g} is not below log(guard)={}",
-        state.g,
-        guard.ln(),
-    );
-
-    // A genuinely non-monotone state (g negative by far more than the guard)
-    // must still be rejected — the floor does not mask real violations.
-    let bad_state = survival_predictor_state(0.1, 0.2, 1.0, -0.3, -0.3, -1.5, 0.0, true);
-    assert!(
-        bad_state.g < -guard,
-        "fixture must produce a large-negative velocity below -guard: g={}",
-        bad_state.g,
-    );
-    let err = family
-        .exact_row_kernel(0, bad_state)
-        .expect_err("a genuinely non-monotone velocity must hard-error");
-    assert!(
-        err.contains("monotonicity violated"),
-        "unexpected error for non-monotone velocity: {err}",
-    );
-}
-
-/// Build a fully time-varying, non-wiggle survival LS family whose three
-/// blocks are single-column designs carrying the fixture primaries
-/// verbatim (every block coefficient is 1), so all nine kernel channels —
-/// including the entry and derivative threshold/log-sigma channels — are
-/// live and mutually distinct.
-fn survival_ls_joint_oracle_family(
-    inverse_link: &InverseLink,
-    primaries: &[[f64; SLS_ROW_K]],
-    event: &[f64],
-    weight: &[f64],
-) -> SurvivalLocationScaleFamily {
-    let n = primaries.len();
-    let col = |ch: usize| Array2::from_shape_fn((n, 1), |(r, _)| primaries[r][ch]);
-    let dense =
-        |ch: usize| DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(col(ch)));
-    SurvivalLocationScaleFamily {
-        n,
-        y: Array1::from(event.to_vec()),
-        w: Array1::from(weight.to_vec()),
-        inverse_link: inverse_link.clone(),
-        derivative_guard: 1e-8,
-        x_time_entry: Arc::new(col(0)),
-        x_time_exit: Arc::new(col(1)),
-        x_time_deriv: Arc::new(col(2)),
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        time_linear_constraints: lower_bound_constraints(&array![0.0]),
-        x_threshold: dense(3),
-        x_threshold_entry: Some(dense(4)),
-        x_threshold_deriv: Some(dense(5)),
-        x_log_sigma: dense(6),
-        x_log_sigma_entry: Some(dense(7)),
-        x_log_sigma_deriv: Some(dense(8)),
-        x_link_wiggle: None,
-        wiggle_knots: None,
-        wiggle_degree: None,
-        location_log_time: None,
-        entry_active: Arc::from(vec![true; n]),
-        jeffreys_armed: true,
-        baseline_theta_tangents: None,
-    }
-}
-
-/// Block states matching [`survival_ls_joint_oracle_family`]: every block
-/// coefficient is 1, and the eta vectors carry the stacked layout
-/// `validate_joint_states` expects for time-varying blocks. The time block
-/// stacks `[entry; exit; derivative]` (matching the solver design's
-/// `MultiChannelOperator` order), while the threshold / log-sigma blocks stack
-/// `[exit; entry; derivative]` — exactly the conventions the production
-/// `prepare.rs` stacking and `validate_joint_states` slicing use (gam#1396).
-fn survival_ls_joint_oracle_states(primaries: &[[f64; SLS_ROW_K]]) -> Vec<ParameterBlockState> {
-    let n = primaries.len();
-    let stacked = |first: usize, second: usize, deriv: usize| {
-        let mut eta = Array1::<f64>::zeros(3 * n);
-        for i in 0..n {
-            eta[i] = primaries[i][first];
-            eta[n + i] = primaries[i][second];
-            eta[2 * n + i] = primaries[i][deriv];
-        }
-        eta
-    };
-    vec![
-        // Time block: `[entry(ch0); exit(ch1); deriv(ch2)]`.
-        ParameterBlockState {
-            beta: array![1.0],
-            eta: stacked(0, 1, 2),
-        },
-        // Threshold block: `[exit(ch3); entry(ch4); deriv(ch5)]`.
-        ParameterBlockState {
-            beta: array![1.0],
-            eta: stacked(3, 4, 5),
-        },
-        // Log-sigma block: `[exit(ch6); entry(ch7); deriv(ch8)]`.
-        ParameterBlockState {
-            beta: array![1.0],
-            eta: stacked(6, 7, 8),
-        },
-    ]
-}
-
-mod derivative_identities;
-mod time_block_identification;
-
-fn survival_exact_newton_test_familywith_inverse_link(
-    inverse_link: InverseLink,
-) -> SurvivalLocationScaleFamily {
-    SurvivalLocationScaleFamily {
-        inverse_link,
-        ..survival_exact_newton_test_family()
-    }
-}
-
-fn survival_exact_newton_rebuild_states(
-    beta_time: &Array1<f64>,
-    beta_threshold: &Array1<f64>,
-    beta_log_sigma: &Array1<f64>,
-) -> Vec<ParameterBlockState> {
-    vec![
-        ParameterBlockState {
-            beta: beta_time.clone(),
-            eta: array![
-                beta_time[0],
-                beta_time[0],
-                beta_time[0],
-                1.2 * beta_time[0],
-                0.9 * beta_time[0],
-                1.4 * beta_time[0],
-                beta_time[0] + 0.5,
-                beta_time[0] + 0.7,
-                beta_time[0] + 0.6
-            ],
-        },
-        ParameterBlockState {
-            beta: beta_threshold.clone(),
-            eta: array![
-                beta_threshold[0],
-                0.4 * beta_threshold[0],
-                -0.6 * beta_threshold[0]
-            ],
-        },
-        ParameterBlockState {
-            beta: beta_log_sigma.clone(),
-            eta: array![
-                beta_log_sigma[0],
-                -0.3 * beta_log_sigma[0],
-                0.5 * beta_log_sigma[0]
-            ],
-        },
-    ]
-}
-
-fn survival_outergradient_testspecs() -> Vec<ParameterBlockSpec> {
-    vec![
-        ParameterBlockSpec {
-            name: "time_transform".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-                [1.0],
-                [1.0],
-                [1.0],
-                [1.2],
-                [0.9],
-                [1.4],
-                [1.0],
-                [1.0],
-                [1.0]
-            ])),
-            offset: Array1::zeros(9),
-            penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-            initial_log_lambdas: array![0.0],
-            initial_beta: Some(array![0.2]),
-            ..ParameterBlockSpec::defaults()
-        },
-        ParameterBlockSpec {
-            name: "threshold".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-                [1.0],
-                [0.4],
-                [-0.6]
-            ])),
-            offset: Array1::zeros(3),
-            initial_beta: Some(array![0.35]),
-            ..ParameterBlockSpec::defaults()
-        },
-        ParameterBlockSpec {
-            name: "log_sigma".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-                [1.0],
-                [-0.3],
-                [0.5]
-            ])),
-            offset: Array1::zeros(3),
-            initial_beta: Some(array![-0.15]),
-            ..ParameterBlockSpec::defaults()
-        },
-    ]
-}
-
-fn survival_non_probit_test_links() -> Vec<(&'static str, InverseLink)> {
-    vec![
-        (
-            "logistic",
-            residual_distribution_inverse_link(ResidualDistribution::Logistic),
-        ),
-        (
-            "cloglog",
-            residual_distribution_inverse_link(ResidualDistribution::Gumbel),
-        ),
-        (
-            "beta-logistic",
-            InverseLink::BetaLogistic(BetaLogisticState::at(0.05, 0.1)),
-        ),
-    ]
-}
-
-#[test]
-fn survival_exact_row_kernel_rejects_invalid_event_target_instead_of_clamping() {
-    let mut family = survival_exact_newton_test_family();
-    family.y[0] = 1.5;
-    let states = survival_exact_newton_rebuild_states(&array![0.1], &array![0.2], &array![-0.15]);
-    let err = match family.log_likelihood_only(&states) {
-        Ok(_) => panic!("invalid event target should error"),
-        Err(err) => err,
-    };
-    assert!(
-        err.contains("event target must lie in [0,1]"),
-        "expected explicit event-target validation error, got: {err}"
-    );
-}
-
-#[test]
-fn exact_newton_block_directional_derivatives_matchfd_for_non_probit_links() {
-    let extracthessian = |eval: FamilyEvaluation, block_idx: usize| -> Array2<f64> {
-        match &eval.blockworking_sets[block_idx] {
-            BlockWorkingSet::ExactNewton { hessian, .. } => hessian.to_dense(),
-            BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-                panic!("expected exact newton block")
-            }
-        }
-    };
-
-    let beta_time = array![0.2];
-    let beta_threshold = array![0.35];
-    let beta_log_sigma = array![-0.15];
-    let eps = 1e-6;
-
-    for (label, inverse_link) in survival_non_probit_test_links() {
-        let family = survival_exact_newton_test_familywith_inverse_link(inverse_link);
-        let states =
-            survival_exact_newton_rebuild_states(&beta_time, &beta_threshold, &beta_log_sigma);
-        let base_eval = family.evaluate(&states).expect("base eval");
-
-        for (block_idx, direction) in [
-            (SurvivalLocationScaleFamily::BLOCK_TIME, array![1.0]),
-            (SurvivalLocationScaleFamily::BLOCK_THRESHOLD, array![1.0]),
-            (SurvivalLocationScaleFamily::BLOCK_LOG_SIGMA, array![1.0]),
-        ] {
-            // Each block has one coefficient. The derivative is that of the plain Hessian in the
-            // working sets, and not of the rescaled one that the outer curvature takes.
-            let mut joint_direction = Array1::<f64>::zeros(3);
-            joint_direction[block_idx] = direction[0];
-            let joint = family
-                .derivatives(&states)
-                .and_then(|derivatives| derivatives.hessian_along(&joint_direction))
-                .expect("analytic dH");
-            let analytic = array![[joint[[block_idx, block_idx]]]];
-
-            let mut beta_time_plus = beta_time.clone();
-            let mut beta_threshold_plus = beta_threshold.clone();
-            let mut beta_log_sigma_plus = beta_log_sigma.clone();
-            match block_idx {
-                SurvivalLocationScaleFamily::BLOCK_TIME => {
-                    beta_time_plus += &(eps * &direction);
-                }
-                SurvivalLocationScaleFamily::BLOCK_THRESHOLD => {
-                    beta_threshold_plus += &(eps * &direction);
-                }
-                SurvivalLocationScaleFamily::BLOCK_LOG_SIGMA => {
-                    beta_log_sigma_plus += &(eps * &direction);
-                }
-                _ => panic!("unexpected block"),
-            }
-
-            let plus_states = survival_exact_newton_rebuild_states(
-                &beta_time_plus,
-                &beta_threshold_plus,
-                &beta_log_sigma_plus,
-            );
-            let h_plus =
-                extracthessian(family.evaluate(&plus_states).expect("plus eval"), block_idx);
-            let h_base = extracthessian(base_eval.clone(), block_idx);
-            let fd = (h_plus - h_base) / eps;
-            gam_test_support::assert_matrix_derivativefd(
-                &fd,
-                &analytic,
-                5e-4,
-                &format!("survival {label} block {} dH", block_idx),
-            );
-        }
-    }
-}
-
-#[test]
-fn joint_exact_newton_hessian_matches_negative_gradient_jacobian_for_non_probit_links() {
-    let beta_time = array![0.2];
-    let beta_threshold = array![0.35];
-    let beta_log_sigma = array![-0.15];
-    let eps = 1e-6;
-
-    for (label, inverse_link) in survival_non_probit_test_links() {
-        let family = survival_exact_newton_test_familywith_inverse_link(inverse_link);
-        let states =
-            survival_exact_newton_rebuild_states(&beta_time, &beta_threshold, &beta_log_sigma);
-        let analytic = family
-            .exact_newton_joint_hessian(&states)
-            .expect("joint exact hessian")
-            .expect("expected exact joint hessian");
-
-        let flattengrad = |eval: FamilyEvaluation| -> Array1<f64> {
-            let mut out = Array1::<f64>::zeros(3);
-            for (block_idx, slot) in out.iter_mut().enumerate() {
-                *slot = match &eval.blockworking_sets[block_idx] {
-                    BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-                    BlockWorkingSet::Diagonal { .. }
-                    | BlockWorkingSet::NaturalDiagonal { .. } => {
-                        panic!("expected exact newton block")
-                    }
-                };
-            }
-            out
-        };
-
-        let mut fd = Array2::<f64>::zeros((3, 3));
-        for j in 0..3 {
-            let mut beta_time_plus = beta_time.clone();
-            let mut beta_threshold_plus = beta_threshold.clone();
-            let mut beta_log_sigma_plus = beta_log_sigma.clone();
-            let mut beta_time_minus = beta_time.clone();
-            let mut beta_threshold_minus = beta_threshold.clone();
-            let mut beta_log_sigma_minus = beta_log_sigma.clone();
-            match j {
-                0 => {
-                    beta_time_plus[0] += eps;
-                    beta_time_minus[0] -= eps;
-                }
-                1 => {
-                    beta_threshold_plus[0] += eps;
-                    beta_threshold_minus[0] -= eps;
-                }
-                2 => {
-                    beta_log_sigma_plus[0] += eps;
-                    beta_log_sigma_minus[0] -= eps;
-                }
-                other => panic!("FD probe block {other} out of range (expected 0..3)"),
-            }
-            let grad_plus = flattengrad(
-                family
-                    .evaluate(&survival_exact_newton_rebuild_states(
-                        &beta_time_plus,
-                        &beta_threshold_plus,
-                        &beta_log_sigma_plus,
-                    ))
-                    .expect("eval plus"),
-            );
-            let grad_minus = flattengrad(
-                family
-                    .evaluate(&survival_exact_newton_rebuild_states(
-                        &beta_time_minus,
-                        &beta_threshold_minus,
-                        &beta_log_sigma_minus,
-                    ))
-                    .expect("eval minus"),
-            );
-            let col = -(grad_plus - grad_minus) / (2.0 * eps);
-            fd.column_mut(j).assign(&col);
-        }
-
-        gam_test_support::assert_matrix_derivativefd(
-            &fd,
-            &analytic,
-            2e-4,
-            &format!("survival {label} joint H"),
-        );
-    }
-}
-
-#[test]
-fn joint_exact_newton_score_matches_loglikelihoodfd_for_non_probit_links() {
-    let beta_time = array![0.2];
-    let beta_threshold = array![0.35];
-    let beta_log_sigma = array![-0.15];
-    let eps = 1e-6;
-
-    for (label, inverse_link) in survival_non_probit_test_links() {
-        let family = survival_exact_newton_test_familywith_inverse_link(inverse_link);
-        let states =
-            survival_exact_newton_rebuild_states(&beta_time, &beta_threshold, &beta_log_sigma);
-        let eval = family.evaluate(&states).expect("evaluate");
-        let analytic = Array1::from_vec(vec![
-            match &eval.blockworking_sets[SurvivalLocationScaleFamily::BLOCK_TIME] {
-                BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-                _ => panic!("expected exact newton block"),
-            },
-            match &eval.blockworking_sets[SurvivalLocationScaleFamily::BLOCK_THRESHOLD] {
-                BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-                _ => panic!("expected exact newton block"),
-            },
-            match &eval.blockworking_sets[SurvivalLocationScaleFamily::BLOCK_LOG_SIGMA] {
-                BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-                _ => panic!("expected exact newton block"),
-            },
-        ]);
-
-        let objective = |bt: &Array1<f64>, bth: &Array1<f64>, bls: &Array1<f64>| -> f64 {
-            family
-                .evaluate(&survival_exact_newton_rebuild_states(bt, bth, bls))
-                .expect("eval objective")
-                .log_likelihood
-        };
-
-        let mut fd = Array1::<f64>::zeros(3);
-        fd[0] = (objective(
-            &array![beta_time[0] + eps],
-            &beta_threshold,
-            &beta_log_sigma,
-        ) - objective(
-            &array![beta_time[0] - eps],
-            &beta_threshold,
-            &beta_log_sigma,
-        )) / (2.0 * eps);
-        fd[1] = (objective(
-            &beta_time,
-            &array![beta_threshold[0] + eps],
-            &beta_log_sigma,
-        ) - objective(
-            &beta_time,
-            &array![beta_threshold[0] - eps],
-            &beta_log_sigma,
-        )) / (2.0 * eps);
-        fd[2] = (objective(
-            &beta_time,
-            &beta_threshold,
-            &array![beta_log_sigma[0] + eps],
-        ) - objective(
-            &beta_time,
-            &beta_threshold,
-            &array![beta_log_sigma[0] - eps],
-        )) / (2.0 * eps);
-
-        for j in 0..3 {
-            let abs = (analytic[j] - fd[j]).abs();
-            if analytic[j].abs().max(fd[j].abs()) >= 1e-8 {
-                assert_eq!(
-                    analytic[j].signum(),
-                    fd[j].signum(),
-                    "survival {label} joint score sign mismatch at {j}: analytic={} fd={}",
-                    analytic[j],
-                    fd[j]
-                );
-            }
-            assert!(
-                abs <= 1e-5,
-                "survival {label} joint score mismatch at {j}: analytic={} fd={} abs={}",
-                analytic[j],
-                fd[j],
-                abs
-            );
-        }
-    }
-}
-
-#[test]
-fn joint_exact_newton_log_sigma_block_matches_fd_in_far_exp_tail() {
-    // Row 1 (censored, x_t = 0.4, x_σ = −0.3) is outside f64's range at this
-    // fixture: η_t = 0.4·1.01e303 = 4.06e302 and η_σ = −210.3, so its index
-    // `u = (h − η_t)·e^{−η_σ} ≈ −4.06e302 · 2.15e91 ≈ −8.7e393` overflows to
-    // −∞. Its curvature weight then comes out as NaN (seen at the FD points
-    // `β_σ = 701 ± 1e-4`), which the dense Hessian assembly refuses by name
-    // (#3650) instead of silently zeroing it. The row carries nothing the test
-    // pins (the score below is rows 0 and 2 only, and `log S(−∞) = 0`), so it
-    // is given prior weight 0, which drops it exactly at the row-kernel entry
-    // (`w <= 0` builds no kernel) on every path.
-    let mut family = survival_exact_newton_test_family();
-    family.w[1] = 0.0;
-    let beta_time = array![0.2];
-    let beta_threshold = array![0.1 * crate::sigma_link::safe_exp(700.0)];
-    let beta_log_sigma0 = 701.0_f64;
-    let beta_log_sigma = array![beta_log_sigma0];
-
-    let states = survival_exact_newton_rebuild_states(&beta_time, &beta_threshold, &beta_log_sigma);
-    let eval = family.evaluate(&states).expect("evaluate");
-    let (analytic_score, analytic_info) =
-        match &eval.blockworking_sets[SurvivalLocationScaleFamily::BLOCK_LOG_SIGMA] {
-            BlockWorkingSet::ExactNewton { gradient, hessian } => {
-                (gradient[0], hessian.to_dense()[[0, 0]])
-            }
-            _ => panic!("expected exact newton log-sigma block"),
-        };
-
-    let objective = |beta_ls: &Array1<f64>| -> f64 {
-        family
-            .evaluate(&survival_exact_newton_rebuild_states(
-                &beta_time,
-                &beta_threshold,
-                beta_ls,
-            ))
-            .expect("eval objective")
-            .log_likelihood
-    };
-    let score_at = |beta_ls: f64| -> f64 {
-        let eval = family
-            .evaluate(&survival_exact_newton_rebuild_states(
-                &beta_time,
-                &beta_threshold,
-                &array![beta_ls],
-            ))
-            .expect("eval score");
-        match &eval.blockworking_sets[SurvivalLocationScaleFamily::BLOCK_LOG_SIGMA] {
-            BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-            _ => panic!("expected exact newton log-sigma block"),
-        }
-    };
-    let h = 1e-4;
-    let ll_plus = objective(&array![beta_log_sigma0 + h]);
-    let ll_minus = objective(&array![beta_log_sigma0 - h]);
-    let score_fd = (ll_plus - ll_minus) / (2.0 * h);
-    let info_fd = -(score_at(beta_log_sigma0 + h) - score_at(beta_log_sigma0 - h)) / (2.0 * h);
-
-    // The scale divides the time transform too (#2695), so at this fixture the
-    // far-tail rows are moderate again: row 2 has u0 ≈ u1 ≈ 3.7e150 but its
-    // entry and exit indices differ only by the scaled time gap
-    // `(h1 − h0)·e^{−η_σ} ≈ 5e−154`, and the log-sigma score is O(1)
-    // (≈ −2.168: −0.970 from row 0, −1.198 from row 2, of which the
-    // `u·δu ≈ 1.8e−3` share is what the #2342 regroup must carry). `|ℓ| ≈ 7e2`
-    // comes from the event log-densities' `−η_σ` terms.
-    //
-    // Central-difference FD error at h=1e-4: the score's truncation is
-    // `h²/6·|ℓ'''| = O(1e-9)` and its rounding `ε·|ℓ|/h ≈ 1.6e-9`. A second
-    // difference of `ℓ` would lose `ε·|ℓ|/h² ≈ 1.6e-5` to rounding against an
-    // O(3e-2) information, so the information is checked against the central
-    // difference of the analytic score instead (rounding `ε·|score|/h ≈ 5e-12`),
-    // which the first assertion pins to the objective. A score that drops the
-    // regroup's scaled time gap is off by `1.2·u·δu/2 ≈ 1.1e-3` and fails the
-    // first bound by five orders; the sign checks are kept absolute.
-    const SCORE_REL_TOL: f64 = 1e-8;
-    const INFO_REL_TOL: f64 = 1e-6;
-    assert_eq!(
-        analytic_score.signum(),
-        score_fd.signum(),
-        "survival log-sigma score sign mismatch: analytic={analytic_score} fd={score_fd}"
-    );
-    assert!(
-        (analytic_score - score_fd).abs() <= SCORE_REL_TOL * score_fd.abs().max(1.0),
-        "the exact-newton survival log-sigma score should match the far-tail finite difference at beta_log_sigma={beta_log_sigma0}; got {} vs {} (rel budget {})",
-        analytic_score,
-        score_fd,
-        SCORE_REL_TOL * score_fd.abs().max(1.0)
-    );
-    assert_eq!(
-        analytic_info.signum(),
-        info_fd.signum(),
-        "survival log-sigma information sign mismatch: analytic={analytic_info} fd={info_fd}"
-    );
-    assert!(
-        (analytic_info - info_fd).abs() <= INFO_REL_TOL * info_fd.abs().max(1.0),
-        "the exact-newton survival log-sigma information should match the far-tail finite difference at beta_log_sigma={beta_log_sigma0}; got {} vs {} (rel budget {})",
-        analytic_info,
-        info_fd,
-        INFO_REL_TOL * info_fd.abs().max(1.0)
-    );
-}
-
-/// Full-path structural monotonicity regression for the
-/// heart_failure_survival workflow setup.
-#[test]
-fn heart_failure_full_fit_structural_time_coefficients() {
-    // 20 rows with realistic-ish I-spline-like structure.
-    let n = 20;
-    let p_time = 8; // 8 time basis columns
-
-    // Entry times all near zero (left-truncation at 0) — like __entry=0.
-    let age_entry = Array1::from_elem(n, 1e-9_f64);
-    // Exit times spread out like real survival data.
-    let mut age_exit = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        age_exit[i] = 4.0 + (i as f64) * 14.0; // 4 to 270
-    }
-
-    // Events: ~1/3 event rate.
-    let mut event_target = Array1::<f64>::zeros(n);
-    for i in [0, 3, 5, 8, 12, 17] {
-        event_target[i] = 1.0;
-    }
-    let weights = Array1::ones(n);
-
-    // Build I-spline-like time designs.
-    // Entry design is all zeros (I-spline = 0 below knot range).
-    let design_entry = Array2::<f64>::zeros((n, p_time));
-
-    // Exit design: monotonically increasing I-spline-like columns.
-    let mut design_exit = Array2::<f64>::zeros((n, p_time));
-    for i in 0..n {
-        let t = (i as f64) / ((n - 1) as f64); // 0 to 1
-        for j in 0..p_time {
-            let center = (j as f64 + 0.5) / (p_time as f64);
-            // Smooth sigmoid-like I-spline approximation.
-            let x = 8.0 * (t - center);
-            design_exit[[i, j]] = 1.0 / (1.0 + (-x).exp());
-        }
-    }
-
-    // Derivative design: derivative of I-spline columns.
-    let mut design_derivative_exit = Array2::<f64>::zeros((n, p_time));
-    for i in 0..n {
-        let t = (i as f64) / ((n - 1) as f64);
-        for j in 0..p_time {
-            let center = (j as f64 + 0.5) / (p_time as f64);
-            let x = 8.0 * (t - center);
-            let sigmoid = 1.0 / (1.0 + (-x).exp());
-            // Derivative of sigmoid * chain_rule (1/t).
-            let deriv = 8.0 * sigmoid * (1.0 - sigmoid);
-            let chain = 1.0 / age_exit[i];
-            design_derivative_exit[[i, j]] = deriv * chain;
-        }
-    }
-
-    // The workflow carries the derivative floor in the offsets, so the
-    // structural time coefficients only need to stay non-negative.
-    let derivative_offset_exit =
-        Array1::from_elem(n, DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD);
-    let offset_entry = Array1::<f64>::zeros(n);
-    let offset_exit = Array1::<f64>::zeros(n);
-
-    // Simple difference penalty.
-    let mut penalty = Array2::<f64>::zeros((p_time, p_time));
-    for i in 0..(p_time - 1) {
-        penalty[[i, i]] += 1.0;
-        penalty[[i, i + 1]] -= 1.0;
-        penalty[[i + 1, i]] -= 1.0;
-        penalty[[i + 1, i + 1]] += 1.0;
-    }
-
-    let spec = SurvivalLocationScaleSpec {
-        age_entry,
-        age_exit,
-        event_target,
-        weights,
-        inverse_link: residual_distribution_inverse_link(ResidualDistribution::Gaussian),
-        derivative_guard: DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD,
-        time_block: TimeBlockInput {
-            design_entry: DesignMatrix::from(design_entry),
-            design_exit: DesignMatrix::from(design_exit),
-            design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-            offset_entry,
-            offset_exit,
-            derivative_offset_exit: derivative_offset_exit.clone(),
-            penalties: vec![penalty.clone()],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Some(array![0.0]),
-            initial_beta: None,
-        },
-        threshold_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::ones(
-                (n, 1),
-            ))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: vec![],
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
-        log_sigma_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::ones(
-                (n, 1),
-            ))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: vec![],
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
-        timewiggle_block: None,
-        linkwiggle_block: None,
-        baseline_theta_tangents: None,
-    };
-
-    match fit_survival_location_scale_spec(spec) {
-        Ok(result) => {
-            // Structural-monotonicity invariant implied by the test's
-            // name: the I-spline-like time block carries structural
-            // lower bounds of zero (see
-            // `structural_time_coefficient_lower_bounds`), and
-            // the constrained solve/max-step limiter represents that
-            // cone directly. Every accepted coefficient must therefore
-            // satisfy β ≥ 0 — the precondition for the monotone
-            // I-spline reconstruction the workflow consumes downstream.
-            assert!(
-                result.beta_time().iter().all(|&b| b.is_finite()),
-                "structural time coefficients must be finite: {:?}",
-                result.beta_time(),
-            );
-            assert!(
-                result.beta_time().iter().all(|&b| b >= 0.0),
-                "structural time coefficients must be non-negative after constrained solve: {:?}",
-                result.beta_time(),
-            );
-            // Parallel invariant for BLOCK_LINK_WIGGLE: monotone-link
-            // wiggle coefficients are structurally non-negative. This
-            // test configures `linkwiggle_block: None`, so the block is
-            // absent — but if it is ever enabled here the represented
-            // block constraint must enforce the same invariant.
-            if let Some(beta_link_wiggle) = result.beta_link_wiggle() {
-                assert!(
-                    beta_link_wiggle.iter().all(|&b| b.is_finite()),
-                    "link-wiggle coefficients must be finite: {beta_link_wiggle:?}",
-                );
-                assert!(
-                    beta_link_wiggle.iter().all(|&b| b >= 0.0),
-                    "link-wiggle coefficients must be non-negative after constrained solve: {beta_link_wiggle:?}",
-                );
-            }
-        }
-        Err(e) => {
-            panic!("fit_survival_location_scale failed: {e}");
-        }
-    }
-}
-
-#[test]
-fn logistic_residual_tail_derivatives_should_match_stable_closed_forms() {
-    let z = 50.0_f64;
-    let e = (-z).exp();
-    let denom = 1.0_f64 + e;
-    let stable_pdf = e / denom.powi(2);
-    let stable_d1 = e * (e - 1.0) / denom.powi(3);
-    let stable_d2 = e * (e * e - 4.0 * e + 1.0) / denom.powi(4);
-    let stable_d3 = e * (e * e * e - 11.0 * e * e + 11.0 * e - 1.0) / denom.powi(5);
-
-    let dist = ResidualDistribution::Logistic;
-    assert!(
-        (dist.pdf(z) - stable_pdf).abs() < 1e-30,
-        "logistic residual pdf should equal the stable tail formula at z={z}; got {} vs {}",
-        dist.pdf(z),
-        stable_pdf
-    );
-    assert!(
-        (dist.pdf_derivative(z) - stable_d1).abs() < 1e-30,
-        "logistic residual pdf' should equal the stable tail formula at z={z}; got {} vs {}",
-        dist.pdf_derivative(z),
-        stable_d1
-    );
-    assert!(
-        (dist.pdfsecond_derivative(z) - stable_d2).abs() < 1e-30,
-        "logistic residual pdf'' should equal the stable tail formula at z={z}; got {} vs {}",
-        dist.pdfsecond_derivative(z),
-        stable_d2
-    );
-    assert!(
-        (dist.pdfthird_derivative(z) - stable_d3).abs() < 1e-30,
-        "logistic residual pdf''' should equal the stable tail formula at z={z}; got {} vs {}",
-        dist.pdfthird_derivative(z),
-        stable_d3
-    );
-}
-
-/// #4278: a zero prior weight is valid input (`prepare.rs` refuses only negative or
-/// non-finite weights), and a zero-weight row carries no likelihood term. The
-/// link-wiggle row kernel must treat it as the structural zero every other
-/// consumer does rather than refusing it, and the joint Hessian and its contracted
-/// third and fourth must stay additive in the weights: the NLL is `Σ_i w_i ℓ_i`,
-/// so `D(w_a) + D(w_b) = D(w_a + w_b)` for every derivative `D`, up to the
-/// roundoff of reassociating a four-row sum.
-#[test]
-fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
-    let primaries: Vec<[f64; SLS_ROW_K]> = vec![
-        [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
-        [-0.4, 0.5, 0.9, -0.8, -0.5, 0.4, -0.25, 0.35, 0.3],
-        [1.4, 2.1, 0.8, -1.1, -0.9, 0.2, 0.45, 0.55, -0.35],
-        [0.1, 0.6, 1.0, 0.3, 0.2, -0.3, -0.2, 0.15, 0.25],
-    ];
-    let event = [1.0, 1.0, 1.0, 1.0];
-    let q0_exit = Array1::from_shape_fn(primaries.len(), |i| {
-        primaries[i][1] - primaries[i][3] * (-primaries[i][6]).exp()
+        (above - below) / (2.0 * h)
     });
-    let knots = array![-2.5, -2.5, -2.5, -2.5, 3.2, 3.2, 3.2, 3.2];
-    let degree = 3usize;
-    let xwiggle =
-        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
-            .expect("wiggle design");
-    let pw = xwiggle.ncols();
-    let inverse_link = residual_distribution_inverse_link(ResidualDistribution::Gaussian);
-
-    // (Hessian, contracted third, contracted fourth) of the wiggle row program at
-    // the prior weights `weight`, with monotone-feasible nonzero `βw`.
-    let derivatives = |weight: &[f64]| {
-        let mut family =
-            survival_ls_joint_oracle_family(&inverse_link, &primaries, &event, weight);
-        family.x_link_wiggle = Some(DesignMatrix::Dense(
-            gam_linalg::matrix::DenseDesignMatrix::from(xwiggle.clone()),
-        ));
-        family.wiggle_knots = Some(knots.clone());
-        family.wiggle_degree = Some(degree);
-        let mut states = survival_ls_joint_oracle_states(&primaries);
-        let betaw = Array1::from_shape_fn(pw, |b| 0.02 + 0.005 * b as f64);
-        states.push(ParameterBlockState {
-            eta: xwiggle.dot(&betaw),
-            beta: betaw,
-        });
-        family
-            .evaluate(&states)
-            .expect("a zero-weight row must not refuse the wiggle family evaluation");
-        let p: usize = states.iter().map(|state| state.beta.len()).sum();
-        let u = Array1::from_shape_fn(p, |axis| 0.01 * (axis as f64 + 1.0));
-        let v = Array1::from_shape_fn(p, |axis| -0.007 * (axis as f64 + 0.5));
-        let loss = family.derivatives(&states).expect("the rows of the wiggle family");
-        let hessian = loss
-            .hessian()
-            .expect("a zero-weight row must not refuse the wiggle joint Hessian");
-        let third = loss
-            .hessian_along(&u)
-            .expect("a zero-weight row must not refuse the wiggle contracted third");
-        let fourth = loss
-            .hessian_along_both(&u, &v)
-            .expect("a zero-weight row must not refuse the wiggle contracted fourth");
-        [hessian, third, fourth]
-    };
-
-    let full = derivatives(&[1.0, 0.8, 1.2, 1.1]);
-    let without_row = derivatives(&[1.0, 0.0, 1.2, 1.1]);
-    let row_alone = derivatives(&[0.0, 0.8, 0.0, 0.0]);
-    for (order, ((whole, left), right)) in full
-        .iter()
-        .zip(without_row.iter())
-        .zip(row_alone.iter())
-        .enumerate()
-    {
-        let scale = whole
-            .iter()
-            .chain(left.iter())
-            .chain(right.iter())
-            .fold(1.0_f64, |acc, value| acc.max(value.abs()));
-        let tolerance = 64.0 * f64::EPSILON * scale;
-        for ((&w, &a), &b) in whole.iter().zip(left.iter()).zip(right.iter()) {
-            assert!(a.is_finite() && b.is_finite());
-            assert!(
-                (a + b - w).abs() <= tolerance,
-                "derivative order {}: D(w_a) + D(w_b) = {:.12e} but D(w_a + w_b) = {w:.12e}",
-                order + 2,
-                a + b
-            );
-        }
+    for (k, (&exact, &slope)) in base.gradient.iter().zip(&slopes).enumerate() {
+        let band = 1e-4 * slope.abs().max(1.0);
+        assert!((exact - slope).abs() <= band, "axis {k}: {} for {slopes}", base.gradient);
     }
 }
 
-/// #1569: the post-update monotone-cone feasibility check
-/// ([`validate_linear_constraints`]) must accept any β the DOWNSTREAM gates
-/// (`check_linear_feasibility` / `project_onto_linear_constraints`) already
-/// certify as feasible — both certify to the absolute
-/// [`MONOTONE_CONE_FEASIBILITY_GATE_TOL`] (`1e-8`, gam#797/#1108). A binding
-/// guard row left at slack ~-5e-9 by accumulated inner-solve round-off is
-/// numerically AT the boundary, not a violation; the previous `1e-10·scale`
-/// threshold hard-errored it, failing an otherwise-feasible survival-LS fit on a
-/// pure numerical-precision mismatch. The floor at the gate tolerance fixes that
-/// while still rejecting a genuine violation an order of magnitude past the gate.
+/// The gradient of the Jeffreys term reads the Hessian's derivative, so that one must not step where
+/// an event's index crosses a knot of the warp: the gap there falls with the distance. With warps of
+/// degree three it stayed, and the inner solve found no step it could accept (#2695).
 #[test]
-fn validate_linear_constraints_accepts_roundoff_feasible_iterate_1569() {
-    // One guard row `β_0 ≥ 0`: A = [[1]], b = [0], so the row scale is 1 and the
-    // effective tolerance is `max(1e-10·1, 1e-8) = 1e-8`.
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0]],
-        b: array![0.0],
-    };
-
-    // Round-off-feasible: slack = -5e-9, INSIDE the 1e-8 downstream gate. The
-    // rest of the pipeline treats this iterate as feasible, so the post-update
-    // sanity check must NOT reject it.
-    let roundoff = Array1::from_vec(vec![-5e-9]);
-    assert!(
-        validate_linear_constraints("test", &roundoff, &constraints).is_ok(),
-        "a β at slack -5e-9 (feasible to the 1e-8 gate) must not be rejected"
-    );
-
-    // Strictly interior: trivially accepted.
-    let interior = Array1::from_vec(vec![0.5]);
-    assert!(validate_linear_constraints("test", &interior, &constraints).is_ok());
-
-    // Round-off-feasible exactly at the previous (too-strict) 1e-10 boundary —
-    // also accepted now (it is well inside the gate).
-    let near_old_floor = Array1::from_vec(vec![-9e-10]);
-    assert!(validate_linear_constraints("test", &near_old_floor, &constraints).is_ok());
-
-    // Genuine violation an order of magnitude PAST the gate: slack = -1e-7. Must
-    // still be REJECTED — the floor only relaxes round-off, not real violations.
-    let violation = Array1::from_vec(vec![-1e-7]);
-    let err = validate_linear_constraints("test", &violation, &constraints)
-        .expect_err("a β at slack -1e-7 (10x past the 1e-8 gate) must be rejected");
-    assert!(
-        err.contains("violates represented linear constraint"),
-        "unexpected error message: {err}"
-    );
-}
-
-/// Regression for gam#2112: the reduced constant-scale parametric-AFT MLE must
-/// CONVERGE on benign fully-observed lognormal data and recover the closed-form
-/// lognormal MLE, `μ̂ = mean(log t)` and `σ̂ = sd(log t)` (population/MLE `1/n`
-/// variance).
-///
-/// Before the fix, `fit_parametric_aft_direct_mle` certified stationarity with
-/// an ABSOLUTE tolerance on the sup-norm of the SUMMED log-likelihood gradient
-/// `g = ∇ℓ`, floored at `REDUCED_AFT_*_TOL_FLOOR = 1e-8`. Because `g` is a sum
-/// over the `n` rows, its attainable round-off floor at the true MLE grows like
-/// `n·ε`, so for `n ≳ 1000` that floor exceeds the fixed tolerance and the loop
-/// runs all `max_iter` iterations and hard-errors "failed to converge" on data
-/// whose MLE is closed-form. Empirically, on this `n = 2000` sample the summed
-/// gradient plateaus at a sup-norm of `≈ 2.3e-7` at the numerical optimum (where
-/// the half-Newton-decrement `½·gᵀH⁻¹g ≈ 1e-17`, i.e. machine-zero suboptimality
-/// and `μ̂/σ̂` recovered to `~1e-6`). With `tol = 1e-8` the OLD gate demanded
-/// `|g|_∞ ≤ 1e-8`, which that `2.3e-7` floor can NEVER reach → a spurious
-/// 200-iteration hard error. The fix stops on the affine-invariant, sample-size-
-/// invariant Newton decrement instead, so this converges. The survival location-scale
-/// fit solves to `SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL = 1e-8`, which is therefore
-/// exactly the pre-fix failing regime and gives the test teeth.
-#[test]
-fn reduced_parametric_aft_converges_and_recovers_lognormal_mle_2112() {
-    // Deterministic lognormal sample: log t ~ N(mu0, sigma0), all fully observed.
-    let n = 2000usize;
-    let mu0 = 1.5_f64;
-    let sigma0 = 0.7_f64;
-    // Seeded LCG + Box-Muller: reproducible standard normals, no RNG dependency.
-    let mut state: u64 = 0x2112_2112_dead_beef;
-    let mut next_u = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((state >> 11) as f64) / ((1u64 << 53) as f64)
-    };
-    let mut z = Vec::with_capacity(n);
-    while z.len() < n {
-        let u1 = next_u().max(1e-300);
-        let u2 = next_u();
-        let r = (-2.0 * u1.ln()).sqrt();
-        z.push(r * (std::f64::consts::TAU * u2).cos());
-        z.push(r * (std::f64::consts::TAU * u2).sin());
-    }
-    z.truncate(n);
-    let logt: Vec<f64> = z.iter().map(|zi| mu0 + sigma0 * zi).collect();
-    let age_exit = Array1::from_iter(logt.iter().map(|l| l.exp()));
-    // Left-truncation entry ~1e-4·t is far below the mass (~9σ), so S(entry) ≈ 1
-    // and the fit is the standard uncensored lognormal MLE.
-    let age_entry = Array1::from_iter(age_exit.iter().map(|t| t * 1e-4));
-    let event_target = Array1::ones(n);
-    let weights = Array1::ones(n);
-
-    // Closed-form lognormal MLE (all events, negligible truncation).
-    let mean_logt = logt.iter().sum::<f64>() / n as f64;
-    let var_logt = logt.iter().map(|l| (l - mean_logt).powi(2)).sum::<f64>() / n as f64;
-    let sd_logt = var_logt.sqrt();
-
-    // Time block: 2 columns with a diag(0, 1) penalty whose 1-D null space is the
-    // leading (log-t) column. Under constant scale the block reduces to the pinned
-    // unit-log-t warp with zero free columns, so the fit routes through the reduced
-    // parametric-AFT direct MLE (the code path fixed for gam#2112).
-    let mut design_entry = Array2::<f64>::zeros((n, 2));
-    let mut design_exit = Array2::<f64>::zeros((n, 2));
-    let mut design_deriv = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        design_entry[[i, 0]] = age_entry[i].ln();
-        design_exit[[i, 0]] = age_exit[i].ln();
-        design_deriv[[i, 0]] = 1.0 / age_exit[i];
-    }
-    let penalty = array![[0.0, 0.0], [0.0, 1.0]];
-
-    let spec = SurvivalLocationScaleSpec {
-        age_entry,
-        age_exit,
-        event_target,
-        weights,
-        inverse_link: residual_distribution_inverse_link(ResidualDistribution::Gaussian),
-        derivative_guard: DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD,
-        time_block: TimeBlockInput {
-            design_entry: DesignMatrix::from(design_entry),
-            design_exit: DesignMatrix::from(design_exit),
-            design_derivative_exit: DesignMatrix::from(design_deriv),
-            offset_entry: Array1::zeros(n),
-            offset_exit: Array1::zeros(n),
-            derivative_offset_exit: Array1::from_elem(
-                n,
-                DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD,
-            ),
-            penalties: vec![penalty],
-            nullspace_dims: vec![],
-            initial_log_lambdas: None,
-            initial_beta: None,
-        },
-        threshold_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
-        log_sigma_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
-        timewiggle_block: None,
-        linkwiggle_block: None,
-        baseline_theta_tangents: None,
-    };
-
-    // The fit must take the reduced parametric-AFT route (the fixed code path);
-    // otherwise this would not exercise gam#2112 at all.
-    let prepared = prepare_survival_location_scale_model(&spec).expect("prepare succeeds");
-    assert!(
-        prepared.is_reduced_parametric_aft(),
-        "test must exercise the reduced parametric-AFT direct MLE (the gam#2112 code path)"
-    );
-
-    // The crux of gam#2112: on benign fully-observed lognormal data at n=2000 the
-    // fit must CONVERGE (pre-fix it hard-errored after 200 Newton iterations).
-    let fit = fit_survival_location_scale_spec(spec)
-        .expect("reduced parametric-AFT MLE must converge on benign lognormal data (gam#2112)");
-    // The fit existing at all is the convergence proof: the sealed
-    // `FitConvergenceEvidence` constructor refuses non-converged assembly.
-
-    // Closed-form MLE recovery: μ̂ = mean(log t), σ̂ = sd(log t).
-    let mu_hat = fit.beta_threshold()[0];
-    let sigma_hat = fit.beta_log_sigma()[0].exp();
-    assert!(
-        (mu_hat - mean_logt).abs() < 1e-4,
-        "location MLE μ̂={mu_hat} must match closed-form mean(log t)={mean_logt}"
-    );
-    assert!(
-        (sigma_hat - sd_logt).abs() < 1e-4,
-        "scale MLE σ̂={sigma_hat} must match closed-form sd(log t)={sd_logt}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// gam#2112: the reduced parametric-AFT (constant-scale location-scale survival)
-// direct Newton MLE must certify stationarity with a SCALE-INVARIANT criterion
-// (the Newton decrement ½·gᵀH⁻¹g), not an absolute tolerance on the SUMMED
-// log-likelihood gradient — whose attainable floor grows like n·ε, so an
-// absolute tolerance spuriously fails to converge on benign data as n (or the
-// total weight) grows. These tests drive the real reduced-AFT path
-// (`prepare_survival_location_scale_model` → `is_reduced_parametric_aft` →
-// `fit_reduced_parametric_aft` → `fit_parametric_aft_direct_mle`).
-// ---------------------------------------------------------------------------
-
-/// Deterministic lognormal AFT sample: `log t ~ Normal(mu, sigma)`, fully
-/// observed. Returns `(age_exit, event, log_t)`.
-fn reduced_aft_lognormal_sample(
-    n: usize,
-    mu: f64,
-    sigma: f64,
-    seed: u64,
-) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-    let mut state = seed;
-    let next_u01 = |state: &mut u64| -> f64 {
-        *state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((*state >> 11) as f64) / ((1u64 << 53) as f64)
-    };
-    let mut log_t = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let u1 = next_u01(&mut state).max(1e-12);
-        let u2 = next_u01(&mut state);
-        let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-        log_t[i] = mu + sigma * z;
-    }
-    let age_exit = log_t.mapv(f64::exp);
-    let event = Array1::<f64>::ones(n);
-    (age_exit, event, log_t)
-}
-
-/// Build a constant-scale lognormal-AFT `SurvivalLocationScaleSpec` from event
-/// times: a monotone I-spline-like time basis over `log t` (rank-1 penalty null
-/// space → the reduced log-t warp), an intercept location and constant log-σ
-/// (both unpenalized). `weights` scales every row's likelihood contribution.
-fn reduced_aft_lognormal_spec(
-    age_exit: &Array1<f64>,
-    event: &Array1<f64>,
-    weight: f64,
-) -> SurvivalLocationScaleSpec {
-    let n = age_exit.len();
-    let p_time = 6usize;
-    let age_entry = Array1::from_elem(n, 1e-9_f64);
-    let log_t: Vec<f64> = age_exit.iter().map(|&t| t.max(1e-12).ln()).collect();
-    let lo = log_t.iter().cloned().fold(f64::INFINITY, f64::min);
-    let hi = log_t.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let span = (hi - lo).max(1e-6);
-    // Monotone I-spline-like value / derivative rows over log t.
-    let mut design_exit = Array2::<f64>::zeros((n, p_time));
-    let mut design_derivative_exit = Array2::<f64>::zeros((n, p_time));
-    for i in 0..n {
-        let lt = log_t[i];
-        for j in 0..p_time {
-            let center = lo + span * (j as f64 + 0.5) / (p_time as f64);
-            let x = 6.0 / span * (lt - center);
-            let sigmoid = 1.0 / (1.0 + (-x).exp());
-            design_exit[[i, j]] = sigmoid;
-            // d/dt = d/d(log t) * d(log t)/dt = sigmoid'(x)*(6/span) * (1/t).
-            let dsig = sigmoid * (1.0 - sigmoid) * (6.0 / span);
-            design_derivative_exit[[i, j]] = dsig / age_exit[i].max(1e-12);
-        }
-    }
-    // I-spline is 0 below the knot range: entry near t=0 contributes nothing.
-    let design_entry = Array2::<f64>::zeros((n, p_time));
-    // 1st-difference penalty: null space = the constant vector (rank 1), the
-    // affine log-t baseline the reduce collapses onto.
-    let mut penalty = Array2::<f64>::zeros((p_time, p_time));
-    for j in 0..(p_time - 1) {
-        penalty[[j, j]] += 1.0;
-        penalty[[j, j + 1]] -= 1.0;
-        penalty[[j + 1, j]] -= 1.0;
-        penalty[[j + 1, j + 1]] += 1.0;
-    }
-    let derivative_offset_exit =
-        Array1::from_elem(n, DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD);
-    SurvivalLocationScaleSpec {
-        age_entry,
-        age_exit: age_exit.clone(),
-        event_target: event.clone(),
-        weights: Array1::from_elem(n, weight),
-        inverse_link: residual_distribution_inverse_link(ResidualDistribution::Gaussian),
-        derivative_guard: DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD,
-        time_block: TimeBlockInput {
-            design_entry: DesignMatrix::from(design_entry),
-            design_exit: DesignMatrix::from(design_exit),
-            design_derivative_exit: DesignMatrix::from(design_derivative_exit),
-            offset_entry: Array1::zeros(n),
-            offset_exit: Array1::zeros(n),
-            derivative_offset_exit,
-            penalties: vec![penalty],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Some(array![0.0]),
-            initial_beta: None,
-        },
-        threshold_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
-        log_sigma_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
-        timewiggle_block: None,
-        linkwiggle_block: None,
-        baseline_theta_tangents: None,
-    }
-}
-
-/// Closed-form uncensored lognormal MLE: `mu_hat = mean(log t)`,
-/// `sigma_hat = population sd(log t)`.
-fn lognormal_closed_form_mle(log_t: &Array1<f64>) -> (f64, f64) {
-    let mu = log_t.mean().unwrap();
-    let sigma = (log_t.mapv(|v| (v - mu).powi(2)).sum() / (log_t.len() as f64)).sqrt();
-    (mu, sigma)
-}
-
-/// gam#2112 (the mechanism, from a second angle): the stopping criterion must be
-/// invariant to the TOTAL WEIGHT, exactly as it must be invariant to `n`. The
-/// per-row weights multiply every likelihood contribution, so a uniform weight
-/// `W` scales the summed log-likelihood — and hence the summed gradient `g = ∇ℓ`
-/// and Hessian `H = −∇²ℓ` — by `W`, while leaving the MLE `θ̂ = argmax ℓ`
-/// unchanged. The removed absolute test on `‖g‖∞` therefore fails to converge
-/// for large `W` (the summed gradient's floor scales with `W`), whereas the
-/// Newton-decrement test `gᵀH⁻¹g` cancels the `W` and certifies stationarity at
-/// the SAME `θ̂`. Fitting the identical sample at `W = 1` and a large `W` must
-/// converge to the same coefficients.
-#[test]
-fn reduced_parametric_aft_stopping_criterion_is_weight_scale_invariant() {
-    let (age_exit, event, _log_t) = reduced_aft_lognormal_sample(1500, 1.2, 0.6, 7);
-
-    let fit_at_weight = |w: f64| -> (f64, f64) {
-        let spec = reduced_aft_lognormal_spec(&age_exit, &event, w);
-        let prepared = prepare_survival_location_scale_model(&spec).expect("prepare");
-        assert!(
-            prepared.is_reduced_parametric_aft(),
-            "expected reduced parametric-AFT regime"
-        );
-        let fit = fit_survival_location_scale_spec(spec).unwrap_or_else(|e| {
-            panic!("reduced parametric-AFT MLE must converge at total-weight scale w={w}: {e}")
-        });
-        (fit.beta_threshold()[0], fit.beta_log_sigma()[0])
-    };
-
-    let (loc1, ls1) = fit_at_weight(1.0);
-    // W = 500 makes the summed gradient 500× larger — well past the regime where
-    // the old absolute 1e-7 gradient tolerance could ever be met — yet the MLE
-    // is identical, so a scale-invariant criterion converges to the same point.
-    let (loc500, ls500) = fit_at_weight(500.0);
-
-    assert!(
-        (loc1 - loc500).abs() < 1e-6,
-        "location must be weight-scale invariant: w=1 -> {loc1:.9}, w=500 -> {loc500:.9}"
-    );
-    assert!(
-        (ls1 - ls500).abs() < 1e-6,
-        "log-sigma must be weight-scale invariant: w=1 -> {ls1:.9}, w=500 -> {ls500:.9}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// #2446: the exact response-moment rule integrates the joint Gaussian
-// `N(E_π[β], Σ_π)` and nothing else. The `β_w ≥ 0` cone is corrected for ONCE,
-// upstream; `cone_clipped_coordinate_displacement` was a third application of
-// it and is gone, so its three unit tests went with it (the code under test
-// left the call graph — retaining them would require retaining dead code
-// `-D warnings` forbids).
-// ---------------------------------------------------------------------------
-
-/// gam#2695 — FD ORACLE on the LINK-WIGGLE joint block gradient.
-///
-/// The rows with a link warp are the ones whose design depends on `beta`
-/// (`q = q0 + Σ_j βw_j·B_j(q0)`, `m1 = 1 + Σ_j βw_j·B'_j(q0)`), so there a chain-rule term
-/// can be dropped.
-///
-/// This differentiates the routine against ITSELF: the same call returns `ℓ` and
-/// `∇ℓ`, so a central difference of the returned value must reproduce the
-/// returned gradient at every coefficient of every block. The step is
-/// `ε^(1/3)·(1+|x|)` — the central-difference optimum, derived from `f64::EPSILON`
-/// and the coefficient scale, not chosen — and the bound is
-/// `64·ε^(2/3)·(1+|analytic|)`, the matching truncation+roundoff floor.
-#[test]
-fn survival_ls_link_wiggle_block_gradient_matches_finite_difference_2695() {
-    let primaries: Vec<[f64; SLS_ROW_K]> = vec![
-        [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
-        [-0.4, 0.5, 0.9, -0.8, -0.5, 0.4, -0.25, 0.35, 0.3],
-        [1.4, 2.1, 0.8, -1.1, -0.9, 0.2, 0.45, 0.55, -0.35],
-        [0.1, 0.6, 1.0, 0.3, 0.2, -0.3, -0.2, 0.15, 0.25],
-    ];
-    let event = [1.0, 0.0, 1.0, 1.0];
-    let weight = [1.0, 0.8, 1.2, 1.1];
-    let n = primaries.len();
-    let q0_exit = Array1::from_shape_fn(n, |i| -primaries[i][3] * (-primaries[i][6]).exp());
-    let knots = Array1::from_vec(vec![
-        -3.0, -3.0, -3.0, -3.0, -1.5, 0.0, 1.5, 3.0, 3.0, 3.0, 3.0,
-    ]);
-    let degree = 3usize;
-    let xwiggle =
-        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
-            .expect("link wiggle design");
-    let pw = xwiggle.ncols();
-    assert!(pw >= 2, "the fixture must install a real wiggle block, got pw={pw}");
-
-    let inverse_link = residual_distribution_inverse_link(ResidualDistribution::Gaussian);
-    // Both channel layouts: a block that varies with time has an entry design and a rate
-    // design of its own, and one that doesn't has its entry channel tied to its exit channel
-    // (#2342), as in a fit with an intercept for each.
-    for time_varying_channels in [true, false] {
-    let mut family = survival_ls_joint_oracle_family(&inverse_link, &primaries, &event, &weight);
-    if !time_varying_channels {
-        family.x_threshold_entry = None;
-        family.x_threshold_deriv = None;
-        family.x_log_sigma_entry = None;
-        family.x_log_sigma_deriv = None;
-    }
-    family.x_link_wiggle = Some(DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(xwiggle.clone()),
-    ));
-    family.wiggle_knots = Some(knots.clone());
-    family.wiggle_degree = Some(degree);
-
-        // The oracle family's three additive designs are single columns holding the
-        // primary channels, so `eta_channel = channel · beta` exactly and the states
-        // can be rebuilt from the coefficients alone.
-        // Small positive amplitudes. The warp multiplies the event-time Jacobian by
-        // `m1 = 1 + sum_j betaw_j * B'_j(q0)`, and the family REFUSES any state whose
-        // `d_eta/dt` falls to zero (structural monotonicity, floor 1e-8); at
-        // `0.05 + 0.03*j` this fixture's row 1 lands at `d_eta/dt = -1.243e-2` and the
-        // gradient call errs before any derivative is compared. These amplitudes keep
-        // `m1` within a few percent of 1 while leaving every wiggle column live.
-        let beta_w0 = Array1::from_shape_fn(pw, |j| 0.002 + 0.001 * (j as f64));
-        let build = |betas: [f64; 3], beta_w: &Array1<f64>| -> Vec<ParameterBlockState> {
-            let stacked = |first: usize, second: usize, deriv: usize, scale: f64| {
-                let mut eta = Array1::<f64>::zeros(3 * n);
-                for i in 0..n {
-                    eta[i] = primaries[i][first] * scale;
-                    eta[n + i] = primaries[i][second] * scale;
-                    eta[2 * n + i] = primaries[i][deriv] * scale;
-                }
-                eta
-            };
-            let flat = |channel: usize, scale: f64| {
-                Array1::from_shape_fn(n, |i| primaries[i][channel] * scale)
-            };
-            vec![
-                ParameterBlockState {
-                    beta: array![betas[0]],
-                    eta: stacked(0, 1, 2, betas[0]),
-                },
-                ParameterBlockState {
-                    beta: array![betas[1]],
-                    eta: if time_varying_channels {
-                        stacked(3, 4, 5, betas[1])
-                    } else {
-                        flat(3, betas[1])
-                    },
-                },
-                ParameterBlockState {
-                    beta: array![betas[2]],
-                    eta: if time_varying_channels {
-                        stacked(6, 7, 8, betas[2])
-                    } else {
-                        flat(6, betas[2])
-                    },
-                },
-                ParameterBlockState {
-                    beta: beta_w.clone(),
-                    eta: xwiggle.dot(beta_w),
-                },
-            ]
-        };
-
-    let betas0 = [1.0_f64, 1.0, 1.0];
-    let states = build(betas0, &beta_w0);
-    let (ll0, analytic) =
-        family.log_likelihood_and_gradient(&states).expect("the wiggle family's gradient");
-    assert!(ll0.is_finite(), "fixture log-likelihood must be finite");
-    assert_eq!(analytic.len(), 3 + pw);
-
-    // DISCRIMINATOR (gam#2695). The trust-region ratio's numerator and
-    // denominator do not come from the same evaluator: `actual_reduction` is
-    // built from `log_likelihood_only` (the backtracking fast path) while the
-    // Newton RHS is built from `evaluate`'s block gradients. If those two
-    // evaluate different functions of beta, no gradient fix repairs the ratio.
-    // Pin them at the same state before differentiating either.
-    {
-        use crate::custom_family::CustomFamily;
-        let fast = family
-            .log_likelihood_only(&states)
-            .expect("fast-path log-likelihood");
-        assert!(
-            (fast - ll0).abs() <= 1e-9 * (1.0 + ll0.abs()),
-            "the backtracking fast path `log_likelihood_only` reports {fast:.9e} where \
-             `log_likelihood_and_gradient` reports {ll0:.9e} at the SAME \
-             state (arm time_varying_channels={time_varying_channels}); the trust-region ratio \
-             compares two different objectives"
-        );
-    }
-
-    let ll_at = |betas: [f64; 3], beta_w: &Array1<f64>| -> f64 {
-        family
-            .log_likelihood_and_gradient(&build(betas, beta_w))
-            .expect("perturbed log-likelihood")
-            .0
-    };
-
-        let cbrt_eps = f64::EPSILON.cbrt();
-        let bound_scale = 64.0 * cbrt_eps * cbrt_eps;
-        let mut worst = 0.0_f64;
-        let mut worst_index = 0usize;
-        for index in 0..analytic.len() {
-            let base = if index < 3 {
-                betas0[index]
-            } else {
-                beta_w0[index - 3]
-            };
-            let h = cbrt_eps * (1.0 + base.abs());
-            let shift = |delta: f64| -> f64 {
-                let mut betas = betas0;
-                let mut beta_w = beta_w0.clone();
-                if index < 3 {
-                    betas[index] = base + delta;
-                } else {
-                    beta_w[index - 3] = base + delta;
-                }
-                ll_at(betas, &beta_w)
-            };
-            let fd = (shift(h) - shift(-h)) / (2.0 * h);
-            let tol = bound_scale * (1.0 + analytic[index].abs());
-            let drift = (fd - analytic[index]).abs();
-            if drift > worst {
-                worst = drift;
-                worst_index = index;
-            }
-            assert!(
-                drift <= tol,
-                "arm time_varying_channels={time_varying_channels}, coefficient {index} \
-             (block {}): analytic ∂ℓ/∂β = {:.9e} but the central \
-             difference of the SAME call's ℓ is {:.9e} (drift {:.3e} > {:.3e}); the joint \
-             gradient does not differentiate the log-likelihood it returns",
-                if index < 3 { index } else { 3 },
-                analytic[index],
-                fd,
-                drift,
-                tol
-            );
-        }
-        // Non-vacuity: the gradient must not be the zero vector at this fixture, or
-        // the loop above would pass on an empty claim.
-        assert!(
-            analytic.iter().any(|value| value.abs() > 1e-6),
-            "arm time_varying_channels={time_varying_channels}: fixture must produce a non-trivial \
-         gradient (worst drift {worst:.3e} at {worst_index})"
-        );
-    }
-}
-
-/// gam#2695 — the same oracle at a warp that is actually ON.
-///
-/// `survival_ls_link_wiggle_block_gradient_matches_finite_difference_2695` runs
-/// at `betaw_j = 0.002 + 0.001·j`, i.e. `m1 = 1 + Σ_j βw_j·B'_j(q0)` within a
-/// few percent of 1, because at larger amplitudes THAT fixture's row 1 drives
-/// `dη/dt` negative and the family refuses before any derivative is compared.
-/// A warp that is off is exactly the state in which a dropped warp chain-rule
-/// term is invisible, and that is why the oracle is green while the production
-/// witness is not: measured on
-/// `survival_location_scale_saved_fit_preserves_linkwiggle_metadata`, the
-/// coordinates whose analytic `∂ℓ/∂β` disagrees with a central difference of
-/// the solver's own objective are exactly the ones evaluated at `βw = O(1)`,
-/// and the ones at `βw ≈ 1e-6` agree to nine digits.
-///
-/// The refusal is avoidable rather than intrinsic. `qdot = m1·r` with
-/// `r = inv_sigma·(η_t·η_ls' − η_t')`, so on the layout the production witness
-/// actually uses — a time-INVARIANT threshold and log-sigma, i.e.
-/// `x_threshold_deriv = x_log_sigma_deriv = None` — `r ≡ 0`, the warp cannot
-/// touch the event Jacobian at all, and `βw` is free to be O(1). This test
-/// therefore reproduces the witness's own channel layout AND its warp
-/// magnitude, which is the pair the existing oracle cannot hold at once.
-#[test]
-fn survival_ls_link_wiggle_block_gradient_matches_finite_difference_at_a_real_warp_2695() {
-    survival_ls_link_wiggle_real_warp_oracle_2695(3.0);
-}
-
-/// gam#2695 — the same real warp, with the knot domain DELIBERATELY narrower
-/// than the range of `q0` the rows sit at.
-///
-/// The wiggle knots are frozen at fit setup from the seed `q0`, and `q0`
-/// depends on the threshold and log-sigma coefficients
-/// (`q0 = −η_t·e^{−η_ls}`), which move by orders of magnitude during the outer
-/// search. So a production fit spends most of its iterates with rows OUTSIDE
-/// the warp's own knot domain, and that is where `create_ispline_dense`'s
-/// saturating convention and `create_ispline_derivative_dense`'s
-/// linear-extension convention disagree. Every arm with the rows inside the
-/// span — including the wide-span arm above — is blind to it.
-#[test]
-fn survival_ls_link_wiggle_block_gradient_matches_finite_difference_outside_the_knot_domain_2695() {
-    survival_ls_link_wiggle_real_warp_oracle_2695(0.5);
-}
-
-fn survival_ls_link_wiggle_real_warp_oracle_2695(knot_half_span: f64) {
-    let primaries: Vec<[f64; SLS_ROW_K]> = vec![
-        [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
-        [-0.4, 0.5, 0.9, -0.8, -0.5, 0.4, -0.25, 0.35, 0.3],
-        [1.4, 2.1, 0.8, -1.1, -0.9, 0.2, 0.45, 0.55, -0.35],
-        [0.1, 0.6, 1.0, 0.3, 0.2, -0.3, -0.2, 0.15, 0.25],
-    ];
-    let event = [1.0, 0.0, 1.0, 1.0];
-    let weight = [1.0, 0.8, 1.2, 1.1];
-    let n = primaries.len();
-    let q0_exit = Array1::from_shape_fn(n, |i| -primaries[i][3] * (-primaries[i][6]).exp());
-    let half = knot_half_span;
-    let knots = Array1::from_vec(vec![
-        -half,
-        -half,
-        -half,
-        -half,
-        -0.5 * half,
-        0.0,
-        0.5 * half,
-        half,
-        half,
-        half,
-        half,
-    ]);
-    // State which regime this arm is in, so neither can silently become the
-    // other: `[-half, half]` is the modelling interval the I-spline is
-    // saturating outside of.
-    let outside = q0_exit.iter().filter(|q| q.abs() > half).count();
-    if half < 1.0 {
-        assert!(
-            outside > 0 && outside < n,
-            "the narrow-span arm must STRADDLE the knot domain [{:.3}, {:.3}] — rows outside \
-             it exercise the saturating branch and rows inside it keep the warp multiplier \
-             materially away from 1; got {outside} of {n} outside, q0 = {q0_exit:?}",
-            -half,
-            half
-        );
-    } else {
-        assert_eq!(
-            outside, 0,
-            "the wide-span arm must keep every row inside the knot domain"
-        );
-    }
-    let degree = 3usize;
-    let xwiggle =
-        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
-            .expect("link wiggle design");
-    let pw = xwiggle.ncols();
-    assert!(pw >= 2, "the fixture must install a real wiggle block, got pw={pw}");
-
-    let inverse_link = residual_distribution_inverse_link(ResidualDistribution::Gaussian);
-    let mut family = survival_ls_joint_oracle_family(&inverse_link, &primaries, &event, &weight);
-    // The witness's layout: time-invariant threshold and log-sigma. Their rates are
-    // zero, which is what makes a real warp admissible.
-    family.x_threshold_entry = None;
-    family.x_threshold_deriv = None;
-    family.x_log_sigma_entry = None;
-    family.x_log_sigma_deriv = None;
-    family.x_link_wiggle = Some(DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(xwiggle.clone()),
-    ));
-    family.wiggle_knots = Some(knots.clone());
-    family.wiggle_degree = Some(degree);
-
-    let beta_w0 = Array1::from_shape_fn(pw, |j| 0.30 + 0.10 * (j as f64));
-    let build = |betas: [f64; 3], beta_w: &Array1<f64>| -> Vec<ParameterBlockState> {
-        let stacked = |first: usize, second: usize, deriv: usize, scale: f64| {
-            let mut eta = Array1::<f64>::zeros(3 * n);
-            for i in 0..n {
-                eta[i] = primaries[i][first] * scale;
-                eta[n + i] = primaries[i][second] * scale;
-                eta[2 * n + i] = primaries[i][deriv] * scale;
-            }
-            eta
-        };
-        let flat = |channel: usize, scale: f64| {
-            Array1::from_shape_fn(n, |i| primaries[i][channel] * scale)
-        };
-        vec![
-            ParameterBlockState {
-                beta: array![betas[0]],
-                eta: stacked(0, 1, 2, betas[0]),
-            },
-            ParameterBlockState {
-                beta: array![betas[1]],
-                eta: flat(3, betas[1]),
-            },
-            ParameterBlockState {
-                beta: array![betas[2]],
-                eta: flat(6, betas[2]),
-            },
-            ParameterBlockState {
-                beta: beta_w.clone(),
-                eta: xwiggle.dot(beta_w),
-            },
-        ]
-    };
-
-    let betas0 = [1.0_f64, 1.0, 1.0];
-    let states = build(betas0, &beta_w0);
-    let (ll0, analytic) =
-        family.log_likelihood_and_gradient(&states).expect("the gradient at a real warp");
-    assert!(ll0.is_finite(), "fixture log-likelihood must be finite");
-
-    // Non-vacuity: the warp must actually be ON. `m1 = 1 + Σ_j βw_j·B'_j(q0)`
-    // is the factor every threshold / log-sigma channel is scaled by, so if it
-    // is 1 to a few percent this test measures the same thing the existing
-    // oracle already does.
-    let geometry = family.build_dynamic_geometry(&states).expect("the geometry");
-    let warp = geometry.link_wiggle.as_ref().expect("the fixture installs a link wiggle");
-    let (_, [_, slope]) = warp.bend::<2>(&q0_exit).expect("the bend");
-    let max_warp = slope
-        .iter()
-        .map(|value| (value - 1.0).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_warp > 0.2,
-        "the warp must be materially on for this test to differ from the small-amplitude \
-         oracle; max |m1 - 1| = {max_warp:.3e}"
-    );
-
-    assert_eq!(analytic.len(), 3 + pw);
-
-    let ll_at = |betas: [f64; 3], beta_w: &Array1<f64>| -> f64 {
-        family
-            .log_likelihood_and_gradient(&build(betas, beta_w))
-            .expect("perturbed log-likelihood")
-            .0
-    };
-
-    let cbrt_eps = f64::EPSILON.cbrt();
-    let bound_scale = 64.0 * cbrt_eps * cbrt_eps;
-    for index in 0..analytic.len() {
-        let base = if index < 3 {
-            betas0[index]
-        } else {
-            beta_w0[index - 3]
-        };
-        let h = cbrt_eps * (1.0 + base.abs());
-        let shift = |delta: f64| -> f64 {
-            let mut betas = betas0;
-            let mut beta_w = beta_w0.clone();
-            if index < 3 {
-                betas[index] = base + delta;
-            } else {
-                beta_w[index - 3] = base + delta;
-            }
-            ll_at(betas, &beta_w)
-        };
-        let fd = (shift(h) - shift(-h)) / (2.0 * h);
-        let tol = bound_scale * (1.0 + analytic[index].abs());
-        assert!(
-            (fd - analytic[index]).abs() <= tol,
-            "coefficient {index} (block {}) at a REAL warp (max |m1-1| = {max_warp:.3e}): \
-             analytic ∂ℓ/∂β = {:.9e} but the central difference of the SAME call's ℓ is \
-             {fd:.9e} (drift {:.3e} > {tol:.3e})",
-            if index < 3 { index } else { 3 },
-            analytic[index],
-            (fd - analytic[index]).abs(),
-        );
-    }
-}
-
-/// gam#2695 — the OBSERVED INFORMATION must be a continuous function of β as a
-/// row's `q₀` crosses a knot of the link warp.
-///
-/// This is the contract taken from the side the inner solve actually refuses
-/// on. `Φ = ½ Σ g(λ(Z_JᵀHZ_J))` is part of the objective the trust region
-/// accepts on, so a step in `H` is a step in the OBJECTIVE and
-/// `actual/predicted` cannot approach `1` at any step size — the `[0,0,2,0]`
-/// signature this issue is named for.
-///
-/// Three things the fixture has to get right, each of which silently defeats
-/// the measurement when it does not:
-///
-/// * **The crossing row must be an EVENT row.** `m1 = 1 + Σ βw_j I′_j(q1)`
-///   reaches the likelihood only through `log g`, which is added when
-///   `w·d ≠ 0`. A censored crossing row measures the warp's VALUE channel alone
-///   and reports "continuous" for the wrong reason.
-/// * **The warp must be ON.** The `I″` channel that survives at `βw = 0` is
-///   real, but the `I‴` one is `βw`-weighted, and only the second is what the
-///   knot vector fixes at degree 3.
-/// * **The knots must be the ones production builds.** The negative control
-///   below is the same fixture on a CLAMPED vector, where the measurement fails.
-///
-/// The assertion is scale-free: the gap across the knot must FALL with the
-/// step. A step leaves it flat.
-#[test]
-fn joint_hessian_is_continuous_as_q0_crosses_a_link_warp_knot_2695() {
-    let (warp_coarse, warp_fine) = link_warp_hessian_gap_across_a_knot_2695(3, true, 3.0e-2);
-    assert!(
-        warp_coarse > 0.0,
-        "the Hessian must respond to β at all for this measurement to mean anything"
-    );
-    // A step leaves the gap flat in `h`; a continuous `H` divides it by the same
-    // factor the step was divided by. Allow half an order against the exact
-    // 100× so the pin reads the ORDER, not a rate.
-    assert!(
-        warp_fine <= warp_coarse / 50.0,
-        "the joint Hessian does not close across a link-warp knot: the gap is \
-         {warp_coarse:.6e} at h=1e-3 and {warp_fine:.6e} at h=1e-5, a ratio of {:.3e} \
-         against the 100x a continuous H must give",
-        warp_coarse / warp_fine.max(f64::MIN_POSITIVE),
-    );
-}
-
-/// gam#2695 — the optimizer consumes `∇Φ`, not only `Φ`, so the realized
-/// composed-warp degree must make that analytic gradient continuous when an
-/// EVENT row's model-dependent index crosses an interior knot.
-///
-/// This pin reads the production Jeffreys gradient across an event-row
-/// crossing. Measured on this fixture for degrees 3 to 6, that gradient steps
-/// at degree 3 and is continuous from degree 4 on, which is what sets the floor.
-#[test]
-fn the_objective_jeffreys_gradient_closes_across_a_link_warp_knot_at_the_built_degree_2695() {
+fn the_hessians_derivative_does_not_step_at_a_knot_of_the_warp_2695() {
     let degree = crate::wiggle::composed_warp_minimum_degree();
-    for amplitude in [1.0e-6_f64, 3.0e-2] {
-        let (coarse, fine) = link_warp_knot_crossing_gap_2695(
-            degree,
-            true,
-            amplitude,
-            LinkWarpKnotReading::ObjectiveJeffreysGradient,
-        );
-        assert!(
-            coarse > 0.0,
-            "∇Φ must respond to the event-row knot crossing for this measurement to \
-             mean anything (degree {degree}, βw={amplitude:.1e})"
-        );
-        assert!(
-            fine <= coarse / 50.0,
-            "the inner objective's Jeffreys gradient does not close across a link-warp \
-             knot at degree {degree}, βw={amplitude:.1e}: gap {coarse:.6e} at h=1e-3 \
-             and {fine:.6e} at h=1e-5, a ratio of {:.3e} against the 100x a continuous \
-             gradient must give",
-            coarse / fine.max(f64::MIN_POSITIVE),
-        );
-    }
-}
-
-/// `(gap at h=1e-3, gap at h=1e-5)` of the joint Hessian across a knot that one
-/// EVENT row's exit `q₀` crosses as `β_thr` moves through `1`.
-///
-/// `q₀ = −η_t·e^{−η_ls}` and both predictors are linear in their single
-/// coefficient here, so at `β_ls = 1` every row's exit `q₀` is exactly linear in
-/// `β_thr`: the knot is placed ON row 2's `q₀` at `β_thr = 1` and the crossing
-/// is known rather than searched for.
-fn link_warp_hessian_gap_across_a_knot_2695(
-    degree: usize,
-    warp_knots: bool,
-    warp_amplitude: f64,
-) -> (f64, f64) {
-    link_warp_knot_crossing_gap_2695(
-        degree,
-        warp_knots,
-        warp_amplitude,
-        LinkWarpKnotReading::ObservedInformation,
-    )
-}
-
-/// `(gap at h=1e-3, gap at h=1e-5)` of `read` across a knot that one EVENT row's
-/// exit `q₀` crosses as `β_thr` moves through `1`.
-fn link_warp_knot_crossing_gap_2695(
-    degree: usize,
-    warp_knots: bool,
-    warp_amplitude: f64,
-    read: LinkWarpKnotReading,
-) -> (f64, f64) {
-    let primaries: Vec<[f64; SLS_ROW_K]> = vec![
-        [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
-        [-0.4, 0.5, 0.9, -0.8, -0.5, 0.4, -0.25, 0.35, 0.3],
-        [1.4, 2.1, 0.8, -1.1, -0.9, 0.2, 0.45, 0.55, -0.35],
-        [0.1, 0.6, 1.0, 0.3, 0.2, -0.3, -0.2, 0.15, 0.25],
-    ];
-    let event = [1.0, 0.0, 1.0, 1.0];
-    let weight = [1.0, 0.8, 1.2, 1.1];
-    let n = primaries.len();
-    let q0_slope = |row: usize| -> f64 { -primaries[row][3] * (-primaries[row][6]).exp() };
-    const B_STAR: f64 = 1.0;
-    // event = 1.0, so the `log g` channel that carries `m1` is live on the row
-    // that crosses.
-    const CROSSING_ROW: usize = 2;
-    assert_eq!(event[CROSSING_ROW], 1.0, "the crossing row must be an event row");
-
-    let centre = q0_slope(CROSSING_ROW) * B_STAR;
-    let knots = if warp_knots {
-        // A simple-knot grid of unit spans whose interior lands on `centre`.
-        let spans = 4usize;
-        Array1::from_shape_fn(spans + 1 + 2 * degree, |i| {
-            centre + (i as f64 - (degree + 2) as f64)
-        })
-    } else {
-        let left = centre - 2.0;
-        let right = centre + 2.0;
-        let mut values = vec![left; degree + 1];
-        values.push(centre - 1.0);
-        values.push(centre);
-        values.push(centre + 1.0);
-        values.extend(std::iter::repeat_n(right, degree + 1));
-        Array1::from_vec(values)
-    };
-
-    let seed_q0 = Array1::from_shape_fn(n, |i| q0_slope(i) * B_STAR);
-    let xwiggle =
-        monotone_wiggle_basis_with_derivative_order(seed_q0.view(), &knots, degree, 0)
-            .expect("link wiggle design");
-    let pw = xwiggle.ncols();
-    assert!(pw >= 2, "the fixture must install a real wiggle block, got pw={pw}");
-
-    let inverse_link = residual_distribution_inverse_link(ResidualDistribution::Gaussian);
-    let mut family = survival_ls_joint_oracle_family(&inverse_link, &primaries, &event, &weight);
-    family.x_link_wiggle = Some(DesignMatrix::Dense(
-        gam_linalg::matrix::DenseDesignMatrix::from(xwiggle.clone()),
-    ));
-    family.wiggle_knots = Some(knots.clone());
-    family.wiggle_degree = Some(degree);
-    let beta_w = Array1::from_shape_fn(pw, |j| warp_amplitude * (1.0 + 0.3 * (j as f64)));
-
-    let states_at = |beta_thr: f64| -> Vec<ParameterBlockState> {
-        let stacked = |first: usize, second: usize, deriv: usize, scale: f64| {
-            let mut eta = Array1::<f64>::zeros(3 * n);
-            for i in 0..n {
-                eta[i] = primaries[i][first] * scale;
-                eta[n + i] = primaries[i][second] * scale;
-                eta[2 * n + i] = primaries[i][deriv] * scale;
-            }
-            eta
-        };
-        vec![
-            ParameterBlockState {
-                beta: array![1.0],
-                eta: stacked(0, 1, 2, 1.0),
-            },
-            ParameterBlockState {
-                beta: array![beta_thr],
-                eta: stacked(3, 4, 5, beta_thr),
-            },
-            ParameterBlockState {
-                beta: array![1.0],
-                eta: stacked(6, 7, 8, 1.0),
-            },
-            ParameterBlockState {
-                beta: beta_w.clone(),
-                eta: xwiggle.dot(&beta_w),
-            },
-        ]
-    };
-    let hessian_at = |beta_thr: f64| -> Array2<f64> {
-        let states = states_at(beta_thr);
-        family
-            .exact_newton_joint_hessian(&states)
-            .expect("joint hessian across the knot")
-            .expect("the family exposes an exact joint hessian")
-    };
-    let jeffreys_gradient_at =
-        |beta_thr: f64, h_joint: &Array2<f64>| -> Array1<f64> {
-            let states = states_at(beta_thr);
-            let p = h_joint.nrows();
-            let z = Array2::<f64>::eye(p);
-            let weight = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
-                h_joint.view(),
-                z.view(),
-            )
-            .expect("joint Jeffreys plan across the knot")
-            .contracted_trace_weight();
-            (0..p)
-                .map(|k| {
-                    let moved = family
-                        .derivatives(&states)
-                        .and_then(|loss| loss.hessian_along(&z.column(k).to_owned()))
-                        .expect("joint hessian derivative across the knot");
-                    0.5 * (&weight * &moved).sum()
-                })
+    // The third row is an event. Its index is this at the location's coefficient one, and linear in it.
+    let crossing = -CHANNELS[2][3] * (-CHANNELS[2][6]).exp();
+    let knots =
+        Array1::from_shape_fn(2 * degree + 5, |i| crossing + i as f64 - (degree + 2) as f64);
+    let family = varying_family(probit(), [1.0, 0.0, 1.0, 1.0]);
+    let family = with_link_wiggle(family, &knots, degree);
+    let width = 3 + wiggle_width(&knots, degree);
+    for amplitude in [1.0e-6, 3.0e-2] {
+        let derivatives = |location: f64| -> Vec<f64> {
+            let bend = (3..width).map(|c| amplitude * (1.0 + 0.3 * (c - 3) as f64));
+            let beta = [1.0, location, 1.0].into_iter().chain(bend).collect();
+            let loss = family.derivatives(&states_at(&family, &beta)).expect("the rows");
+            Array2::<f64>::eye(width)
+                .rows()
+                .into_iter()
+                .flat_map(|unit| loss.hessian_along(&unit.to_owned()).expect("a derivative"))
                 .collect()
         };
-
-    let straddles = |h: f64| {
-        // Confirm the step really straddles the knot before reading the gap.
-        let q0_plus = q0_slope(CROSSING_ROW) * (B_STAR + h);
-        let q0_minus = q0_slope(CROSSING_ROW) * (B_STAR - h);
-        assert!(
-            (q0_plus - centre).signum() != (q0_minus - centre).signum(),
-            "step h={h:.1e} must straddle the knot {centre:.9e}; got q0 {q0_minus:.9e} \
-             and {q0_plus:.9e}"
-        );
-    };
-    let gap = |h: f64| -> f64 {
-        straddles(h);
-        let plus = hessian_at(B_STAR + h);
-        let minus = hessian_at(B_STAR - h);
-        match read {
-            LinkWarpKnotReading::ObservedInformation => plus
-                .iter()
-                .zip(minus.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max),
-            LinkWarpKnotReading::ObjectiveJeffreysGradient => {
-                let plus_gradient = jeffreys_gradient_at(B_STAR + h, &plus);
-                let minus_gradient = jeffreys_gradient_at(B_STAR - h, &minus);
-                plus_gradient
-                    .iter()
-                    .zip(minus_gradient.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f64, f64::max)
-            }
-        }
-    };
-    (gap(1.0e-3), gap(1.0e-5))
-}
-
-/// Which quantity a knot-crossing measurement reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinkWarpKnotReading {
-    /// The joint observed information `H` the Jeffreys term is built from.
-    ObservedInformation,
-    /// The gradient of `Φ = ½ Σ g(λ(Z_JᵀHZ_J))`, the term of the inner objective, as the
-    /// Newton right-hand side and the KKT gate use it.
-    ObjectiveJeffreysGradient,
-}
-
-/// #2695: the scale divides the whole standardized residual, time transform
-/// included, so `log g` carries `−η_σ` and a covariate-dependent σ is identified.
-///
-/// The family's log-likelihood must equal the heteroscedastic Gaussian-residual
-/// likelihood written out here from the textbook form
-/// `u = (h − η_t)/σ`, `g = ḣ/σ`, `ℓ = w·[d(log φ(u1) + log g) + (1−d)·log S(u1) − log S(u0)]`.
-/// The former residual `u = h − η_t·e^{−η_σ}` with `g = ḣ` depended on
-/// `(η_t, η_σ)` only through `η_t·e^{−η_σ}`, so the per-row reparameterization
-/// `(η_t, η_σ) → (c·η_t, η_σ + ln c)` left it exactly unchanged: σ(x) had no
-/// likelihood of its own. The negative control computes that former closed form
-/// and shows it is blind to the reparameterization while the family is not.
-#[test]
-fn the_scale_divides_the_time_transform_so_a_covariate_scale_is_identified_2695() {
-    let family = survival_exact_newton_test_family();
-    let n = family.n;
-    let beta_time = 0.6;
-    let base = survival_exact_newton_test_states(&family, beta_time, 0.0, 0.0);
-    let h_entry: Vec<f64> = (0..n).map(|i| base[0].eta[i]).collect();
-    let h_exit: Vec<f64> = (0..n).map(|i| base[0].eta[n + i]).collect();
-    let hdot: Vec<f64> = (0..n).map(|i| base[0].eta[2 * n + i]).collect();
-    let states_at = |eta_t: &Array1<f64>, eta_ls: &Array1<f64>| {
-        let mut states = base.clone();
-        states[1].eta = eta_t.clone();
-        states[2].eta = eta_ls.clone();
-        states
-    };
-    let log_pdf = |u: f64| -0.5 * u * u - 0.5 * (2.0 * std::f64::consts::PI).ln();
-    let log_survival = |u: f64| gam_math::probability::normal_logsf(u);
-    // `scaled == true` is the model; `false` is the former ratio-only residual.
-    let closed_form = |eta_t: &Array1<f64>, eta_ls: &Array1<f64>, scaled: bool| -> f64 {
-        (0..n)
-            .map(|i| {
-                let s = (-eta_ls[i]).exp();
-                let (u0, u1, g) = if scaled {
-                    (
-                        (h_entry[i] - eta_t[i]) * s,
-                        (h_exit[i] - eta_t[i]) * s,
-                        hdot[i] * s,
-                    )
-                } else {
-                    (h_entry[i] - eta_t[i] * s, h_exit[i] - eta_t[i] * s, hdot[i])
-                };
-                let d = family.y[i];
-                family.w[i]
-                    * (d * (log_pdf(u1) + g.ln()) + (1.0 - d) * log_survival(u1)
-                        - log_survival(u0))
-            })
-            .sum()
-    };
-
-    let eta_t = array![0.3, -0.2, 0.5];
-    let eta_ls = array![0.4, -0.7, 0.9];
-    let c = array![1.7, 0.6, 2.3];
-    let eta_t_moved = &eta_t * &c;
-    let eta_ls_moved = &eta_ls + &c.mapv(f64::ln);
-
-    let family_base = family
-        .log_likelihood_only(&states_at(&eta_t, &eta_ls))
-        .expect("family log-likelihood at the base point");
-    let family_moved = family
-        .log_likelihood_only(&states_at(&eta_t_moved, &eta_ls_moved))
-        .expect("family log-likelihood at the reparameterized point");
-    let model_base = closed_form(&eta_t, &eta_ls, true);
-    let model_moved = closed_form(&eta_t_moved, &eta_ls_moved, true);
-    let former_base = closed_form(&eta_t, &eta_ls, false);
-    let former_moved = closed_form(&eta_t_moved, &eta_ls_moved, false);
-
-    // Agreement to rounding: every term is O(1), so the band is a few ulps of
-    // the magnitudes summed.
-    let band = |a: f64, b: f64| 64.0 * f64::EPSILON * (1.0 + a.abs() + b.abs());
-    assert!(
-        (family_base - model_base).abs() <= band(family_base, model_base),
-        "family {family_base:.17e} vs heteroscedastic closed form {model_base:.17e}"
-    );
-    assert!(
-        (family_moved - model_moved).abs() <= band(family_moved, model_moved),
-        "family {family_moved:.17e} vs heteroscedastic closed form {model_moved:.17e} \
-         at the reparameterized point"
-    );
-    // Negative control: the former residual cannot see the move ...
-    assert!(
-        (former_base - former_moved).abs() <= band(former_base, former_moved),
-        "the ratio-only residual must be invariant under (c·η_t, η_σ + ln c): \
-         {former_base:.17e} vs {former_moved:.17e}"
-    );
-    // ... while the model resolves it far beyond rounding, so σ(x) is identified.
-    assert!(
-        (family_base - family_moved).abs() > 1.0e6 * band(family_base, family_moved),
-        "σ(x) is not identified: the family is blind to (c·η_t, η_σ + ln c): \
-         {family_base:.17e} vs {family_moved:.17e}"
-    );
-}
-
-/// #2695: a row entering at the origin is not left-truncated, so its likelihood
-/// carries no `S(entry)` factor (`survival/base.rs` drops it by the same
-/// `age_entry > ENTRY_AT_ORIGIN_THRESHOLD` predicate). The family's
-/// log-likelihood and the kernel's entry stack must both see the entry term on
-/// the left-truncated row alone. The control conditions every row on its entry
-/// and must differ by far more than rounding, so the fixture's entry term is
-/// live.
-#[test]
-fn a_row_entering_at_the_origin_carries_no_entry_factor_2695() {
-    let active = [false, true, false];
-    let family = SurvivalLocationScaleFamily {
-        entry_active: Arc::from(active.to_vec()),
-        ..survival_exact_newton_test_family()
-    };
-    let control = survival_exact_newton_test_family();
-    let n = family.n;
-    let states = survival_exact_newton_test_states(&family, 0.6, 0.2, -0.3);
-    let h_entry: Vec<f64> = (0..n).map(|i| states[0].eta[i]).collect();
-    let h_exit: Vec<f64> = (0..n).map(|i| states[0].eta[n + i]).collect();
-    let hdot: Vec<f64> = (0..n).map(|i| states[0].eta[2 * n + i]).collect();
-    let log_pdf = |u: f64| -0.5 * u * u - 0.5 * (2.0 * std::f64::consts::PI).ln();
-    let log_survival = |u: f64| gam_math::probability::normal_logsf(u);
-    let closed_form = |entry_on: &[bool]| -> f64 {
-        (0..n)
-            .map(|i| {
-                let (eta_t, s) = (states[1].eta[i], (-states[2].eta[i]).exp());
-                let (u0, u1) = ((h_entry[i] - eta_t) * s, (h_exit[i] - eta_t) * s);
-                let d = family.y[i];
-                let entry = if entry_on[i] { log_survival(u0) } else { 0.0 };
-                family.w[i]
-                    * (d * (log_pdf(u1) + (hdot[i] * s).ln()) + (1.0 - d) * log_survival(u1)
-                        - entry)
-            })
-            .sum()
-    };
-    let band = |a: f64, b: f64| 64.0 * f64::EPSILON * (1.0 + a.abs() + b.abs());
-
-    let masked = family.log_likelihood_only(&states).expect("masked log-likelihood");
-    let expected = closed_form(&active);
-    assert!(
-        (masked - expected).abs() <= band(masked, expected),
-        "an origin row must carry no S(entry): family {masked:.17e} vs closed form {expected:.17e}"
-    );
-    let conditioned = control.log_likelihood_only(&states).expect("control log-likelihood");
-    let expected_conditioned = closed_form(&[true, true, true]);
-    assert!(
-        (conditioned - expected_conditioned).abs() <= band(conditioned, expected_conditioned),
-        "control: family {conditioned:.17e} vs closed form {expected_conditioned:.17e}"
-    );
-    assert!(
-        (masked - conditioned).abs() > 1.0e6 * band(masked, conditioned),
-        "the fixture's entry term must be live: {masked:.17e} vs {conditioned:.17e}"
-    );
-
-    // The entry stack of an origin row is exactly zero.
-    let dynamic = family.build_dynamic_geometry(&states).expect("dynamic geometry");
-    for (row, &on) in active.iter().enumerate() {
-        let state = family.row_predictor_state_at(&dynamic, row);
-        let kernel = family
-            .exact_row_kernel(row, state)
-            .expect("row kernel")
-            .expect("positive-weight row");
-        assert_eq!(
-            kernel.u0 == [0.0; 6],
-            !on,
-            "row {row}: entry part {:?} with entry_active={on}",
-            kernel.u0
-        );
+        let gap = |h: f64| {
+            let (above, below) = (derivatives(1.0 + h), derivatives(1.0 - h));
+            above.iter().zip(&below).fold(0.0_f64, |gap, (a, b)| gap.max((a - b).abs()))
+        };
+        let (wide, narrow) = (gap(1.0e-3), gap(1.0e-5));
+        assert!(wide > 0.0 && narrow <= wide / 50.0, "{amplitude}: {narrow:e} after {wide:e}");
     }
 }
-
-/// #3090: the direct parametric-AFT step on an indefinite Hessian.
-mod absolute_newton_3090;
-
-/// #3185: the direct parametric-AFT backtracking floor and stall.
-mod line_search_3185;
-
-/// gam#2695: where the search for a link warp's strengths starts.
-mod warp_start_2695;
