@@ -35,9 +35,7 @@ pub(crate) fn terminal_survival_hyper_theta(
         return Ok(outer.rho().clone());
     }
 
-    let no_spatial_outer =
-        setup.auxiliary_dim() == 0 && (!kappa_enabled || setup.log_kappa_dim() == 0);
-    if !no_spatial_outer {
+    if setup.is_searched(kappa_enabled) {
         return Err(
             "survival marginal-slope joint hyperparameter optimization required an outer certificate but returned none"
                 .to_string(),

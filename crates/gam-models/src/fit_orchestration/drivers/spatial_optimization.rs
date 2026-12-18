@@ -2175,6 +2175,9 @@ pub struct ExactJointHyperSetup {
     auxiliary0: Array1<f64>,
     auxiliary_lower: Array1<f64>,
     auxiliary_upper: Array1<f64>,
+    /// Whether the strengths are searched here also where nothing else is. A fit asks for it whose
+    /// criterion is not the one `fit_custom_family` selects them by.
+    strengths_are_searched: bool,
 }
 
 impl ExactJointHyperSetup {
@@ -2241,7 +2244,21 @@ impl ExactJointHyperSetup {
             auxiliary0: Array1::zeros(0),
             auxiliary_lower: Array1::zeros(0),
             auxiliary_upper: Array1::zeros(0),
+            strengths_are_searched: false,
         }
+    }
+
+    pub(crate) fn with_strengths_searched(mut self, searched: bool) -> Self {
+        self.strengths_are_searched = searched;
+        self
+    }
+
+    /// Whether the exact-joint driver runs a search. Where it runs none, the fit it calls selects
+    /// the strengths.
+    pub(crate) fn is_searched(&self, kappa_enabled: bool) -> bool {
+        self.strengths_are_searched
+            || self.auxiliary_dim() > 0
+            || (kappa_enabled && self.log_kappa_dim() > 0)
     }
 
     pub(crate) fn with_auxiliary(
@@ -3038,9 +3055,9 @@ where
     );
 
     // -----------------------------------------------------------------------
-    // Fast path: kappa disabled or no spatial terms — build designs once.
+    // Fast path: nothing to search here — build designs once.
     // -----------------------------------------------------------------------
-    if joint_setup.auxiliary_dim() == 0 && (!kappa_options.enabled || log_kappa_dim == 0) {
+    if !joint_setup.is_searched(kappa_options.enabled) {
         log::trace!(
             "[spatial-exact-joint] taking fast path (no outer theta optimization in this driver)"
         );
