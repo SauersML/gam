@@ -4,9 +4,9 @@
 
 use crate::custom_family::joint_newton_defaults::{block_diagonal_hessian, constant_hessian_drift};
 use crate::custom_family::options::{
-    BlockwiseFitOptions, assert_block_index_matches_spec, assert_block_local_beta_direction,
-    assert_blockstates_are_a_point, assert_hyper_layout_matches_specs, assert_psi_index_in_layout,
-    assert_states_match_specs, assert_valid_blockspecs, assert_valid_options,
+    BlockwiseFitOptions, assert_block_index_matches_spec, assert_blockstates_are_a_point,
+    assert_hyper_layout_matches_specs, assert_psi_index_in_layout, assert_states_match_specs,
+    assert_valid_blockspecs, assert_valid_options,
 };
 use crate::custom_family::psi_design::{CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::DesignMatrix;
@@ -572,45 +572,14 @@ pub trait CustomFamily {
         Ok(beta)
     }
 
-    /// Optional barrier-aware maximum feasible step size for a block update.
-    ///
-    /// Given the current block state and a proposed step direction `delta`,
-    /// returns `Some(alpha_max)` where `alpha_max` is the largest step size
-    /// in `(0, 1]` such that `beta + alpha_max * delta` remains strictly
-    /// feasible with respect to any implicit barrier in the likelihood.
-    ///
-    /// Families whose log-likelihood contains natural log-barrier terms
-    /// (e.g. `log(h')` in transformation-normal) should implement this to
-    /// prevent the line search from evaluating the likelihood at infeasible
-    /// points.  A fraction-to-boundary safety factor (e.g. 0.995) should be
-    /// applied internally.
-    ///
-    /// Returns `None` if no barrier constraint applies (the default).
-    fn max_feasible_step_size(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        delta: &Array1<f64>,
-    ) -> Result<Option<f64>, String> {
-        // "No barrier applies" is a claim about `beta + alpha * delta`, so the
-        // step has to be addable to that block's coefficients in the first place.
-        assert_block_local_beta_direction(
-            block_states,
-            block_index,
-            delta,
-            "max feasible step size",
-        );
-        Ok(None)
-    }
-
     /// The largest fraction `α ∈ [0, 1]` of a joint step that stays strictly inside the
-    /// likelihood's domain, with the safety factor applied, or `None` where no joint barrier
-    /// applies.
+    /// likelihood's domain, or `None` where the domain doesn't cut it.
     ///
-    /// [`Self::max_feasible_step_size`] sees one block, so it cannot state a domain that couples
-    /// them. With a slope that varies over follow-up, the survival marginal-slope density carries
-    /// `log η′(t)` with `η′ = q′c + qc′ + b′ᵀz`, which reads three blocks at once (gam#2765,
-    /// gam#2767). `delta` is in the flattened order of the block states.
+    /// For a domain that is no set of rows [`Self::block_linear_constraints`] or
+    /// [`Self::joint_linear_constraints`] could state: a step keeps those anyway. With a slope that
+    /// varies over follow-up, the survival marginal-slope density carries `log η′(t)` with
+    /// `η′ = q′c + qc′ + b′ᵀz` (gam#2765, gam#2767). `delta` is in the flattened order of the block
+    /// states.
     fn max_feasible_joint_step_size(
         &self,
         block_states: &[ParameterBlockState],
@@ -655,14 +624,50 @@ pub trait CustomFamily {
     /// default there are none.
     ///
     /// A family with such rows calls every block they read
-    /// [`CoefficientCoordinate::Structural`] in [`Self::block_coefficient_coordinate`]. The rows
-    /// must not move with a design axis: the criterion's gradient holds them fixed.
+    /// [`CoefficientCoordinate::Structural`] in [`Self::block_coefficient_coordinate`], which
+    /// keeps the block at its own width. A block they don't read can have lost columns, so the
+    /// widths are those of `specs`.
     fn joint_linear_constraints(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<LinearInequalityConstraints>, String> {
         assert_states_match_specs(block_states, specs, "joint linear constraints");
+        Ok(None)
+    }
+
+    /// The rate `(Ȧ, ḃ)` of the rows of [`Self::joint_linear_constraints`] along design axis
+    /// `psi_index`, counted over the whole layout, in the order of the rows. `None` says that they
+    /// do not move.
+    fn joint_linear_constraints_psi_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index: usize,
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        const CONTEXT: &str = "joint linear constraint psi derivative";
+        assert_states_match_specs(block_states, specs, CONTEXT);
+        assert_hyper_layout_matches_specs(hyper_layout, specs, CONTEXT);
+        assert_psi_index_in_layout(hyper_layout, psi_index, CONTEXT);
+        Ok(None)
+    }
+
+    /// The second derivative `(Ä, b̈)` of the same rows along a pair of design axes. `None` says
+    /// that they are affine in the two.
+    fn joint_linear_constraints_psi_second_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        const CONTEXT: &str = "joint linear constraint psi second derivative";
+        assert_states_match_specs(block_states, specs, CONTEXT);
+        assert_hyper_layout_matches_specs(hyper_layout, specs, CONTEXT);
+        assert_psi_index_in_layout(hyper_layout, psi_index_i, CONTEXT);
+        assert_psi_index_in_layout(hyper_layout, psi_index_j, CONTEXT);
         Ok(None)
     }
 

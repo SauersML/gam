@@ -193,16 +193,23 @@ pub fn reported_covariance<'a>(
     ))
 }
 
-/// Why a curve of `fit` has no band, `None` where it has one: the data say too little for the mean
-/// of the posterior that the band would lie around. The curve itself needs no posterior.
-pub(crate) fn band_missing(fit: &UnifiedFitResult) -> Option<String> {
-    let reason = match &fit.artifacts.posterior_center {
-        PosteriorCenter::NotFound(reason) => reason.clone(),
+/// Why `fit` has no posterior mean, `None` where it has one: the data say too little for it.
+pub(crate) fn posterior_mean_missing(fit: &UnifiedFitResult) -> Option<String> {
+    match &fit.artifacts.posterior_center {
+        PosteriorCenter::NotFound(reason) => Some(reason.clone()),
         PosteriorCenter::AtCoefficients | PosteriorCenter::Shifted { .. } => {
-            fit.posterior_moment_decline()?.summary()
+            fit.posterior_moment_decline().map(|decline| decline.summary())
         }
-    };
-    Some(format!("the curve has no standard errors and no band: {reason}"))
+    }
+}
+
+/// Why a curve of `fit` has no band, `None` where it has one: there is no posterior mean that the
+/// band would lie around. The curve is that of the fitted coefficients then.
+pub(crate) fn band_missing(fit: &UnifiedFitResult) -> Option<String> {
+    let reason = posterior_mean_missing(fit)?;
+    Some(format!(
+        "the curve is that of the fitted coefficients, with no standard errors and no band: {reason}"
+    ))
 }
 
 /// The normal law of a fit's coefficients behind every band whose covariance the caller does not
@@ -302,13 +309,11 @@ fn smoothing_corrected_factorized_backend<'a>(
 mod tests {
     use super::*;
     use crate::predict::test_support::{
-        corrected_half_normal_fit, half_normal_fit, mean_fit, profiled_fit,
+        corrected_half_normal_fit, declined_half_normal_fit, half_normal_fit, mean_fit,
+        profiled_fit,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_linalg::roundoff::accumulation_band;
-    use gam_solve::constrained_posterior::{
-        ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
-    };
     use gam_solve::model_types::{FactorizedSmoothingCorrection, SmoothingFactors};
     use ndarray::array;
 
@@ -421,25 +426,9 @@ mod tests {
     /// centred on.
     #[test]
     fn a_declined_posterior_moment_refuses_every_covariance_3749() {
-        let mut fit = corrected_half_normal_fit(0.5);
-        reported_covariance(&fit, 1, SmoothingCorrected, "band").expect("the certified fit");
-        let geometry = fit.geometry.as_mut().expect("fit geometry");
-        let constraints = geometry
-            .constrained_posterior
-            .take()
-            .expect("a constrained posterior")
-            .constraints;
-        geometry.constrained_posterior = Some(ConstrainedPosteriorGeometry::with_decline(
-            constraints,
-            array![0.0],
-            ConePosteriorMomentDecline {
-                ambient_precision_failure: "a test".to_string(),
-                properness: ConePropernessEvidence::CertificationFailed {
-                    reason: "a test".to_string(),
-                },
-                active_rows: Vec::new(),
-            },
-        ));
+        let certified = corrected_half_normal_fit(0.5);
+        reported_covariance(&certified, 1, SmoothingCorrected, "band").expect("the certified fit");
+        let fit = declined_half_normal_fit();
         for mode in [Conditional, SmoothingCorrected] {
             let reason = refusal(reported_covariance(&fit, 1, mode, "declined band"));
             assert!(

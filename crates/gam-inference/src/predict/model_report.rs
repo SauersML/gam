@@ -4,6 +4,7 @@
 use crate::predict::alo::{
     SavedAloObservations, SavedModelAloDiagnostics, compute_saved_model_alo, saved_alo_input,
 };
+use crate::predict::covariance::posterior_mean_missing;
 use crate::predict::table::{PredictOptions, predict_table};
 use gam_data::EncodedDataset;
 use gam_linalg::roundoff::accumulation_growth;
@@ -109,7 +110,7 @@ fn alo_rows(alo: SavedModelAloDiagnostics) -> Result<AloData, FitFailure> {
 }
 
 /// Adds the residuals of the observed rows about the model's published mean, and the calibration of
-/// a binary response. Returns the rows, or `None` for a model that publishes no single mean.
+/// a binary response. Returns the rows, or `None` for a model that has no single mean.
 fn add_residuals(
     report: &mut ReportInput,
     model: &FittedModel,
@@ -117,7 +118,18 @@ fn add_residuals(
     observed: &SavedAloObservations,
     response: &ResponseFamily,
 ) -> Result<Option<ObservedRows>, WorkflowError> {
-    let prediction = predict_table(model, table, &PredictOptions::default())?;
+    let prediction = match predict_table(model, table, &PredictOptions::default()) {
+        Ok(prediction) => prediction,
+        // `predict` answers with the posterior mean and refuses a fit without one.
+        Err(error) if model.fit_result.as_ref().and_then(posterior_mean_missing).is_some() => {
+            report.notes.push(format!(
+                "Residual diagnostics omitted, and the smooths are those of the fitted \
+                 coefficients: the model has no posterior mean. {error}"
+            ));
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let Some(mean) = prediction.column(model.prediction_point_column()) else {
         let note = "Residual diagnostics omitted: the model publishes no single mean.";
         report.notes.push(note.to_string());

@@ -6,23 +6,6 @@ use crate::gamlss::channel_rows::ChannelRow;
 use gam_row_macros::row_program;
 use gam_solve::inference::alo::AloRowGeometry;
 
-/// Render a shared barrier-step refusal into the location-scale error
-/// vocabulary, preserving the distinction the shared rule draws: a width
-/// disagreement is a dimension fault, everything else is a statement about the
-/// constraint geometry at the current iterate.
-fn map_barrier_step_error(
-    block: &str,
-    error: gam_problem::ContractFeasibleStepError,
-) -> String {
-    let reason = format!("survival location-scale {block} step: {error}");
-    match error {
-        gam_problem::ContractFeasibleStepError::Dimension { .. } => {
-            SurvivalLocationScaleError::DimensionMismatch { reason }.into()
-        }
-        _ => SurvivalLocationScaleError::ConstraintViolation { reason }.into(),
-    }
-}
-
 /// Build the row predictor state with possibly distinct entry/exit
 /// evaluations of threshold and sigma.
 ///
@@ -532,57 +515,26 @@ impl SurvivalLocationScaleFamily {
         p_total - p_w..p_total
     }
 
-    pub(crate) fn max_feasible_time_step(
+    /// The largest part of a block's step `delta` that keeps the bounds of its coefficients, for
+    /// the direct fit. `None` where the block has none.
+    pub(crate) fn max_feasible_step_size(
         &self,
-        beta: &Array1<f64>,
+        block_states: &[ParameterBlockState],
+        block: usize,
         delta: &Array1<f64>,
     ) -> Result<Option<f64>, String> {
-        let Some(constraints) = self.time_linear_constraints.as_ref() else {
-            // No time constraints. With the rank-1 unit-log-t warp pin (#892) the
-            // time block has ZERO free coefficients and its monotone warp is a
-            // fixed positive offset (X' z_norm = 1/t > 0), so there is no
-            // derivative-guard half-space to cap against — the step is uncapped.
-            // (Every constrained time block, reduced or flexible, carries ≥1
-            // column and a guard, so this `None` arises only for the pinned
-            // empty block.)
-            return Ok(None);
+        let wiggle;
+        let rows = if block == Self::BLOCK_TIME {
+            self.time_linear_constraints.as_ref()
+        } else if block == Self::BLOCK_LINK_WIGGLE {
+            wiggle = crate::wiggle::monotone_wiggle_nonnegative_system(delta.len());
+            wiggle.as_ref()
+        } else {
+            None
         };
-        constraints
-            .feasible_step_fraction(beta, delta)
-            .map(Some)
-            .map_err(|error| map_barrier_step_error("time block", error))
-    }
-
-    /// Largest feasible fraction of `delta` inside the link-wiggle block's
-    /// `beta >= 0` cone.
-    ///
-    /// The cone is the block's DECLARED
-    /// [`block_linear_constraints`](gam_problem::custom_family::CustomFamily::block_linear_constraints)
-    /// — the very system the blockwise QP enforces — built from the one
-    /// constructor so the barrier hook and the QP cannot disagree about which
-    /// points are feasible. Until gam#2719 this was a hand-rolled coordinate
-    /// loop that re-derived the cone with its own rule: it rejected the iterate
-    /// at an ABSOLUTE `CONSTRAINT_NONNEGATIVITY_REL_TOL` (despite the `REL` in
-    /// the name), and gave the step no tolerance at all. On the linkwiggle
-    /// witness fit the seed sits at `beta ≡ 0`, exactly on every face, so a
-    /// Newton drift of `-3.3e-18` produced `alpha = 0` — 379 refusals across
-    /// six seeds, 314 of them of steps whose endpoint violated nothing at the
-    /// solver's declared `1e-8`.
-    pub(crate) fn max_feasible_link_wiggle_step(
-        &self,
-        beta: &Array1<f64>,
-        delta: &Array1<f64>,
-    ) -> Result<Option<f64>, String> {
-        let Some(constraints) = crate::wiggle::monotone_wiggle_nonnegative_system(beta.len())
-        else {
-            // A zero-width link-wiggle block declares no constraints either, so
-            // there is no cone to step inside.
-            return Ok(None);
-        };
-        constraints
-            .feasible_step_fraction(beta, delta)
-            .map(Some)
-            .map_err(|error| map_barrier_step_error("linkwiggle block", error))
+        rows.map(|rows| rows.feasible_step_fraction(&block_states[block].beta, delta))
+            .transpose()
+            .map_err(|error| format!("the step of block {block}: {error}"))
     }
 
     #[inline]

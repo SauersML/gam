@@ -58,10 +58,6 @@ pub enum SurvivalConstructionError {
     /// survival times, monotonicity violations, ispline-derivative
     /// underflow.
     DataValidationFailed { reason: String },
-    /// Underlying basis / penalty builder rejected the construction
-    /// request (invalid spline order, ispline keep_cols out of range,
-    /// internal empty ispline time basis).
-    BasisConstructionFailed { reason: String },
     /// User-named distribution / likelihood-mode / baseline target /
     /// time-basis kind is not one we recognise.
     UnsupportedDistribution { reason: String },
@@ -73,7 +69,6 @@ gam_linalg::impl_reason_error_boilerplate! {
         MissingColumn,
         IncompatibleDimensions,
         DataValidationFailed,
-        BasisConstructionFailed,
         UnsupportedDistribution,
     }
 }

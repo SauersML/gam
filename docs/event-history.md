@@ -89,6 +89,21 @@ readings as given, so it cannot use the fact that ill people are measured more o
 - **Censoring** has to be unrelated to the future events of a person, given the
   covariates.
 
+## The hidden traits
+
+What the kinds of events have in common beyond the covariates. Rows and columns of kinds
+are in the order of `model.mark_names`; the [reference](api-reference.md#event-histories)
+calls a trait an atom.
+
+| | |
+| --- | --- |
+| `model.covariance` | How the logarithms of the rates vary together between people at one time. A variance of 0.25 means that a person one standard deviation above the average has 1.65 times the rate. A measured mark counts in standard deviations of its readings. |
+| `model.loadings` | How strongly each trait (column) moves each kind of event (row). It has no columns if the model found no trait. |
+| `model.rates` | How fast each trait changes: over a time `t` its correlation with itself falls to `exp(-rate * t)`. Where `model.rate_held` is true, the data cannot tell the rate. |
+| `model.latent_state(id)` | The traits of one person over the follow-up, given all that is known of them: `time`, `mean` and `covariance`. |
+| `model.rank_path` | Every trait that was tried, and whether it was accepted. |
+| `model.pit_distance()` | How far the predicted waiting times are from those that happened, from 0 to 1. On the data of the fit it is a summary, not a test. |
+
 ## Saving
 
 `model.save(path)` writes what forecasts need and none of the people's records.

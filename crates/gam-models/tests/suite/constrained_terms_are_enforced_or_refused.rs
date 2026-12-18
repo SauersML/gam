@@ -4,7 +4,6 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_problem::BlockRole;
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 use gam_models::fit_orchestration::{
     FitConfig, FitRequest, FitResult, StandardFitResult, fit_from_formula, fit_model, materialize,
@@ -12,14 +11,30 @@ use gam_models::fit_orchestration::{
 use gam_models::inference::formula_validation::validate_formula;
 use gam_models::multinomial::MultinomialFitRequest;
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
+use gam_test_support::rng::TestRng;
+use ndarray::Array1;
 
 const N: usize = 120;
 
+fn encoded(names: &[&str], rows: Vec<Vec<String>>) -> EncodedDataset {
+    let names = names.iter().map(|name| name.to_string()).collect();
+    let rows = rows.into_iter().map(StringRecord::from).collect();
+    encode_recordswith_inferred_schema(names, rows).expect("a table")
+}
+
+fn two_columns(rows: impl Iterator<Item = [f64; 2]>) -> EncodedDataset {
+    encoded(&["x", "y"], rows.map(|row| row.map(|value| value.to_string()).to_vec()).collect())
+}
+
+fn column(data: &EncodedDataset, name: &str) -> Array1<f64> {
+    let at = data.headers.iter().position(|header| header == name).expect("the column");
+    data.values.column(at).to_owned()
+}
+
 /// `y` falls with slope one in `x`, so a nonnegative slope has to end near zero.
 fn table() -> EncodedDataset {
-    let headers = ["x", "z", "y", "binary", "positive", "time", "event", "class"];
-    let mut state = 0xF83_u64;
-    let mut unit = move || ((splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    let mut rng = TestRng::new(0xF83);
+    let mut unit = move || rng.unit();
     let rows = (0..N)
         .map(|row| {
             let x = unit();
@@ -29,14 +44,14 @@ fn table() -> EncodedDataset {
             let binary = u8::from(unit() < 0.3 + 0.4 * x);
             let event = u8::from(unit() < 0.7);
             let class = ["a", "b", "c"][(3.0 * unit()) as usize];
-            let numbers = [x, z, y, f64::from(binary), y.exp(), 1.0 + 9.0 * unit(), f64::from(event)];
+            let time = 1.0 + 9.0 * unit();
+            let numbers = [x, z, y, f64::from(binary), y.exp(), time, f64::from(event)];
             let mut fields = numbers.map(|value| format!("{value:.17e}")).to_vec();
             fields.push(class.to_string());
-            StringRecord::from(fields)
+            fields
         })
         .collect();
-    encode_recordswith_inferred_schema(headers.map(String::from).to_vec(), rows)
-        .expect("encode the fixture")
+    encoded(&["x", "z", "y", "binary", "positive", "time", "event", "class"], rows)
 }
 
 fn family(name: &str) -> FitConfig {
@@ -82,23 +97,19 @@ fn marginal_slope(config: FitConfig) -> FitConfig {
 }
 
 fn assert_refused(data: &EncodedDataset, formula: &str, config: &FitConfig) {
-    let error = match fit_from_formula(formula, data, config) {
-        Err(error) => error.to_string(),
-        Ok(_) => panic!("{formula} was fitted without its constraint"),
+    let Err(error) = fit_from_formula(formula, data, config) else {
+        panic!("{formula} was fitted without its constraint");
     };
+    let error = error.to_string();
     assert!(error.contains("does not support constrained terms"), "{formula}: {error}");
 }
 
 #[test]
 fn the_standard_fit_enforces_the_constraint() {
-    let FitResult::Standard(fit) =
-        fit_from_formula("y ~ nonnegative(x)", &table(), &family("gaussian")).expect("the fit")
-    else {
-        panic!("expected a standard fit");
-    };
+    let fit = standard(&table(), "y ~ nonnegative(x)", "gaussian").fit;
     // The coefficient is the mean of the posterior cut off at zero, so it lies just
     // above the bound: about 0.09^2 for a standard error of 0.09 and a free slope of -1.
-    let slope = fit.fit.beta[1];
+    let slope = fit.beta[1];
     assert!((0.0..0.05).contains(&slope), "slope {slope:e} of a falling response");
 }
 
@@ -107,21 +118,13 @@ fn the_standard_fit_enforces_the_constraint() {
 #[test]
 fn a_bounded_fit_reports_its_deviance_and_its_log_density() {
     let data = table();
-    let column = |name: &str| {
-        let at = data.headers.iter().position(|header| header == name).expect("the column");
-        data.values.column(at).to_vec()
-    };
-    let x = column("x");
+    let x = column(&data, "x");
     for (name, response) in [("gaussian", "y"), ("gamma", "positive"), ("binomial", "binary")] {
         let formula = format!("{response} ~ bounded(x, min=-3, max=4)");
-        let fit = match fit_from_formula(&formula, &data, &family(name)) {
-            Ok(FitResult::Standard(fit)) => fit.fit,
-            Ok(_) => panic!("{formula}: expected a standard fit"),
-            Err(error) => panic!("{formula}: {error}"),
-        };
+        let fit = standard(&data, &formula, name).fit;
         let phi = fit.standard_deviation.powi(2);
         let (mut deviance, mut log_likelihood) = (0.0, 0.0);
-        for (x, y) in x.iter().zip(column(response)) {
+        for (x, y) in x.iter().zip(column(&data, response)) {
             let eta = fit.beta[0] + fit.beta[1] * x;
             let (unit_deviance, log_density) = match name {
                 "gaussian" => {
@@ -135,7 +138,7 @@ fn a_bounded_fit_reports_its_deviance_and_its_log_density() {
                     (2.0 * (ratio - 1.0 - ratio.ln()), log_density)
                 }
                 _ => {
-                    let log_density = if y == 1.0 { -(-eta).exp().ln_1p() } else { -eta.exp().ln_1p() };
+                    let log_density = -(if y == 1.0 { -eta } else { eta }).exp().ln_1p();
                     (-2.0 * log_density, log_density)
                 }
             };
@@ -218,11 +221,7 @@ fn the_place_of_a_bound_beside_a_bounded_coefficient() {
 
     let held = fit(", min=2");
     assert!((2.0..2.1).contains(&held.beta[1]), "the slope {} under min=2", held.beta[1]);
-    let column = |name: &str| {
-        let at = data.headers.iter().position(|header| header == name).expect("the column");
-        data.values.column(at).to_owned()
-    };
-    let rest = column("y") - column("x") * 2.0;
+    let rest = column(&data, "y") - column(&data, "x") * 2.0;
     let spread = rest.std(1.0);
     let ratio = held.standard_deviation / spread;
     assert!((ratio - 1.0).abs() < 0.05, "noise {} of {spread}", held.standard_deviation);
@@ -247,13 +246,9 @@ fn a_shape_holds_beside_a_bounded_coefficient() {
     let data = table();
     let formula = "y ~ s(x, shape=monotone_increasing) + bounded(z, min=-1, max=1)";
     let result = standard(&data, formula, "gaussian");
-    let column = |name: &str| {
-        let at = data.headers.iter().position(|header| header == name).expect("the column");
-        data.values.column(at).to_owned()
-    };
     let beta = &result.fit.beta;
-    let curve = result.design.design.to_dense().dot(beta) - column("z") * beta[1];
-    let x = column("x");
+    let curve = result.design.design.to_dense().dot(beta) - column(&data, "z") * beta[1];
+    let x = column(&data, "x");
     let mut order: Vec<usize> = (0..N).collect();
     order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
     for pair in order.windows(2) {
@@ -268,9 +263,7 @@ fn a_shape_holds_beside_a_bounded_coefficient() {
 #[test]
 fn a_constant_response_beside_a_bounded_coefficient_has_the_slope_zero() {
     let row = |x: i32| [x, 7 * x % 40, 2].map(|value| value.to_string()).to_vec();
-    let rows = (0..40).map(|x| StringRecord::from(row(x)));
-    let headers = ["x", "z", "y"].map(String::from).to_vec();
-    let data = encode_recordswith_inferred_schema(headers, rows.collect()).expect("the fixture");
+    let data = encoded(&["x", "z", "y"], (0..40).map(row).collect());
     let formula = "y ~ nonnegative(x) + bounded(z, min=-1, max=1)";
     let fit = standard(&data, formula, "gaussian").fit;
     assert!((0.0..1e-6).contains(&fit.beta[1]), "the slope {:e} of a constant", fit.beta[1]);
@@ -279,15 +272,8 @@ fn a_constant_response_beside_a_bounded_coefficient_has_the_slope_zero() {
 /// A constant response leaves no dispersion, and without one there is no density to report.
 #[test]
 fn a_bounded_fit_of_a_constant_response_reports_no_density() {
-    let rows = (0..40).map(|row| StringRecord::from(vec![row.to_string(), "2".to_string()]));
-    let headers = ["x", "y"].map(String::from).to_vec();
-    let data = encode_recordswith_inferred_schema(headers, rows.collect()).expect("the fixture");
-    let formula = "y ~ bounded(x, min=-1, max=1)";
-    let fit = match fit_from_formula(formula, &data, &family("gaussian")) {
-        Ok(FitResult::Standard(fit)) => fit.fit,
-        Ok(_) => panic!("{formula}: expected a standard fit"),
-        Err(error) => panic!("{formula}: {error}"),
-    };
+    let data = two_columns((0..40).map(|x| [f64::from(x), 2.0]));
+    let fit = standard(&data, "y ~ bounded(x, min=-1, max=1)", "gaussian").fit;
     let at_the_boundary = fit.standard_deviation == 0.0;
     assert_eq!(fit.reported_log_likelihood().is_none(), at_the_boundary);
     assert!(fit.deviance < 1e-20, "deviance {:e} of a constant response", fit.deviance);
@@ -363,8 +349,8 @@ fn a_location_scale_fit_holds_the_bound() {
     }
 }
 
-/// The curves of several levels are `μ(x) + c·σ(x)`, so what holds for `μ` holds for them only while
-/// `σ` is constant. One level has no `σ`.
+/// The curves of several levels are `μ(x) + c·σ(x)`, so what holds for `μ` holds for them only
+/// while `σ` is constant. One level has no `σ`.
 #[test]
 fn every_expectile_curve_holds_the_bound_or_the_fit_is_refused() {
     let data = table();
@@ -387,17 +373,11 @@ fn every_expectile_curve_holds_the_bound_or_the_fit_is_refused() {
 #[test]
 fn a_bound_is_in_the_units_of_the_response() {
     // Slope 50 on a response with a spread of about 15; the fit runs on `y / spread`.
-    let mut state = 0xF86_u64;
-    let mut unit = move || ((splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-    let rows = (0..200)
-        .map(|row| {
-            let x = f64::from(row) / 199.0;
-            let y = 50.0 * x + 4.0 * (unit() - 0.5);
-            StringRecord::from(vec![x.to_string(), y.to_string()])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(["x", "y"].map(String::from).to_vec(), rows)
-        .expect("encode the fixture");
+    let mut rng = TestRng::new(0xF86);
+    let data = two_columns((0..200).map(|row| {
+        let x = f64::from(row) / 199.0;
+        [x, 50.0 * x + 4.0 * (rng.unit() - 0.5)]
+    }));
     let config = with_noise(family("gaussian"), "1");
     let slope = |formula: &str| coefficients(&data, formula, &config, BlockRole::Location)[1];
     let free = slope("y ~ linear(x, double_penalty=false)");
@@ -410,17 +390,11 @@ fn a_bound_is_in_the_units_of_the_response() {
 #[test]
 fn a_bound_in_the_noise_formula_holds() {
     // The spread doubles from the left end to the right: a log slope of ln 2.
-    let mut state = 0xF84_u64;
-    let mut unit = move || ((splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-    let rows = (0..600)
-        .map(|row| {
-            let x = f64::from(row) / 599.0;
-            let y = x + 0.2 * (1.0 + x) * (unit() + unit() + unit() - 1.5);
-            StringRecord::from(vec![x.to_string(), y.to_string()])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(["x", "y"].map(String::from).to_vec(), rows)
-        .expect("encode the fixture");
+    let mut rng = TestRng::new(0xF84);
+    let data = two_columns((0..600).map(|row| {
+        let x = f64::from(row) / 599.0;
+        [x, x + 0.2 * (1.0 + x) * (rng.unit() + rng.unit() + rng.unit() - 1.5)]
+    }));
     let slope = |noise: &str| {
         let config = with_noise(family("gaussian"), noise);
         coefficients(&data, "y ~ x", &config, BlockRole::Scale)[1]
@@ -435,17 +409,11 @@ fn a_shape_holds_beside_a_noise_formula() {
     // The mean rises to x = 1/2 and falls again, so the shape binds on the right half.
     let n = 400;
     let mean = |i: usize| (std::f64::consts::PI * i as f64 / (n - 1) as f64).sin();
-    let mut state = 0xF85_u64;
-    let mut unit = move || ((splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-    let rows = (0..n)
-        .map(|i| {
-            let x = i as f64 / (n - 1) as f64;
-            let y = mean(i) + 0.1 * (1.0 + x) * (unit() + unit() + unit() - 1.5);
-            StringRecord::from(vec![x.to_string(), y.to_string()])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(["x", "y"].map(String::from).to_vec(), rows)
-        .expect("encode the fixture");
+    let mut rng = TestRng::new(0xF85);
+    let data = two_columns((0..n).map(|i| {
+        let x = i as f64 / (n - 1) as f64;
+        [x, mean(i) + 0.1 * (1.0 + x) * (rng.unit() + rng.unit() + rng.unit() - 1.5)]
+    }));
     let formula = "y ~ s(x, k=12, shape=monotone_increasing)";
     let FitResult::GaussianLocationScale(fit) =
         fit_from_formula(formula, &data, &with_noise(family("gaussian"), "x")).expect("the fit")
@@ -455,7 +423,8 @@ fn a_shape_holds_beside_a_noise_formula() {
     let block = fit.fit.fit.block_by_role(BlockRole::Location).expect("the mean's block");
     let curve = fit.fit.mean_design.design.to_dense().dot(&block.beta).to_vec();
     for (i, step) in curve.windows(2).enumerate() {
-        assert!(step[1] - step[0] >= -1e-6, "the mean falls by {:.2e} at row {i}", step[0] - step[1]);
+        let fall = step[0] - step[1];
+        assert!(fall <= 1e-6, "the mean falls by {fall:.2e} at row {i}");
     }
     let gap = (0..n / 4).map(|i| (curve[i] - mean(i)).abs()).fold(0.0, f64::max);
     assert!(gap < 0.15, "the rising part is off by {gap:.3}");

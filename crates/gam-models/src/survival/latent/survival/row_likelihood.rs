@@ -42,26 +42,13 @@ pub(super) fn primary_axis(index: usize) -> [f64; PRIMARIES] {
     std::array::from_fn(|a| if a == index { 1.0 } else { 0.0 })
 }
 
-/// What of a row its deployment observes.
+/// What of a row is observed.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum LatentOutcome {
     /// The row's survival event itself.
     Survival,
     /// Only that the event came before the exit: `log(1 − eˢ)` of the row's log survival `s`.
     EventByExit,
-}
-
-impl LatentOutcome {
-    /// A binary deployment's row: whether the event came before the exit.
-    pub(super) fn of_binary(event: u8) -> RowResult<Self> {
-        match event {
-            0 => Ok(Self::Survival),
-            1 => Ok(Self::EventByExit),
-            _ => Err(LatentSurvivalError::InvalidDataset {
-                reason: format!("latent-binary requires event targets in {{0,1}}, got {event}"),
-            }),
-        }
-    }
 }
 
 /// One latent row at one point of its primaries.

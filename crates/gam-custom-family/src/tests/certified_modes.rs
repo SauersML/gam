@@ -92,7 +92,7 @@ fn a_saddle_is_left_or_refused_and_never_certified_2627() {
         assert!(
             matches!(
                 state,
-                Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+                Some(gam_problem::InnerConvergenceTerminalState {
                     resolvable_negative_curvature: true,
                     ..
                 })
@@ -143,6 +143,35 @@ fn a_residual_that_never_moves_ends_the_solve_979() {
         assert!((1..=most).contains(&inner.cycles), "{} of {inner_max_cycles}", inner.cycles);
         assert!(inner.kkt_residual.is_none());
     }
+}
+
+/// A solve that no step leaves says what the family found wrong with the last one.
+#[test]
+fn a_solve_that_no_step_leaves_names_the_last_refusal() {
+    #[derive(Clone)]
+    struct OnlyAtItsStart;
+    impl CustomFamily for OnlyAtItsStart {
+        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+            if states[0].beta[0] != 0.0 {
+                return Err("row 7 has a negative rate".to_string());
+            }
+            Ok(FamilyEvaluation {
+                log_likelihood: 0.0,
+                blockworking_sets: vec![exact_newton_block(array![1.0], array![[1.0]])],
+            })
+        }
+    }
+    let inner = inner_blockwise_fit(
+        &OnlyAtItsStart,
+        &[free_block("x", array![0.0])],
+        &[Array1::zeros(0)],
+        &BlockwiseFitOptions::default(),
+        None,
+    )
+    .expect("the last iterate and no error");
+    assert!(!inner.converged);
+    let said = inner.terminal_convergence_state.expect("a reason").to_string();
+    assert!(said.contains("row 7 has a negative rate"), "{said}");
 }
 
 /// `x + y ≥ 1` over two blocks of one coefficient each holds the mode as a row of one block does,

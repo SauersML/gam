@@ -31,6 +31,9 @@ in `covariance_source`. For a band that covers a whole curve at once, see
 narrow at a step or a corner of the curve: see
 [Shape constraints](formulas.md#shape-constrained-smooths).
 
+Counts and yes/no outcomes take single values, and the band for a new observation ends at
+two of them. So by the model it holds at least the share you asked for, and often more.
+
 An upper limit can be `inf`. Under the links `inverse` and `inverse-squared`, the default
 of the inverse Gaussian family, the mean has no upper limit where the interval of the
 linear predictor reaches zero.

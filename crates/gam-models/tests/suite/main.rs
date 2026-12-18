@@ -8,8 +8,6 @@ mod adaptive_basis_resolution_3078;
 #[cfg(test)]
 mod adaptive_growth_certificate_3331;
 #[cfg(test)]
-mod bms_latent_conditional_residual_3016;
-#[cfg(test)]
 mod bms_learned_sigma_finite_law_3059;
 #[cfg(test)]
 mod bms_per_smooth_summary_2997;
@@ -54,9 +52,11 @@ mod multinomial_row_weights_equal_repeated_rows;
 #[cfg(test)]
 mod multinomial_saved_model;
 #[cfg(test)]
-mod multinomial_separation_arming_2612;
+mod multinomial_separation;
 #[cfg(test)]
 mod penguin_species_2612;
+#[cfg(test)]
+mod residual_of_a_score;
 #[cfg(test)]
 mod negbin_theta_joint_certificate_3349;
 #[cfg(test)]

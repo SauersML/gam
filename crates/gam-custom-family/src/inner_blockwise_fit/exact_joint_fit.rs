@@ -493,13 +493,20 @@ struct AcceptedStep {
     decrease: f64,
 }
 
-/// Why a trial step was refused; the index into the terminal rejection counts.
-#[derive(Clone, Copy)]
+/// Why a trial step was refused.
 enum Refusal {
-    Model = 0,
-    Likelihood = 1,
-    Objective = 2,
-    Feasibility = 3,
+    Model,
+    /// The family has no likelihood or no curvature there, and what it says about it.
+    Likelihood(String),
+    Objective,
+    Feasibility,
+}
+
+impl Refusal {
+    fn no_likelihood(error: CustomFamilyError) -> Self {
+        log::debug!("[joint-newton] trial refused: {error}");
+        Self::Likelihood(error.to_string())
+    }
 }
 
 /// The largest magnitude in `values`, NaN when one is NaN.
@@ -865,7 +872,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         Ok(trial.gradient.dot(delta) + prior - rise)
     }
 
-    /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
+    /// Try the step `delta` from `at`, which the family's domain may shorten in place. The `first`
     /// trial of a cycle is usually accepted, so its likelihood is read off a workspace that its
     /// gradient then reads too.
     ///
@@ -883,24 +890,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         search: &mut Search,
         first: bool,
     ) -> Result<Result<Iterate, Refusal>, CustomFamilyError> {
-        // A family barrier it does not state as linear rows. A step of the
-        // face model already satisfies the rows.
-        match compute_joint_feasibility_alpha(self.family, &at.states, &self.ranges, delta) {
-            Ok((fraction, block)) if fraction <= 0.0 => {
-                let stated_as_rows = match block {
-                    Some(b) => self
-                        .family
-                        .block_linear_constraints(&at.states, b, &self.specs[b])?
-                        .is_some(),
-                    None => false,
-                };
-                if !stated_as_rows {
-                    return Ok(Err(Refusal::Feasibility));
-                }
-            }
-            Ok((fraction, _)) if fraction < 1.0 => *delta *= fraction,
-            Ok(_) => {}
-            Err(_) => return Ok(Err(Refusal::Feasibility)),
+        // The step of the face model satisfies the stated rows. Only the family knows a domain
+        // that is none of them.
+        match self.family.max_feasible_joint_step_size(&at.states, delta) {
+            Ok(None) => {}
+            Ok(Some(share)) if share > 0.0 && share <= 1.0 => *delta *= share,
+            Ok(Some(_)) => return Ok(Err(Refusal::Feasibility)),
+            Err(error) => return Ok(Err(Refusal::no_likelihood(error.into()))),
         }
         let length = model.length(delta);
         // No step is feasible too, so the model rises along its own step only by what the rounding
@@ -952,7 +948,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         {
             match JeffreysInformation::at(self.family, &states, self.specs, basis) {
                 Ok(found) => information = found,
-                Err(_) => return Ok(Err(Refusal::Likelihood)),
+                Err(error) => return Ok(Err(Refusal::no_likelihood(error))),
             }
         }
 
@@ -965,13 +961,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
                 .max(if by_slopes { half_digits } else { 0.0 });
         let evaluated =
             self.trial_log_likelihood(&states, highest - without_likelihood.value, first);
-        let refuse = |error: CustomFamilyError| {
-            log::debug!("[joint-newton] trial refused: {error}");
-            Ok(Err(Refusal::Likelihood))
-        };
         let (log_likelihood, workspace) = match evaluated {
             Ok(evaluated) => evaluated,
-            Err(error) => return refuse(error),
+            Err(error) => return Ok(Err(Refusal::no_likelihood(error))),
         };
         let knows_term = self.jeffreys_basis.is_none() || at.information.is_some();
         if knows_term && !by_slopes {
@@ -1013,13 +1005,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
                 if error.is_trial_point_infeasible()
                     || matches!(error, CustomFamilyError::NumericalFailure { .. }) =>
             {
-                return refuse(error);
+                return Ok(Err(Refusal::no_likelihood(error)));
             }
             Err(error) => return Err(error),
         };
         match self.with_curvature(trial, hessian) {
             Ok(trial) => judge(trial),
-            Err(error) => refuse(error),
+            Err(error) => Ok(Err(Refusal::no_likelihood(error))),
         }
     }
 
@@ -1275,7 +1267,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             best_residual = residual;
             best_residual_cycle = cycle;
         }
-        terminal = Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+        terminal = Some(gam_problem::InnerConvergenceTerminalState {
             cycle,
             stationarity_residual: residual,
             residual_tol,
@@ -1381,14 +1373,20 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             let whole = spectrum.identified_step_length();
             search.radius = search.radius.max(whole).min(JOINT_TRUST_RADIUS_CEILING);
         }
-        let mut refusals = [0usize; 4];
+        let (mut refusals, mut no_likelihood) = ([0usize; 4], None);
         let accepted = loop {
             let mut delta = step_within(search.radius)?;
             let first = refusals == [0; 4];
             let walls = constraints.as_ref();
             match problem.try_step(&at, &model, walls, &mut delta, &mut search, first)? {
                 Ok(next) => break Some((next, inf_norm(&delta))),
-                Err(refusal) => refusals[refusal as usize] += 1,
+                Err(Refusal::Model) => refusals[0] += 1,
+                Err(Refusal::Likelihood(why)) => {
+                    refusals[1] += 1;
+                    no_likelihood = Some(why);
+                }
+                Err(Refusal::Objective) => refusals[2] += 1,
+                Err(Refusal::Feasibility) => refusals[3] += 1,
             }
             if search.radius <= JOINT_TRUST_RADIUS_FLOOR {
                 break None;
@@ -1405,6 +1403,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             reason = Reason::FullyRejectedAtTrustRegionFloor {
                 joint_trust_radius: search.radius,
                 rejection_counts: refusals,
+                no_likelihood,
             };
             break;
         };
@@ -1417,14 +1416,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         at = next;
     }
 
-    if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
-        resolvable_negative_curvature,
-        termination_reason,
-        ..
-    }) = terminal.as_mut()
-    {
-        *resolvable_negative_curvature = saddle;
-        *termination_reason = reason;
+    if let Some(terminal) = terminal.as_mut() {
+        terminal.resolvable_negative_curvature = saddle;
+        terminal.termination_reason = reason;
     }
     log::debug!(
         "[joint-newton] terminal converged={} cycles={cycles}/{inner_max_cycles} \

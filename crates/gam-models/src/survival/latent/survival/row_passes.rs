@@ -1,9 +1,8 @@
-//! The latent families as rows of the shared walks over a likelihood ([`Channels`]), written once
-//! for the survival and the binary deployment.
+//! The latent family as rows of the shared walks over a likelihood ([`Channels`]).
 //!
-//! A deployment says where its rows stand and which time designs move their primaries
-//! `(q_entry, q_exit, q̇_exit, q_right, μ, ln σ)` ([`LatentRowFamily`]). A row adds a [`LatentRow`] to
-//! the loss, and the walks turn that into everything the solver asks for.
+//! The family says where its rows stand and which time designs move their primaries
+//! `(q_entry, q_exit, q̇_exit, q_right, μ, ln σ)`. A row adds a [`LatentRow`] to the loss, and the
+//! walks turn that into everything the solver asks for.
 
 use super::*;
 use crate::gamlss::SharedDesign;
@@ -58,44 +57,62 @@ impl RowLoss<PRIMARIES> for LatentRow<'_> {
     }
 }
 
-/// A latent family as its rows.
-pub(super) trait LatentRowFamily: Sync {
-    /// The deployment's name in refusals.
-    const LABEL: &'static str;
-
-    fn row_weights(&self) -> &Array1<f64>;
-    fn mean_design(&self) -> &DesignMatrix;
+impl LatentSurvivalFamily {
     /// The time designs of `q_entry`, `q_exit`, `q̇_exit` and `q_right`. No coefficient moves a
-    /// primary without one.
-    fn time_designs(&self) -> [Option<&Arc<Array2<f64>>>; 4];
-    /// Whether `ln σ` is a coefficient.
-    fn estimates_sigma(&self) -> bool;
+    /// primary without one, and whether an event came before the exit depends on the first two alone.
+    pub(super) fn time_designs(&self) -> [Option<&Arc<Array2<f64>>>; 4] {
+        let sees_times = self.response == LatentResponse::EventTime;
+        [
+            Some(&self.x_time_entry),
+            Some(&self.x_time_exit),
+            sees_times.then_some(&self.x_time_derivative_exit),
+            sees_times.then_some(&self.x_time_right),
+        ]
+    }
+
     /// The rows at `block_states`, by index.
     fn rows_at<'a>(
         &'a self,
         block_states: &'a [ParameterBlockState],
-    ) -> RowResult<impl Fn(usize) -> RowResult<LatentRowPoint<'a>> + Sync>;
+    ) -> RowResult<impl Fn(usize) -> RowResult<LatentRowPoint<'a>> + Sync> {
+        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
+        let q_right = self.time_q_right(block_states)?;
+        let sigma = self.latent_sd(block_states)?;
+        Ok(move |row: usize| {
+            self.row_point(
+                row,
+                LatentSurvivalPrimaryPoint {
+                    q_entry: q_entry[row],
+                    q_exit: q_exit[row],
+                    qdot_exit: qdot_exit[row],
+                    q_right: q_right[row],
+                    mu: mu[row],
+                    sigma,
+                },
+            )
+        })
+    }
 
-    fn joint_slices(&self) -> LatentSurvivalJointSlices {
-        let time_end = self.time_designs().into_iter().flatten().next().map_or(0, |x| x.ncols());
-        let mean_end = time_end + self.mean_design().ncols();
+    pub(super) fn joint_slices(&self) -> LatentSurvivalJointSlices {
+        let time_end = self.x_time_exit.ncols();
+        let mean_end = time_end + self.x_mean.ncols();
         LatentSurvivalJointSlices {
             time: 0..time_end,
             mean: time_end..mean_end,
-            log_sigma: self.estimates_sigma().then_some(mean_end..mean_end + 1),
+            log_sigma: self.latent_sd_fixed.is_none().then_some(mean_end..mean_end + 1),
         }
     }
 
     /// The design of every primary.
     fn channels(&self) -> Channels {
         let slices = self.joint_slices();
-        let rows = self.row_weights().len();
+        let rows = self.weights.len();
         let time = self.time_designs().map(|design| match design {
             Some(design) => SharedDesign::new(design.clone()),
             None => SharedDesign::new(Array2::<f64>::zeros((rows, 0))),
         });
         let time = time.into_iter().map(|design| (slices.time.start, design));
-        let mean = (slices.mean.start, SharedDesign::new(self.mean_design()));
+        let mean = (slices.mean.start, SharedDesign::new(&self.x_mean));
         let log_sigma = slices
             .log_sigma
             .map(|range| (range.start, SharedDesign::new(Array2::<f64>::ones((rows, 1)))));
@@ -109,19 +126,18 @@ pub(super) trait LatentRowFamily: Sync {
         block_states: &'a [ParameterBlockState],
         terms: impl Fn(usize) -> LatentTerms + Sync,
     ) -> RowResult<Vec<LatentRow<'a>>> {
-        let weights =
-            ValidatedLikelihoodWeights::new(self.row_weights(), &format!("latent-{}", Self::LABEL))?;
+        let weights = ValidatedLikelihoodWeights::new(&self.weights, self.response.name())?;
         let row_at = self.rows_at(block_states)?;
         let row = |row: usize| -> RowResult<LatentRow<'a>> {
             let weight = weights.at(row);
             let likelihood = if weight == 0.0 { None } else { Some((weight, row_at(row)?)) };
             Ok(LatentRow { likelihood, terms: terms(row) })
         };
-        (0..self.row_weights().len()).into_par_iter().map(row).collect()
+        (0..self.weights.len()).into_par_iter().map(row).collect()
     }
 
     /// That loss in the coefficients.
-    fn loss<'a>(
+    pub(super) fn loss<'a>(
         &'a self,
         block_states: &'a [ParameterBlockState],
         terms: impl Fn(usize) -> LatentTerms + Sync,
@@ -130,7 +146,7 @@ pub(super) trait LatentRowFamily: Sync {
     }
 
     /// The value, the gradient and the Hessian of that loss, from one evaluation of every row.
-    fn loss_to_second_order(
+    pub(super) fn loss_to_second_order(
         &self,
         block_states: &[ParameterBlockState],
         terms: impl Fn(usize) -> LatentTerms + Sync,
@@ -140,7 +156,7 @@ pub(super) trait LatentRowFamily: Sync {
     }
 
     /// The negative log-likelihood in the coefficients.
-    fn negative_log_likelihood<'a>(
+    pub(super) fn negative_log_likelihood<'a>(
         &'a self,
         block_states: &'a [ParameterBlockState],
     ) -> Result<PointRows<PRIMARIES, LatentRow<'a>>, String> {
@@ -151,12 +167,15 @@ pub(super) trait LatentRowFamily: Sync {
     /// is the same expression, and both add the rows up in pairs, so the two agree in every bit. The
     /// joint-Newton accept test depends on that: it compares this at a trial point with that at the
     /// base point (#2714).
-    fn summed_log_likelihood(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
+    pub(super) fn summed_log_likelihood(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<f64, String> {
         self.sum_of(&self.loss_rows(block_states, |_| smallvec![SmallVec::new()])?)
     }
 
     /// The log-likelihood and its gradient, from one evaluation of every row.
-    fn log_likelihood_and_gradient(
+    pub(super) fn log_likelihood_and_gradient(
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<(f64, Array1<f64>), String> {
@@ -177,12 +196,13 @@ pub(super) trait LatentRowFamily: Sync {
         if log_likelihood.is_finite() {
             Ok(log_likelihood)
         } else {
-            Err(format!("latent {} log-likelihood is not finite: {log_likelihood}", Self::LABEL))
+            let name = self.response.name();
+            Err(format!("{name} log-likelihood is not finite: {log_likelihood}"))
         }
     }
 
     /// The log-likelihood, its gradient and the observed information.
-    fn evaluate_exact_newton_joint_dense(
+    pub(super) fn evaluate_exact_newton_joint_dense(
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
@@ -193,7 +213,7 @@ pub(super) trait LatentRowFamily: Sync {
 
     /// The working sets of the blocks: the block diagonal of
     /// [`Self::evaluate_exact_newton_joint_dense`].
-    fn evaluate_blocks(
+    pub(super) fn evaluate_blocks(
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<FamilyEvaluation, String> {
@@ -216,7 +236,7 @@ pub(super) trait LatentRowFamily: Sync {
 
     /// The information of the Jeffreys term, for derivatives along up to `directions` coefficient
     /// directions: the observed one.
-    fn jeffreys_information<'a>(
+    pub(super) fn jeffreys_information<'a>(
         &'a self,
         block_states: &'a [ParameterBlockState],
         specs: &[ParameterBlockSpec],
@@ -227,109 +247,5 @@ pub(super) trait LatentRowFamily: Sync {
             return Err("the row ends at its fifth derivative".to_string());
         }
         self.negative_log_likelihood(block_states)
-    }
-}
-
-impl LatentRowFamily for LatentSurvivalFamily {
-    const LABEL: &'static str = "survival";
-
-    fn row_weights(&self) -> &Array1<f64> {
-        &self.weights
-    }
-
-    fn mean_design(&self) -> &DesignMatrix {
-        &self.x_mean
-    }
-
-    fn time_designs(&self) -> [Option<&Arc<Array2<f64>>>; 4] {
-        [
-            Some(&self.x_time_entry),
-            Some(&self.x_time_exit),
-            Some(&self.x_time_derivative_exit),
-            Some(&self.x_time_right),
-        ]
-    }
-
-    fn estimates_sigma(&self) -> bool {
-        self.latent_sd_fixed.is_none()
-    }
-
-    fn rows_at<'a>(
-        &'a self,
-        block_states: &'a [ParameterBlockState],
-    ) -> RowResult<impl Fn(usize) -> RowResult<LatentRowPoint<'a>> + Sync> {
-        let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
-        let q_right = self.time_q_right(block_states)?;
-        let sigma = self.latent_sd(block_states)?;
-        Ok(move |row_idx: usize| {
-            let point = LatentSurvivalPrimaryPoint {
-                q_entry: q_entry[row_idx],
-                q_exit: q_exit[row_idx],
-                qdot_exit: qdot_exit[row_idx],
-                q_right: q_right[row_idx],
-                mu: mu[row_idx],
-                sigma,
-            };
-            Ok(LatentRowPoint {
-                kernels: self.kernels.row(row_idx),
-                row: self.build_row_at(
-                    row_idx,
-                    point.q_entry,
-                    point.q_exit,
-                    point.qdot_exit,
-                    point.q_right,
-                )?,
-                point,
-                estimates_sigma: self.estimates_sigma(),
-                outcome: LatentOutcome::Survival,
-            })
-        })
-    }
-}
-
-/// The binary deployment reads the survival row at `q̇_exit = 1` as right-censored: an event is
-/// `ln(1 − e^s)` and a non-event `s` of the row's log-survival `s`. It holds σ fixed and has no
-/// interval bound, so only the entry and the exit design move a row.
-impl LatentRowFamily for LatentBinaryFamily {
-    const LABEL: &'static str = "binary";
-
-    fn row_weights(&self) -> &Array1<f64> {
-        &self.weights
-    }
-
-    fn mean_design(&self) -> &DesignMatrix {
-        &self.x_mean
-    }
-
-    fn time_designs(&self) -> [Option<&Arc<Array2<f64>>>; 4] {
-        [Some(&self.x_time_entry), Some(&self.x_time_exit), None, None]
-    }
-
-    fn estimates_sigma(&self) -> bool {
-        false
-    }
-
-    fn rows_at<'a>(
-        &'a self,
-        block_states: &'a [ParameterBlockState],
-    ) -> RowResult<impl Fn(usize) -> RowResult<LatentRowPoint<'a>> + Sync> {
-        let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
-        Ok(move |row_idx: usize| {
-            let point = LatentSurvivalPrimaryPoint {
-                q_entry: q_entry[row_idx],
-                q_exit: q_exit[row_idx],
-                qdot_exit: 1.0,
-                q_right: q_exit[row_idx],
-                mu: mu[row_idx],
-                sigma: self.latent_sd,
-            };
-            Ok(LatentRowPoint {
-                kernels: self.kernels.row(row_idx),
-                row: self.build_right_censored_row_at(row_idx, point.q_entry, point.q_exit)?,
-                point,
-                estimates_sigma: false,
-                outcome: LatentOutcome::of_binary(self.event_target[row_idx])?,
-            })
-        })
     }
 }

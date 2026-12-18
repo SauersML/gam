@@ -253,10 +253,6 @@ impl PyEventHistoryModel {
         self.fit.atom_log_lambdas.clone()
     }
 
-    fn time_scale(&self) -> f64 {
-        self.fit.time_scale
-    }
-
     fn log_likelihood(&self) -> f64 {
         self.fit.fit.log_likelihood
     }

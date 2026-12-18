@@ -219,7 +219,8 @@ impl Response {
     /// The name and the p-value of each term, or why there is no fit. The slope of the line is
     /// `0.3 size`, and the effects of the groups have the spread `size`.
     fn p_values(&self, rep: u64, size: f64) -> Result<Vec<(&'static str, f64)>, String> {
-        let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + rep);
+        let seed = 0x5A17_3051_0000 + rep;
+        let mut rng = StdRng::seed_from_u64(seed);
         let effects: [f64; 20] = std::array::from_fn(|_| normal(size, &mut rng));
         let rows: Vec<[f64; 5]> = (0..200)
             .map(|row| {
@@ -234,7 +235,7 @@ impl Response {
         let noise_formula = self.noise.map(str::to_string);
         let config = FitConfig { noise_formula, ..config(self.family) };
         let fit = fit_from_formula("y ~ s(x1) + s(x2) + x3 + group(g)", &data, &config)
-            .map_err(|error| format!("table {rep}: {error:?}"))?;
+            .map_err(|error| format!("seed {seed:#x}: {error:?}"))?;
 
         let start = SummaryBlockOffset::default();
         let (lines, smooths, of_the_noise) = match &fit {
@@ -279,14 +280,20 @@ impl Response {
     }
 
     /// The p-values of each term without an effect are uniform, and those of all of them reject as
-    /// often as they should together. At most `refused` of the `fits` may be refused: those have no
-    /// p-value, and many of them would leave a selected sample.
+    /// often as they should together.
+    ///
+    /// A refused fit is a fault of gam's, and each is printed. Up to `refused` of the `fits` do not
+    /// end the test, so that the p-values of the others are still looked at.
     fn assert_no_effect_is_uniform(&self, fits: u64, refused: usize) {
         let family = self.family;
         let (found, refusals): (Vec<_>, Vec<_>) =
             replicate(fits, |rep| self.p_values(rep, 0.0)).into_iter().partition(Result::is_ok);
-        println!("{family}: {} of {fits} fits are refused", refusals.len());
-        assert!(refusals.len() <= refused, "{family}: {refusals:?}");
+        let noise = self.noise.unwrap_or("none");
+        println!("{family}, noise {noise}: {} of {fits} fits are refused", refusals.len());
+        for error in refusals.iter().filter_map(|fit| fit.as_ref().err()) {
+            println!("refused, {family}, noise {noise}, {error}");
+        }
+        assert!(refusals.len() <= refused, "{family}, noise {noise}: too many fits are refused");
         let found: Vec<Vec<(&str, f64)>> = found.into_iter().flatten().collect();
         let term = |index: usize| -> Vec<f64> { found.iter().map(|fit| fit[index].1).collect() };
         assert_found(&format!("{family}, s(x1)"), &term(0));
