@@ -71,10 +71,6 @@ pub fn select_centers_by_strategy(
         CenterStrategy::FarthestPoint { num_centers } => {
             select_thin_plate_knots(data, *num_centers)
         }
-        CenterStrategy::KMeans {
-            num_centers,
-            max_iter,
-        } => select_kmeans_centers(data, *num_centers, *max_iter),
         CenterStrategy::UniformGrid { points_per_dim } => {
             select_uniform_grid_centers(data, *points_per_dim)
         }
@@ -420,41 +416,27 @@ fn bspline_identifiability_transform(
     degree: usize,
     identifiability: &BSplineIdentifiability,
 ) -> Result<Option<Array2<f64>>, BasisError> {
-    let n = basis.nrows();
-    let or_ones = |weights: &Option<Array1<f64>>| match weights {
-        Some(weights) if weights.len() != n => Err(BasisError::WeightsDimensionMismatch {
-            expected: n,
-            found: weights.len(),
-        }),
-        Some(weights) => Ok(weights.clone()),
-        None => Ok(Array1::ones(n)),
-    };
     Ok(match identifiability {
         BSplineIdentifiability::None => None,
-        BSplineIdentifiability::WeightedSumToZero { weights } => Some(sum_to_zero_transform(
-            &basis.apply_transpose(&or_ones(weights)?),
-        )?),
+        BSplineIdentifiability::WeightedSumToZero { weights } => {
+            let n = basis.nrows();
+            let sums = match weights {
+                Some(weights) if weights.len() != n => {
+                    return Err(BasisError::WeightsDimensionMismatch {
+                        expected: n,
+                        found: weights.len(),
+                    });
+                }
+                Some(weights) => basis.apply_transpose(weights),
+                None => basis.apply_transpose(&Array1::ones(n)),
+            };
+            Some(sum_to_zero_transform(&sums)?)
+        }
         BSplineIdentifiability::RemoveLinearTrend => Some(compute_geometric_constraint_transform(
             knots,
             degree,
             basis.chart(),
         )?),
-        BSplineIdentifiability::OrthogonalToDesignColumns { columns, weights } => {
-            if columns.nrows() != n {
-                return Err(BasisError::ConstraintMatrixRowMismatch {
-                    basisrows: n,
-                    constraintrows: columns.nrows(),
-                });
-            }
-            if columns.ncols() == 0 {
-                return Ok(Some(Array2::eye(basis.ncols())));
-            }
-            let weighted = columns * &or_ones(weights)?.insert_axis(Axis(1));
-            Some(orthogonality_transform_from_cross_and_gram(
-                &basis.cross(weighted.view()),
-                &basis.gram(None),
-            )?)
-        }
         BSplineIdentifiability::FrozenTransform { transform } => Some(transform.clone()),
     })
 }
