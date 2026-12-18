@@ -1,6 +1,7 @@
 //! Tests for the survival marginal-slope family.
 
 use super::*;
+use super::test_support::{rigid_family, varied_family};
 use crate::custom_family::CustomFamily;
 use approx::assert_relative_eq;
 use gam_linalg::matrix::DenseDesignMatrix;
@@ -22,10 +23,6 @@ fn empty_termspec() -> TermCollectionSpec {
         smooth_terms: vec![],
         level: Default::default(),
     }
-}
-
-fn unit_score_covariance() -> ScoreCovarianceField {
-    ScoreCovarianceField::pooled(MarginalSlopeCovariance::diagonal(array![1.0]).unwrap())
 }
 
 fn base_time_block() -> TimeBlockInput {
@@ -515,16 +512,10 @@ fn oracle_rigid_family(
     // Strictly positive derivative-exit design so qd1 > 0 (monotone).
     let design_deriv = Array2::from_shape_fn((n, 1), |(r, _)| 1.2 + 0.21 * (r as f64).abs().sqrt());
     SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n,
-        entry_at_origin: Arc::new(Array1::from_elem(n, false)),
         event: Arc::new(Array1::from(event.to_vec())),
         weights: Arc::new(Array1::from(weights.to_vec())),
         z: Arc::new(z_col),
-        score_covariance: unit_score_covariance(),
         gaussian_frailty_sd,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
         derivative_guard: 1e-8,
         design_entry: DesignMatrix::from(design_entry),
         design_exit: DesignMatrix::from(design_exit),
@@ -532,15 +523,7 @@ fn oracle_rigid_family(
         offset_entry: Arc::new(Array1::from_shape_fn(n, |r| 0.05 * (r as f64) - 0.2)),
         offset_exit: Arc::new(Array1::from_shape_fn(n, |r| 0.15 - 0.03 * (r as f64))),
         derivative_offset_exit: Arc::new(Array1::from_elem(n, 0.0)),
-        marginal_design: DesignMatrix::from(Array2::zeros((n, 0))),
-        slope_layout: (DesignMatrix::from(Array2::zeros((n, 0)))).into(),
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        ..rigid_family(n)
     }
 }
 
@@ -561,16 +544,9 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
     let slope = Array1::from_shape_fn(n, |i| 0.4 - 0.15 * i as f64);
     let family = |sigma: f64| SurvivalMarginalSlopeFamily {
         jeffreys_armed: false,
-        latent_law: None,
-        n,
-        entry_at_origin: Arc::new(Array1::from_elem(n, false)),
         event: Arc::new(Array1::from_shape_fn(n, |i| (i % 2) as f64)),
-        weights: Arc::new(Array1::ones(n)),
         z: Arc::new(Array1::from_shape_fn(n, |i| -1.0 + 0.4 * i as f64).insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
         gaussian_frailty_sd: Some(sigma),
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
         design_entry: DesignMatrix::from(Array2::zeros((n, 1))),
         design_exit: DesignMatrix::from(Array2::zeros((n, 1))),
         design_derivative_exit: DesignMatrix::from(Array2::ones((n, 1))),
@@ -578,14 +554,8 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
         offset_exit: Arc::new(Array1::from_shape_fn(n, |i| 0.1 + 0.1 * i as f64)),
         derivative_offset_exit: Arc::new(Array1::from_elem(n, 0.9)),
         marginal_design: DesignMatrix::from(marginal_design.clone()),
-        slope_layout: (DesignMatrix::from(Array2::ones((n, 1)))).into(),
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        slope_layout: DesignMatrix::from(Array2::ones((n, 1))).into(),
+        ..rigid_family(n)
     };
     let states = |slope: &Array1<f64>| {
         vec![
@@ -631,43 +601,13 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
 #[test]
 fn censored_rows_still_reject_invalid_time_derivative() {
     let family = SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n: 1,
-        entry_at_origin: Arc::new(Array1::from_elem(1, false)),
         event: Arc::new(array![0.0]),
-        weights: Arc::new(array![1.0]),
-        z: Arc::new(array![0.0].insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
         derivative_guard: 1e-4,
-        design_entry: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((1, 1)),
-        )),
-        design_exit: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((1, 1)),
-        )),
-        design_derivative_exit: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::ones((1, 1)),
-        )),
-        offset_entry: Arc::new(Array1::zeros(1)),
-        offset_exit: Arc::new(Array1::zeros(1)),
+        design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
+        design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
+        design_derivative_exit: DesignMatrix::from(Array2::ones((1, 1))),
         derivative_offset_exit: Arc::new(Array1::from_elem(1, 1e-6)),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((1, 0)),
-        )),
-        slope_layout: (DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((1, 0)),
-        )))
-        .into(),
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        ..rigid_family(1)
     };
     let block_states = vec![
         ParameterBlockState {
@@ -691,61 +631,6 @@ fn censored_rows_still_reject_invalid_time_derivative() {
         err.contains("monotonicity violated at row 0"),
         "unexpected error: {err}"
     );
-}
-
-/// Multi-row test family with non-empty marginal/slope designs but no
-/// score_warp / link_dev / time_wiggle.
-fn make_block_psi_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
-    let event: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 5) as f64 * 0.1));
-    let z: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -1.0 + 2.0 * (((i * 17 + 5) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let offset_entry: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -0.4 + 0.7 * (((i * 11 + 3) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let offset_exit: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| 0.1 + 0.6 * (((i * 19 + 7) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let derivative_offset_exit: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + 0.05 * ((i * 23 + 1) % 3) as f64));
-    // Single-column marginal/slope designs with row-varying entries.
-    let marginal_design = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.3 + 0.4 * (((i * 29 + 11) % n) as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.2 + 0.5 * (((i * 37 + 9) % n) as f64) / (n as f64)
-    });
-    SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n,
-        entry_at_origin: Arc::new(Array1::from_elem(n, false)),
-        event: Arc::new(event),
-        weights: Arc::new(weights),
-        z: Arc::new(z.insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
-        design_entry: DesignMatrix::from(Array2::zeros((n, 0))),
-        design_exit: DesignMatrix::from(Array2::zeros((n, 0))),
-        design_derivative_exit: DesignMatrix::from(Array2::zeros((n, 0))),
-        offset_entry: Arc::new(offset_entry),
-        offset_exit: Arc::new(offset_exit),
-        derivative_offset_exit: Arc::new(derivative_offset_exit),
-        marginal_design: DesignMatrix::from(marginal_design),
-        slope_layout: (DesignMatrix::from(slope_design)).into(),
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
-    }
 }
 
 fn block_psi_test_block_states(
@@ -778,134 +663,19 @@ fn block_psi_test_block_states(
     ]
 }
 
-fn make_flex_no_wiggle_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
-    let score_runtime = test_deviation_runtime();
-    let event: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 5) as f64 * 0.1));
-    let z: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -1.0 + 2.0 * (((i * 17 + 5) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let offset_entry: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -0.4 + 0.7 * (((i * 11 + 3) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let offset_exit: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| 0.1 + 0.6 * (((i * 19 + 7) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let derivative_offset_exit: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + 0.05 * ((i * 23 + 1) % 3) as f64));
-    let marginal_design = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.3 + 0.4 * (((i * 29 + 11) % n) as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.2 + 0.5 * (((i * 37 + 9) % n) as f64) / (n as f64)
-    });
-    SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n,
-        entry_at_origin: Arc::new(Array1::from_elem(n, false)),
-        event: Arc::new(event),
-        weights: Arc::new(weights),
-        z: Arc::new(z.insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
-        design_entry: DesignMatrix::from(Array2::zeros((n, 0))),
-        design_exit: DesignMatrix::from(Array2::zeros((n, 0))),
-        design_derivative_exit: DesignMatrix::from(Array2::zeros((n, 0))),
-        offset_entry: Arc::new(offset_entry),
-        offset_exit: Arc::new(offset_exit),
-        derivative_offset_exit: Arc::new(derivative_offset_exit),
-        marginal_design: DesignMatrix::from(marginal_design),
-        slope_layout: (DesignMatrix::from(slope_design)).into(),
-        score_warp: Some(score_runtime),
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
-    }
-}
-
-fn flex_no_wiggle_test_block_states(
-    family: &SurvivalMarginalSlopeFamily,
-) -> Vec<ParameterBlockState> {
-    let n = family.n;
-    let m_design = family.marginal_design.to_dense().to_owned();
-    let g_design = family
-        .slope_layout
-        .coefficient_design()
-        .to_dense()
-        .to_owned();
-    let m_beta = 0.15_f64;
-    let g_beta = 0.25_f64;
-    let m_eta = m_design.dot(&array![m_beta]);
-    let g_eta = g_design.dot(&array![g_beta]);
-    let score_dim = family
-        .score_warp
-        .as_ref()
-        .map(|w| w.basis_dim())
-        .unwrap_or(0);
-    vec![
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: Array1::zeros(n),
-        },
-        ParameterBlockState {
-            beta: array![m_beta],
-            eta: m_eta,
-        },
-        ParameterBlockState {
-            beta: array![g_beta],
-            eta: g_eta,
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(score_dim),
-            eta: Array1::zeros(n),
-        },
-    ]
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Independent fourth-contraction finite-difference fixtures.
-// ────────────────────────────────────────────────────────────────────
-
 /// Build a one-row time-block family whose single derivative-design row has
 /// the given coefficient and offset, so we can drive
 /// `validate_time_qd1_feasible` with a controlled raw `qd1` and constraint
-/// row scaling. Mirrors the field layout of the other in-module fixtures.
+/// row scaling.
 fn make_time_guard_family(deriv_coeff: f64, deriv_offset: f64) -> SurvivalMarginalSlopeFamily {
     SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n: 1,
-        entry_at_origin: Arc::new(Array1::from_elem(1, false)),
-        event: Arc::new(array![1.0]),
-        weights: Arc::new(array![1.0]),
-        z: Arc::new(array![0.0].insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
         design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
         design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
         design_derivative_exit: DesignMatrix::from(array![[deriv_coeff]]),
-        offset_entry: Arc::new(array![0.0]),
-        offset_exit: Arc::new(array![0.0]),
         derivative_offset_exit: Arc::new(array![deriv_offset]),
         marginal_design: DesignMatrix::from(Array2::zeros((1, 1))),
-        slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        slope_layout: DesignMatrix::from(array![[1.0]]).into(),
+        ..rigid_family(1)
     }
 }
 
@@ -1057,10 +827,6 @@ fn make_timewiggle_test_family(
         DesignMatrix::from(design)
     };
 
-    let event: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 5) as f64 * 0.1));
     let offset_entry: Array1<f64> = Array1::from_iter((0..n).map(|i| -0.30 + 0.11 * i as f64));
     let offset_exit: Array1<f64> = Array1::from_iter((0..n).map(|i| 0.15 + 0.09 * i as f64));
     // qd1 must stay well above the derivative guard at every perturbed beta.
@@ -1070,17 +836,8 @@ fn make_timewiggle_test_family(
         Array2::from_shape_fn((n, p_m), |(row, col)| 0.2 + 0.1 * (row + col) as f64 * 0.25);
 
     SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n,
-        entry_at_origin: Arc::new(Array1::from_elem(n, false)),
-        event: Arc::new(event),
-        weights: Arc::new(weights),
         z: Arc::new(z),
         score_covariance: covariance.into(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
         design_entry: padded(0.30, 0.10),
         design_exit: padded(0.55, 0.15),
         design_derivative_exit: padded(0.45, 0.05),
@@ -1089,13 +846,10 @@ fn make_timewiggle_test_family(
         derivative_offset_exit: Arc::new(derivative_offset_exit),
         marginal_design: DesignMatrix::from(marginal_design),
         slope_layout,
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
         time_wiggle_knots: Some(timewiggle_test_knots()),
         time_wiggle_degree: Some(TIMEWIGGLE_TEST_DEGREE),
         time_wiggle_ncols: TIMEWIGGLE_TEST_NCOLS,
-        intercept_warm_starts: None,
+        ..varied_family(n)
     }
 }
 
@@ -1353,7 +1107,7 @@ fn check_score_sensitivity(flexible: bool) {
     };
     let width = 2 + deviations.iter().map(|runtime| runtime.basis_dim()).sum::<usize>();
     let at = |scores: &Array1<f64>| {
-        let mut family = make_block_psi_test_family(n);
+        let mut family = varied_family(n);
         family.score_warp = deviations.first().cloned();
         family.link_dev = deviations.last().cloned();
         family.z = Arc::new(scores.clone().insert_axis(Axis(1)));
@@ -1380,7 +1134,7 @@ fn check_score_sensitivity(flexible: bool) {
         let composition = family.row_composition(&states).expect("composition");
         composition.joint_gradient().expect("gradient").1
     };
-    let scores = make_block_psi_test_family(n).z.column(0).mapv(|z| (1.3 * z).exp() - 1.2);
+    let scores = varied_family(n).z.column(0).mapv(|z| (1.3 * z).exp() - 1.2);
     let (family, states, build) = at(&scores);
     let (sensitivity, influence) = family
         .score_zeta_sensitivity(&states, width, Some(&build))
@@ -1617,32 +1371,17 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let gv = 0.4_f64;
     let make_family = |cache: Option<Arc<SurvivalInterceptWarmStartCache>>| {
         SurvivalMarginalSlopeFamily {
-            jeffreys_armed: true,
-            latent_law: None,
-            n: 1,
-            entry_at_origin: Arc::new(Array1::from_elem(1, false)),
-            event: Arc::new(array![1.0]),
-            weights: Arc::new(array![1.0]),
             z: Arc::new(array![0.3].insert_axis(Axis(1))),
-            score_covariance: unit_score_covariance(),
-            gaussian_frailty_sd: None,
-            family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-            derivative_guard: 1e-6,
             design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
             design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
             design_derivative_exit: DesignMatrix::from(Array2::zeros((1, 1))),
             offset_entry: Arc::new(array![q0v]),
             offset_exit: Arc::new(array![q1v]),
             derivative_offset_exit: Arc::new(array![qd1v]),
-            marginal_design: DesignMatrix::from(Array2::zeros((1, 0))),
-            slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            time_linear_constraints: None,
-            time_wiggle_knots: None,
-            time_wiggle_degree: None,
-            time_wiggle_ncols: 0,
             intercept_warm_starts: cache,
+            ..rigid_family(1)
         }
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
@@ -1714,8 +1453,15 @@ fn normal_quantile_law(m: usize) -> crate::bms::EmpiricalZGrid {
 /// and without flex coefficients the program's residual is the rigid closed form's.
 #[test]
 fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2926() {
-    let family = make_flex_no_wiggle_test_family(8);
-    let block_states = flex_no_wiggle_test_block_states(&family);
+    let score_warp = test_deviation_runtime();
+    let no_warp = ParameterBlockState {
+        beta: Array1::zeros(score_warp.basis_dim()),
+        eta: Array1::zeros(8),
+    };
+    let family =
+        SurvivalMarginalSlopeFamily { score_warp: Some(score_warp), ..varied_family(8) };
+    let mut block_states = block_psi_test_block_states(&family, 0.15, 0.25);
+    block_states.push(no_warp);
     let beta_h = family
         .flex_score_beta(&block_states)
         .expect("score-warp coefficients");
@@ -1790,32 +1536,15 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     let qd1v = 0.9_f64;
     let gv = 0.4_f64;
     let family = SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n: 1,
-        entry_at_origin: Arc::new(Array1::from_elem(1, false)),
-        event: Arc::new(array![1.0]),
-        weights: Arc::new(array![1.0]),
         z: Arc::new(array![0.3].insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
         design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
         design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
         design_derivative_exit: DesignMatrix::from(Array2::zeros((1, 1))),
         offset_entry: Arc::new(array![q0v]),
-        offset_exit: Arc::new(array![0.0]),
         derivative_offset_exit: Arc::new(array![qd1v]),
-        marginal_design: DesignMatrix::from(Array2::zeros((1, 0))),
-        slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        ..rigid_family(1)
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));
