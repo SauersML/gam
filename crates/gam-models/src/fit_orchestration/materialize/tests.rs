@@ -743,7 +743,8 @@ fn location_scale_refuses_an_active_frailty_it_cannot_realize() {
 #[test]
 fn a_formula_asks_for_the_shape_of_a_beta_logistic_link_2094() {
     let formula = "event ~ bmi + link(type=beta-logistic)";
-    let materialized = materialize(formula, &workflow_test_dataset(), &FitConfig::default())
+    let data = workflow_test_dataset();
+    let materialized = materialize(formula, &data, &FitConfig::default())
         .unwrap_or_else(|error| panic!("{formula}: {error}"));
     let FitRequest::Standard(request) = materialized.request else {
         panic!("expected a standard fit request");

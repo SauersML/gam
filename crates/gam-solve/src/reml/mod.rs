@@ -1684,7 +1684,7 @@ mod tests {
     /// the observed one, and both follow the design.
     #[test]
     fn learned_link_moving_design_curvature_matches_central_differences() {
-        let shape = BetaLogisticState { epsilon: 0.4, log_delta: -0.3 };
+        let shape = gam_problem::BetaLogisticState { epsilon: 0.4, log_delta: -0.3 };
         MovingDesign::new(InverseLink::BetaLogistic(shape), false, None)
             .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "beta-logistic link");
     }

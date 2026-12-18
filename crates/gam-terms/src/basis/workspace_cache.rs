@@ -154,7 +154,7 @@ pub(crate) fn shared_owned_data_matrix(
 /// reduces the kernel column count from `k` to `k − C(d+r, r)`.
 ///
 /// After this projection the polynomial block `P_data` is appended as separate
-/// explicit unpenalized columns (see `build_duchon_basis_designwithworkspace`),
+/// explicit unpenalized columns (see `DuchonKernel::design`),
 /// so the pre-identifiability total width is always `k` (equal to the center
 /// count), regardless of the polynomial null-space dimension.
 ///

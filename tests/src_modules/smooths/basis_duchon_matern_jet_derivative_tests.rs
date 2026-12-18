@@ -29,27 +29,16 @@ struct Hybrid {
 }
 
 impl Hybrid {
-    fn coefficients(self) -> DuchonPartialFractionCoeffs {
-        duchon_partial_fraction_coeffs(self.p, self.s, 1.0 / self.length_scale)
+    fn kernel(self) -> BlendedKernel {
+        BlendedKernel::new(self.length_scale, self.p, self.s, self.d).expect("the kernel")
     }
 
     fn value(self, r: f64) -> f64 {
-        let Self { p, s, d, length_scale } = self;
-        let coefficients = Some(self.coefficients());
-        duchon_matern_kernel_general_from_distance(
-            r,
-            Some(length_scale),
-            p,
-            s,
-            d,
-            coefficients.as_ref(),
-        )
-        .expect("the kernel")
+        self.kernel().value(r).expect("the value")
     }
 
     fn jets(self, r: f64) -> DuchonRadialJets {
-        let Self { p, s, d, length_scale } = self;
-        duchon_radial_jets(r, length_scale, p, s, d, &self.coefficients()).expect("the jets")
+        self.kernel().jets(r).expect("the jets")
     }
 }
 
@@ -106,12 +95,8 @@ fn duchon_radial_jets_are_exact_near_a_center() {
 #[test]
 fn the_length_scale_slope_of_a_rough_kernel_has_its_limit_at_a_center() {
     for (p, s, d) in [(2, 1, 4), (2, 0, 2), (2, 1, 3), (2, 1, 2), (3, 2, 4)] {
-        let kernel = Hybrid { p, s, d, length_scale: 0.85 };
-        let coefficients = kernel.coefficients();
-        let at = |r: f64| {
-            duchon_partial_fraction_kernel_psi_triplet(r, 0.85, p, s, d, &coefficients)
-                .expect("the kernel and its slopes")
-        };
+        let kernel = Hybrid { p, s, d, length_scale: 0.85 }.kernel();
+        let at = |r: f64| kernel.psi_triplet(r).expect("the kernel and its slopes");
         let ((value, first, second), beside) = (at(0.0), at(1e-7));
         for (order, (center, near)) in
             [(value, beside.0), (first, beside.1), (second, beside.2)].into_iter().enumerate()
@@ -409,7 +394,7 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
         (4, 4, 2, 2, 4e-2, 1e-3),
     ] {
         let kernel = Hybrid { p, s, d, length_scale: 1.0 };
-        assert!(kernel.coefficients().a[d / 2 + j] != 0.0);
+        assert!(kernel.kernel().coefficients.a[d / 2 + j] != 0.0);
         let jets = kernel.jets(0.0);
         let got = if j == 1 { jets.phi_rr } else { 3.0 * jets.t };
         let center = kernel.value(0.0);
