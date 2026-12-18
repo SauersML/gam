@@ -50,22 +50,6 @@ pub use survival_table::{SurvivalSurfaces, predict_survival_surfaces};
 pub use table::*;
 
 #[cfg(test)]
-mod anchored_posterior_predictive_tests;
-#[cfg(test)]
-mod conformal_coverage_quality_tests;
-#[cfg(test)]
-mod dispersion_location_scale_generate_predict_variance_agreement_tests;
-#[cfg(test)]
-mod dispersion_location_scale_observation_interval_symmetric_1346_tests;
-#[cfg(test)]
-mod gamma_dispersion_location_scale_predictable_1119_tests;
-#[cfg(test)]
-mod gaussian_location_scale_gauge_lifted_precision_1561_tests;
-#[cfg(test)]
-mod gaussian_location_scale_wiggle_replay_3001_tests;
-#[cfg(test)]
-mod survival_marginal_slope_posterior_tests;
-#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod topology_selection_tests;

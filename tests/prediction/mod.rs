@@ -1,6 +1,8 @@
+mod averages_over_the_posterior;
 mod cli_round_trips;
 mod design_replay;
 mod full_conformal;
+mod noise_with_a_formula;
 mod saved_estimator;
 mod saved_models;
 mod transformation_normal_scores;
