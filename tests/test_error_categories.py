@@ -202,6 +202,11 @@ def test_sampling_says_whether_the_rows_or_the_call_is_wrong():
         model.sample(rows | {"w": -np.ones(60)})
     with pytest.raises(gamfit.errors.FormulaError, match="n_samples"):
         model.sample(rows, samples=1)
+    draws = model.sample(rows, samples=200)
+    with pytest.raises(gamfit.errors.FormulaError, match="level"):
+        draws.interval(1.5)
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'w'"):
+        model.sample_replicates({"x": x}, 2)
 
 
 def test_a_prediction_says_whether_the_rows_or_the_call_is_wrong():

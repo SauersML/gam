@@ -453,13 +453,13 @@ fn generative_replicates<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let draws = detach_py_result(py, "generative_replicates", move || {
+    let draw = move || {
         let spec = gam_inference::predict::generative_spec_for_saved_model(&model, &dataset)?;
-        gam::inference::generative::sampleobservation_seeded_replicates(
+        Ok(gam::inference::generative::sampleobservation_seeded_replicates(
             &spec, first_draw, n_draws, seed,
-        )
-        .map_err(|error| error.to_string())
-    })?;
+        )?)
+    };
+    let draws = detach_typed_py_result(py, "generative_replicates", draw, workflow_error_to_pyerr)?;
     Ok(draws.into_pyarray(py))
 }
 
