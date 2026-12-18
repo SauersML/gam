@@ -89,9 +89,7 @@ impl<'a> CsvTable<'a> {
 }
 
 fn failed(path: &Path, error: csv::Error) -> CliError {
-    CliError::FileWriteFailed {
-        reason: format!("failed to write csv '{}': {error}", path.display()),
-    }
+    format!("failed to write csv '{}': {error}", path.display()).into()
 }
 
 /// Writes `header` and `rows` rows, led by the id column when there is one. `row(index, record)`
@@ -125,13 +123,11 @@ pub(crate) fn write_columns_csv<N: AsRef<str> + Sync>(
     let header: Vec<&str> = columns.iter().map(|(name, _)| name.as_ref()).collect();
     let rows = columns.first().map_or(0, |(_, values)| values.len());
     if let Some((name, values)) = columns.iter().find(|(_, values)| values.len() != rows) {
-        return Err(CliError::Internal {
-            reason: format!(
-                "internal error: column '{}' has length {} but expected {rows}",
-                name.as_ref(),
-                values.len()
-            ),
-        });
+        return Err(CliError::internal(format!(
+            "internal error: column '{}' has length {} but expected {rows}",
+            name.as_ref(),
+            values.len()
+        )));
     }
     write_csv_table(path, ids, &header, rows, |row, record| {
         let mut text = ryu::Buffer::new();
@@ -150,12 +146,10 @@ pub(crate) fn write_prediction_csv<N: AsRef<str> + Sync>(
 ) -> CliResult<()> {
     for (name, values) in columns {
         if let Some((row, value)) = values.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(CliError::Internal {
-                reason: format!(
-                    "non-finite prediction value in column '{}' at row {row}: {value}",
-                    name.as_ref()
-                ),
-            });
+            return Err(CliError::internal(format!(
+                "non-finite prediction value in column '{}' at row {row}: {value}",
+                name.as_ref()
+            )));
         }
     }
     write_columns_csv(path, ids, columns)

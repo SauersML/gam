@@ -233,6 +233,7 @@ mod tests {
                 marginal,
                 flavour: FactorSmoothFlavour::Sz,
                 group_frozen_levels: None,
+                adaptive: false,
             },
         };
         for basis in [ti, sz] {
