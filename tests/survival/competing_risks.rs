@@ -1,19 +1,12 @@
 //! Fits with one hazard for each cause of an event.
 
 use crate::common::{dataset, grid};
-use gam::custom_family::{
-    AdditiveBlockJacobian, BlockwiseFitOptions, ParameterBlockSpec, fit_custom_family,
-};
-use gam::families::survival::{
-    CauseSpecificRoystonParmarBlock, CauseSpecificRoystonParmarFamily,
-    survival_event_code_from_value,
-};
-use gam::matrix::DesignMatrix;
+use gam::data::EncodedDataset;
+use gam::families::survival::survival_event_code_from_value;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
-use gam::{FitConfig, FitResult, fit_from_formula};
-use ndarray::{Array1, Array2, array};
-use std::sync::Arc;
+use gam::{FitConfig, FitResult, SurvivalTransformationFitResult, fit_from_formula};
+use ndarray::Array2;
 
 #[test]
 fn the_code_of_an_event_is_a_small_integer() {
@@ -24,9 +17,16 @@ fn the_code_of_an_event_is_a_small_integer() {
     }
 }
 
-/// All causes have the same design, a constant, which the check for equal columns once refused
-/// (#1025). A row at risk from 0 to 1 with the constant rate `r` has the hazard `r`, so the
-/// rate of a cause is its number of events for each row.
+fn hazards_of(formula: &str, data: &EncodedDataset, config: &FitConfig) -> SurvivalTransformationFitResult {
+    match fit_from_formula(formula, data, config) {
+        Ok(FitResult::SurvivalTransformation(fit)) => fit,
+        Ok(_) => panic!("another kind of fit"),
+        Err(error) => panic!("no fit: {error}"),
+    }
+}
+
+/// All causes have the same design, which the check for equal columns once refused (#1025). At the
+/// best fit the cumulative hazard of a cause, summed over the rows, is its number of events.
 #[test]
 fn each_cause_gets_its_own_rate_1025() {
     gam::init_parallelism();
@@ -34,58 +34,65 @@ fn each_cause_gets_its_own_rate_1025() {
         [(900, &[117]), (1000, &[120, 70]), (1200, &[96, 60, 36]), (1200, &[180, 96])];
     for (n, counts) in tables {
         let causes = (1_u8..).zip(counts);
-        let mut events: Vec<u8> =
-            causes.flat_map(|(cause, &count)| std::iter::repeat_n(cause, count)).collect();
-        events.resize(n, 0);
-        let ones = Arc::new(Array2::ones((n, 1)));
-        let is_event = |cause: usize| events.iter().map(move |&e| u8::from(e as usize == cause));
-        let (blocks, specs) = (0..counts.len())
-            .map(|cause| {
-                let block = CauseSpecificRoystonParmarBlock {
-                    age_entry: Array1::zeros(n),
-                    age_exit: Array1::ones(n),
-                    event_target: is_event(cause + 1).collect(),
-                    sampleweight: Array1::ones(n),
-                    x_entry: Arc::clone(&ones),
-                    x_exit: Arc::clone(&ones),
-                    x_derivative: Arc::new(Array2::zeros((n, 1))),
-                    offset_eta_entry: Array1::zeros(n),
-                    offset_eta_exit: Array1::zeros(n),
-                    offset_derivative_exit: Array1::ones(n),
-                    derivative_floor: 0.0,
-                    structural_time_columns: 0,
-                };
-                let spec = ParameterBlockSpec {
-                    name: format!("cause_{}", cause + 1),
-                    design: DesignMatrix::from(Arc::clone(&ones)),
-                    offset: Array1::zeros(n),
-                    initial_beta: Some(array![-1.0]),
-                    gauge_priority: 100 + (counts.len() - cause) as u8,
-                    jacobian_callback: Some(Arc::new(AdditiveBlockJacobian {
-                        design: Arc::clone(&ones),
-                        own_output: cause,
-                        n_family_outputs: counts.len(),
-                    })),
-                    ..ParameterBlockSpec::defaults()
-                };
-                (block, spec)
-            })
-            .unzip::<_, _, Vec<_>, Vec<_>>();
-        let family = CauseSpecificRoystonParmarFamily::new(blocks).expect("a family");
-        let options = BlockwiseFitOptions {
-            inner_tol: 1e-10,
-            inner_max_cycles: 80,
-            outer_max_iter: 1,
-            compute_covariance: false,
-            ..BlockwiseFitOptions::default()
+        let mut events: Vec<f64> = causes
+            .flat_map(|(cause, &count)| std::iter::repeat_n(f64::from(cause), count))
+            .collect();
+        events.resize(n, 0.0);
+        let time: Vec<f64> = (0..n).map(|row| 1.0 + (row % 7) as f64).collect();
+        let data = dataset(&[("time", &time), ("event", &events)]);
+        let weibull = FitConfig {
+            survival_likelihood: Some("weibull".to_string()),
+            ..FitConfig::default()
         };
-        let fit = fit_custom_family(&family, &specs, &options).expect("a fit");
-        assert_eq!(fit.block_states.len(), counts.len());
-        for (state, &count) in fit.block_states.iter().zip(counts) {
-            let rate = state.beta[0].exp();
-            let truth = count as f64 / n as f64;
-            assert!((rate / truth - 1.0).abs() < 1e-6, "{counts:?} of {n}: {rate}, not {truth}");
+        let fit = hazards_of("Surv(time, event) ~ 1", &data, &weibull);
+        assert_eq!(fit.fit.blocks.len(), counts.len());
+        let scale = fit.baseline_cfg.scale.expect("a scale");
+        for (block, &count) in fit.fit.blocks.iter().zip(counts) {
+            let (shape, level) = (block.beta[0], block.beta[1]);
+            let log_hazard = |t: &f64| shape * (t / scale).ln() + level;
+            let expected: f64 = time.iter().map(|t| log_hazard(t).exp()).sum();
+            let ratio = expected / count as f64;
+            assert!((ratio - 1.0).abs() < 1e-6, "{counts:?} of {n}: {expected}, not {count}");
         }
+    }
+}
+
+/// The causes share nothing, so a prior on a strength of one cause moves that strength and leaves
+/// the other cause as it was. With the shape `a` and the rate `b` the prior is highest at
+/// `(a − 1)/b`, and with a shape this large nothing else counts.
+#[test]
+fn a_precision_prior_moves_only_the_strength_it_names() {
+    let mut rng = TestRng::new(4);
+    let x = grid(400);
+    let (time, cause): (Vec<f64>, Vec<f64>) = x
+        .iter()
+        .map(|x| {
+            let first = rng.exponential() / (0.2 * (3.0 * x).sin().exp());
+            let second = rng.exponential() / (0.2 * (-x).exp());
+            let end = first.min(second);
+            if end > 6.0 { (6.0, 0.0) } else { (end, if first < second { 1.0 } else { 2.0 }) }
+        })
+        .unzip();
+    let data = dataset(&[("time", &time), ("event", &cause), ("x", &x)]);
+    let formula = "Surv(time, event) ~ s(x, bs='tps')";
+    let free = FitConfig {
+        survival_likelihood: Some("weibull".to_string()),
+        ..FitConfig::default()
+    };
+    let label = "cause_specific_survival_cause_1_penalty_0".to_string();
+    let named = FitConfig {
+        penalty_block_gamma_priors: vec![(label, 1e8 + 1.0, 1e8 / 3.0)],
+        ..free.clone()
+    };
+    let free = hazards_of(formula, &data, &free).fit;
+    let named = hazards_of(formula, &data, &named).fit;
+    let strength = named.blocks[0].lambdas[0];
+    assert!((strength / 3.0 - 1.0).abs() < 1e-3, "the prior is at 3, the strength at {strength}");
+    let errors = free.beta_standard_errors().expect("standard errors");
+    let width = free.blocks[0].beta.len();
+    for (i, (a, b)) in free.blocks[1].beta.iter().zip(&named.blocks[1].beta).enumerate() {
+        let error = errors[width + i];
+        assert!((a - b).abs() < 0.05 * error, "cause 2, {i}: {a} and {b}, standard error {error}");
     }
 }
 
@@ -97,11 +104,7 @@ fn log_hazards(x: &[f64], time: &[f64], cause: &[f64]) -> Vec<Vec<f64>> {
         survival_likelihood: Some("weibull".to_string()),
         ..FitConfig::default()
     };
-    let fit = match fit_from_formula("Surv(time, event) ~ s(x, bs='tps')", &data, &weibull) {
-        Ok(FitResult::SurvivalTransformation(fit)) => fit,
-        Ok(_) => panic!("another kind of fit"),
-        Err(error) => panic!("no fit: {error}"),
-    };
+    let fit = hazards_of("Surv(time, event) ~ s(x, bs='tps')", &data, &weibull);
     assert_eq!(fit.time_base_ncols, 1, "the time has one column, log t");
     let scale = fit.baseline_cfg.scale.expect("a scale");
     let probes = Array2::from_shape_fn((9, 3), |(i, j)| if j == 2 { i as f64 / 8.0 } else { 0.0 });

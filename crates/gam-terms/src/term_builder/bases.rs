@@ -294,7 +294,7 @@ impl Smooth<'_> {
             None,
             size.degree,
             size.internal_knots,
-            false,
+            LeftToRows::Nothing,
             notes,
         )?;
         Ok(SmoothBasisSpec::FactorSmooth {
@@ -353,7 +353,16 @@ impl Smooth<'_> {
             let knotspec = BSplineKnotSpec::NaturalCubicRegression { knots };
             (CR_MARGIN_DEGREE, CR_MARGIN_PENALTY_ORDER, knotspec)
         } else {
-            let size = self.spline_size(x, usize::MAX, unique_count_column(x))?;
+            let distinct = unique_count_column(x);
+            let size = self.spline_size(x, usize::MAX, distinct)?;
+            let left = if size.inferred {
+                LeftToRows::NumberAndPlaces
+            } else if size.internal_knots + 2 <= distinct {
+                LeftToRows::Places
+            } else {
+                // More knots than there are values between the ends have no quantiles to be at.
+                LeftToRows::Nothing
+            };
             let knotspec = resolve_nonperiodic_bspline_knotspec(
                 self.options,
                 &self.names(),
@@ -362,7 +371,7 @@ impl Smooth<'_> {
                 domain,
                 size.degree,
                 size.internal_knots,
-                size.inferred,
+                left,
                 notes,
             )?;
             (size.degree, size.penalty_order, knotspec)

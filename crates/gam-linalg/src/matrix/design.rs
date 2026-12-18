@@ -12,7 +12,7 @@ use super::operator::{
     DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
 };
 use super::sparse_design::SparseDesignMatrix;
-use super::sparse_factor::SparseFactor;
+use super::sparse_factor::{SparseFactor, SparseFactorDesign};
 use super::weights::FiniteSignedWeightsView;
 use faer::sparse::{SparseColMat, Triplet};
 use gam_runtime::resource::{Governed, MatrixMaterializationError};
@@ -97,9 +97,9 @@ impl DenseDesignOperator for DesignMatrix {
         }
     }
 
-    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+    fn sparse_rows(&self) -> Option<SparseFactorDesign> {
         match self {
-            Self::Dense(design) => design.structured_row_energy(factor),
+            Self::Dense(design) => design.sparse_rows(),
             Self::Sparse(_) => None,
         }
     }

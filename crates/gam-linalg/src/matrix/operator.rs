@@ -3,7 +3,7 @@
 use crate::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_ab};
 use super::gram::certify_signed_weights;
 use super::materialize::{dense_materialization_chunk_rows, dense_operator_to_dense_by_chunks};
-use super::sparse_factor::SparseFactor;
+use super::sparse_factor::{SparseFactor, SparseFactorDesign};
 use faer::Accum;
 use faer::linalg::matmul::matmul;
 use gam_runtime::resource::MatrixMaterializationError;
@@ -194,11 +194,9 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
         None
     }
 
-    /// `‖(X·F)_i‖²` for every row, where the operator has a cheaper route to it
-    /// than streaming its dense rows through `F`; `None` sends the caller to
-    /// that stream.
-    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
-        assert_eq!(factor.nrows(), self.ncols());
+    /// This operator by the nonzeros of its rows, where it is evaluated that way, for the
+    /// products over all rows that cost less so.
+    fn sparse_rows(&self) -> Option<SparseFactorDesign> {
         None
     }
 

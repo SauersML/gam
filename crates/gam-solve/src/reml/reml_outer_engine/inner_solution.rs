@@ -175,7 +175,10 @@ impl ConeNormalizerTerm {
                 .sum();
             ProfiledConeScale {
                 precision_on_loads: scaled_precision.dot(&laplace.pair_loads()),
-                precision_on_normals: scaled_precision.dot(laplace.normal_solves()),
+                precision_on_normals: gam_linalg::faer_ndarray::fast_ab(
+                    &scaled_precision,
+                    laplace.normal_solves(),
+                ),
                 trace_deficit: beta.len() as f64 - kept,
                 gradient: scaled_gradient,
                 precision_fraction: inverse.dot(&scaled_precision),

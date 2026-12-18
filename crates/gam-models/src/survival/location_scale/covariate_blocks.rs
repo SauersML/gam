@@ -18,7 +18,25 @@ pub(crate) fn validate_cov_block(
         );
     }
     let p = b.design.ncols();
-    if let Some(beta0) = &b.initial_beta
+    validate_block_start(
+        name,
+        p,
+        b.penalties.len(),
+        b.initial_beta.as_ref(),
+        b.initial_log_lambdas.as_ref(),
+    )?;
+    validate_block_penalties(name, p, &b.penalties)
+}
+
+/// A block's start has a coefficient per column and a log strength per penalty.
+pub(crate) fn validate_block_start(
+    name: &str,
+    p: usize,
+    k: usize,
+    initial_beta: Option<&Array1<f64>>,
+    initial_log_lambdas: Option<&Array1<f64>>,
+) -> Result<(), SurvivalLocationScaleError> {
+    if let Some(beta0) = initial_beta
         && beta0.len() != p
     {
         bail_dim_sls!(
@@ -26,8 +44,7 @@ pub(crate) fn validate_cov_block(
             beta0.len()
         );
     }
-    let k = b.penalties.len();
-    if let Some(rho0) = &b.initial_log_lambdas
+    if let Some(rho0) = initial_log_lambdas
         && rho0.len() != k
     {
         bail_dim_sls!(
@@ -35,7 +52,16 @@ pub(crate) fn validate_cov_block(
             rho0.len()
         );
     }
-    for (idx, s) in b.penalties.iter().enumerate() {
+    Ok(())
+}
+
+/// Every penalty of a block acts on its `p` columns.
+pub(crate) fn validate_block_penalties(
+    name: &str,
+    p: usize,
+    penalties: &[gam_terms::penalty_spec::PenaltySpec],
+) -> Result<(), SurvivalLocationScaleError> {
+    for (idx, s) in penalties.iter().enumerate() {
         match s {
             gam_terms::penalty_spec::PenaltySpec::Block {
                 local, col_range, ..
@@ -115,22 +141,13 @@ pub(crate) fn validate_cov_block_kind(
             }
             let p_tensor = p_cov * p_time;
             let k = tv.penalties.len();
-            if let Some(beta0) = &tv.initial_beta
-                && beta0.len() != p_tensor
-            {
-                bail_dim_sls!(
-                    "{name} time-varying initial_beta length mismatch: got {}, expected {p_tensor}",
-                    beta0.len()
-                );
-            }
-            if let Some(rho0) = &tv.initial_log_lambdas
-                && rho0.len() != k
-            {
-                bail_dim_sls!(
-                    "{name} time-varying initial_log_lambdas length mismatch: got {}, expected {k}",
-                    rho0.len()
-                );
-            }
+            validate_block_start(
+                &format!("{name} time-varying"),
+                p_tensor,
+                k,
+                tv.initial_beta.as_ref(),
+                tv.initial_log_lambdas.as_ref(),
+            )?;
             for (idx, s) in tv.penalties.iter().enumerate() {
                 let (r, c) = s.shape();
                 if r != p_tensor || c != p_tensor {
@@ -449,15 +466,10 @@ pub(crate) fn drop_leading_penalty_columns(
     ))
 }
 
-/// Prepared covariate block data for the family struct.
+/// The columns, penalties and start of a linear predictor, before any column is fixed.
 pub(crate) struct PreparedCovBlock {
-    /// Exit design (used as the solver's primary).
-    pub(crate) design_exit: DesignMatrix,
-    /// Entry design, only for time-varying blocks.
-    pub(crate) design_entry: Option<DesignMatrix>,
-    /// Exit-time derivative design, only for time-varying blocks.
-    pub(crate) design_derivative_exit: Option<DesignMatrix>,
-    /// Offset (same for both entry/exit since it comes from other terms).
+    pub(crate) designs: CovariateChannels,
+    /// The same at entry and at exit, since it comes from other terms.
     pub(crate) offset: Array1<f64>,
     pub(crate) penalties: Vec<PenaltyMatrix>,
     pub(crate) nullspace_dims: Vec<usize>,
@@ -465,14 +477,85 @@ pub(crate) struct PreparedCovBlock {
     pub(crate) initial_beta: Option<Array1<f64>>,
 }
 
+/// The designs of a linear predictor.
+pub(crate) struct CovariateChannels {
+    pub(crate) exit: DesignMatrix,
+    /// At entry, and the derivative in time at exit, of a predictor that varies with time.
+    pub(crate) moving: Option<[DesignMatrix; 2]>,
+}
+
+impl PreparedCovBlock {
+    /// The designs and the solver's block without the first `fixed_cols` columns, whose
+    /// coefficients stay at zero, and without any penalty where `unpenalized`.
+    pub(crate) fn active(
+        self,
+        name: &str,
+        fixed_cols: usize,
+        unpenalized: bool,
+        gauge_priority: u8,
+    ) -> Result<(CovariateChannels, ParameterBlockSpec), String> {
+        let label = format!("survival location-scale {name}");
+        let full_ncols = self.designs.exit.ncols();
+        let tail = |design: &DesignMatrix| {
+            design_column_tail(design, fixed_cols, &format!("{label} design"))
+        };
+        let exit = tail(&self.designs.exit)?;
+        let moving = match &self.designs.moving {
+            Some([entry, rate]) => Some([tail(entry)?, tail(rate)?]),
+            None => None,
+        };
+        let log_lambdas = initial_log_lambdas(&self.penalties, self.initial_log_lambdas)?;
+        let (penalties, nullspace_dims, initial_log_lambdas) = drop_leading_penalty_columns(
+            &self.penalties,
+            &self.nullspace_dims,
+            log_lambdas,
+            fixed_cols,
+            full_ncols,
+            &format!("{label} penalties"),
+        )?;
+        let (penalties, nullspace_dims, initial_log_lambdas) = if unpenalized {
+            (Vec::new(), Vec::new(), Array1::zeros(0))
+        } else {
+            (penalties, nullspace_dims, initial_log_lambdas)
+        };
+        let initial_beta =
+            drop_leading_initial_beta(self.initial_beta, fixed_cols, full_ncols, &label)?;
+        let (stacked_design, stacked_offset) = match &moving {
+            Some([entry, rate]) => {
+                let channels = vec![exit.clone(), entry.clone(), rate.clone()];
+                let still = Array1::zeros(self.offset.len());
+                (
+                    Some(DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(
+                        MultiChannelOperator::new(channels)?,
+                    )))),
+                    Some(gam_linalg::utils::stack_offsets(&[&self.offset, &self.offset, &still])),
+                )
+            }
+            None => (None, None),
+        };
+        let spec = ParameterBlockSpec {
+            name: name.to_string(),
+            design: exit.clone(),
+            offset: self.offset,
+            penalties,
+            nullspace_dims,
+            initial_log_lambdas,
+            initial_beta,
+            gauge_priority,
+            stacked_design,
+            stacked_offset,
+            ..ParameterBlockSpec::defaults()
+        };
+        Ok((CovariateChannels { exit, moving }, spec))
+    }
+}
+
 pub(crate) fn prepare_cov_block_kind(
     bk: &CovariateBlockKind,
 ) -> Result<PreparedCovBlock, SurvivalLocationScaleError> {
     match bk {
         CovariateBlockKind::Static(b) => Ok(PreparedCovBlock {
-            design_exit: b.design.clone(),
-            design_entry: None,
-            design_derivative_exit: None,
+            designs: CovariateChannels { exit: b.design.clone(), moving: None },
             offset: b.offset.clone(),
             penalties: {
                 let p = b.design.ncols();
@@ -483,14 +566,15 @@ pub(crate) fn prepare_cov_block_kind(
             initial_beta: b.initial_beta.clone(),
         }),
         CovariateBlockKind::TimeVarying(tv) => {
-            let design_exit = rowwise_kronecker(&tv.design_covariates, &tv.time_basis_exit);
-            let design_entry = rowwise_kronecker(&tv.design_covariates, &tv.time_basis_entry);
-            let design_derivative_exit =
-                rowwise_kronecker(&tv.design_covariates, &tv.time_basis_derivative_exit);
+            let over_time = |basis: &Array2<f64>| rowwise_kronecker(&tv.design_covariates, basis);
             Ok(PreparedCovBlock {
-                design_exit,
-                design_entry: Some(design_entry),
-                design_derivative_exit: Some(design_derivative_exit),
+                designs: CovariateChannels {
+                    exit: over_time(&tv.time_basis_exit),
+                    moving: Some([
+                        over_time(&tv.time_basis_entry),
+                        over_time(&tv.time_basis_derivative_exit),
+                    ]),
+                },
                 offset: tv.offset.clone(),
                 penalties: tv.penalties.clone(),
                 nullspace_dims: tv.nullspace_dims.clone(),
@@ -767,26 +851,4 @@ pub(crate) fn build_survival_covariate_block_psi_derivatives(
             )
         }
     }
-}
-
-pub(crate) fn build_survival_two_block_exact_joint_setup(
-    data: ndarray::ArrayView2<'_, f64>,
-    thresholdspec: &TermCollectionSpec,
-    log_sigmaspec: &TermCollectionSpec,
-    rho0: Array1<f64>,
-    rho_lower: Array1<f64>,
-    rho_upper: Array1<f64>,
-) -> Result<ExactJointHyperSetup, gam_terms::basis::BasisError> {
-    // Survival location-scale uses the shared engine directly: the rho seed and
-    // its domain are assembled by the caller over the realized time, threshold,
-    // log-sigma and link-wiggle blocks, and the two linear predictors
-    // (threshold, log sigma) supply the per-block log(kappa) geometry in theta
-    // order.
-    build_location_scale_exact_joint_setup(
-        data,
-        &[thresholdspec, log_sigmaspec],
-        rho0,
-        rho_lower,
-        rho_upper,
-    )
 }

@@ -53,8 +53,8 @@ mod adaptive_resolution;
 pub use adaptive_resolution::{
     AdaptiveResolution, adaptive_refinement_can_nest, adaptive_resolution_of,
     adaptive_resolution_support, adaptive_resolution_width, apply_adaptive_resolution,
-    levels_of_one_smooth, realized_basis_nests, refined_adaptive_resolution, starting_bends,
-    starting_resolution,
+    grows_with_the_rows, levels_of_one_smooth, realized_basis_nests, refined_adaptive_resolution,
+    starting_bends, starting_resolution,
 };
 
 mod bspline_size;
