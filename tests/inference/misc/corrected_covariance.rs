@@ -184,8 +184,8 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
 }
 
 /// A Gompertz hazard. A Weibull one is straight in log time and leaves nothing to smooth. Draws of
-/// this fit meet the bound of a hazard at zero. The average over its strengths would not know that
-/// bound, so the fit keeps the first-order correction.
+/// this fit meet the bound of a hazard at zero. An average over the strength of the time curve would
+/// not know that bound, so this one keeps its first-order correction. That of the slope is averaged.
 #[test]
 fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
     let mut rng = TestRng::new(2912);
@@ -209,11 +209,9 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
     let fit = survival("Surv(t, event) ~ x + survmodel(spec=net)", &data, &config);
     assert!(fit.outer_iterations > 0, "no smoothing parameter was chosen");
     let method = fit.smoothing_correction_method();
-    let first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-        active_rank: fit.lambdas.len(),
-        rho_dimension: fit.lambdas.len(),
-    };
-    assert_eq!(method, Some(first_order), "{:?}", fit.smoothing_correction_absence());
+    let averaged =
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1 };
+    assert_eq!(method, Some(averaged), "{:?}", fit.smoothing_correction_absence());
     assert!(fit.beta_covariance_corrected().is_some(), "no corrected covariance");
     assert_covariance(&fit);
     let correction = fit.smoothing_correction().expect("the correction");
