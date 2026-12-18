@@ -1,10 +1,10 @@
 #![cfg(test)]
-//! The design-motion terms of every family with likelihood rows against
-//! Richardson differences of the quantity one order below, starting from the
-//! log-likelihood; an implicit design against its dense matrix; and the outer
-//! Hessian they enter against differences of its gradient. On the way, what each
-//! of these families hands its Jeffreys term in one walk over the rows.
+//! Every derivative that a family with likelihood rows serves, against a Richardson
+//! difference of the one before it. The chain starts at the log-likelihood and runs
+//! along the coefficients and along the ψ that move its designs. The outer gradient
+//! and Hessian close it. An implicit design moves like its dense matrix.
 
+use super::dispersion_family::DispersionGlmLocationScaleFamily;
 use super::test_support::assert_jeffreys_walks;
 use super::*;
 use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedPsiDerivatives};
@@ -22,6 +22,8 @@ const PT: usize = 3;
 const PLS: usize = 2;
 /// Large enough that σ = b + exp(η) is far from exp(η).
 const SIGMA_FLOOR: f64 = 0.2;
+const LINKS: [StandardLink; 4] =
+    [StandardLink::Probit, StandardLink::Logit, StandardLink::CLogLog, StandardLink::LogLog];
 
 fn design(rows: usize, columns: usize, phase: f64) -> Array2<f64> {
     Array2::from_shape_fn((rows, columns), |(i, j)| {
@@ -97,6 +99,11 @@ fn assert_close(got: &Array2<f64>, want: &Array2<f64>, tolerance: f64, label: &s
     );
 }
 
+/// What a family must have.
+fn served<T>(answer: Result<Option<T>, String>) -> T {
+    answer.expect("the derivative exists here").expect("the family has the derivative")
+}
+
 /// `H_a` as a matrix.
 fn hessian(terms: &gam_problem::ExactNewtonJointPsiTerms) -> Array2<f64> {
     terms.hessian_psi_operator.as_ref().expect("the Hessian's motion is an operator").to_dense()
@@ -112,7 +119,7 @@ fn column(vector: &Array1<f64>) -> Array2<f64> {
 
 /// A family as a function of its case weights and predictor designs, which ψ
 /// move. `warp` is the wiggle's basis at the states of the predictor blocks, and
-/// `third_direction` says that the family has the terms along every axis.
+/// `third_direction` says that the family has the ψ terms along every coefficient.
 struct Case<'a, F> {
     build: &'a dyn Fn(Array1<f64>, &[Array2<f64>]) -> F,
     predictors: Vec<MovingBlock>,
@@ -196,7 +203,145 @@ impl<F: CustomFamily> Case<'_, F> {
         Array1::from_shape_fn(self.beta.len(), |j| 0.3 + 0.2 * (1.7 * j as f64).cos())
     }
 
+    /// The score, the Hessian and its derivatives along one and two directions, the same of the
+    /// Jeffreys information, and the workspace that serves them again.
+    ///
+    /// The Hessian is the observed one, with the residuals in its cross blocks (#2387). A warp's
+    /// block has a spec of zeros, so a score that reads its basis from there and not at the index
+    /// fails (#4630), and so does one without the slope of the warp (#2621).
+    fn check_coefficients(&self) {
+        let designs = self.designs(&vec![0.0; self.axes()]);
+        let family = (self.build)(case_weights(), &designs);
+        let at = |along: &Array1<f64>, h: f64| {
+            self.states(&family, &designs, &(&self.beta + &(along * h)))
+        };
+        let width = self.beta.len();
+        let axis = |j: usize| Array1::from_shape_fn(width, |k| if j == k { 1.0 } else { 0.0 });
+        let u = self.direction();
+        let v = u.mapv(|entry| 0.4 - entry * entry);
+        let here = at(&u, 0.0);
+        let specs = self.specs(&designs, &here);
+
+        let value = |states: &[ParameterBlockState]| {
+            family.log_likelihood_only(states).expect("log-likelihood")
+        };
+        let score = |states: &[ParameterBlockState]| {
+            served(family.exact_newton_joint_gradient_evaluation(states, &specs))
+        };
+        let hessian = |states: &[ParameterBlockState]| {
+            served(family.exact_newton_joint_hessian_with_specs(states, &specs))
+        };
+        let hessian_along = |states: &[ParameterBlockState]| {
+            served(family.exact_newton_joint_hessian_directional_derivative_with_specs(
+                states, &specs, &u,
+            ))
+        };
+        let hessian_along_both = |states: &[ParameterBlockState]| {
+            served(family.exact_newton_joint_hessian_second_directional_derivative_with_specs(
+                states, &specs, &u, &v,
+            ))
+        };
+        let information = |states: &[ParameterBlockState]| {
+            served(family.joint_jeffreys_information_with_specs(states, &specs))
+        };
+        let information_along = |states: &[ParameterBlockState]| {
+            served(family.joint_jeffreys_information_directional_derivative_with_specs(
+                states, &specs, &u,
+            ))
+        };
+        let information_along_both = |states: &[ParameterBlockState]| {
+            served(family.joint_jeffreys_information_second_directional_derivative_with_specs(
+                states, &specs, &u, &v,
+            ))
+        };
+
+        let slope = |f: &dyn Fn(&[ParameterBlockState]) -> Array2<f64>, along: &Array1<f64>| {
+            richardson(|h| f(&at(along, h)))
+        };
+        let mut slopes = Array2::<f64>::zeros((width, 1));
+        let mut curvatures = Array2::<f64>::zeros((width, width));
+        for j in 0..width {
+            slopes.row_mut(j).assign(&slope(&|states| scalar(value(states)), &axis(j)).row(0));
+            let bend = slope(&|states| column(&score(states).gradient), &axis(j));
+            curvatures.column_mut(j).assign(&-&bend.column(0));
+        }
+        let evaluation = score(&here);
+        assert_close(
+            &scalar(evaluation.log_likelihood),
+            &scalar(value(&here)),
+            1e-12,
+            "log-likelihood beside the score",
+        );
+        assert!(family.exact_newton_joint_hessian_beta_dependent());
+        for (got, want, tolerance, label) in [
+            (column(&evaluation.gradient), slopes, 1e-7, "score"),
+            (hessian(&here), curvatures, 1e-7, "Hessian"),
+            (hessian_along(&here), slope(&hessian, &u), 1e-7, "Hessian along u"),
+            (hessian_along_both(&here), slope(&hessian_along, &v), 1e-6, "Hessian along u and v"),
+            (information_along(&here), slope(&information, &u), 1e-7, "information along u"),
+            (
+                information_along_both(&here),
+                slope(&information_along, &v),
+                1e-6,
+                "information along u and v",
+            ),
+        ] {
+            assert_close(&got, &want, tolerance, label);
+        }
+        if family.joint_jeffreys_information_matches_observed_hessian() {
+            assert_close(&information(&here), &hessian(&here), 1e-13, "information");
+        }
+        if let Some(third) = family.jeffreys_third_information_derivative() {
+            let every_axis = served(third.third_directional_all_axes(&here, &specs, &u, &v));
+            assert_eq!(every_axis.len(), width);
+            for (j, got) in every_axis.iter().enumerate() {
+                assert_close(
+                    got,
+                    &slope(&information_along_both, &axis(j)),
+                    1e-6,
+                    &format!("information along u, v and coefficient {j}"),
+                );
+                assert_eq!(*got, got.t(), "the derivative along coefficient {j} is symmetric");
+            }
+        }
+        if family.jeffreys_rotated_first_derivative().is_some() {
+            assert_jeffreys_walks(&family, &here, &specs, &u);
+        }
+
+        // A design that must never be formed gives what its matrix gives.
+        let operators: Vec<ParameterBlockSpec> = specs
+            .iter()
+            .map(|spec| ParameterBlockSpec {
+                design: gam_test_support::no_densify_design(spec.design.to_dense()),
+                ..spec.clone()
+            })
+            .collect();
+        for specs in [&specs, &operators] {
+            let workspace = served(family.exact_newton_joint_hessian_workspace(&here, specs));
+            assert_close(
+                &served(workspace.hessian_dense()),
+                &hessian(&here),
+                1e-12,
+                "Hessian of the workspace",
+            );
+            let along = served(workspace.directional_derivative_operator(&u));
+            let along_both = served(workspace.second_directional_derivative_operator(&u, &v));
+            for (operator, matrix) in
+                [(along, hessian_along(&here)), (along_both, hessian_along_both(&here))]
+            {
+                assert_close(&operator.to_dense(), &matrix, 1e-12, "operator of the workspace");
+                assert_close(
+                    &column(&operator.mul_vec(&v)),
+                    &column(&matrix.dot(&v)),
+                    1e-12,
+                    "operator of the workspace times v",
+                );
+            }
+        }
+    }
+
     fn check(&self) {
+        self.check_coefficients();
         let family_at = |psi: &[f64]| (self.build)(case_weights(), &self.designs(psi));
         let workspace_at =
             |psi: &[f64], beta: &Array1<f64>| self.workspace(&family_at(psi), psi, beta);
@@ -215,13 +360,6 @@ impl<F: CustomFamily> Case<'_, F> {
         let beta = &self.beta;
         let workspace = workspace_at(&origin, beta);
         let direction = self.direction();
-        let family = family_at(&origin);
-        if family.jeffreys_rotated_first_derivative().is_some() {
-            let designs = self.designs(&origin);
-            let states = self.states(&family, &designs, beta);
-            let specs = self.specs(&designs, &states);
-            assert_jeffreys_walks(&family, &states, &specs, &direction);
-        }
         let along_beta = |j: usize, h: f64| {
             let mut moved = beta.clone();
             moved[j] += h;
@@ -407,9 +545,10 @@ fn binomial(link: StandardLink, weights: Array1<f64>) -> BinomialLocationScaleFa
     }
 }
 
+/// Each link has its own closed form of the information, up to the third derivative (#2677).
 #[test]
-fn binomial_design_motion_matches_differences_932() {
-    for link in [StandardLink::Probit, StandardLink::CLogLog] {
+fn binomial_derivatives_match_differences_932() {
+    for link in LINKS {
         Case {
             build: &|weights, _| binomial(link, weights),
             predictors: location_scale_predictors(),
@@ -421,8 +560,73 @@ fn binomial_design_motion_matches_differences_932() {
     }
 }
 
+/// The information of the Jeffreys term is the mean of the Hessian over the outcomes. The Hessian
+/// at the observed ones grows with every confident miss, and the term would reward it (#1020).
 #[test]
-fn gaussian_design_motion_matches_differences_932() {
+fn the_binomial_information_is_the_mean_hessian_1020() {
+    let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];
+    let beta = location_scale_beta();
+    let states = [
+        block(&designs[0], beta.slice(s![..PT])),
+        block(&designs[1], beta.slice(s![PT..])),
+    ];
+    let specs = [spec(&designs[0]), spec(&designs[1])];
+    for link in LINKS {
+        let family = binomial(link, case_weights());
+        assert!(!family.joint_jeffreys_information_matches_observed_hessian());
+        let probability = Array1::from_shape_fn(N, |i| {
+            let q = -states[0].eta[i] * (-states[1].eta[i]).exp();
+            inverse_link_jet_for_inverse_link(&family.link_kind, q).expect("a probability").mu
+        });
+        let hessian = |outcome: f64, probability: Array1<f64>| {
+            let family = BinomialLocationScaleFamily {
+                y: Array1::from_elem(N, outcome),
+                ..binomial(link, case_weights() * probability)
+            };
+            served(family.exact_newton_joint_hessian_with_specs(&states, &specs))
+        };
+        let mean = hessian(1.0, probability.clone()) + hessian(0.0, 1.0 - &probability);
+        assert_close(
+            &served(family.joint_jeffreys_information_with_specs(&states, &specs)),
+            &mean,
+            1e-10,
+            &format!("information with {link:?}"),
+        );
+    }
+}
+
+/// These families have no design motion. Their observed Hessian couples the blocks, though the
+/// expected information of three of them does not (#1119), and the Jeffreys term needs its
+/// derivatives with the cross block (#1561).
+#[test]
+fn dispersion_derivatives_match_differences_1561() {
+    let counts = [0.0, 1.0, 3.0, 6.0, 2.0, 0.0, 4.0, 1.0, 8.0, 5.0, 0.0, 2.0];
+    let amounts = [0.0, 1.2, 3.4, 0.0, 2.7, 5.1, 0.9, 1.8, 4.4, 0.6, 0.0, 2.2];
+    let ramp = |start: f64, step: f64| std::array::from_fn(|i| start + step * i as f64);
+    for (kind, y) in [
+        (DispersionFamilyKind::NegativeBinomial, counts),
+        (DispersionFamilyKind::Gamma, ramp(0.5, 0.9)),
+        (DispersionFamilyKind::Beta, ramp(0.08, 0.07)),
+        (DispersionFamilyKind::Tweedie { p: 1.5 }, amounts),
+    ] {
+        Case {
+            build: &|weights, _| DispersionGlmLocationScaleFamily {
+                kind,
+                y: Array1::from_iter(y),
+                weights,
+                jeffreys_armed: true,
+            },
+            predictors: vec![MovingBlock::new(PT, 0, 0.4), MovingBlock::new(PLS, 0, 1.9)],
+            warp: None,
+            beta: location_scale_beta(),
+            third_direction: false,
+        }
+        .check_coefficients();
+    }
+}
+
+#[test]
+fn gaussian_derivatives_match_differences_932() {
     Case {
         build: &|weights, _| GaussianLocationScaleFamily {
             y: real_response(),
@@ -441,7 +645,7 @@ fn gaussian_design_motion_matches_differences_932() {
 }
 
 #[test]
-fn binomial_wiggle_design_motion_matches_differences_932() {
+fn binomial_wiggle_derivatives_match_differences_932() {
     Case {
         build: &|weights, _| BinomialLocationScaleWiggleFamily {
             y: binary_response(),
@@ -465,7 +669,7 @@ fn binomial_wiggle_design_motion_matches_differences_932() {
 }
 
 #[test]
-fn gaussian_wiggle_design_motion_matches_differences_932() {
+fn gaussian_wiggle_derivatives_match_differences_932() {
     Case {
         build: &|weights, _| GaussianLocationScaleWiggleFamily {
             y: real_response(),
@@ -509,7 +713,7 @@ fn warp_basis(design: &Array2<f64>) -> Array2<f64> {
 }
 
 #[test]
-fn mean_wiggle_design_motion_matches_differences_932() {
+fn mean_wiggle_derivatives_match_differences_932() {
     for link in [StandardLink::Probit, StandardLink::CLogLog] {
         Case {
             build: &|weights, _| mean_wiggle(link, weights),
@@ -664,7 +868,7 @@ fn check_survival(distribution: ResidualDistribution, varying: bool, warped: boo
 }
 
 #[test]
-fn survival_design_motion_matches_differences_3020() {
+fn survival_derivatives_match_differences_3020() {
     for distribution in [ResidualDistribution::Gaussian, ResidualDistribution::Logistic] {
         for varying in [false, true] {
             check_survival(distribution, varying, false);
@@ -673,7 +877,7 @@ fn survival_design_motion_matches_differences_3020() {
 }
 
 #[test]
-fn survival_wiggle_design_motion_matches_differences_3201() {
+fn survival_wiggle_derivatives_match_differences_3201() {
     for varying in [false, true] {
         check_survival(ResidualDistribution::Gaussian, varying, true);
     }
