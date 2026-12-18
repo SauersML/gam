@@ -159,7 +159,7 @@
   estimated law, as before.
 - **A survival marginal slope with several normal scores can be saved.** It could be fitted, but the saved
   model was refused, so it could neither predict nor be sampled. Scores with an estimated distribution
-  were saved before too.
+  were saved before too, but not with a smooth slope on each: "freeze mismatch". That is repaired as well.
 - **`gam diagnose` leaves out rows of a survival marginal slope with several scores.** It refused such a
   saved model, because it could not rebuild the likelihood of its rows.
 - **`sample()` draws from the exact posterior of the latent survival models.** With
@@ -206,11 +206,6 @@
   latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
   its uncertainty was refused. Such rows are now computed like all others.
 
-- **Yes/no, count and other non-normal models with many groups or curves need fewer passes over the
-  rows.** Where the likelihood is skewed along several directions, the criterion is corrected for
-  every pair and every triple of them, with eight passes over all rows for each triple. With 50
-  directions that made 162,000 passes for one value. Pairs and triples that together change the
-  criterion by less than it resolves are now left out, and what they add up to counts as its error.
 - **The p-value of a slope or smooth no longer loses its power beside a smooth with many knots.** The
   test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
   on 40 rows left almost nothing to test with, and a slope of three standard errors came out at
@@ -234,6 +229,10 @@
   data get almost the same knots as before. A curve that bends in the thin tail as well would need very
   many of them, so a smooth that grows takes even knots where fewer of those do as well.
   `knot_placement=uniform` now keeps even knots at every size.
+- **So do those of `s(x, k=25)`.** A size you give had even knots, and on a skewed variable most of them
+  lay in its thin tail. They now start at quantiles, and the fit changes to as many even knots where the
+  data show that those are better, as for waves of one length that reach into the tail. The number is
+  always the one you gave. `knot_placement=uniform` or `quantile` settles it beforehand.
 
 - **A learned link beside smooths of default size is no longer fitted several times over.** The whole
   model was fitted again for every size that a smooth might need, and once more at the size chosen.

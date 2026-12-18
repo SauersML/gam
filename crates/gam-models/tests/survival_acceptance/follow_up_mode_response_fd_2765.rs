@@ -10,9 +10,8 @@ use gam_test_support::numeric_derivative::{
 };
 use gam_models::fit_orchestration::{FitConfig, fit_from_formula};
 use gam_solve::estimate::EstimationError;
-use gam_solve::estimate::outer_eval_capture::{
-    OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
-};
+use gam_solve::estimate::outer_eval_capture::{OuterSeedProbe, observe_next_outer_seed};
+use gam_solve::rho_optimizer::OuterEvalOrder;
 use gam_terms::smooth::SpatialLengthScaleOptimizationOptions;
 use ndarray::Array1;
 use std::sync::mpsc::channel;
@@ -21,7 +20,7 @@ use std::sync::mpsc::channel;
 /// measured.
 fn responses(probe: &mut dyn OuterSeedProbe) -> Result<Vec<[Array1<f64>; 2]>, EstimationError> {
     let layout = probe.layout().clone();
-    let start = probe.evaluate(&layout.seed, OuterSeedOrder::ValueAndGradient)?;
+    let start = probe.evaluate(&layout.seed, OuterEvalOrder::ValueAndGradient)?;
     let of_the_parts = start.criterion_components.map(|(cost, _)| cost);
     assert_eq!(of_the_parts, Some(start.cost), "the parts belong to another evaluation");
     let (_, response) = start.selected_mode.expect("the coefficients");
@@ -37,7 +36,7 @@ fn responses(probe: &mut dyn OuterSeedProbe) -> Result<Vec<[Array1<f64>; 2]>, Es
         let mut coefficients = |step: f64| {
             let mut theta = layout.seed.clone();
             theta[at] += step;
-            let there = probe.evaluate(&theta, OuterSeedOrder::Value)?;
+            let there = probe.evaluate(&theta, OuterEvalOrder::Value)?;
             Ok::<_, EstimationError>(there.selected_mode.expect("the coefficients").0)
         };
         let mut quotients = Vec::new();

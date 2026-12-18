@@ -49,7 +49,7 @@ fn working_row(
     eta: f64,
     weight: f64,
 ) -> Result<WorkingRow, EstimationError> {
-    let rule = WorkingRowRule::new(likelihood, &likelihood.spec.link)?;
+    let rule = WorkingRowRule::new(likelihood)?;
     rule.rows(array![y].view(), &array![eta], array![weight].view()).map(|rows| rows[0])
 }
 
@@ -324,8 +324,7 @@ fn deviance_row(
     eta: f64,
     weight: f64,
 ) -> Result<DevianceEtaRow, EstimationError> {
-    let link = &likelihood.spec.link;
-    deviance_eta_row_with_log_measure_scale(0, y, eta, likelihood, link, weight, 0.0)
+    deviance_eta_row_with_log_measure_scale(0, y, eta, likelihood, weight, 0.0)
 }
 
 /// Every family's score is the slope of its half-deviance, also at the Tweedie powers next to the
@@ -393,10 +392,8 @@ fn extreme_rows_have_a_finite_half_deviance_and_score() {
     // A dispersion is folded in before the row leaves the logarithm: `e^{−1000}` over `5e-324`.
     let poisson = canonical(ResponseFamily::Poisson, &standard(StandardLink::Log));
     let log_scale = -f64::from_bits(1).ln();
-    let row = deviance_eta_row_with_log_measure_scale(
-        0, 0.0, -1000.0, &poisson, &poisson.spec.link, 1.0, log_scale,
-    )
-    .expect("a scaled row");
+    let row = deviance_eta_row_with_log_measure_scale(0, 0.0, -1000.0, &poisson, 1.0, log_scale)
+        .expect("a scaled row");
     for value in [row.half_deviance, row.eta_score] {
         assert!(value.is_finite() && value > 0.0, "{row:?}");
     }
@@ -457,9 +454,8 @@ fn the_deviance_does_not_carry_the_dispersion() {
     ] {
         let likelihood = scaled(response, link, scale);
         let link = &likelihood.spec.link;
-        let deviance =
-            calculate_deviance_from_eta(y.view(), &eta, &likelihood, link, weights.view())
-                .expect("a deviance");
+        let deviance = calculate_deviance_from_eta(y.view(), &eta, &likelihood, weights.view())
+            .expect("a deviance");
         assert_close(deviance, weights.dot(&unit), 1e-12, format!("{link:?}"));
     }
 }
@@ -487,7 +483,7 @@ fn the_null_deviance_is_the_least_of_all_constants() {
     let least = calculate_null_deviance(y.view(), &beta, weights.view()).expect("a null deviance");
     let at = |eta: f64| {
         let eta = Array1::from_elem(3, eta);
-        calculate_deviance_from_eta(y.view(), &eta, &beta, &beta.spec.link, weights.view())
+        calculate_deviance_from_eta(y.view(), &eta, &beta, weights.view())
             .expect("a deviance of a constant")
     };
     let mean = y.dot(&weights) / weights.sum();
@@ -625,10 +621,9 @@ fn a_row_has_the_curvature_of_its_score() {
     ] {
         let label = format!("{response:?} {link:?} y={y} eta={eta}");
         let likelihood = canonical(response, link);
-        assert!(supports_observed_hessian_curvature_for_likelihood(&likelihood, link), "{label}");
+        assert!(supports_observed_hessian_curvature_for_likelihood(&likelihood), "{label}");
         let (curvature, _, _) = compute_observed_hessian_curvature_arrays(
             &likelihood,
-            link,
             &array![eta],
             array![y].view(),
             array![weight].view(),
@@ -741,7 +736,7 @@ fn the_reported_log_likelihood_is_the_log_density() {
         // The criterion's kernel leaves out what depends on the response alone.
         if matches!(likelihood.spec.response, ResponseFamily::Poisson) {
             let kernel = calculate_loglikelihood_omitting_constants_from_eta(
-                y.view(), &eta, &likelihood, &likelihood.spec.link, weights.view(),
+                y.view(), &eta, &likelihood, weights.view(),
             )
             .expect("a Poisson kernel");
             let constants = weights.dot(&y.mapv(|y| ln_gamma(y + 1.0)));
@@ -755,13 +750,13 @@ fn the_reported_log_likelihood_is_the_log_density() {
 fn a_gaussian_without_a_variance_has_no_log_likelihood() {
     let (y, eta, weights) = (array![1.0, 2.0, 3.0], array![1.1, 2.1, 2.9], Array1::ones(3));
     let gaussian = canonical(ResponseFamily::Gaussian, &standard(StandardLink::Identity));
-    let (link, y, weights) = (&gaussian.spec.link, y.view(), weights.view());
+    let (y, weights) = (y.view(), weights.view());
     let mut score = array![7.0, 8.0, 9.0];
     let refusals = [
         evaluate_full_log_likelihood_from_eta(y, eta.view(), &gaussian, weights)
             .map(|reported| reported.total()),
-        calculate_loglikelihood_omitting_constants_from_eta(y, &eta, &gaussian, link, weights),
-        eta_log_likelihood_value_and_score_into(y, &eta, &gaussian, link, weights, &mut score),
+        calculate_loglikelihood_omitting_constants_from_eta(y, &eta, &gaussian, weights),
+        eta_log_likelihood_value_and_score_into(y, &eta, &gaussian, weights, &mut score),
     ];
     for refusal in refusals {
         let message = refusal.expect_err("no variance").to_string();
@@ -957,8 +952,8 @@ fn a_cold_start_is_the_constant_mean() {
         (StandardLink::Logit, (prevalence / (1.0 - prevalence)).ln()),
         (StandardLink::Probit, standard_normal_quantile(prevalence).expect("a probability")),
     ] {
-        let response = ResponseFamily::Binomial;
-        let beta = start_coefficients(&x, &response, &standard(link), y.view(), ones.view());
+        let spec = LikelihoodSpec::new(ResponseFamily::Binomial, standard(link));
+        let beta = start_coefficients(&x, &spec, y.view(), ones.view());
         assert_close(beta[0], want, 1e-12, format!("{link:?}"));
         assert_eq!((beta[1], beta[2]), (0.0, 0.0));
     }
@@ -966,8 +961,8 @@ fn a_cold_start_is_the_constant_mean() {
     let years = array![[2019.0_f64, 1.0], [2020.0, 0.0], [2021.0, 0.0], [2022.0, 1.0]];
     let (y, w) = (array![3.0_f64, 5.0, 4.0, 8.0], array![1.0_f64, 2.0, 0.5, 4.0]);
     let design = DesignMatrix::from(years.clone());
-    let log = standard(StandardLink::Log);
-    let beta = start_coefficients(&design, &ResponseFamily::Poisson, &log, y.view(), w.view());
+    let spec = LikelihoodSpec::new(ResponseFamily::Poisson, standard(StandardLink::Log));
+    let beta = start_coefficients(&design, &spec, y.view(), w.view());
     let log_mean = (y.dot(&w) / w.sum()).ln();
     for eta in years.dot(&beta) {
         assert!((eta / log_mean - 1.0).abs() < 1e-3, "start {eta}, log mean {log_mean}");
@@ -993,7 +988,6 @@ fn a_cold_start_is_the_constant_mean() {
 
 fn config(likelihood: GlmLikelihoodSpec, max_iterations: usize) -> PirlsConfig {
     PirlsConfig {
-        link_kind: likelihood.spec.link.clone(),
         likelihood,
         max_iterations,
         convergence_tolerance: 1e-8,
@@ -1192,7 +1186,7 @@ fn a_stiff_penalty_does_not_read_the_first_step_gram() {
     let config = config(canonical(ResponseFamily::Binomial, &logit), 100);
     // The Gram belongs to a given start, and only a solve that begins there reads it.
     let ones = Array1::ones(n);
-    let start = start_coefficients(&x, &ResponseFamily::Binomial, &logit, y.view(), ones.view());
+    let start = start_coefficients(&x, &config.likelihood.spec, y.view(), ones.view());
     let start = Coefficients::new(start);
     let penalties = [ridge(3, 1..2), ridge(3, 2..3)];
     let end = |log_strength: f64, gram: f64| {
@@ -1287,7 +1281,7 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
                 .map(|bound| LinearInequalityConstraints { a: array![[1.0]], b: array![bound] }),
         };
         let start = Coefficients::new(start);
-        runworking_model_pirls(self, start, &options, None).expect("a last state")
+        runworking_model_pirls(self, start, &options).expect("a last state")
     }
 }
 

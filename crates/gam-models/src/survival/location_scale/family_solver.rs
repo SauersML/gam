@@ -823,7 +823,7 @@ impl ExactNewtonJointPsiWorkspace for OwnedAxes {
                 None => Ok(None),
             };
         };
-        match axis.checked_sub(self.family.link_param_axis_count()?) {
+        match axis.checked_sub(self.family.link_param_axis_count()) {
             Some(baseline) => self.family.baseline_theta_joint_psi_terms(&self.states, baseline),
             None => self.family.link_param_joint_psi_terms(&self.states, axis),
         }
@@ -854,7 +854,7 @@ impl ExactNewtonJointPsiWorkspace for OwnedAxes {
             };
         };
         let (family, states) = (&self.family, &self.states);
-        let drift = match axis.checked_sub(family.link_param_axis_count()?) {
+        let drift = match axis.checked_sub(family.link_param_axis_count()) {
             Some(baseline) => family.baseline_theta_joint_psihessian_directional_derivative(
                 states, baseline, direction,
             ),

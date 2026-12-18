@@ -1,6 +1,6 @@
 pub mod branch_free;
 pub mod categorical;
-mod double_double;
+pub mod double_double;
 pub mod edm_row;
 pub mod gaussian_reciprocal;
 pub mod half_line_normal;

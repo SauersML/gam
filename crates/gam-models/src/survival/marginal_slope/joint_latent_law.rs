@@ -203,8 +203,8 @@ pub(crate) enum JointLawAtRows {
 }
 
 impl JointLawAtRows {
-    /// The index and its time rate at `[q, q']` for the scores `z` of `row`. `workspace` is made on
-    /// the first call and can serve every later one on the same law.
+    /// The index and its time rate at `[q, q']` for the scores `z` of `row`: `α(q, r) + rᵀz` and
+    /// `α_q(q, r)·q'` with `r` the slopes times `probit_scale`, `α` the anchor the fit's rows solve.
     pub(crate) fn index_and_rate(
         &self,
         row: usize,
@@ -212,26 +212,17 @@ impl JointLawAtRows {
         slopes: &[f64],
         z: &[f64],
         probit_scale: f64,
-        workspace: &mut Option<JointAnchorRowWorkspace>,
     ) -> Result<(f64, f64), String> {
-        match self {
+        let slopes: Vec<f64> = slopes.iter().map(|slope| probit_scale * slope).collect();
+        let AnchorRoot { alpha, a_q } = match self {
             Self::Normal(covariance) => {
-                let variance = covariance.at_row(row).quadratic_form(slopes)?;
-                let scale = (1.0 + probit_scale * probit_scale * variance).sqrt();
-                let drive: f64 = slopes.iter().zip(z).map(|(slope, score)| slope * score).sum();
-                Ok((q * scale + probit_scale * drive, q_rate * scale))
+                let scale = (1.0 + covariance.at_row(row).quadratic_form(&slopes)?).sqrt();
+                AnchorRoot { alpha: q * scale, a_q: scale }
             }
-            Self::Finite(law) => joint_anchored_index_and_rate(
-                row,
-                q,
-                q_rate,
-                slopes,
-                z,
-                probit_scale,
-                law,
-                workspace.get_or_insert_with(|| JointAnchorRowWorkspace::new(law)),
-            ),
-        }
+            Self::Finite(law) => law.anchor(row, q, &slopes)?,
+        };
+        let drive: f64 = slopes.iter().zip(z).map(|(slope, score)| slope * score).sum();
+        Ok((alpha + drive, a_q * q_rate))
     }
 }
 
@@ -509,30 +500,41 @@ impl JointLatentLawRuntime {
         Ok(())
     }
 
-    /// The law of the drive `slopesᵀu + shift` at `row`.
+    /// The drive `slopesᵀu_m + shift` at each node of the law at `row`, as
+    /// `(slopesᵀμ + shift) + (L(a_row)ᵀ·slopes)ᵀε_m`.
+    fn drive(&self, row: usize, slopes: &[f64], shift: f64) -> Result<Vec<f64>, String> {
+        let k = self.score_dim;
+        let factor = self.factor(row)?;
+        let dot = |left: &[f64], right: &[f64]| -> f64 {
+            left.iter().zip(right).map(|(left, right)| left * right).sum()
+        };
+        let along: Vec<f64> = (0..k)
+            .map(|i| (i..k).map(|j| slopes[j] * factor[j * k + i]).sum())
+            .collect();
+        let shift = shift + dot(slopes, &self.score_mean);
+        let nodes = self.residual_nodes.chunks_exact(k);
+        Ok(nodes.map(|residual| shift + dot(&along, residual)).collect())
+    }
+
+    /// The law of [`Self::drive`].
     pub(crate) fn drive_law(
         &self,
         row: usize,
         slopes: &[f64],
         shift: f64,
     ) -> Result<crate::bms::EmpiricalZGrid, String> {
-        let mut nodes = vec![0.0; self.node_count * self.score_dim];
-        self.row_nodes_into(row, &mut nodes)?;
         Ok(crate::bms::EmpiricalZGrid {
-            nodes: nodes
-                .chunks_exact(self.score_dim)
-                .map(|node| shift + slopes.iter().zip(node).map(|(r, u)| r * u).sum::<f64>())
-                .collect(),
+            nodes: self.drive(row, slopes, shift)?,
             weights: self.weights.clone(),
         })
     }
 
     /// The anchor at the marginal index `q` on the law at `row`: the root `α` of
-    /// `Σ_m w_m Φ(−(α + slopesᵀu_m)) = Φ(−q)`.
-    pub(crate) fn anchor(&self, row: usize, q: f64, slopes: &[f64]) -> Result<f64, String> {
-        let drive = self.drive_law(row, slopes, 0.0)?;
+    /// `Σ_m w_m Φ(−(α + slopesᵀu_m)) = Φ(−q)`, and `α_q`.
+    pub(crate) fn anchor(&self, row: usize, q: f64, slopes: &[f64]) -> Result<AnchorRoot, String> {
+        let drive = self.drive(row, slopes, 0.0)?;
         let mut standardized = vec![0.0; self.node_count];
-        joint_anchor_root(q, &drive.nodes, &self.weights, &self.log_weights, &mut standardized)
+        joint_anchor_root(q, &drive, &self.weights, &self.log_weights, &mut standardized)
     }
 }
 
@@ -1352,7 +1354,7 @@ pub(crate) fn joint_anchor_into(
         ));
     }
     // A degenerate drive puts every node at `m̄`, where `Φ(−(α + m̄)) = Φ(−q)`.
-    let alpha = joint_anchor_root(q, drive, weights, log_weights, standardized)?;
+    let alpha = joint_anchor_root(q, drive, weights, log_weights, standardized)?.alpha;
     joint_anchor_formulas(alpha, q, nodes, drive, log_weights, moments, out)
 }
 
@@ -1792,75 +1794,16 @@ pub(crate) fn anchored_pullback<S: AnchorScalar>(
     }
 }
 
-/// The saved model's index and its time rate at one `(row, t)` cell:
-/// `η = α(q, r) + rᵀz` and `η′ = α_q(q, r)·q̇`, with `r = s_f·g` on the row's
-/// transported joint law. The same anchor the fit's row program solves, and no
-/// likelihood around it.
-pub(crate) fn joint_anchored_index_and_rate(
-    row: usize,
-    q: f64,
-    qd: f64,
-    slopes: &[f64],
-    z: &[f64],
-    probit_scale: f64,
-    law: &JointLatentLawRuntime,
-    workspace: &mut JointAnchorRowWorkspace,
-) -> Result<(f64, f64), String> {
-    let k = law.score_dim();
-    if slopes.len() != k || z.len() != k || workspace.score_dim != k {
-        return Err(format!(
-            "survival marginal-slope joint anchored prediction dimension mismatch: slopes={}, \
-             z={}, law K={k}",
-            slopes.len(),
-            z.len()
-        ));
-    }
-    if !(q.is_finite() && qd.is_finite() && probit_scale.is_finite() && probit_scale > 0.0)
-        || slopes.iter().chain(z.iter()).any(|value| !value.is_finite())
-    {
-        return Err(format!(
-            "survival marginal-slope joint anchored prediction needs finite inputs at row {row}: \
-             q={q}, q'={qd}, probit scale={probit_scale}"
-        ));
-    }
-    law.row_nodes_into(row, &mut workspace.nodes)?;
-    let mut linear_dot = 0.0;
-    for i in 0..k {
-        linear_dot += slopes[i] * z[i];
-    }
-    for m in 0..law.node_count() {
-        let mut value = 0.0;
-        for i in 0..k {
-            value += slopes[i] * workspace.nodes[m * k + i];
-        }
-        workspace.drive[m] = probit_scale * value;
-    }
-    joint_anchor_into(
-        q,
-        &workspace.nodes,
-        &workspace.drive,
-        &law.weights,
-        &law.log_weights,
-        &mut workspace.standardized,
-        &mut workspace.moments,
-        &mut workspace.exit,
-    )?;
-    Ok((
-        workspace.exit.alpha + probit_scale * linear_dot,
-        workspace.exit.a_q * qd,
-    ))
-}
-
 /// The anchor of the drive law `{d_m, w_m}` at `q`: the root of
 /// `Σ_m w_m Φ(−(α + d_m)) = Φ(−q)`, solved on the standardised drive whose
-/// Gaussian seed is the drive closed form.
+/// Gaussian seed is the drive closed form, and its rate `α_q`.
 pub(crate) fn joint_anchor_root(
     q: f64,
     drive: &[f64],
     weights: &[f64],
     log_weights: &[f64],
     standardized: &mut [f64],
-) -> Result<f64, String> {
+) -> Result<AnchorRoot, String> {
     let m_count = drive.len();
     if weights.len() != m_count || log_weights.len() != m_count || standardized.len() != m_count {
         return Err(format!(
@@ -1875,11 +1818,11 @@ pub(crate) fn joint_anchor_root(
         .map(|(d, w)| w * (d - mean) * (d - mean))
         .sum::<f64>()
         .sqrt();
-    let alpha = if spread > 0.0 && spread.is_finite() {
+    let root = if spread > 0.0 && spread.is_finite() {
         for m in 0..m_count {
             standardized[m] = (drive[m] - mean) / spread;
         }
-        solve_anchor(
+        let root = solve_anchor_root(
             q,
             spread,
             AnchorGrid {
@@ -1887,16 +1830,17 @@ pub(crate) fn joint_anchor_root(
                 weights,
                 log_weights,
             },
-        )? - mean
+        )?;
+        AnchorRoot { alpha: root.alpha - mean, ..root }
     } else {
-        q - mean
+        AnchorRoot { alpha: q - mean, a_q: 1.0 }
     };
-    if !alpha.is_finite() {
+    if !root.alpha.is_finite() {
         return Err(format!(
             "survival marginal-slope joint anchor is not finite at q={q}"
         ));
     }
-    Ok(alpha)
+    Ok(root)
 }
 
 // ── The directional derivatives of the per-score row Hessian ────────────────
@@ -2382,7 +2326,8 @@ impl<'f, S: AnchorScalar> PerScoreLane<'f, S> {
                     &law.weights,
                     &law.log_weights,
                     &mut self.standardized,
-                )?;
+                )?
+                .alpha;
             }
         } else if family.score_covariance.is_conditional() {
             self.covariance = family.score_covariance.at_row(row).to_dense();
@@ -2994,6 +2939,16 @@ mod joint_latent_law_tests {
             for (left, right) in fitted_nodes.iter().zip(replayed_nodes.iter()) {
                 assert_eq!(left.to_bits(), right.to_bits(), "row {row} node replay");
             }
+            // The index a prediction reads is the row program's anchor at the same drive.
+            let (q, q_rate, slopes, z, scale) = (-0.7, 1.3, [0.6, -0.4], [1.1, 0.3], 0.8);
+            let drive = slopes.map(|slope| scale * slope);
+            let fitted = solve_joint(q, &drive, &fitted_nodes, &finite.weights);
+            let (index, rate) = JointLawAtRows::Finite(Box::new(replayed.clone()))
+                .index_and_rate(row, [q, q_rate], &slopes, &z, scale)
+                .expect("index");
+            let expected = fitted.alpha + drive[0] * z[0] + drive[1] * z[1];
+            assert!((index - expected).abs() < 1e-12, "row {row}: {index} against {expected}");
+            assert!((rate - fitted.a_q * q_rate).abs() < 1e-12, "row {row}: rate {rate}");
         }
 
         // The correlation of the row's law follows the covariate.

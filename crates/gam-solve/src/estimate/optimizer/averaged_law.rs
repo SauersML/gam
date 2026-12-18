@@ -15,6 +15,7 @@
 //! to their uncertainty.
 
 use super::inference::AcceptedFit;
+use super::inference_factor::InverseHessian;
 use super::mode_inverse::ModeInverse;
 use super::posterior_center::{NearestLaw, nearest_law, row_spreads};
 use super::*;
@@ -39,7 +40,6 @@ const MOST_FITS: usize = 30;
 /// The fit at other strengths than the accepted ones.
 struct Reference {
     place: Place,
-    factor: InferenceHessianFactor,
     /// `Z` with `Z·Zᵀ = H⁻¹`.
     inverse_root: Array2<f64>,
 }
@@ -79,14 +79,10 @@ impl Reference {
                 "the fit at the averages of the smoothing parameters did not converge".to_string(),
             ));
         }
-        let hessian = map_hessian_to_original_basis(&pirls)?;
-        let penalized = pirls.reparam_result.e_transformed.nrows();
-        let transformed = &pirls.stabilizedhessian_transformed;
-        let factor = InferenceHessianFactor::new(transformed, state.y.len(), penalized)?;
+        let hessian = map_hessian_to_original_basis(&pirls);
         let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
-        let place = Place { rho, lambdas, pirls, hessian };
-        let inverse_root = ModeInverse::at(&place.accepted(fit), &factor)?.into_root();
-        Ok(Self { place, factor, inverse_root })
+        let inverse_root = ModeInverse::of(state, &pirls, &lambdas)?.into_root();
+        Ok(Self { place: Place { rho, lambdas, pirls, hessian }, inverse_root })
     }
 }
 
@@ -214,12 +210,13 @@ impl AveragedLaw {
     ) -> Result<Array2<f64>, String> {
         let centre = coefficients(fit.pirls) + &law.shift;
         let at = self.reference.as_ref().map_or(*fit, |reference| reference.place.accepted(fit));
-        let own = self.reference.as_ref().map(|Reference { factor, inverse_root, .. }| {
+        let own = self.reference.as_ref().map(|Reference { inverse_root, .. }| {
             let scale = scale * profiled_ratio(at.pirls, fit.pirls);
-            let root = inverse_root * scale.sqrt();
-            row_spreads(&at, factor, Some(&fast_ata(&root.t())), scale)
+            let inverse = InverseHessian::Root(inverse_root);
+            let covariance = fast_ata(&inverse_root.t()) * scale;
+            row_spreads(&at, inverse, Some(&covariance), scale)
                 .map_err(|error| error.to_string())
-                .and_then(|spreads| nearest_law(&at, factor, spreads, Some(&root), scale))
+                .and_then(|spreads| nearest_law(&at, inverse, spreads, scale))
                 .unwrap_or_else(|reason| {
                     log::warn!(
                         "The default bands average over the smoothing parameters about a mode, not \

@@ -1,5 +1,5 @@
 #![cfg(test)]
-//! Tests for the survival marginal-slope family (relocated verbatim).
+//! Tests for the survival marginal-slope family.
 
 // The parent declares this module as `#[cfg(test)] mod tests;`; declaring the
 // test scope in-file makes that a claim the compiler enforces.
@@ -1389,13 +1389,13 @@ fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
     }
 }
 
-/// gam#2894: the contracted trace Hessian's first and second directional derivatives,
-/// which the outer gradient and Hessian of a criterion priced on the complete Jeffreys
-/// curvature read, checked against central differences of the exact contracted trace
-/// Hessian and of the first derivative, on the rigid fixture of the contracted-trace gate
-/// below.
+/// `∇²_β tr(W·H)`, which one pass over the rows builds in the primaries, is entry by entry
+/// `tr(W·D²H[e_a, e_b])`, the whole second drift of the joint Hessian contracted in the coefficients
+/// (gam#979); `psi_terms_fd_tests` holds that drift to differences. Its own first and second
+/// directional derivatives, which the outer gradient and Hessian of a criterion priced on the
+/// complete Jeffreys curvature read, are differences of it and of the first (gam#2894).
 #[test]
-fn survival_contracted_trace_hessian_directional_derivatives_match_fd_2894() {
+fn the_contracted_trace_hessian_and_its_drifts_are_derivatives_979_2894() {
     let n = 120usize;
     let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.29).sin() * 0.9).collect();
     let weights: Vec<f64> = (0..n).map(|r| 0.6 + 0.4 * ((r % 5) as f64) / 5.0).collect();
@@ -1496,6 +1496,21 @@ fn survival_contracted_trace_hessian_directional_derivatives_match_fd_2894() {
     assert_eq!(first.dim(), (total, total));
     assert_eq!(second.dim(), (total, total));
 
+    let (states, contracted) = (states_at(&beta0), contracted_at(&beta0));
+    assert_eq!(contracted.dim(), (total, total));
+    let unit = |axis: usize| Array1::from_shape_fn(total, |k| f64::from(k == axis));
+    for ((a, b), entry) in contracted.indexed_iter() {
+        let drift = family
+            .exact_newton_joint_hessiansecond_directional_derivative(&states, &unit(a), &unit(b))
+            .expect("second drift call")
+            .expect("the rigid path must supply the second drift");
+        let whole = (&trace_weight * &drift).sum();
+        assert!(
+            (entry - whole).abs() <= 1.0e-9 * whole.abs().max(1.0),
+            "[{a}, {b}]: {entry:e} in the primaries, {whole:e} in the coefficients"
+        );
+    }
+
     let step = 1.0e-5;
     let fd_first = (contracted_at(&(&beta0 + &(&direction_u * step)))
         - contracted_at(&(&beta0 - &(&direction_u * step))))
@@ -1517,307 +1532,6 @@ fn survival_contracted_trace_hessian_directional_derivatives_match_fd_2894() {
         }
     }
 }
-
-/// gam#979 Jeffreys wide-p contracted-trace-Hessian FD verification (survival
-/// twin of the BMS gate `bernoulli_jeffreys_contracted_trace_hessian_matches_fd_of_trace`).
-///
-/// Builds the same kind of non-trivial rigid fixture as the build-once gate
-/// above (`oracle_rigid_family` + 2-column marginal/slope designs, so the
-/// hook's `time` block genuinely shares 3 different design rows with the
-/// `q0/q1/qd1` primaries and `marginal_design` genuinely couples `q0` and
-/// `q1`), picks a fixed deterministic symmetric 5×5 trace weight `W`, and
-/// checks `family.joint_jeffreys_information_contracted_trace_hessian_with_specs`
-/// against central second differences of `tr(W · H(β))` (using the existing
-/// `exact_newton_joint_hessian` to get `H` at perturbed β) over several
-/// directions spanning all three blocks.
-#[test]
-fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
-    let n = 120usize;
-    let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.29).sin() * 0.9).collect();
-    let weights: Vec<f64> = (0..n).map(|r| 0.6 + 0.4 * ((r % 5) as f64) / 5.0).collect();
-    let event: Vec<f64> = (0..n).map(|r| ((r % 3 == 0) as u8) as f64).collect();
-
-    let p_m = 2usize;
-    let p_g = 2usize;
-    let marginal_design = Array2::from_shape_fn((n, p_m), |(r, j)| {
-        0.2 + 0.05 * (r as f64).cos() + 0.11 * (j as f64) - 0.013 * (r as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, p_g), |(r, j)| {
-        0.1 + 0.07 * (r as f64).sin() - 0.09 * (j as f64) + 0.004 * (r as f64) / (n as f64)
-    });
-
-    let mut family = oracle_rigid_family(n, &z, &weights, &event, None);
-    family.marginal_design = DesignMatrix::from(marginal_design.clone());
-    family
-        .slope_layout
-        .replace_coefficient_design(DesignMatrix::from(slope_design.clone()));
-
-    let total = 1 + p_m + p_g;
-    let specs = vec![
-        dummy_blockspec(1),
-        dummy_blockspec(p_m),
-        dummy_blockspec(p_g),
-    ];
-
-    // beta_flat = [time(1), marginal(2), slope(2)].
-    let states_at = |beta_flat: &Array1<f64>| -> Vec<ParameterBlockState> {
-        let beta_time = beta_flat.slice(ndarray::s![0..1]).to_owned();
-        let beta_marginal = beta_flat.slice(ndarray::s![1..1 + p_m]).to_owned();
-        let beta_slope = beta_flat.slice(ndarray::s![1 + p_m..total]).to_owned();
-        let marginal_eta = marginal_design.dot(&beta_marginal);
-        let slope_eta = slope_design.dot(&beta_slope);
-        vec![
-            ParameterBlockState {
-                beta: beta_time,
-                // Unused by the closed-form likelihood (recomputed from
-                // beta_time directly via the 3 time designs); zeros satisfy
-                // the CustomFamily interface shape contract only.
-                eta: Array1::zeros(n),
-            },
-            ParameterBlockState {
-                beta: beta_marginal,
-                eta: marginal_eta,
-            },
-            ParameterBlockState {
-                beta: beta_slope,
-                eta: slope_eta,
-            },
-        ]
-    };
-
-    let beta0 = array![0.6, 0.18, -0.12, -0.2, 0.13];
-
-    // Fixed asymmetric-then-symmetrized 5x5 trace weight `W` (deterministic
-    // pseudo-noise pattern, no RNG dependency).
-    let mut w_raw = Array2::<f64>::zeros((total, total));
-    for i in 0..total {
-        for j in 0..total {
-            w_raw[[i, j]] = ((i * 7 + j * 11 + 2) % 13) as f64 * 0.1 - 0.6;
-        }
-    }
-    let w_raw_t = w_raw.t().to_owned();
-    let w = (&w_raw + &w_raw_t).mapv(|v| v * 0.5);
-
-    let states0 = states_at(&beta0);
-    let analytic = family
-        .joint_jeffreys_information_contracted_trace_hessian_with_specs(&states0, &specs, &w)
-        .expect("contracted trace hessian call")
-        .expect("rigid path must supply the contracted completion");
-    assert_eq!(analytic.dim(), (total, total));
-
-    let trace_of_hessian_at = |beta_flat: &Array1<f64>| -> f64 {
-        let states = states_at(beta_flat);
-        let h = family
-            .exact_newton_joint_hessian(&states)
-            .expect("exact_newton_joint_hessian")
-            .expect("exact_newton_joint_hessian some");
-        // tr(W H) = Σ_ij W_ij H_ij for symmetric W, H (H_ji = H_ij).
-        (&w * &h).sum()
-    };
-
-    let directions = [
-        array![1.0, 0.0, 0.0, 0.0, 0.0],
-        array![0.0, 1.0, 0.0, 0.0, 0.0],
-        array![0.0, 0.0, 1.0, 0.0, 0.0],
-        array![0.0, 0.0, 0.0, 1.0, 0.0],
-        array![0.0, 0.0, 0.0, 0.0, 1.0],
-        array![0.5, -0.4, 0.3, 0.6, -0.2],
-        array![-0.3, 0.5, -0.6, 0.2, 0.4],
-    ];
-
-    // ── Truncation-free analytic cross-check: the AUTHORITATIVE assembly gate ──
-    // The finite-difference loop further below is discretization-limited (see
-    // its comment): `tr(W·H)` is already second-order in β, so its second
-    // difference probes the FOURTH derivative and the Richardson residual floors
-    // at `O(h⁴·f⁽⁸⁾)`, which the neglog-Φ Mills-ratio tails push to ~3e-4
-    // relative on the high-magnitude time direction — a pure truncation artifact
-    // that no achievable `h` removes. So the FD can only catch an O(1) formula
-    // blunder; it cannot pin the assembly.
-    //
-    // This block pins the hook's FULL assembly (projection of `W`, trace of the
-    // fourth derivatives, pullback) to machine
-    // precision with NO finite-difference truncation, using the identity
-    //     uᵀ · (∇²_β tr(W·H)) · u  ==  tr(W · ∂²H/∂β_u²).
-    // The right-hand side is built by
-    // `exact_newton_joint_hessiansecond_directional_derivative` — the rank-1
-    // `fourth_contracted` second-directional path that the outer-REML Jeffreys
-    // drift already relies on. It assembles the whole `∂²H` matrix first and
-    // contracts `W` in COEFFICIENT space, whereas the hook projects `W` into
-    // PRIMARY space per row before contracting. Their agreement
-    // therefore validates that the primary-space trace projection and the
-    // Jacobian pullback commute with the coefficient-space trace. Both sides are
-    // exact (no `h`), so the tolerance is tight (1e-9), and this — not the FD —
-    // is what guarantees the #979 completion is correct.
-    for (idx, dir) in directions.iter().enumerate() {
-        let huu = family
-            .exact_newton_joint_hessiansecond_directional_derivative(&states0, dir, dir)
-            .expect("second directional derivative call")
-            .expect("rigid path must supply the second directional derivative");
-        let trace_w_huu = (&w * &huu).sum();
-        let analytic_quad = dir.dot(&analytic.dot(dir));
-        let rel = (trace_w_huu - analytic_quad).abs() / trace_w_huu.abs().max(1.0);
-        assert!(
-            rel < 1e-9,
-            "direction {idx}: contracted trace-Hessian assembly vs independent \
-             tr(W·∂²H/∂β_u²) mismatch: analytic={analytic_quad:.12e} \
-             independent={trace_w_huu:.12e} rel={rel:.3e}"
-        );
-    }
-
-    // `tr(W·H(β))` is a second derivative of the row NLL, so its central
-    // second difference probes the FOURTH β-derivative and carries an
-    // `(h²/12)·(sixth-derivative-of-NLL)` truncation term. For the probit /
-    // log-φ composite that sixth derivative summed over rows is large enough
-    // that a single-`h` difference at `h=1e-3` sits right at the 1e-5 relative
-    // tolerance on the `g`-spanning directions. Richardson-extrapolate two
-    // central differences (`h`, `h/2`) to cancel the O(h²) term and validate
-    // the analytic to O(h⁴). This is a strictly stronger check than the raw
-    // difference: it cannot mask a genuine O(1) analytic error (both `D(h)`
-    // and `D(h/2)` would then be wrong by ≈the same O(1) amount and the
-    // combination stays wrong) — it only removes the discretization artifact.
-    let eps = 1e-3;
-    let center = trace_of_hessian_at(&beta0);
-    for (idx, dir) in directions.iter().enumerate() {
-        let central_second = |h: f64| -> f64 {
-            let step: Array1<f64> = dir.mapv(|v| v * h);
-            let plus = trace_of_hessian_at(&(&beta0 + &step));
-            let minus = trace_of_hessian_at(&(&beta0 - &step));
-            (plus - 2.0 * center + minus) / (h * h)
-        };
-        let d_h = central_second(eps);
-        let d_h2 = central_second(eps * 0.5);
-        let fd_second = (4.0 * d_h2 - d_h) / 3.0;
-        let analytic_quad = dir.dot(&analytic.dot(dir));
-        let rel = (fd_second - analytic_quad).abs() / fd_second.abs().max(1.0);
-        // Discretization-limited cross-check, NOT the authoritative correctness
-        // gate. The trace `tr(W·H)` is already second-order in β, so this second
-        // difference probes the FOURTH derivative; the residual after Richardson
-        // is `O(h⁴·f⁽⁸⁾)`, and survival's neglog-Φ Mills-ratio tails carry an
-        // `f⁽⁸⁾` large enough (≳1e11 on the fixture's high-magnitude directions,
-        // e.g. direction 0 at analytic≈1.06e3) that even the extrapolated FD
-        // floors near ~3e-4 relative — a pure truncation artifact, not an
-        // analytic error. The fourth derivatives themselves are compared with the
-        // dense tower beside `rigid_row_derivative`; this FD gate only guards
-        // against an O(1) formula blunder, for which 1e-3 is ample.
-        assert!(
-            rel < 1e-3,
-            "direction {idx}: survival contracted trace-Hessian FD mismatch: \
-             analytic={analytic_quad:.10e} fd={fd_second:.10e} rel={rel:.3e}"
-        );
-    }
-}
-
-/// gam#979: the trace-Hessian in one pass over the rows is, entry by entry, the one assembled from a
-/// second directional derivative per pair of coefficients: `uᵀ∇²tr(W·H)v = tr(W·∂²H/∂β_u∂β_v)`.
-#[test]
-fn survival_jeffreys_trace_hessian_in_one_pass_is_the_pairwise_one_979() {
-    let n = 800usize;
-    let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.29).sin() * 0.9).collect();
-    let weights: Vec<f64> = (0..n).map(|r| 0.6 + 0.4 * ((r % 5) as f64) / 5.0).collect();
-    let event: Vec<f64> = (0..n).map(|r| ((r % 3 == 0) as u8) as f64).collect();
-
-    let p_m = 20usize;
-    let p_g = 20usize;
-    let marginal_design = Array2::from_shape_fn((n, p_m), |(r, j)| {
-        0.2 + 0.05 * ((r + j) as f64).cos() + 0.011 * (j as f64) - 0.003 * (r as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, p_g), |(r, j)| {
-        0.1 + 0.07 * ((r + 2 * j) as f64).sin() - 0.009 * (j as f64)
-            + 0.004 * (r as f64) / (n as f64)
-    });
-
-    let mut family = oracle_rigid_family(n, &z, &weights, &event, None);
-    family.marginal_design = DesignMatrix::from(marginal_design.clone());
-    family
-        .slope_layout
-        .replace_coefficient_design(DesignMatrix::from(slope_design.clone()));
-
-    let total = 1 + p_m + p_g;
-    let specs = vec![
-        dummy_blockspec(1),
-        dummy_blockspec(p_m),
-        dummy_blockspec(p_g),
-    ];
-
-    let beta0 = Array1::from_shape_fn(total, |i| 0.1 + 0.03 * ((i as f64) * 1.7).sin());
-    let beta_time = beta0.slice(ndarray::s![0..1]).to_owned();
-    let beta_marginal = beta0.slice(ndarray::s![1..1 + p_m]).to_owned();
-    let beta_slope = beta0.slice(ndarray::s![1 + p_m..total]).to_owned();
-    let states0 = vec![
-        ParameterBlockState {
-            beta: beta_time,
-            eta: Array1::zeros(n),
-        },
-        ParameterBlockState {
-            beta: beta_marginal.clone(),
-            eta: marginal_design.dot(&beta_marginal),
-        },
-        ParameterBlockState {
-            beta: beta_slope.clone(),
-            eta: slope_design.dot(&beta_slope),
-        },
-    ];
-
-    let mut w_raw = Array2::<f64>::zeros((total, total));
-    for i in 0..total {
-        for j in 0..total {
-            w_raw[[i, j]] = ((i * 7 + j * 11 + 2) % 13) as f64 * 0.1 - 0.6;
-        }
-    }
-    let w = (&w_raw + &w_raw.t()).mapv(|v| v * 0.5);
-
-    // ── Hook: ONE O(n·p²) family pass ────────────────────────────────────
-    let hook = family
-        .joint_jeffreys_information_contracted_trace_hessian_with_specs(&states0, &specs, &w)
-        .expect("contracted trace hessian call")
-        .expect("rigid path must supply the contracted completion");
-    assert_eq!(hook.dim(), (total, total));
-
-    // ── Pairwise: p(p+1)/2 full second-directional passes (what the hook
-    // replaces), reconstructing the SAME ∇²_β tr(W·H) via the truncation-free
-    // identity uᵀ∇²tr(W·H)v = tr(W·∂²H/∂β_u∂β_v). ─────────────────────────
-    let unit = |a: usize| -> Array1<f64> {
-        let mut e = Array1::<f64>::zeros(total);
-        e[a] = 1.0;
-        e
-    };
-    let mut pairwise = Array2::<f64>::zeros((total, total));
-    for a in 0..total {
-        for b in a..total {
-            let along_both = family
-                .exact_newton_joint_hessiansecond_directional_derivative(&states0, &unit(a), &unit(b))
-                .expect("second directional derivative call")
-                .expect("rigid path must supply the second directional derivative");
-            let value = (&w * &along_both).sum();
-            pairwise[[a, b]] = value;
-            pairwise[[b, a]] = value;
-        }
-    }
-
-    // Correctness: the cheap hook equals the expensive pairwise assembly over
-    // the full p×p matrix, truncation-free.
-    let mut max_rel = 0.0_f64;
-    for a in 0..total {
-        for b in 0..total {
-            let rel = (hook[[a, b]] - pairwise[[a, b]]).abs() / pairwise[[a, b]].abs().max(1.0);
-            max_rel = max_rel.max(rel);
-        }
-    }
-    assert!(
-        max_rel < 1e-9,
-        "hook completion disagrees with pairwise assembly at large p: max_rel={max_rel:.3e}"
-    );
-}
-
-// ── #2352 ports: slope block-jacobian production contract ────────────────
-//
-// Moved from `tests/survival/misc/frailty_scale_audit_plumbing.rs` and
-// `tests/survival/survival/survival_marginal_slope_jacobian_hyperbolic_correction.rs`
-// when `SlopeBlockJacobian` construction went crate-internal (layout +
-// covariance record; probit scale read from the linearization state). The
-// old root-tree contract "Err when family_scalars is None at nonzero β" was
-// deliberately replaced by origin-linearization (q ≡ 0) for the pre-fit
-// structural audit, so the ports assert the CURRENT contract.
 
 /// Clamped degree-3 knot vector with no internal knots: `len = 8` gives
 /// `len - bs_degree - 1 - 1 = 3` monotone I-spline columns, the minimal valid
@@ -2404,8 +2118,7 @@ fn time_penalties_are_seeded_against_the_part_they_act_on_3061() {
 #[test]
 fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     use super::family::{
-        SurvivalInterceptSlotKind, SurvivalInterceptWarmStartCache, hash_intercept_warm_start_key,
-        new_intercept_warm_start_cache,
+        SurvivalInterceptSlotKind, SurvivalInterceptWarmStartCache, new_intercept_warm_start_cache,
     };
     let score_runtime = test_deviation_runtime();
     let link_runtime = test_link_deviation_runtime();
@@ -2449,19 +2162,14 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));
 
     let cold = make_family(None);
-    let (a_cold, rate_cold) = cold
-        .solve_row_survival_intercept_with_slot(q1v, gv, Some(&beta_h), Some(&beta_w), None)
-        .expect("cold survival intercept solve");
+    let cold = cold.flex_rows(Some(&beta_h), Some(&beta_w)).expect("cold rows");
+    let (a_cold, rate_cold) =
+        cold.intercept(q1v, gv, None).expect("cold survival intercept solve");
 
     // The slot is keyed on every input of the exit equation, exactly as the
     // production solve keys it; the entry equation at `q₀` shares the
     // coefficients and the row but must not share the key.
-    let law = cold.flex_law_grid(Some(0)).expect("row law");
-    let probit_scale = cold.probit_frailty_scale();
-    let exit_key =
-        hash_intercept_warm_start_key(q1v, gv, probit_scale, law, Some(&beta_h), Some(&beta_w));
-    let entry_key =
-        hash_intercept_warm_start_key(q0v, gv, probit_scale, law, Some(&beta_h), Some(&beta_w));
+    let (exit_key, entry_key) = (cold.key(q1v, gv), cold.key(q0v, gv));
     assert_ne!(
         exit_key, entry_key,
         "equations with different targets must not share a warm-start key"
@@ -2470,23 +2178,17 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     cache.store(0, SurvivalInterceptSlotKind::Exit, a_cold + 0.5, exit_key);
     let warm = make_family(Some(Arc::clone(&cache)));
     let (a_warm, rate_warm) = warm
-        .solve_row_survival_intercept_with_slot(
-            q1v,
-            gv,
-            Some(&beta_h),
-            Some(&beta_w),
-            Some((0, SurvivalInterceptSlotKind::Exit)),
-        )
+        .flex_rows(Some(&beta_h), Some(&beta_w))
+        .and_then(|rows| rows.intercept(q1v, gv, Some((0, SurvivalInterceptSlotKind::Exit))))
         .expect("warm-seeded survival intercept solve");
 
     // The resolution is the solve's own.
     let log_target = crate::probability::normal_logcdf(q1v);
     let log_slope = rate_cold.abs();
     let [.., summed] = cold
-        .flex_deviations(Some(&beta_h), Some(&beta_w))
-        .expect("deviations")
+        .deviations
         .at_slope(gv)
-        .log_tail(CalibrationLaw::declared(law), a_cold, 1.0)
+        .log_tail(CalibrationLaw::declared(None), a_cold, 1.0)
         .expect("row calibration at its root");
     let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, 0) + summed;
     let resolution = crate::latent_anchor::anchor_residual_resolution(a_cold, log_slope, rounding);
@@ -2536,17 +2238,17 @@ fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2
     );
     let law = normal_quantile_law(4001);
     for &(q, slope) in &[(-1.5, 0.4), (0.3, 0.8), (2.0, -0.6)] {
-        let (flex_residual, _, _, _) = family
-            .flex_survival_anchoring_residual(q, slope, beta_h, None, &law)
-            .expect("flex anchoring residual");
+        let residual = |beta_h| {
+            family.flex_rows(beta_h, None).and_then(|rows| rows.anchoring_residual(q, slope, &law))
+        };
+        let (flex_residual, _, _, _) = residual(beta_h).expect("flex anchoring residual");
         assert!(
             flex_residual.abs() < 1e-5,
             "under the program's own N(0, 1) the flex residual must vanish: q={q} slope={slope} \
              residual={flex_residual:e}"
         );
-        let (through_flex, sd_through_flex, scale_through_flex, _) = family
-            .flex_survival_anchoring_residual(q, slope, None, None, &law)
-            .expect("rigid anchoring residual through the flex program");
+        let (through_flex, sd_through_flex, scale_through_flex, _) =
+            residual(None).expect("rigid anchoring residual through the flex program");
         let (rigid, sd_rigid, scale_rigid, _) =
             crate::bms::estimated_latent_law::closed_form_survival_anchoring_residual(
                 q,
@@ -2634,21 +2336,12 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     let breakpoints = link_runtime.breakpoints();
     let right_end = breakpoints[breakpoints.len() - 1];
     let last_interior = breakpoints[breakpoints.len() - 2];
+    let rows = family.flex_rows(Some(&beta_h), Some(&beta_w)).expect("rows");
     let argument = |q1: f64| -> f64 {
-        let (a1, _) = family
-            .solve_row_survival_intercept_with_slot(q1, gv, Some(&beta_h), Some(&beta_w), None)
-            .expect("exit intercept solve");
+        let (a1, _) = rows.intercept(q1, gv, None).expect("exit intercept solve");
         a1 + gv * z_obs
     };
-    let neglog = |q1: f64| -> f64 {
-        let point = timepoint_exact::flex_row::FlexRowPoint {
-            q: [q0v, q1, qd1v],
-            slope: gv,
-            beta_h: Some(&beta_h),
-            beta_w: Some(&beta_w),
-        };
-        family.flex_row_value_at(0, &point).expect("row neglog")
-    };
+    let neglog = |q1: f64| rows.value(0, [q0v, q1, qd1v], gv).expect("row neglog");
 
     // The argument rises with q₁; bisect until the bracket stops shrinking.
     let (mut lo, mut hi) = (-4.0_f64, right_end + 2.0);

@@ -38,10 +38,11 @@ pub enum AdaptiveResolution {
     /// Duchon, constant-curvature, Wahba sphere).
     Centers(usize),
     /// Internal-knot count of an open formula-default B-spline, or of the
-    /// shared marginal of a factor smooth.
+    /// shared marginal of a factor smooth. Of a B-spline with a given number of knots that nobody
+    /// placed, that number.
     InternalKnots(usize),
     /// Internal-knot count of an open formula-default B-spline with even knots, which a formula
-    /// asked for or fewer of which do ([`super::needed_internal_knots`]).
+    /// asked for or which the rows prefer ([`super::needed_internal_knots`]).
     EvenKnots(usize),
     /// Basis dimension of a formula-default cyclic smooth.
     PeriodicBasis(usize),
@@ -439,8 +440,24 @@ pub fn levels_of_one_smooth(a: &SmoothBasisSpec, b: &SmoothBasisSpec) -> bool {
     }
 }
 
-/// The current resolution of `basis` when nobody chose it, else `None`. A `by=` variable
-/// does not change it.
+/// Whether the rows choose how large `basis` is, and not only where a given number of knots goes.
+/// A `by=` variable does not change it.
+pub fn grows_with_the_rows(basis: &SmoothBasisSpec) -> bool {
+    adaptive_resolution_of(basis).is_some() && !only_places_are_open(multiplied_smooth(basis))
+}
+
+/// Whether `basis` has a given number of knots that nobody placed
+/// ([`BSplineKnotPlacement::QuantileOrUniform`]).
+fn only_places_are_open(basis: &SmoothBasisSpec) -> bool {
+    let SmoothBasisSpec::BSpline1D { spec, .. } = basis else {
+        return false;
+    };
+    let placement = BSplineKnotPlacement::QuantileOrUniform;
+    matches!(&spec.knotspec, BSplineKnotSpec::Automatic { placement: own, .. } if *own == placement)
+}
+
+/// The current resolution of `basis` when nobody chose it, or nobody placed the number of knots
+/// that somebody chose, else `None`. A `by=` variable does not change it.
 pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolution> {
     use SmoothBasisSpec as B;
     let basis = multiplied_smooth(basis);
@@ -452,13 +469,9 @@ pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolut
     match basis {
         B::BSpline1D { spec, .. } => match (&spec.knotspec, &spec.boundary) {
             (
-                BSplineKnotSpec::Automatic {
-                    num_internal_knots: knots,
-                    placement,
-                    adaptive: true,
-                },
+                BSplineKnotSpec::Automatic { num_internal_knots: knots, placement, adaptive },
                 OneDimensionalBoundary::Open,
-            ) => Some(match placement {
+            ) if *adaptive || only_places_are_open(basis) => Some(match placement {
                 BSplineKnotPlacement::Uniform => AdaptiveResolution::EvenKnots(*knots),
                 _ => AdaptiveResolution::InternalKnots(*knots),
             }),
@@ -528,7 +541,7 @@ fn tensor_margin_width(margin: &crate::basis::BSplineBasisSpec, intervals: usize
 /// held to what the data can identify ([`adaptive_resolution_support`]).
 /// `None` for a basis the loop does not grow ([`adaptive_resolution_of`]), which
 /// keeps its provisioned formula default: the pilot is a start the loop refines,
-/// not a final basis (#3149).
+/// not a final basis (#3149). A given number of knots starts and ends at that number.
 ///
 /// `observations[i]` is how many observations row `i` carries (`None`: one each): its prior
 /// weight where the family reads weights as frequencies, so `w` on a row and `w` replicated
@@ -562,6 +575,9 @@ pub fn starting_resolution(
         return starting_resolution(inner, held_to(data, &rows).view(), counts);
     }
     let current = adaptive_resolution_of(basis)?;
+    if !grows_with_the_rows(basis) {
+        return Some(current);
+    }
     let n = observations.map_or(data.nrows(), |counts| counts.sum().round() as usize);
     let start = match (&current, basis) {
         (AdaptiveResolution::Centers(planned), _) => {
@@ -737,7 +753,8 @@ fn column(data: ArrayView2<'_, f64>, col: usize) -> Option<ArrayView1<'_, f64>> 
 /// observed at `u` distinct covariate values has at most `u` identifiable
 /// values, so each family's interpolating limit is its support bound.
 ///
-/// * open B-spline (and the shared factor-smooth marginal): `K + d + 1 ≤ u`;
+/// * open B-spline (and the shared factor-smooth marginal): `K + d + 1 ≤ u`, or the number of
+///   knots that somebody chose;
 /// * cyclic basis: dimension `≤ u`;
 /// * radial centers: at most one per distinct coordinate row;
 /// * harmonic degree: the non-constant span `L(L + 2)` leaves the constant
@@ -769,6 +786,9 @@ pub fn adaptive_resolution_support(
             B::BSpline1D { feature_col, spec },
             AdaptiveResolution::InternalKnots(_) | AdaptiveResolution::EvenKnots(_),
         ) => {
+            if !grows_with_the_rows(basis) {
+                return Some(current.clone());
+            }
             let u = distinct_finite(column(data, *feature_col)?);
             Some(AdaptiveResolution::InternalKnots(
                 u.saturating_sub(spec.degree + 1),

@@ -31,7 +31,8 @@ use rayon::prelude::*;
 ///   of the curve or surface, whatever its knots, so its two sizes have priors of one kind
 ///   without being nested: they only have to cover the same ranges with the same penalties and
 ///   null space ([`gam_terms::smooth::realized_basis_nests`]). So a curve on the fullest
-///   intervals can change to fewer even knots;
+///   intervals can change to fewer even knots, and one with a given number of knots at the
+///   quantiles to as many even ones;
 /// * the candidate's ceiling lies below the incumbent's floor
 ///   ([`CriterionBounds`]), both at the scale that the rows show
 ///   ([`certified_gain`]); a difference inside their errors is not evidence
@@ -1099,7 +1100,7 @@ fn adaptive_refinements(
             let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
             let next = gam_terms::smooth::refined_adaptive_resolution(&current, &support);
             let most = most.map(|size| size.resolution);
-            if let Some(proposed) = most.filter(|most| most.exceeds(&current)) {
+            if let Some(proposed) = most.filter(|most| *most != current) {
                 log::debug!("[growth] '{term_name}' {current}, evidence given up: {sizes:?}");
                 places.push(refinements.len());
                 choices.push(sizes);
@@ -1162,7 +1163,7 @@ fn adaptive_refinements(
         refinement.added_width = added_width;
         refinement.log_strength = Some(sizes[at].log_strength);
     }
-    refinements.retain(|refinement| refinement.proposed.exceeds(&refinement.current));
+    refinements.retain(|refinement| refinement.proposed != refinement.current);
     Ok(refinements)
 }
 

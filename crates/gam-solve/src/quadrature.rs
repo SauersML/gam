@@ -29,6 +29,9 @@ use crate::mixture_link::{
 use gam_math::probability::erfcx_nonnegative;
 use gam_math::quadrature::{GaussHermiteRule, gauss_hermite_rule, settled_trapezoid};
 use gam_problem::types::{InverseLink, LinkComponent, StandardLink};
+
+mod response_interval;
+pub use response_interval::central_response_interval;
 const SQRT_2: f64 = std::f64::consts::SQRT_2;
 const QUADRATURE_EXP_LOG_MAX: f64 = 700.0;
 
@@ -65,72 +68,41 @@ pub(crate) fn validate_latent_cloglog_inputs(eta: f64, sigma: f64) -> Result<(),
 }
 
 const CLOGLOG_SIGMA_DEGENERATE: f64 = 1e-10;
-/// Latent SD above which the cloglog integrated jet stops trusting shifted
-/// lognormal-Laplace moment reconstruction for higher derivatives. The moments
-/// `E[u^m exp(-u)]`, `u=exp(eta)`, evaluate the survival term at
-/// `mu + m*sigma^2`; for d3 at sigma=4 that asks for a shift of 48 and loses
-/// the small k3 contribution to cancellation. Directly integrating the stable
-/// pointwise derivatives keeps the location-family jet identity intact.
+/// The latent standard deviation above which the derivatives of the integrated cloglog are
+/// integrated pointwise and not combined from the moments `E[u^m e^{−u}]`, `u = e^η`. A moment
+/// reads the survival at `μ + mσ²`. For the third derivative at `σ = 4` that is a shift of 48, in
+/// which its small share cancels away.
 const CLOGLOG_JET_MOMENT_SIGMA_MAX: f64 = 1.0;
 // ── Log-space survival panel (#2714) ────────────────────────────────────────
 //
-// `ln S(μ,σ)`, `S(μ,σ) = E[exp(−e^η)]`, `η ~ N(μ,σ²)`, is evaluated on ONE
-// Laplace-localized Clenshaw–Curtis panel in the standardized variable
-// `z = (η−μ)/σ`, accumulated by log-sum-exp. The panel is placed from the
-// integrand's own geometry rather than from a fixed truncation, which is what
-// makes a single rule accurate over the whole `(μ,σ)` plane.
-//
-// The log-integrand of the survival branch,
+// `ln S(μ,σ)`, `S(μ,σ) = E[exp(−e^η)]`, `η ~ N(μ,σ²)`, comes from one Clenshaw–Curtis panel in
+// `z = (η−μ)/σ`, summed in logarithms. The log-integrand
 //
 // ```text
-//   L(z) = −z²/2 − ln√(2π) − e^{μ+σz},
-//   L''(z) = −(1 + σ² e^{μ+σz}) ≤ −1,
+//   L(z) = −z²/2 − ln√(2π) − e^{μ+σz},    L''(z) = −(1 + σ² e^{μ+σz}) ≤ −1,
 // ```
 //
-// is STRICTLY concave, so it is unimodal, its maximizer is the unique root of a
-// monotone equation, and the two points where it falls a requested number of
-// e-folds below that maximum bracket every part of the integral that can matter
-// at f64 precision. The complement branch `1 − S = E[1−exp(−e^η)]` has the same
-// structure (`ln(1−e^{−u})` is concave in `z`), and is used where `S → 1` so
-// `ln S` stays RELATIVELY accurate instead of merely absolutely accurate.
+// is strictly concave. So it has one maximum, the root of a monotone equation, and the two points
+// where it falls a given number of e-folds below that enclose everything that counts. That is why
+// one rule serves the whole `(μ,σ)` plane. The complement `1 − S = E[1−exp(−e^η)]` has the same
+// structure and is read where `S → 1`, so that `ln S` keeps its relative accuracy.
 //
-// Against a 60-digit reference on `μ ∈ [−20, 12] × σ ∈ [0.002, 60]` the worst
-// absolute error in `ln S` is
-// **9.3e-10** — at `ln S = −5.7e6`, i.e. `1.6e-16` relative, the f64
-// representation floor of the answer itself.
-//
-/// Number of e-folds below its own maximum at which the log-integrand is cut.
-///
-/// The neglected tails are bounded by (local scale) × `exp(−DROP)` relative to
-/// the peak; at 60 that is `8.8e-27`, ten orders below the `~1e-16` relative
-/// accuracy the rule targets, so the truncation is never the binding error.
-/// Enlarging it is cheap (the panel grows like `√DROP`), which is why the
-/// margin is taken here rather than defended.
+// Against a 60-digit reference on `μ ∈ [−20, 12] × σ ∈ [0.002, 60]` the worst error in `ln S` is
+// 9.3e-10, at `ln S = −5.7e6`: 1.6e-16 of the value.
+/// The e-folds below its maximum at which the log-integrand is cut. The tails left out are
+/// `exp(−60) = 8.8e-27` of the peak, and the panel grows only like the root of this number.
 const LOG_SURVIVAL_PANEL_LOG_DROP: f64 = 60.0;
-/// Extra e-folds per μ-derivative order, in units of `ln(2 + |z⋆|)`.
-///
-/// Order `j` multiplies the integrand by `He_j(z)`, which grows like `|z|^j`, so
-/// the point where the product falls `DROP` e-folds below its peak moves
-/// outward by `j·ln|z|`. Padding the cut by exactly that keeps the truncation
-/// bound of the tower equal to the truncation bound of the value.
+/// Extra e-folds per order of the derivative in μ, in units of `ln(2 + |z⋆|)`. Order `j` multiplies
+/// the integrand by `He_j(z)`, which grows like `|z|^j` and moves the cut outward by `j·ln|z|`.
 const LOG_SURVIVAL_PANEL_ORDER_LOG_DROP: f64 = 2.0;
-/// Clenshaw–Curtis nodes per unit of local-scale arclength
-/// `T = ∫ √(1 + σ² e^{μ+σz}) dz` across the panel.
-///
-/// `T` counts how many local scales the panel spans — the resolution the rule
-/// needs on the real axis. Measured node counts for `1e-13` relative accuracy
-/// over `μ ∈ [−30, 20] × σ ∈ [5e-4, 200]` never exceed `4.6·T` once the σ term
-/// below is added; the observed minimum sufficient ratio at small σ is 2.2, so
-/// this carries a 2.1× margin.
+/// Clenshaw–Curtis nodes per local scale of the integrand, counted by `T = ∫ √(1 + σ² e^{μ+σz}) dz`
+/// across the panel. For a relative 1e-13 over `μ ∈ [−30, 20] × σ ∈ [5e-4, 200]` never more than
+/// `4.6·T` were needed beside the σ term below; at small σ 2.2 are enough.
 const LOG_SURVIVAL_PANEL_ARCLENGTH_NODE_DENSITY: f64 = 4.6;
-/// Clenshaw–Curtis nodes per `√σ`.
-///
-/// `T` alone does not price large σ: `exp(−e^{μ+σz})` is entire but its
-/// modulus grows off the real axis with period `2π/σ`, so the Bernstein
-/// ellipse on which the interpolant converges shrinks as σ grows and the node
-/// count rises even though the panel does not. Measured requirement at `1e-13`:
-/// `n = 65, 97, 193, 385, 769` at `σ = 0.5, 2, 8, 60, 200`, i.e. `n − 65` is
-/// `≈ 50·√σ`; 70 carries a 1.4× margin on the fitted slope.
+/// Clenshaw–Curtis nodes per `√σ`. Off the real axis `exp(−e^{μ+σz})` grows with the period `2π/σ`,
+/// so the ellipse on which the interpolant converges shrinks with σ although the panel doesn't.
+/// Needed for 1e-13 were `n = 65, 97, 193, 385, 769` at `σ = 0.5, 2, 8, 60, 200`, about
+/// `65 + 50·√σ`.
 const LOG_SURVIVAL_PANEL_SIGMA_NODE_SCALE: f64 = 70.0;
 /// Clenshaw–Curtis nodes of the complement branch per `σ·√((b − z_lo)(z_hi − b))`,
 /// with `b = −μ/σ`.
@@ -152,12 +124,9 @@ const LOG_SURVIVAL_PANEL_MIN_NODES: usize = 65;
 /// near `σ = 180`; beyond that the rule is capped and reports its own
 /// conditioning, which is what the derivative-tower gate reads.
 const LOG_SURVIVAL_PANEL_MAX_NODES: usize = 4097;
-/// Highest μ-derivative order the panel tower will produce.
-///
-/// `log_kernel_bundle` asks for `k + 4` rungs at most, so 8 covers every
-/// shipped consumer with room; the bound exists so the tower is a fixed-size
-/// array rather than a heap allocation on a per-row path.
-pub(crate) const LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER: usize = 8;
+/// The highest order of the derivative in μ, which the fifth derivative of a latent survival row
+/// needs. The bound makes the tower an array without an allocation for each row.
+pub const LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER: usize = 12;
 
 impl QuadratureContext {
     pub fn new() -> Self {
@@ -213,20 +182,8 @@ fn compute_clenshaw_curtis_n(n: usize) -> ClenshawCurtisRule {
         n >= 2,
         "Clenshaw-Curtis rule requires at least two nodes: n={n}"
     );
-    // Classic cosine-grid Clenshaw-Curtis rule on [-1, 1].
-    //
-    // The nodes are
-    //   x_j = cos(j pi / (n - 1)),   j = 0, ..., n - 1,
-    // i.e. the Chebyshev extrema. In the usual derivation one writes x = cos θ,
-    // expands the transformed integrand in a cosine/Chebyshev series, and then
-    // integrates the interpolating polynomial exactly. That is why this rule is
-    // naturally expressed on a cosine grid and why it is a good fit for the
-    // truncated cloglog/survival real-line integral after the affine map t = A x.
-    //
-    // This implementation uses the explicit cosine-sum weight formula rather
-    // than a fast DCT construction. That is perfectly adequate here because the
-    // production node counts are modest and the rules are cached in
-    // QuadratureContext once built.
+    // The nodes are the Chebyshev extrema `x_j = cos(jπ/(n − 1))`. The weights come from their
+    // explicit cosine sums, which is fast enough since `QuadratureContext` keeps each rule.
     let m = n - 1;
     let theta: Vec<f64> = (0..=m)
         .map(|j| std::f64::consts::PI * (j as f64) / (m as f64))
@@ -570,15 +527,10 @@ fn logit_posterior_variance(mu: f64, sigma: f64) -> Result<f64, EstimationError>
     Ok(raw_difference.max(lower_bound).min(upper_bound))
 }
 
-/// One Laplace-localized Clenshaw–Curtis panel for the log-space survival
-/// integrals at a given `(μ, σ)` and μ-derivative order.
-///
-/// Placement is the whole point: `z_lo`/`z_hi` are where the log-integrand
-/// falls [`LOG_SURVIVAL_PANEL_LOG_DROP`] e-folds below its own maximum, and
-/// `nodes` resolves the branch's own integrand: its local-scale arclength plus the
-/// σ-dependent analyticity term for the survival, its bend for the complement.
-/// Value and every derivative order are evaluated on THIS panel, so they are the
-/// same approximation surface by construction.
+/// One Clenshaw–Curtis panel for the survival integrals at `(μ, σ)`. `z_lo` and `z_hi` are where
+/// the log-integrand has fallen [`LOG_SURVIVAL_PANEL_LOG_DROP`] e-folds, and `nodes` resolves the
+/// branch: its local scales and the σ term for the survival, its bend for the complement. The value
+/// and every derivative are read on the same panel.
 #[derive(Clone, Copy, Debug)]
 struct LogSurvivalPanel {
     z_lo: f64,
@@ -586,13 +538,8 @@ struct LogSurvivalPanel {
     nodes: usize,
 }
 
-/// Which branch of `S ↔ 1−S` a panel integrates.
-///
-/// Both are cancellation-free log-sum-exps of positive terms; the choice is
-/// only about which one keeps `ln S` RELATIVELY accurate. Integrating `S` and
-/// taking its log loses relative precision as `S → 1` (where `ln S → 0` is a
-/// difference of near-equal quantities); integrating the complement and using
-/// `ln1p(−(1−S))` does not.
+/// Which of `S` and `1 − S` a panel integrates. Both are sums of positive terms. As `S → 1` the
+/// logarithm of `S` loses its relative accuracy and `ln1p(−(1−S))` keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogSurvivalBranch {
     /// `S = E[exp(−e^η)]`, integrand `φ(z)·exp(−e^{μ+σz})`.
@@ -656,15 +603,11 @@ impl LogSurvivalBranch {
     }
 }
 
-/// Maximizer of the survival branch's log-integrand: the unique root of
-/// `z + σ e^{μ+σz} = 0`.
+/// The peak of the survival branch, the root of `z + σ e^{μ+σz} = 0`.
 ///
-/// Solved in log form — `ln σ + μ + σz − ln(−z) = 0` on `z < 0` — so no
-/// intermediate `e^{μ+σz}` is ever formed. That matters: the root can sit at
-/// `z ≈ −μ/σ` with `μ` in the hundreds, where the direct form overflows on the
-/// first Newton step and the value form of this solve simply cannot start.
-/// The left side is strictly increasing in `z`, so a bracketed Newton is
-/// unconditionally convergent.
+/// It is solved as `ln σ + μ + σz − ln(−z) = 0` on `z < 0`: the root can lie at `z ≈ −μ/σ` with `μ`
+/// in the hundreds, where the exponential overflows on the first step. The left side is strictly
+/// increasing, so a bracketed Newton iteration converges.
 fn log_survival_peak_z(mu: f64, sigma: f64) -> f64 {
     let log_sigma = sigma.ln();
     let residual = |z: f64| log_sigma + mu + sigma * z - (-z).ln();
@@ -708,13 +651,8 @@ fn log_survival_peak_z(mu: f64, sigma: f64) -> f64 {
     }
 }
 
-/// Maximizer of the complement branch's log-integrand: the unique root of
-/// `−z + σ u/(e^u − 1) = 0`, `u = e^{μ+σz}`.
-///
-/// The tilt slope `σ u/(e^u−1)` falls monotonically from `σ` (at `u → 0`) to
-/// `0`, so the root is in `(0, σ]` and plain bisection with a Newton-free
-/// contraction is both safe and fast — no derivative of the tilt slope is
-/// needed.
+/// The peak of the complement branch, the root of `−z + σ u/(e^u − 1) = 0`, `u = e^{μ+σz}`. The
+/// slope of the tilt falls from `σ` to 0, so the root is in `(0, σ]` and bisection finds it.
 fn log_complement_peak_z(mu: f64, sigma: f64) -> f64 {
     let branch = LogSurvivalBranch::Complement;
     let (mut lo, mut hi) = (0.0_f64, sigma.max(f64::MIN_POSITIVE));
@@ -779,14 +717,9 @@ fn fallen_point(
     }
 }
 
-/// `T = ∫ √(1 + σ² e^{μ+σz}) dz` across a panel of the survival branch, in closed
-/// form.
-///
-/// This is the panel's length measured in units of the log-integrand's own
-/// local scale `1/√(−L'')`, i.e. how many resolution elements the rule has to
-/// cover. With `r = √(1+σ²e^{μ+σz})` the antiderivative is
-/// `(2r + ln((r−1)/(r+1)))/σ`; written as below it stays exact in the
-/// `σ²e^{μ+σz} → 0` limit, where it must reduce to the plain length.
+/// `T = ∫ √(1 + σ² e^{μ+σz}) dz` across a panel of the survival branch: its length in local scales
+/// `1/√(−L'')`. With `r = √(1+σ²e^{μ+σz})` the antiderivative is `(2r + ln((r−1)/(r+1)))/σ`. As
+/// written below it stays exact as `σ²e^{μ+σz} → 0`, where it is the plain length.
 fn log_survival_panel_arclength(mu: f64, sigma: f64, z_lo: f64, z_hi: f64) -> f64 {
     let scale_root = |z: f64| (1.0 + safe_exp(2.0 * sigma.ln() + mu + sigma * z)).sqrt();
     let (r_lo, r_hi) = (scale_root(z_lo), scale_root(z_hi));
@@ -796,27 +729,17 @@ fn log_survival_panel_arclength(mu: f64, sigma: f64, z_lo: f64, z_hi: f64) -> f6
     (z_hi - z_lo) + 2.0 / sigma * ((r_hi - r_lo) - ((1.0 + r_hi) / (1.0 + r_lo)).ln())
 }
 
-/// The order the panel of the derivative tower is placed at, whatever order is asked for (#2714).
+/// The order the panel of the derivatives is placed at, whatever order is asked for (#2714).
 ///
-/// The placement widens the window (`drop`) and adds nodes with the order it is placed for. One fit
-/// asks for different orders at the same `(μ, σ)`: `log_kernel_bundle` passes a `max_k` that
-/// depends on whether the caller wants a value, a gradient, a Hessian or a contracted third
-/// derivative. Placed by the request, the gradient and the Hessian would come from different rules,
-/// and the Hessian would not be exactly the derivative of the gradient. One placement makes entry
-/// `j` a property of `(μ, σ)` alone.
-///
-/// A request for order 0 keeps its own placement, which is a function of `(μ, σ)` already; every
+/// One fit asks for different orders at the same `(μ, σ)`, for a value, a gradient or a Hessian.
+/// Placed by the request, gradient and Hessian would come from different rules, and one would not
+/// be exactly the derivative of the other. A request for order 0 has its own placement; every
 /// `ln S` comes from that one.
 const LOG_SURVIVAL_TOWER_PANEL_ORDER: usize = LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER;
 
-/// The order a panel is PLACED at, given the order a caller asked to be
-/// filled in.
-///
-/// Two placements, each a pure function of `(branch, μ, σ)`: the value surface
-/// (`order = 0`) and the tower surface. See [`LOG_SURVIVAL_TOWER_PANEL_ORDER`].
-/// They agree about `S` itself wherever it matters, because the one consumer of
-/// the tower — `log_scaled_a_derivative_tower` — takes entry 0 from the value
-/// route verbatim rather than from the tower panel.
+/// The order a panel is placed at: that of the value or that of the derivatives
+/// ([`LOG_SURVIVAL_TOWER_PANEL_ORDER`]). `log_scaled_a_derivative_tower`, which reads the
+/// derivatives, takes the value itself from the first.
 #[inline]
 fn log_survival_panel_placement_order(requested_order: usize) -> usize {
     if requested_order == 0 {
@@ -826,12 +749,8 @@ fn log_survival_panel_placement_order(requested_order: usize) -> usize {
     }
 }
 
-/// Place the panel for `(branch, μ, σ)`, given the μ-derivative order the caller
-/// asked to have filled in.
-///
-/// The `order` argument reaches the geometry only through
-/// [`log_survival_panel_placement_order`], so the panel is one of exactly two
-/// surfaces and never a per-request one.
+/// The panel for `(branch, μ, σ)`. The order reaches it only through
+/// [`log_survival_panel_placement_order`], so there are two for each `(μ, σ)`.
 fn log_survival_panel(
     branch: LogSurvivalBranch,
     mu: f64,
@@ -881,13 +800,10 @@ fn log_survival_panel(
     LogSurvivalPanel { z_lo, z_hi, nodes }
 }
 
-/// One entry of the log-space survival tower: `ln|·|`, its sign, and the
-/// cancellation the signed log-sum-exp actually suffered.
-///
-/// `log_cancellation = ln(Σ|terms| / |Σ terms|)` is not diagnostic decoration —
-/// it is the rule's own error bar. A signed log-sum-exp returns a result whose
-/// relative error is `≈ ε · Σ|terms|/|Σ terms|`, so a consumer that needs a
-/// certified derivative reads this instead of guessing a `σ` threshold.
+/// One entry of the derivatives of the survival: `ln|·|`, its sign, and
+/// `log_cancellation = ln(Σ|terms| / |Σ terms|)`. The relative error of a signed sum is about
+/// `ε·Σ|terms|/|Σ terms|`, so a caller that needs a certain accuracy reads this and no threshold in
+/// `σ`.
 #[derive(Clone, Copy, Debug)]
 pub struct LogSurvivalSignedValue {
     pub log_abs: f64,
@@ -915,58 +831,8 @@ pub struct LogSurvivalJet {
     pub order: usize,
 }
 
-/// Streaming signed log-sum-exp that also accumulates `ln Σ|terms|`.
-struct SignedLogAccumulator {
-    running_max: f64,
-    signed_sum: f64,
-    abs_sum: f64,
-}
-
-impl SignedLogAccumulator {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            running_max: f64::NEG_INFINITY,
-            signed_sum: 0.0,
-            abs_sum: 0.0,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, log_abs: f64, sign: f64) {
-        if !log_abs.is_finite() {
-            return;
-        }
-        if log_abs > self.running_max {
-            let rescale = (self.running_max - log_abs).exp();
-            self.signed_sum = self.signed_sum * rescale + sign;
-            self.abs_sum = self.abs_sum * rescale + 1.0;
-            self.running_max = log_abs;
-        } else {
-            let weight = (log_abs - self.running_max).exp();
-            self.signed_sum += sign * weight;
-            self.abs_sum += weight;
-        }
-    }
-
-    #[inline]
-    fn finish(self) -> LogSurvivalSignedValue {
-        if self.running_max == f64::NEG_INFINITY || self.signed_sum == 0.0 {
-            return LogSurvivalSignedValue::ZERO;
-        }
-        LogSurvivalSignedValue {
-            log_abs: self.running_max + self.signed_sum.abs().ln(),
-            sign: self.signed_sum.signum(),
-            log_cancellation: (self.abs_sum / self.signed_sum.abs()).ln().max(0.0),
-        }
-    }
-}
-
-/// Evaluate `∫ He_j(z) φ(z) · tilt(z) dz` for `j = 0..=order` on one panel.
-///
-/// Every order reads the SAME nodes and the SAME tilt values; only the Hermite
-/// factor differs. That is what makes the value and its derivative tower one
-/// approximation surface rather than two that happen to agree in the middle.
+/// `∫ He_j(z) φ(z)·tilt(z) dz` for `j = 0..=order`, all on the same nodes and the same values of
+/// the tilt.
 fn log_survival_panel_moments(
     ctx: &QuadratureContext,
     branch: LogSurvivalBranch,
@@ -979,53 +845,56 @@ fn log_survival_panel_moments(
     let half = 0.5 * (panel.z_hi - panel.z_lo);
     let mid = 0.5 * (panel.z_hi + panel.z_lo);
     let log_gaussian_norm = -0.5 * (2.0 * std::f64::consts::PI).ln();
-    let mut accumulators: Vec<SignedLogAccumulator> =
-        (0..=order).map(|_| SignedLogAccumulator::new()).collect();
-    for (&node, &weight) in rule.nodes.iter().zip(rule.weights.iter()) {
+    let log_terms = rule.nodes.iter().zip(rule.weights.iter()).map(|(&node, &weight)| {
         let z = half * node + mid;
-        let base = (weight * half).ln() + log_gaussian_norm - 0.5 * z * z
-            + branch.log_tilt(mu, sigma, z);
-        if !base.is_finite() {
-            continue;
-        }
-        for (j, accumulator) in accumulators.iter_mut().enumerate() {
-            let hermite = hermite_he(j, z);
-            if hermite == 0.0 {
-                continue;
-            }
-            accumulator.push(base + hermite.abs().ln(), hermite.signum());
+        let gaussian = (weight * half).ln() + log_gaussian_norm - 0.5 * z * z;
+        (z, gaussian + branch.log_tilt(mu, sigma, z))
+    });
+    let log_terms: Vec<(f64, f64)> = log_terms.filter(|(_, term)| term.is_finite()).collect();
+    let largest = log_terms.iter().fold(f64::NEG_INFINITY, |largest, &(_, term)| largest.max(term));
+    let mut sums = [(0.0_f64, 0.0_f64); LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER + 1];
+    for (z, log_term) in log_terms {
+        let weight = (log_term - largest).exp();
+        let (mut hermite, mut before) = (1.0, 0.0);
+        for (j, (sum, size)) in sums[..=order].iter_mut().enumerate() {
+            let term = weight * hermite;
+            *sum += term;
+            *size += term.abs();
+            (hermite, before) = (z * hermite - (j as f64) * before, hermite);
         }
     }
-    let mut out = [LogSurvivalSignedValue::ZERO; LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER + 1];
-    for (slot, accumulator) in out.iter_mut().zip(accumulators.into_iter()) {
-        *slot = accumulator.finish();
-    }
-    (out, panel.nodes)
+    let moments = sums.map(|(sum, size)| {
+        if sum == 0.0 || !size.is_finite() {
+            return LogSurvivalSignedValue::ZERO;
+        }
+        LogSurvivalSignedValue {
+            log_abs: largest + sum.abs().ln(),
+            sign: sum.signum(),
+            log_cancellation: (size / sum.abs()).ln().max(0.0),
+        }
+    });
+    (moments, panel.nodes)
 }
 
-/// The canonical log-space survival object: `ln S(μ,σ)` and its scaled
-/// μ-derivative tower, on one panel, for every `(μ, σ)`.
+/// `ln S(μ,σ)` and its scaled derivatives `σ^j ∂_μ^j S`, on one panel.
 ///
-/// The tower identity is Gaussian integration by parts in the standardized
-/// variable: with `f(z) = exp(−e^{μ+σz})`, `∂_μ f = σ^{-1} ∂_z f`, so
+/// Since `(−∂_z)^j φ = He_j φ`, partial integration gives
 ///
 /// ```text
-///   σ^j ∂_μ^j S = ∫ He_j(z) φ(z) f(z) dz,
+///   σ^j ∂_μ^j S = ∫ He_j(z) φ(z) exp(−e^{μ+σz}) dz.
 /// ```
 ///
-/// because `(−∂_z)^j φ = He_j φ`. Order 0 is `S` itself, which is why the
-/// value and the tower cannot come off different surfaces here even in
-/// principle — they are the same sum with different Hermite weights.
-///
-/// Sign convention: entries are `σ^j ∂_μ^j S`, so odd orders are negative for
-/// the survival branch (`S` decreases in `μ`).
+/// `S` decreases in `μ`, so the first order is negative.
 pub fn log_survival_jet(
     ctx: &QuadratureContext,
     mu: f64,
     sigma: f64,
     order: usize,
 ) -> LogSurvivalJet {
-    let order = order.min(LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER);
+    assert!(
+        order <= LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER,
+        "derivative {order} of a survival that has {LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER}"
+    );
     if !(mu.is_finite() && sigma.is_finite()) || sigma <= CLOGLOG_SIGMA_DEGENERATE {
         // σ = 0: S = exp(−e^μ) and σ^j ∂_μ^j S = 0 for j ≥ 1 (the SCALED
         // derivative carries a σ^j that annihilates the finite ∂_μ^j S).
@@ -1046,12 +915,9 @@ pub fn log_survival_jet(
 
     let (survival, _) =
         log_survival_panel_moments(ctx, LogSurvivalBranch::Survival, mu, sigma, order);
-    // `ln S` from the survival branch is accurate ABSOLUTELY; as S → 1 that is
-    // not the same as accurate relatively, because ln S → 0 is then the log of
-    // a number whose distance from 1 carries the information. Past S ≈ 0.6 the
-    // complement branch — an independent, equally cancellation-free panel —
-    // supplies 1 − S directly and `ln1p` keeps every digit. Both branches are
-    // at the f64 floor where they meet, so the handover is smooth to ~1e-16.
+    // Near `S = 1` the survival branch is accurate absolutely, but not relatively to `ln S → 0`.
+    // From `S ≈ 0.6` on the complement branch gives `1 − S`, and `ln1p` keeps every digit. Where
+    // they meet both are at the rounding of f64.
     let use_complement = survival[0].sign > 0.0 && survival[0].log_abs > -0.5;
     if !use_complement {
         let log_survival = if survival[0].sign > 0.0 {
@@ -1101,21 +967,6 @@ pub fn log_survival_jet(
         scaled_mu_derivatives: scaled,
         order,
     }
-}
-
-#[inline]
-fn hermite_he(n: usize, x: f64) -> f64 {
-    let mut previous = 1.0_f64;
-    if n == 0 {
-        return previous;
-    }
-    let mut current = x;
-    for order in 1..n {
-        let next = x * current - (order as f64) * previous;
-        previous = current;
-        current = next;
-    }
-    current
 }
 
 /// Standardized half-width of the adaptive Gaussian window: `φ(15)/φ(0) =
@@ -1343,11 +1194,8 @@ fn cloglog_inverse_link_controlled_values(
         let [d1, d2, d3, d4, d5, d6] = component_derivatives(LinkComponent::CLogLog, mu);
         [component_mean(LinkComponent::CLogLog, mu), d1, d2, d3, d4, d5, d6]
     };
-    // `sigma = 0` is not a small `sigma`: it IS the point evaluation, and the
-    // lognormal-Laplace kernel below has no `sigma = 0` to integrate against.
-    // That is the only structural branch; how small a POSITIVE `sigma` has to be
-    // before the integral stops being readable is decided by the arithmetic, per
-    // order, at the combinations themselves.
+    // At `sigma = 0` there is nothing to integrate. How small a positive `sigma` may be is decided
+    // for each order below, by the rounding of the combinations.
     if !(sigma > 0.0) {
         return point_jet(mu);
     }
@@ -1370,21 +1218,14 @@ fn cloglog_inverse_link_controlled_values(
         }
         return values;
     }
-    // Every derivative above first order is a SIGNED combination of kernel terms
-    // whose magnitudes are each `O(1)` while the combination is what survives
-    // after they cancel. Its rounding is therefore denominated in the SUMMANDS,
-    // `accumulation_band` over `Σ|c·K|` at one product and one addition per term
-    // (Higham, *ASNA* 2nd ed., §3.1), and not in the vanishing result. Below that
-    // band the moment route reports its own rounding and nothing else, and the
-    // point jet — the `sigma = 0` value this route perturbs by `O(sigma²)` — is
-    // the reading that still has digits.
+    // Every derivative above the first is a signed combination of terms of order one, most of which
+    // cancels. Its rounding is that of the summands, `accumulation_band` over `Σ|c·K|` (Higham,
+    // *ASNA* 2nd ed., §3.1). A combination inside that band has no digits left, and the derivative
+    // at `sigma = 0`, from which it differs by `O(sigma²)`, is read in its place.
     //
-    // The decision is per ORDER, because the combinations cancel at different
-    // rates: at one `sigma` the sixth may carry nothing while the second is
-    // fully resolved. Each substitution is taken only where the moment value
-    // sits inside its own rounding, and the point value differs from it by less
-    // than that, so the jet stays consistent to whatever resolution its entries
-    // have.
+    // This is decided for each order, since they cancel at different rates: the sixth may be gone
+    // where the second is fully resolved. The two differ by less than the band there, so the
+    // derivatives stay consistent to the accuracy they have.
     let mut point_values: Option<[f64; 7]> = None;
     for order in 2..=max_order {
         // `mu⁽ʲ⁾ = Σ_i c_{j,i}·K_{i,1}`, the point polynomial with `eⁱη` averaged.
@@ -1525,19 +1366,14 @@ fn adaptive_point_count_from_sd(max_sd: f64) -> usize {
     }
 }
 
-/// Stack-allocated Cholesky factor of a `D x D` symmetric positive semidefinite
-/// covariance, with no heap allocation: per-row GHQ runs it once per observation.
+/// The Cholesky factor of a small positive semidefinite covariance, without an allocation, since it
+/// is taken once per observation.
 ///
-/// Returns the lower-triangular `L` (strict upper triangle zero) with
-/// `L L^T = cov`, or `None` when `cov` is non-finite or indefinite beyond
-/// rounding. Every entry is the accumulation `cov_ij − Σ_{k<j} l_ik·l_jk` of
-/// `j + 1` rounded terms, known only to `gam_linalg::roundoff::accumulation_band`
-/// of their absolute sum. A pivot inside its band is the exact zero of a rank-deficient
-/// covariance: its column stays zero and the Gaussian has no spread along it.
-/// An exact PSD matrix has a zero column below a zero pivot, so a Schur entry
-/// there outside its own band, or a pivot below minus its band, is refused as
-/// indefinite. No jitter is added, and a positive definite `cov` factors
-/// bit-for-bit as the textbook inner loop does (#2469).
+/// `None` where `cov` is not finite, or indefinite beyond rounding. An entry
+/// `cov_ij − Σ_{k<j} l_ik·l_jk` is known to the `accumulation_band` of its terms. A pivot inside
+/// its band is the zero of a singular covariance, and its column stays zero. A pivot below minus
+/// its band, or an entry outside its band below a zero pivot, is refused as indefinite. No jitter
+/// is added (#2469).
 #[inline]
 fn cholesky_static<const D: usize>(cov: &[[f64; D]; D]) -> Option<[[f64; D]; D]> {
     if D == 0 {
@@ -1569,6 +1405,43 @@ fn cholesky_static<const D: usize>(cov: &[[f64; D]; D]) -> Option<[[f64; D]; D]>
     Some(l)
 }
 
+/// `L z` for a lower triangular `L`.
+#[inline]
+fn lower_times<const D: usize>(l: &[[f64; D]; D], z: &[f64; D]) -> [f64; D] {
+    std::array::from_fn(|row| {
+        let mut dot = 0.0_f64;
+        for col in 0..=row {
+            dot += l[row][col] * z[col];
+        }
+        dot
+    })
+}
+
+/// Visit every node of the tensor rule on the first `dims` of `D` axes, with its weight and its
+/// standard normal offsets, which are zero on the other axes. The weights sum to `π^{dims/2}`.
+#[inline]
+fn for_each_tensor_node<const D: usize, E>(
+    rule: &GaussHermiteRule,
+    dims: usize,
+    mut visit: impl FnMut(f64, &[f64; D]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut node = [0usize; D];
+    loop {
+        let mut z = [0.0_f64; D];
+        let mut weight = 1.0_f64;
+        for d in 0..dims {
+            z[d] = SQRT_2 * rule.nodes[node[d]];
+            weight *= rule.weights[node[d]];
+        }
+        visit(weight, &z)?;
+        let Some(d) = (0..dims).rev().find(|&d| node[d] + 1 < rule.nodes.len()) else {
+            return Ok(());
+        };
+        node[d] += 1;
+        node[d + 1..dims].fill(0);
+    }
+}
+
 /// `E[f(X)]` for `X ~ N(mu, cov)` by a tensor Gauss–Hermite rule of at most `max_n` nodes
 /// per axis. A `cov` that is not positive semidefinite to rounding gives `f(mu)`.
 pub fn normal_expectation_nd_adaptive_result<const D: usize, F, R, E>(
@@ -1592,50 +1465,25 @@ where
     };
     let rule = ctx.gauss_hermite(max_variance.sqrt(), max_n);
     let mut acc = R::zero();
-    let mut idx = [0usize; D];
-    loop {
-        let mut z = [0.0_f64; D];
-        let mut weight = 1.0_f64;
-        for d in 0..D {
-            z[d] = SQRT_2 * rule.nodes[idx[d]];
-            weight *= rule.weights[idx[d]];
-        }
+    for_each_tensor_node::<D, E>(rule, D, |weight, z| {
         let mut x = mu;
-        for row in 0..D {
-            let mut dot = 0.0_f64;
-            for col in 0..=row {
-                dot += l[row][col] * z[col];
-            }
-            x[row] += dot;
+        for (coordinate, moved) in x.iter_mut().zip(lower_times(&l, z)) {
+            *coordinate += moved;
         }
         acc.addweighted(weight, f(x)?);
-
-        let mut carry = true;
-        for d in (0..D).rev() {
-            idx[d] += 1;
-            if idx[d] < rule.nodes.len() {
-                carry = false;
-                break;
-            }
-            idx[d] = 0;
-        }
-        if carry {
-            return Ok(acc.scale(std::f64::consts::PI.powf(-0.5 * D as f64)));
-        }
-    }
+        Ok(())
+    })?;
+    Ok(acc.scale(std::f64::consts::PI.powf(-0.5 * D as f64)))
 }
 
-/// Where a bivariate normal `N(mu, cov)` puts its mass when `cov` may be
-/// singular in floating point, as [`normal_expectation_2d_projected_result`]
-/// integrates it.
+/// Where a bivariate normal with a possibly singular `cov` has its mass, as
+/// [`normal_expectation_2d_projected_result`] integrates it.
 ///
-/// The 2-D rule runs exactly when its Cholesky factor exists without jitter:
-/// the pivots `a` and `b − (c/√a)²` of `cov = [[a, c], [c, b]]`, formed as
-/// `cholesky_static` forms them, are both positive. Any other `cov` is rank one
-/// in floating point or indefinite, and the nearest positive semidefinite
-/// covariance keeps only its major eigenpair: variance `m + r` with
-/// `m = (a + b)/2` and `r = hypot((a − b)/2, c)`, along the major eigenvector.
-/// A covariance with no positive eigenvalue is a point mass.
+/// The two-dimensional rule runs where both Cholesky pivots, `a` and `b − (c/√a)²` of
+/// `cov = [[a, c], [c, b]]`, are positive. Any other `cov` has rank one in floating point or is
+/// indefinite. The nearest positive semidefinite covariance then keeps the larger eigenpair: the
+/// variance `m + r` with `m = (a + b)/2` and `r = hypot((a − b)/2, c)`. Without a positive
+/// eigenvalue the law is a point mass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BivariateNormalSupport {
     /// Both Cholesky pivots are positive: the law spreads over the plane.
@@ -1711,18 +1559,13 @@ where
 /// rounding of its integral.
 const LOBE_LOG_DROP: f64 = 40.0;
 
-/// Integral `∫_{t ≥ 0} exp(log_h(t)) dt / √(2π)` of one lobe of a Gaussian
-/// central-moment integrand over the half-line, where `log_h` is strongly
-/// concave with curvature `≤ −1` (it carries the standard-normal kernel
-/// `−t²/2` plus a concave log-gap) and rises to `+∞` slope as `t → 0⁺`.
+/// The logarithm of `∫_{t ≥ 0} exp(log_h(t)) dt / √(2π)`, one side of a central moment. `log_h`
+/// holds the kernel `−t²/2` and a concave term, so its curvature is at most −1, and its slope rises
+/// to `+∞` as `t → 0⁺`. `jet(t)` gives `(log_h, log_h′, log_h″)`.
 ///
-/// `jet(t)` returns `(log_h, log_h′, log_h″)` at `t > 0`.
-///
-/// The integral is taken in `s = ln t`, relative to the peak value of `h`. There the
-/// integrand `t·h(t)` is analytic, has one maximum, at or above the peak of `h`, and
-/// vanishes at both ends, which is what [`settled_trapezoid`] needs. The log of the
-/// result is returned, so a lobe far below the smallest `f64` keeps its digits until the
-/// caller has combined it with the others.
+/// In `s = ln t` the integrand is analytic, has one maximum and vanishes at both ends, which is
+/// what [`settled_trapezoid`] needs. It is taken relative to the peak, so that a side far below the
+/// smallest `f64` keeps its digits.
 fn strongly_log_concave_half_line_log_integral(
     start: f64,
     jet: impl Fn(f64) -> (f64, f64, f64),
@@ -1769,29 +1612,19 @@ fn strongly_log_concave_half_line_log_integral(
 /// `q = p′(x)/d`: `(ln d, ln q, (ln d)″/q)`.
 type LinkGapJet = (f64, f64, f64);
 
-/// `Var[p(η)]` for `η ~ N(mu, sigma²)` and an increasing inverse link `p`
-/// whose values `p` and `1 − p` are both log-concave (probit, cloglog).
+/// `Var[p(η)]` for `η ~ N(mu, sigma²)` and an increasing inverse link `p` with `p` and `1 − p` both
+/// log-concave (probit, cloglog).
 ///
-/// The raw-moment form `E[p²] − E[p]²` cancels catastrophically once the
-/// posterior SD of `p` falls below `√ε` of its mean — exactly the saturated
-/// regime (separation, `|η| ≫ 1`) where a response-scale SD matters most.
-/// Instead the moments are taken about `p(mu)`: with `d(x) = p(x) − p(mu)`,
-/// `Var[p] = E[d²] − E[d]²`, and Cauchy–Schwarz on each half-line gives
-/// `E[d]² ≤ E[d²]/2`, so the subtraction loses at most one bit.
+/// `E[p²] − E[p]²` cancels once the spread of `p` is below `√ε` of its mean, as in separated data.
+/// So the moments are taken about `p(mu)`: with `d(x) = p(x) − p(mu)` it is `E[d²] − E[d]²`, and
+/// since `E[d]² ≤ E[d²]/2` on each side, at most one bit is lost.
 ///
-/// Splitting at `x = mu` gives two lobes in standardized coordinates
-/// `x = mu + s·sigma·t`, `s = ±1`, `t ≥ 0`, with log-integrand
-/// `−t²/2 + k·ln|d|`. On each side `ln|d|` is concave (`ln(p(x) − p(mu))` for
-/// `x > mu` by log-concavity of `p`, `ln(p(mu) − p(x))` for `x < mu` by
-/// log-concavity of `1 − p`), so every lobe is strongly log-concave and is
-/// integrated in the log domain by
-/// [`strongly_log_concave_half_line_log_integral`]. With `q = p′(x)/|d(x)|`
-/// and `ℓ = p″(x)/p′(x)`, the lobe's derivatives in `t` are `−t + k·sigma·q` and
-/// `−1 + k·sigma²·q·(s·ℓ − q)`; concavity of `ln|d|` is exactly `s·ℓ ≤ q`.
-/// `gap_jet(u)` returns the [`LinkGapJet`] at `x = mu + u`, evaluated without
-/// forming either probability so the gap keeps full relative precision in the
-/// tails. The peak of the lower lobe is sought from `lower_start` on, where the
-/// jet must be representable and which the peak must not precede.
+/// On each side `x = mu + s·sigma·t`, `s = ±1`, `t ≥ 0`, the log-integrand is `−t²/2 + k·ln|d|`,
+/// and `ln|d|` is concave, so [`strongly_log_concave_half_line_log_integral`] takes it. With
+/// `q = p′(x)/|d(x)|` and `ℓ = p″(x)/p′(x)` its derivatives in `t` are `−t + k·sigma·q` and
+/// `−1 + k·sigma²·q·(s·ℓ − q)`; the concavity is `s·ℓ ≤ q`. `gap_jet(u)` gives the [`LinkGapJet`]
+/// at `x = mu + u` without forming a probability, so the gap keeps its digits in the tails. The
+/// peak of the lower side is sought from `lower_start` on, which it must not precede.
 fn log_concave_link_posterior_variance(
     sigma: f64,
     lower_start: f64,
@@ -2568,23 +2401,15 @@ mod tests {
         }
     }
 
-    /// `normal_expectation_2d_projected_result` reproduces the closed-form
-    /// Gaussian moments on every support it integrates over (gam#2931).
+    /// The rule reproduces the closed-form moments on every support it integrates over (gam#2931):
+    /// `E[1] = 1`, `E[xₖ] = μₖ` and `E[xₖxₗ] = μₖμₗ + Σₖₗ`, with the covariance itself on the plane
+    /// and its larger eigenpair on a line.
     ///
-    /// Under the law the rule integrates, `E[1] = 1`, `E[xₖ] = μₖ` and
-    /// `E[xₖxₗ] = μₖμₗ + Σₖₗ`, where `Σ` is the covariance itself on the plane
-    /// and its major eigenpair `variance·axis·axisᵀ` on a rank-one or indefinite
-    /// covariance. An n-point Gauss–Hermite rule integrates every polynomial of
-    /// degree ≤ 2n − 1 exactly and the adaptive rule never takes fewer than 7
-    /// points, so what is left is the rounding of the rule's own weighted sum.
-    /// Each of its `nodes` terms is formed by at most `2·D` node and weight
-    /// products, `D·(D + 1)` Cholesky or axis products and sums, one monomial
-    /// product and the weight times the value; the terms are then summed, scaled
-    /// by the rule's normalisation and compared with a closed form of at most two
-    /// rounded operations. So the bar is
-    /// `accumulation_band(nodes·(2·D + D·(D + 1) + 2) + 3, Σ w·|f|)`, with the
-    /// node count taken from the uncapped schedule (never fewer nodes than the
-    /// rule ran) and `Σ w·|f|` read off the same rule. A point mass is `f(μ)` bit
+    /// An n-point Gauss–Hermite rule is exact up to degree `2n − 1`, and at least 7 points are
+    /// used, so what is left is the rounding of the weighted sum. Each of its terms takes at most
+    /// `2·D` products of nodes and weights, `D·(D + 1)` of the Cholesky factor or the axis, and two
+    /// more; three operations follow the sum. The bar is
+    /// `accumulation_band(nodes·(2·D + D·(D + 1) + 2) + 3, Σ w·|f|)`. A point mass is `f(μ)` bit
     /// for bit.
     #[test]
     fn projected_bivariate_expectation_reproduces_closed_form_moments_2931() {
@@ -2657,9 +2482,24 @@ mod tests {
 #[cfg(test)]
 mod log_survival_panel_2714_tests {
     use super::{
-        LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LogSurvivalBranch, QuadratureContext, hermite_he,
+        LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LogSurvivalBranch, QuadratureContext,
         log_complement_peak_z, log_survival_jet, log_survival_panel, log_survival_panel_moments,
     };
+
+    /// The Hermite polynomial `He_n`.
+    fn hermite_he(n: usize, x: f64) -> f64 {
+        let mut previous = 1.0_f64;
+        if n == 0 {
+            return previous;
+        }
+        let mut current = x;
+        for order in 1..n {
+            let next = x * current - (order as f64) * previous;
+            previous = current;
+            current = next;
+        }
+        current
+    }
 
     /// The cancellation, in nats, up to which a tower entry must be accurate to
     /// `1e-13`: the solve of `ε · e^c = 1e-13`.
@@ -2676,14 +2516,9 @@ mod log_survival_panel_2714_tests {
         assert!(slope(peak.next_up()) <= 0.0, "peak {peak:e}");
     }
 
-    /// `(mu, sigma, ln S)` — 60-digit mpmath reference for
-    /// `S(mu,sigma) = E[exp(-e^eta)]`, `eta ~ N(mu, sigma^2)`.
-    ///
-    /// Computed with the Laplace peak factored out (integrate
-    /// `exp(L(z) - L(z*))`, add `L(z*)` back), which is what makes the
-    /// reference accurate ABSOLUTELY in `ln S` even where `ln S = -1.3e5`.
-    /// The naive un-shifted high-precision integral is itself wrong by `8.7e-3`
-    /// at `(8, 0.005)` and must not be used as an oracle here.
+    /// `(mu, sigma, ln S)` with `S(mu,sigma) = E[exp(-e^eta)]`, `eta ~ N(mu, sigma^2)`, from mpmath
+    /// at 60 digits. The integrand is taken relative to its peak. Without that even a
+    /// high-precision integral is off by `8.7e-3` at `(8, 0.005)`.
     const LOG_SURVIVAL_REFERENCE: &[(f64, f64, f64)] = &[
         (-30.0, 0.05, -9.369_327_311_241_221e-14),
         (-20.0, 0.002, -2.061_157_744_749_916_5e-9),
@@ -2732,13 +2567,9 @@ mod log_survival_panel_2714_tests {
         }
     }
 
-    /// `(mu, sigma, ln|σ^j ∂_μ^j S| for j = 0..=4, sign of each)` — 50-digit
-    /// mpmath reference for the SAME object the panel tower produces,
-    /// `σ^j ∂_μ^j S = ∫ He_j(z) φ(z) exp(−e^{μ+σz}) dz`.
-    ///
-    /// Computed peak-shifted, on a window carrying 95 e-folds plus the
-    /// order's own `j·ln(2+|z⋆|)` padding, and cross-checked at two working
-    /// precisions and two quadrature degrees.
+    /// `(mu, sigma, ln|σ^j ∂_μ^j S| for j = 0..=4, sign of each)` from mpmath at 50 digits,
+    /// relative to the peak, on a window of 95 e-folds beside the padding of the order, and the
+    /// same at two precisions and two degrees.
     const LOG_SURVIVAL_TOWER_REFERENCE: &[(f64, f64, [f64; 5], [f64; 5])] = &[
         (-20.0, 0.002, [-2.0611577447499165e-9, -26.214606100483358, -32.429214200966715, -38.643822303511239, -44.858430410178095], [1.0, -1.0, -1.0, -1.0, -1.0]),
         (-8.0, 0.15, [-0.00033925658129652018, -9.8862169612318004, -11.783683981303588, -13.681498274811226, -15.580007954561913], [1.0, -1.0, -1.0, -1.0, -1.0]),
@@ -2879,824 +2710,5 @@ mod log_survival_panel_2714_tests {
                  survival"
             );
         }
-    }
-}
-
-/// Points on the resolved axis of [`central_response_interval`], over
-/// `±`[`RESOLVED_AXIS_HALFWIDTH`] standard deviations.
-///
-/// The grid BRACKETS the crossing `h(t) = s`; it does not locate it. Locating it
-/// by interpolating the grid leaves the reported level the cell's own curvature
-/// error, `(Δt³/6)·|h‴/h′|` carried through `φ(t)`, and that is not small: on the
-/// exactly-uniform two-coordinate law of
-/// `two_coordinates_return_the_exact_levels_of_their_law_3560` it
-/// misses the 2.5% level by `1.4e-5` and the 97.5% level by `1.8e-5`. The
-/// crossing is therefore SOLVED on the response itself
-/// ([`solve_resolved_axis_crossing`]), so this count sets only how sharp the
-/// bracket and the first estimate are, and the reported level carries the outer
-/// Gauss–Hermite rule's error alone. On that same law, with the crossing solved,
-/// the level is exact to `5e-17`.
-const RESOLVED_AXIS_POINTS: usize = 129;
-
-/// Half-width of [`central_response_interval`]'s resolved axis, in standard
-/// deviations of its conditional law. The standard normal puts `1.2e-15` of its
-/// mass outside `±8`, below the `f64` resolution of any level in `(0, 1)`, so
-/// the tails the grid does not reach cannot move a reported level.
-const RESOLVED_AXIS_HALFWIDTH: f64 = 8.0;
-
-/// Every coordinate of a Gaussian law, ordered by how far the response moves
-/// along it in the law's own units (gam#3560), for [`central_response_interval`]
-/// to resolve exactly. The factorization `F(s) = E_V[P(h_V(T) ≤ s)]` holds for
-/// every ordering, so the order moves only which error term dominates. It is the
-/// motion
-/// `|g(mu + h_i e_i) − g(mu − h_i e_i)|` with `h_i` a half standard deviation of
-/// coordinate `i`. Ties keep the lower coordinate, so the order is a function of
-/// the law and the response and not of an iteration order. A coordinate with no
-/// spread carries no motion and is ordered after every coordinate that has some.
-fn rank_axes_by_response_motion<const D: usize, F, E>(
-    mu: [f64; D],
-    cov: [[f64; D]; D],
-    g: F,
-) -> Result<Vec<usize>, E>
-where
-    F: Fn([f64; D]) -> Result<f64, E>,
-    E: From<String>,
-{
-    let mut motions: Vec<(usize, f64)> = Vec::with_capacity(D);
-    for axis in 0..D {
-        let sd = cov[axis][axis].max(0.0).sqrt();
-        if !(sd.is_finite() && sd > 0.0) {
-            motions.push((axis, f64::NEG_INFINITY));
-            continue;
-        }
-        let step = 0.5 * sd;
-        let mut low = mu;
-        let mut high = mu;
-        low[axis] -= step;
-        high[axis] += step;
-        let motion = (g(high)? - g(low)?).abs();
-        if !motion.is_finite() {
-            return Err(E::from(format!(
-                "response axis ranking: the response is not finite a half standard deviation \
-                 either side of the mean along coordinate {axis}"
-            )));
-        }
-        motions.push((axis, motion));
-    }
-    motions.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(&right.0)));
-    Ok(motions.into_iter().map(|(axis, _)| axis).collect())
-}
-
-/// What one choice of resolved axis produced (gam#3560). Which axis is resolved
-/// is free — the factorization is an identity for every ordering — but the
-/// method's precondition is not, so the two ways an axis can fail to serve are
-/// named rather than merged into one refusal.
-enum ResolvedAxisOutcome {
-    /// The central interval of the response's law.
-    Interval(f64, f64),
-    /// The resolved coordinate carries no spread of its own, so this axis
-    /// resolves nothing. Another may still.
-    NoSpread,
-    /// The response turns over along this axis, so its sub-level set is not a
-    /// half line there. Another axis may still be monotone.
-    TurnsOver,
-}
-
-/// One outer node's tabulation of the response along the resolved axis.
-struct ResolvedAxisTable<const D: usize> {
-    /// The node's Gauss–Hermite weight, already normalized.
-    weight: f64,
-    /// The coordinates the outer rule fixed at this node; the resolved one is
-    /// overwritten before each evaluation.
-    base: [f64; D],
-    /// The conditional mean of the resolved coordinate at this node.
-    axis_mean: f64,
-    /// The response at [`RESOLVED_AXIS_POINTS`] standardized offsets.
-    values: Vec<f64>,
-    /// Whether the tabulation rises with the axis. A tabulation that neither
-    /// rises nor falls beyond its own rounding is recorded as rising; both of
-    /// its verdicts are then taken at the ends, never from a crossing.
-    increasing: bool,
-}
-
-/// Whether two tabulated values differ by more than the rounding of the pair.
-/// Two values formed by the same accumulation agree to
-/// [`gam_linalg::roundoff::accumulation_band`] of their absolute sum, so a step
-/// inside that band is not evidence of a direction (gam#3560).
-#[inline]
-fn resolved_axis_step_is_resolved(before: f64, after: f64) -> bool {
-    let band = gam_linalg::roundoff::accumulation_band(2, before.abs() + after.abs());
-    (after - before).abs() > band
-}
-
-/// [`central_response_interval`] on one named axis, reporting WHICH way the
-/// axis failed to serve when it did ([`ResolvedAxisOutcome`]). The two public
-/// entries differ only in how they answer that: one raises it, the other tries
-/// the next axis.
-fn resolved_axis_interval<const D: usize, F, E>(
-    ctx: &QuadratureContext,
-    mu: [f64; D],
-    cov: [[f64; D]; D],
-    resolved_axis: usize,
-    max_n: usize,
-    level: f64,
-    g: F,
-) -> Result<ResolvedAxisOutcome, E>
-where
-    F: Fn([f64; D]) -> Result<f64, E>,
-    E: From<String>,
-{
-    if D == 0 || resolved_axis >= D {
-        return Err(E::from(format!(
-            "central response interval: resolved axis {resolved_axis} is outside a {D}-coordinate law"
-        )));
-    }
-    if !(level > 0.0 && level < 1.0) {
-        return Err(E::from(format!(
-            "central response interval: level {level} is not a probability strictly inside (0, 1)"
-        )));
-    }
-    let mut order = [0usize; D];
-    let mut written = 0usize;
-    for axis in 0..D {
-        if axis != resolved_axis {
-            order[written] = axis;
-            written += 1;
-        }
-    }
-    order[D - 1] = resolved_axis;
-    let mut mu_p = [0.0_f64; D];
-    let mut cov_p = [[0.0_f64; D]; D];
-    for i in 0..D {
-        mu_p[i] = mu[order[i]];
-        for j in 0..D {
-            cov_p[i][j] = cov[order[i]][order[j]];
-        }
-    }
-    for i in 0..D {
-        cov_p[i][i] = cov_p[i][i].max(0.0);
-    }
-    let Some(l) = cholesky_static::<D>(&cov_p) else {
-        return Ok(ResolvedAxisOutcome::NoSpread);
-    };
-    let axis_sd = l[D - 1][D - 1];
-    if !(axis_sd.is_finite() && axis_sd > 0.0) {
-        return Ok(ResolvedAxisOutcome::NoSpread);
-    }
-    // The outer rule is the caller's own: the same adaptive point count, taken
-    // on the widest coordinate it still integrates rather than resolves.
-    let outer = D - 1;
-    let mut outer_max_var = 0.0_f64;
-    for (i, row) in cov_p.iter().enumerate().take(outer) {
-        outer_max_var = outer_max_var.max(row[i]);
-    }
-    let rule = ctx.gauss_hermite(outer_max_var.sqrt(), max_n);
-    let n = rule.nodes.len();
-    let axis_step = 2.0 * RESOLVED_AXIS_HALFWIDTH / ((RESOLVED_AXIS_POINTS - 1) as f64);
-    let axis_t: Vec<f64> = (0..RESOLVED_AXIS_POINTS)
-        .map(|j| -RESOLVED_AXIS_HALFWIDTH + axis_step * (j as f64))
-        .collect();
-    let at_offset = |table: &ResolvedAxisTable<D>, t: f64| -> [f64; D] {
-        let mut x = table.base;
-        x[resolved_axis] = table.axis_mean + axis_sd * t;
-        x
-    };
-
-    let norm = 1.0 / std::f64::consts::PI.powf(0.5 * outer as f64);
-    // `Ok(None)` is the turn-over: the caller decides whether another axis is
-    // worth trying, so it is not raised from inside the tabulation.
-    let build = |nodes: &[f64], weights: &[f64]| -> Result<Option<Vec<ResolvedAxisTable<D>>>, E> {
-        let mut built: Vec<ResolvedAxisTable<D>> = Vec::new();
-        let mut idx = vec![0usize; outer];
-        loop {
-            let mut z = vec![0.0_f64; outer];
-            let mut weight = norm;
-            for (d, slot) in z.iter_mut().enumerate() {
-                *slot = SQRT_2 * nodes[idx[d]];
-                weight *= weights[idx[d]];
-            }
-            // The outer coordinates, and the conditional mean of the resolved
-            // one, are the same triangular map `x = mu + L z` the mean's rule
-            // walks; only the last row is left as a law instead of a point.
-            let mut x_p = mu_p;
-            for row in 0..outer {
-                let mut dot = 0.0_f64;
-                for (col, value) in z.iter().enumerate().take(row + 1) {
-                    dot += l[row][col] * *value;
-                }
-                x_p[row] += dot;
-            }
-            let mut axis_mean = mu_p[D - 1];
-            for (col, value) in z.iter().enumerate() {
-                axis_mean += l[D - 1][col] * *value;
-            }
-            let mut base = [0.0_f64; D];
-            for (i, &axis) in order.iter().enumerate().take(outer) {
-                base[axis] = x_p[i];
-            }
-            let mut table = ResolvedAxisTable {
-                weight,
-                base,
-                axis_mean,
-                values: Vec::with_capacity(RESOLVED_AXIS_POINTS),
-                increasing: true,
-            };
-            for &t in &axis_t {
-                let value = g(at_offset(&table, t))?;
-                if !value.is_finite() {
-                    return Err(E::from(format!(
-                        "central response interval: the response is {value} at a node of its own \
-                         posterior law, {t} standard deviations along the resolved axis"
-                    )));
-                }
-                table.values.push(value);
-            }
-            let mut rises = false;
-            let mut falls = false;
-            for pair in table.values.windows(2) {
-                if !resolved_axis_step_is_resolved(pair[0], pair[1]) {
-                    continue;
-                }
-                if pair[1] > pair[0] {
-                    rises = true;
-                } else {
-                    falls = true;
-                }
-            }
-            if rises && falls {
-                return Ok(None);
-            }
-            table.increasing = !falls;
-            built.push(table);
-            if outer == 0 {
-                break;
-            }
-            let mut carry = true;
-            for d in (0..outer).rev() {
-                idx[d] += 1;
-                if idx[d] < n {
-                    carry = false;
-                    break;
-                }
-                idx[d] = 0;
-            }
-            if carry {
-                break;
-            }
-        }
-        Ok(Some(built))
-    };
-    let Some(tables) = build(&rule.nodes, &rule.weights)? else {
-        return Ok(ResolvedAxisOutcome::TurnsOver);
-    };
-
-    // The cell of one table that the level crosses, on a table monotone by
-    // construction. `None` when every offset is on one side of the level, which
-    // is the whole verdict: the mass is 0 or 1 and nothing has to be solved.
-    let crossing_cell = |table: &ResolvedAxisTable<D>, s: f64| -> Option<(usize, usize)> {
-        let last = RESOLVED_AXIS_POINTS - 1;
-        if (table.values[0] <= s) == (table.values[last] <= s) {
-            return None;
-        }
-        let (mut lo, mut hi) = (0usize, last);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if (table.values[mid] <= s) == table.increasing {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some((lo, hi))
-    };
-    let mass_from_crossing = |table: &ResolvedAxisTable<D>, crossing: f64| -> f64 {
-        let mass = gam_math::probability::normal_cdf(crossing);
-        if table.increasing { mass } else { 1.0 - mass }
-    };
-    let saturated_mass = |table: &ResolvedAxisTable<D>, s: f64| -> f64 {
-        if table.values[0] <= s { 1.0 } else { 0.0 }
-    };
-
-    // The first estimate, read off the grid. No evaluation of the response
-    // happens here, so the bisection below is free; what it produces is only a
-    // starting point for the secant on the exact `F`.
-    let estimated_cdf = |s: f64| -> f64 {
-        tables
-            .iter()
-            .map(|table| {
-                table.weight
-                    * match crossing_cell(table, s) {
-                        None => saturated_mass(table, s),
-                        Some((lo, hi)) => mass_from_crossing(
-                            table,
-                            inverse_interpolated_crossing(&axis_t, &table.values, lo, hi, s),
-                        ),
-                    }
-            })
-            .sum()
-    };
-    // `F` is non-decreasing, `F(min) = 0` and `F(max) = 1` over the tabulated
-    // span, so each level is bracketed by construction and no search can leave
-    // the span.
-    let mut span_low = f64::INFINITY;
-    let mut span_high = f64::NEG_INFINITY;
-    for table in &tables {
-        for &value in &table.values {
-            span_low = span_low.min(value);
-            span_high = span_high.max(value);
-        }
-    }
-    if !(span_low.is_finite() && span_high.is_finite()) {
-        return Err(E::from(
-            "central response interval: the response spans no finite range over its own posterior \
-             law"
-            .to_string(),
-        ));
-    }
-    if span_low == span_high {
-        return Ok(ResolvedAxisOutcome::Interval(span_low, span_high));
-    }
-    let estimate = |target: f64| -> f64 {
-        let (mut lo, mut hi) = (span_low, span_high);
-        // The loop stops when the bracket reaches the `f64` spacing of its own
-        // ends, not at a count; the bound is what a bisection of a finite
-        // bracket can need.
-        for _ in 0..128 {
-            let mid = 0.5 * (lo + hi);
-            if !(mid > lo && mid < hi) {
-                break;
-            }
-            if estimated_cdf(mid) < target {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        0.5 * (lo + hi)
-    };
-    // `F` itself, with every crossing solved on the response, and the slope the
-    // grid's own cells report at those crossings. The slope seeds the secant
-    // below; it never enters the answer, so the cell's secant is enough for it.
-    let exact_cdf_and_slope = |s: f64| -> Result<(f64, f64), E> {
-        let mut value = 0.0_f64;
-        let mut slope = 0.0_f64;
-        for table in &tables {
-            let Some((lo, hi)) = crossing_cell(table, s) else {
-                value += table.weight * saturated_mass(table, s);
-                continue;
-            };
-            let crossing = solve_resolved_axis_crossing(&axis_t, table, lo, hi, s, |t| {
-                g(at_offset(table, t))
-            })?;
-            value += table.weight * mass_from_crossing(table, crossing);
-            let cell = (table.values[hi] - table.values[lo]) / (axis_t[hi] - axis_t[lo]);
-            if cell != 0.0 {
-                slope += table.weight * gam_math::probability::normal_pdf(crossing) / cell.abs();
-            }
-        }
-        Ok((value, slope))
-    };
-    let solve = |target: f64| -> Result<f64, E> {
-        let mut previous = estimate(target);
-        let (value, slope) = exact_cdf_and_slope(previous)?;
-        let mut previous_residual = value - target;
-        if previous_residual == 0.0 || !(slope.is_finite() && slope > 0.0) {
-            return Ok(previous);
-        }
-        let mut current = (previous - previous_residual / slope).clamp(span_low, span_high);
-        // Secant on the exact `F`. Its order is 1.618 on a simple root, so from
-        // the grid's own estimate the residual is below the `f64` resolution of
-        // the level within a few steps; the loop exits when the iterate stops
-        // moving, and the count is a bound rather than a tuning.
-        for _ in 0..8 {
-            if current == previous {
-                break;
-            }
-            let (value, _) = exact_cdf_and_slope(current)?;
-            let residual = value - target;
-            if residual == 0.0 {
-                break;
-            }
-            let denominator = residual - previous_residual;
-            if denominator == 0.0 {
-                break;
-            }
-            let next = current - residual * (current - previous) / denominator;
-            previous = current;
-            previous_residual = residual;
-            if !next.is_finite() {
-                break;
-            }
-            let next = next.clamp(span_low, span_high);
-            if next == current {
-                break;
-            }
-            current = next;
-        }
-        Ok(current)
-    };
-    let tail = 0.5 * (1.0 - level);
-    Ok(ResolvedAxisOutcome::Interval(
-        solve(tail)?,
-        solve(1.0 - tail)?,
-    ))
-}
-
-/// The central posterior interval of a response that is a deterministic
-/// function of a small Gaussian vector (gam#3560).
-///
-/// A predictor that publishes `E[g(X)]` for `X ~ N(mu, Sigma)` by a
-/// Gauss–Hermite rule publishes the mean of ONE law, the pushforward of that
-/// rule's own node measure. A band written `mean ± z·sd` is not an interval of
-/// that law: on a bounded, skewed response it carries all of its miss mass in
-/// one tail and covers an endpoint the law never reaches, so it is conservative
-/// in one regime and anti-conservative in the other. This returns the law's own
-/// central interval, the pair `(s_lo, s_hi)` with `F(s_lo) = (1 − level)/2` and
-/// `F(s_hi) = (1 + level)/2` for `F(s) = P(g(X) ≤ s)`. Both ends are values the
-/// response attains, so nothing is clamped.
-///
-/// # The law it inverts
-///
-/// Permute `resolved_axis` last and factor `Sigma = L Lᵀ` with `L` lower
-/// triangular. Writing `X = mu + L Z` for a standard normal `Z`, the last
-/// coordinate is the only one whose conditional law given the others is read
-/// straight off the factor:
-///
-/// ```text
-///   X_{D-1} | Z_0..Z_{D-2}  ~  N( mu_{D-1} + Σ_{c<D-1} L[D-1][c]·Z_c , L[D-1][D-1]² ).
-/// ```
-///
-/// So with `V = (Z_0..Z_{D-2})` and `T` the standardized last coordinate,
-///
-/// ```text
-///   F(s) = E_V[ P( h_V(T) ≤ s ) ],     h_V(t) = g(x(V, t)),
-/// ```
-///
-/// the outer expectation runs on the same Gauss–Hermite rule the caller's mean
-/// uses, one dimension lower, and the inner probability is EXACT in `T`: for a
-/// monotone `h_V` the sub-level set is a half line and its mass is one `Phi`.
-/// At `D = 1` there is no outer rule at all and the interval is exact — it is
-/// the image `g(mu + sd·Φ⁻¹(p))` of the one coordinate's credible interval,
-/// which is what a monotone link publishes directly.
-///
-/// Reading a quantile off the raw `D`-dimensional node measure instead would
-/// not do: a 15-point Gauss–Hermite rule puts `5.6e-3` of its mass at or below
-/// its fourth node and `6.1e-2` at or below its fifth, so the `2.5%` level
-/// falls between two atoms `0.9` standard deviations apart and any interval
-/// read from them is far too wide.
-///
-/// # How it is inverted
-///
-/// Each node's response is tabulated once on the resolved axis. That grid is a
-/// BRACKET, not an answer: an estimate read off it by interpolation carries the
-/// cell's curvature into the reported level (`1.4e-5` and `1.8e-5` on the
-/// uniform two-coordinate law of the tests). So the grid supplies a first
-/// estimate through `inverse_interpolated_crossing`, and the level is then
-/// driven onto `F` itself by the secant method, with every node's crossing
-/// SOLVED on the response (`solve_resolved_axis_crossing`). What is left is
-/// the outer rule's own truncation: on that same law the levels come back exact
-/// to `5e-17`.
-///
-/// # What it refuses
-///
-/// `h_V` must be weakly monotone on the resolved axis: that is what makes the
-/// sub-level set a half line, and it is a statement about the model, not a
-/// numerical convenience. A tabulation that turns over beyond its own rounding
-/// is reported by name rather than silently integrated as if it had not.
-/// `Ok(None)` is the one non-error absence: the resolved coordinate carries no
-/// spread of its own (a singular covariance, or a factor whose last pivot is an
-/// exact zero), so the law has no axis to resolve and the caller publishes its
-/// point estimate.
-pub fn central_response_interval<const D: usize, F, E>(
-    ctx: &QuadratureContext,
-    mu: [f64; D],
-    cov: [[f64; D]; D],
-    resolved_axis: usize,
-    max_n: usize,
-    level: f64,
-    g: F,
-) -> Result<Option<(f64, f64)>, E>
-where
-    F: Fn([f64; D]) -> Result<f64, E>,
-    E: From<String>,
-{
-    match resolved_axis_interval(ctx, mu, cov, resolved_axis, max_n, level, g)? {
-        ResolvedAxisOutcome::Interval(low, high) => Ok(Some((low, high))),
-        ResolvedAxisOutcome::NoSpread => Ok(None),
-        ResolvedAxisOutcome::TurnsOver => Err(E::from(format!(
-            "central response interval: the response turns over along coordinate \
-             {resolved_axis} of its posterior law, so its sub-level set is not a half line and \
-             this rule does not describe it"
-        ))),
-    }
-}
-
-/// [`central_response_interval`] on the most responsive axis the response is
-/// monotone along (gam#3560).
-///
-/// Which axis is resolved is free: `F(s) = E_V[P(h_V(T) ≤ s)]` is an identity
-/// for every ordering of the coordinates, so every axis that serves gives the
-/// same interval up to the two rules' error terms. What is NOT free is the
-/// method's precondition, that the response is weakly monotone along the
-/// resolved axis, and a response can meet it on one coordinate and fail it on
-/// another — a window survival clamped at a cone boundary turns over in the
-/// coordinate the clamp moves and not in the others. Choosing an axis that meets
-/// the precondition is selecting a valid decomposition, not falling back from an
-/// invalid one.
-///
-/// Axes are tried in the order [`rank_axes_by_response_motion`] ranks them, so the exact
-/// treatment lands where the law's spread reaches the response whenever that
-/// axis is admissible. A coordinate with no spread resolves nothing and the next
-/// is tried; when no coordinate has any, the law is a point mass in the response
-/// and the answer is `Ok(None)`.
-///
-/// `Err` only when every coordinate that carries spread turns over, and it names
-/// them: a response that turns over along all of them has a half-line sub-level
-/// set in none, and no ordering of this factorization describes it.
-pub fn central_response_interval_on_a_monotone_axis<const D: usize, F, E>(
-    ctx: &QuadratureContext,
-    mu: [f64; D],
-    cov: [[f64; D]; D],
-    max_n: usize,
-    level: f64,
-    g: F,
-) -> Result<Option<(f64, f64)>, E>
-where
-    F: Fn([f64; D]) -> Result<f64, E>,
-    E: From<String>,
-{
-    let mut turned_over: Vec<usize> = Vec::new();
-    for axis in rank_axes_by_response_motion(mu, cov, &g)? {
-        match resolved_axis_interval(ctx, mu, cov, axis, max_n, level, &g)? {
-            ResolvedAxisOutcome::Interval(low, high) => return Ok(Some((low, high))),
-            ResolvedAxisOutcome::NoSpread => continue,
-            ResolvedAxisOutcome::TurnsOver => turned_over.push(axis),
-        }
-    }
-    if turned_over.is_empty() {
-        return Ok(None);
-    }
-    Err(E::from(format!(
-        "central response interval: the response turns over along every coordinate of its \
-         posterior law that carries spread ({turned_over:?}), so its sub-level set is a half \
-         line in none of them"
-    )))
-}
-
-/// The `t` in the bracketing cell `[lo, hi]` where a monotone response crosses
-/// `s`, solved on the response itself rather than read off the grid (gam#3560).
-///
-/// False position, with Illinois' halving of a retained end's value so both ends
-/// keep moving: on the smooth monotone response of one cell it reaches the `f64`
-/// resolution of the bracket in a handful of evaluations, and the halving is
-/// what bounds the bracket for one that is not. The loop exits when the next
-/// point is no longer strictly inside the bracket, which is the bracket reaching
-/// adjacent floats; the count is a bound (64 halvings take any `f64` bracket
-/// there) and never the binding constraint.
-///
-/// A cell whose ends carry the same value has no crossing to solve and reports
-/// its left end.
-fn solve_resolved_axis_crossing<const D: usize, G, E>(
-    axis_t: &[f64],
-    table: &ResolvedAxisTable<D>,
-    lo: usize,
-    hi: usize,
-    s: f64,
-    response: G,
-) -> Result<f64, E>
-where
-    G: Fn(f64) -> Result<f64, E>,
-    E: From<String>,
-{
-    let (mut t_low, mut t_high) = (axis_t[lo], axis_t[hi]);
-    let (mut y_low, mut y_high) = (table.values[lo], table.values[hi]);
-    if y_low == y_high {
-        return Ok(t_low);
-    }
-    let (mut retained_low, mut retained_high) = (0u32, 0u32);
-    let mut crossing = t_low + (t_high - t_low) * (s - y_low) / (y_high - y_low);
-    for _ in 0..64 {
-        let scaled_low = (y_low - s) * if retained_low >= 2 { 0.5 } else { 1.0 };
-        let scaled_high = (y_high - s) * if retained_high >= 2 { 0.5 } else { 1.0 };
-        if scaled_low == scaled_high {
-            break;
-        }
-        let mut next = (t_low * scaled_high - t_high * scaled_low) / (scaled_high - scaled_low);
-        if !(next > t_low && next < t_high) {
-            next = 0.5 * (t_low + t_high);
-        }
-        if !(next > t_low && next < t_high) {
-            break;
-        }
-        let value = response(next)?;
-        if !value.is_finite() {
-            return Err(E::from(format!(
-                "central response interval: the response is {value} at {next} standard deviations \
-                 along the resolved axis, inside a cell its own tabulation bracketed"
-            )));
-        }
-        crossing = next;
-        if (value <= s) == table.increasing {
-            t_low = next;
-            y_low = value;
-            retained_low = 0;
-            retained_high += 1;
-        } else {
-            t_high = next;
-            y_high = value;
-            retained_high = 0;
-            retained_low += 1;
-        }
-        if value == s {
-            break;
-        }
-    }
-    Ok(crossing)
-}
-
-/// The `t` where a monotone table crosses `s`, between neighbours `lo` and `hi`,
-/// read off the table alone.
-///
-/// Quadratic through the crossing cell and the neighbour on the side that has
-/// one, solved for `t(s)` rather than `s(t)` so the answer needs no root of its
-/// own: interpolating the INVERSE is exact when the inverse is quadratic, and
-/// its error is `Δt³·|t‴|/6` where a linear crossing would carry `Δt²·|t″|/2`.
-/// That error is what keeps this out of the reported level — it supplies the
-/// first estimate that [`solve_resolved_axis_crossing`] then drives onto the
-/// response.
-///
-/// A cell whose ends share a value cannot be interpolated and takes its left
-/// end; a quadratic that leaves the cell is reporting its own extrapolation,
-/// which a monotone inverse cannot do, and the linear crossing is taken there.
-fn inverse_interpolated_crossing(
-    axis_t: &[f64],
-    values: &[f64],
-    lo: usize,
-    hi: usize,
-    s: f64,
-) -> f64 {
-    let (y0, y1) = (values[lo], values[hi]);
-    let (t0, t1) = (axis_t[lo], axis_t[hi]);
-    if y1 == y0 {
-        return t0;
-    }
-    let linear = t0 + (t1 - t0) * (s - y0) / (y1 - y0);
-    let third = if hi + 1 < values.len() {
-        Some(hi + 1)
-    } else {
-        lo.checked_sub(1)
-    };
-    let Some(third) = third else {
-        return linear;
-    };
-    let (y2, t2) = (values[third], axis_t[third]);
-    if y2 == y0 || y2 == y1 {
-        return linear;
-    }
-    let quadratic = t0 * ((s - y1) * (s - y2)) / ((y0 - y1) * (y0 - y2))
-        + t1 * ((s - y0) * (s - y2)) / ((y1 - y0) * (y1 - y2))
-        + t2 * ((s - y0) * (s - y1)) / ((y2 - y0) * (y2 - y1));
-    let (cell_low, cell_high) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-    if quadratic.is_finite() && quadratic >= cell_low && quadratic <= cell_high {
-        quadratic
-    } else {
-        linear
-    }
-}
-
-/// The central response interval against laws whose quantiles are closed form
-/// (gam#3560).
-#[cfg(test)]
-mod response_interval_tests {
-    use super::*;
-    use gam_math::probability::{normal_cdf, standard_normal_quantile};
-
-    const LEVEL: f64 = 0.95;
-
-    /// One Gaussian coordinate and a monotone response: the interval is the image of the
-    /// coordinate's own interval, with its ends swapped where the response decreases. The
-    /// symmetric band around the mean of such a skewed law would leave its range.
-    #[test]
-    fn one_coordinate_monotone_response_is_the_image_of_its_own_interval_3560() {
-        let ctx = QuadratureContext::new();
-        let z = standard_normal_quantile(0.5 + 0.5 * LEVEL).expect("normal quantile");
-        let probability: fn(f64) -> f64 = normal_cdf;
-        let survival: fn(f64) -> f64 = |x| (-x.exp()).exp();
-        for (response, mu, sd) in [
-            (probability, 0.0_f64, 1.0_f64),
-            (probability, -2.3, 0.7),
-            (probability, 1.4, 2.5),
-            (survival, -0.8, 0.9),
-            (survival, -4.0, 1.0),
-        ] {
-            let covariance = [[sd * sd]];
-            let (lo, hi) =
-                central_response_interval::<1, _, String>(&ctx, [mu], covariance, 0, 31, LEVEL, |x| {
-                    Ok(response(x[0]))
-                })
-                .expect("a Gaussian coordinate with spread has an interval")
-                .expect("a positive variance resolves its axis");
-            let ends = [response(mu - z * sd), response(mu + z * sd)];
-            assert!(
-                (lo - ends[0].min(ends[1])).abs() <= 1e-10
-                    && (hi - ends[0].max(ends[1])).abs() <= 1e-10,
-                "mu={mu} sd={sd}: got ({lo}, {hi}), the image is {ends:?}"
-            );
-        }
-    }
-
-    /// With covariance `[[1, r], [r, 1]]` the drive `(x₀ + x₁)/√2` has variance `1 + r`, so the
-    /// response `Φ(drive)` has the level `p` at `Φ(√(1 + r)·Φ⁻¹(p))`. Read off the axis' grid by
-    /// interpolation, the crossing misses these levels by `1e-5`. With `r ≠ 0` the outer rule's
-    /// own truncation is what is left.
-    #[test]
-    fn two_coordinates_return_the_exact_levels_of_their_law_3560() {
-        let ctx = QuadratureContext::new();
-        let z = standard_normal_quantile(0.5 + 0.5 * LEVEL).expect("normal quantile");
-        for (r, resolved, tolerance) in
-            [(0.0_f64, 0, 1e-10), (0.0, 1, 1e-10), (-0.6, 1, 1e-9), (0.4, 1, 1e-9)]
-        {
-            let (lo, hi) = central_response_interval::<2, _, String>(
-                &ctx,
-                [0.0, 0.0],
-                [[1.0, r], [r, 1.0]],
-                resolved,
-                31,
-                LEVEL,
-                |x| Ok(normal_cdf((x[0] + x[1]) / std::f64::consts::SQRT_2)),
-            )
-            .expect("a full-rank law has an interval")
-            .expect("a positive variance resolves its axis");
-            let far = z * (1.0 + r).sqrt();
-            assert!(
-                (lo - normal_cdf(-far)).abs() <= tolerance
-                    && (hi - normal_cdf(far)).abs() <= tolerance,
-                "correlation {r}, axis {resolved}: got ({lo}, {hi})"
-            );
-        }
-    }
-
-    /// A response that turns over on the resolved axis has no half-line below a level, and one
-    /// that turns over along every axis leaves none to resolve.
-    #[test]
-    fn a_response_that_turns_over_is_refused_3560() {
-        let ctx = QuadratureContext::new();
-        let one = central_response_interval::<1, _, String>(
-            &ctx, [0.0], [[1.0]], 0, 31, LEVEL, |x| Ok(x[0] * x[0]),
-        );
-        assert!(one.expect_err("must be refused").contains("turns over"));
-        let every = central_response_interval_on_a_monotone_axis::<2, _, String>(
-            &ctx,
-            [0.0, 0.0],
-            [[1.0, 0.0], [0.0, 1.0]],
-            31,
-            LEVEL,
-            |x| Ok(x[0] * x[0] + x[1] * x[1]),
-        );
-        assert!(every.expect_err("must be refused").contains("every coordinate"));
-    }
-
-    /// `Φ(0.3·x₁ + x₀ − 0.8·x₀²)` moves most along `x₀`, where it turns over, and is monotone
-    /// along `x₁`. Resolving `x₁` describes the same law.
-    #[test]
-    fn a_turning_axis_is_passed_over_for_a_monotone_one_3560() {
-        let ctx = QuadratureContext::new();
-        let response = |x: [f64; 2]| -> Result<f64, String> {
-            Ok(normal_cdf(0.3 * x[1] + x[0] - 0.8 * x[0] * x[0]))
-        };
-        let (mean, law) = ([0.0, 0.0], [[1.0, 0.0], [0.0, 1.0]]);
-        let order = rank_axes_by_response_motion::<2, _, String>(mean, law, response);
-        assert_eq!(order.expect("a finite response ranks its axes")[0], 0);
-        let along = |axis: usize| {
-            central_response_interval::<2, _, String>(&ctx, mean, law, axis, 31, LEVEL, response)
-        };
-        assert!(along(0).expect_err("must be refused").contains("turns over"));
-        let chosen = central_response_interval_on_a_monotone_axis::<2, _, String>(
-            &ctx, mean, law, 31, LEVEL, response,
-        );
-        let chosen = chosen.expect("one coordinate is monotone");
-        assert!(chosen.is_some());
-        assert_eq!(chosen, along(1).expect("the second coordinate is monotone"));
-    }
-
-    /// A resolved axis with no spread of its own leaves nothing to resolve, and
-    /// that is an absence the caller handles, not an error.
-    #[test]
-    fn a_resolved_axis_without_spread_returns_no_interval_3560() {
-        let ctx = QuadratureContext::new();
-        let interval = central_response_interval::<2, _, String>(
-            &ctx,
-            [0.0, 0.0],
-            [[1.0, 0.0], [0.0, 0.0]],
-            1,
-            31,
-            LEVEL,
-            |x| Ok(normal_cdf(x[0] + x[1])),
-        )
-        .expect("a degenerate axis is an absence, not a failure");
-        assert!(
-            interval.is_none(),
-            "a resolved axis with zero variance has no interval to report, got {interval:?}"
-        );
     }
 }

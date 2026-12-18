@@ -1,6 +1,6 @@
 //! The certified cubature over a Gaussian `u ~ N(m, W)` restricted to `u ≥ 0` and to any
 //! further walls `C u ≥ t`: the order of integration, the saddle-point tilt, the replicate
-//! lattices, and the certificate that stops it.
+//! sequences, and the certificate that stops it.
 //!
 //! # How a node is made
 //!
@@ -51,7 +51,7 @@ const PANEL_COORDINATES: usize = 16;
 const _: () = assert!(ORTHANT_MOMENT_INITIAL_POINTS % BLOCK_NODES == 0);
 
 /// Wall depth, in standard deviations, up to which an upper tail is handled as a
-/// probability. `Φ̄(35) ≈ 1e-268`, and its product with a lattice coordinate no
+/// probability. `Φ̄(35) ≈ 1e-268`, and its product with a sequence's coordinate no
 /// smaller than `f64::EPSILON` is a normal `f64`; a deeper wall goes through
 /// logarithms.
 const LINEAR_TAIL_REACH: f64 = 35.0;
@@ -61,14 +61,14 @@ const LINEAR_TAIL_REACH: f64 = 35.0;
 /// `Φ̄(LINEAR_TAIL_REACH)` above the subnormal range.
 const MASS_FOLD: f64 = 1e-30;
 
-/// Consecutive nodes of one replicate lattice, in the CALLER's coordinate order.
+/// Consecutive nodes of one replicate, in the CALLER's coordinate order.
 pub(super) struct NodeBlock {
     /// Unnormalized log weight per node; `−∞` where the node's feasible mass
     /// underflowed or its walls crossed, whose coordinates mean nothing.
     log_weight: Vec<f64>,
     /// `u`, one row per coordinate and one column per node.
     point: Array2<f64>,
-    /// Independent standard normals drawn from the lattice dimensions past the
+    /// Independent standard normals drawn from the sequence's dimensions past the
     /// constraint-normal block, one row per tangent coordinate.
     tangent: Array2<f64>,
 }
@@ -102,8 +102,15 @@ fn normal_tails(x: f64) -> (f64, f64) {
     if x < 0.0 { (small, 1.0 - small) } else { (1.0 - small, small) }
 }
 
+/// `share` and what is left beside it. A sequence's coordinate is resolved no finer than
+/// `f64::EPSILON`, and both ends of its range keep a representable probability.
+#[inline]
+fn both_shares(share: f64) -> [f64; 2] {
+    [share.max(f64::EPSILON), (1.0 - share).max(f64::EPSILON)]
+}
+
 /// Draw from `[wall, ceiling]` (`ceiling = +∞` is the half-line) at the fraction
-/// `lattice` of its mass, `remaining = 1 − lattice`. `None` when the interval
+/// `share` of its mass. `None` when the interval
 /// carries no representable mass or its walls crossed, which is a property of
 /// the region at this node and not a failure.
 ///
@@ -116,18 +123,14 @@ fn normal_tails(x: f64) -> (f64, f64) {
 fn draw_interval(
     wall: f64,
     ceiling: f64,
-    lattice: f64,
-    remaining: f64,
+    share: f64,
 ) -> Result<Option<IntervalDraw>, String> {
     if !(ceiling > wall) {
         return Ok(None);
     }
     let reflect = wall + ceiling < 0.0;
     let (low, high) = if reflect { (-ceiling, -wall) } else { (wall, ceiling) };
-    // The lattice coordinate is resolved no finer than this, and both ends of its
-    // cell keep a representable probability.
-    let lattice = lattice.max(f64::EPSILON);
-    let remaining = remaining.max(f64::EPSILON);
+    let [share, remaining] = both_shares(share);
     let (mass, log_mass, sampled) = if low < LINEAR_TAIL_REACH {
         let (below, above) = normal_tails(low);
         let beyond = if high.is_finite() { normal_tails(high).1 } else { 0.0 };
@@ -136,7 +139,7 @@ fn draw_interval(
             return Ok(None);
         }
         let sampled = standard_normal_quantile_from_tails(
-            below + lattice * mass,
+            below + share * mass,
             beyond + remaining * mass,
         );
         (mass, 0.0, sampled)
@@ -152,7 +155,7 @@ fn draw_interval(
         // `Φ̄(z) = Φ̄(low)·(1 − x(1 − e^removed))`, inverted on the upper tail.
         let log_upper_tail = log_tail
             + if high.is_finite() {
-                (lattice * removed.exp_m1()).ln_1p()
+                (share * removed.exp_m1()).ln_1p()
             } else {
                 remaining.ln()
             };
@@ -192,7 +195,7 @@ pub(super) fn truncated_moments(
 ///
 /// A rule's work grows with the square of its walls, and a bound on a derivative at each of
 /// 20,000 times has as many. The rule starts without any, takes up the ones that its nodes lie
-/// furthest outside of, and is made again; on one lattice while much is missing, then on all.
+/// furthest outside of, and is made again; on one replicate while much is missing, then on all.
 pub(super) fn holding_walls(
     mean: &Array1<f64>,
     candidates: LinearInequalityConstraints,
@@ -263,22 +266,22 @@ pub(super) fn interval_on_a_line(
 pub(super) struct CertifiedOrthantMoments {
     pub(super) mean: Array1<f64>,
     pub(super) covariance: Array2<f64>,
-    /// Nodes each replicate lattice was run to.
+    /// Nodes each replicate was run to.
     pub(super) nodes_per_replicate: usize,
 }
 
-/// Run `rule` on every replicate lattice until the replicate standard error of
+/// Run `rule` on every replicate until the replicate standard error of
 /// every moment entry is within [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
 ///
 /// The replicates run in parallel and each is accumulated sequentially, so the
 /// result does not depend on the thread count.
 ///
 /// The certificate is the spread of INDEPENDENT replicates, not the movement
-/// between consecutive passes of one lattice, because movement cannot see bias:
+/// between consecutive passes of one of them, because movement cannot see bias:
 /// a proposal whose weights are dominated by a handful of nodes moves slowly
 /// between passes while being nowhere near the answer.
 ///
-/// A pass extends every replicate, since the Kronecker sequence is a prefix
+/// A pass extends every replicate, since each is a prefix
 /// sequence, to at most twice its length, and to less when the error, which
 /// falls no slower than `N^{−1/2}`, says less is enough.
 pub(super) fn certified_orthant_moments(
@@ -322,7 +325,7 @@ pub(super) fn certified_orthant_moments(
         if error <= standard_error {
             log::trace!(
                 "[orthant-cubature] q={q} certified at {nodes} nodes over \
-                 {} replicate lattices: replicate standard error {error:.3e} (target \
+                 {} replicates: standard error {error:.3e} (target \
                  {standard_error:.1e}), effective nodes {:.3}%",
                 rule.replicates(),
                 100.0 * efficiency
@@ -345,7 +348,7 @@ pub(super) fn certified_orthant_moments(
 /// Replicate standard error of every moment entry, in the pre-truncation metric,
 /// maximized over the entries.
 ///
-/// Each replicate is one shifted lattice's estimate of the same moments, so
+/// Each replicate is one permuted sequence's estimate of the same moments, so
 /// the spread of the replicate estimates is the spread of the estimator at
 /// this node count. The mean entries are measured against `sd_i` and the
 /// covariance entries against `sd_i·sd_j`, exactly the metric the tolerance
@@ -1000,20 +1003,24 @@ fn saddle_point_tilt(face: &OrderedFace) -> (Array1<f64>, TiltStatus) {
 }
 
 /// The cubature rule for one constraint face: the integration order, the tilt and
-/// the lattices, built once and evaluated on any node range.
+/// the sequences, built once and evaluated on any node range.
 ///
-/// Nodes come from a tent-periodized Kronecker lattice. Replicate `r` is the
-/// same lattice under a shift of its own ([`lattice_shift`]), so the replicates
-/// are distinct equidistributed point sets whose spread measures the estimator's
-/// error. The whole rule is a function of the face geometry alone and regenerates
-/// identically wherever it is evaluated.
+/// Nodes come from a Halton sequence. Each replicate permutes its digits in a way of its
+/// own ([`PermutedDigits`]), so the replicates are distinct equidistributed point sets
+/// whose spread measures the estimator's error. The whole rule is a function of the face
+/// geometry alone and regenerates identically wherever it is evaluated.
+///
+/// The certificate reads the worst entry of a covariance, so the sequence is chosen by its worst
+/// pair of coordinates. A lattice on the fractional parts of `√p` always has pairs whose
+/// generators nearly add up to an integer, and these stay correlated for as many nodes as the
+/// rest is small. Among 96 coordinates the mean product of the worst pair was off by 11 to 30
+/// times the error of independent draws, between 512 and 32,768 nodes. With permuted digits it is
+/// off by no more than those draws are, and with 3 or 12 coordinates by less than on the lattice.
 pub(super) struct OrthantRule {
     nodes: TiltedFace,
-    /// `q + tangent_dimension` lattice generators.
-    generator: Vec<f64>,
-    /// Shifts of the same length, one per replicate.
-    shifts: Vec<Vec<f64>>,
-    tangent_dimension: usize,
+    /// A prime for each of the `q + tangent_dimension` coordinates of a node.
+    bases: Vec<usize>,
+    replicates: usize,
 }
 
 /// The truncated Gaussian, ordered and tilted for the separation of variables.
@@ -1025,11 +1032,12 @@ struct TiltedFace {
 }
 
 impl TiltedFace {
-    /// The log weights and the points of `nodes` nodes at the lattice's `coordinate`s.
+    /// The log weights and the points of `nodes` nodes, for which `coordinates` writes out one
+    /// coordinate of the sequence.
     fn nodes(
         &self,
         nodes: usize,
-        coordinate: impl Fn(usize, usize) -> (f64, f64),
+        coordinates: impl Fn(usize, &mut [f64]),
     ) -> Result<(Vec<f64>, Array2<f64>), String> {
         let face = &self.face;
         let q = face.directions();
@@ -1040,6 +1048,7 @@ impl TiltedFace {
         let mut value = Array2::from_shape_fn((face.offset.len(), nodes), |(row, _)| face.offset[row]);
         let mut low = vec![0.0f64; nodes];
         let mut high = vec![0.0f64; nodes];
+        let mut shares = vec![0.0f64; nodes];
         for start in (0..q).step_by(PANEL_COORDINATES) {
             let end = (start + PANEL_COORDINATES).min(q);
             let panel = face.walls(start).start..face.ends[end - 1];
@@ -1074,13 +1083,13 @@ impl TiltedFace {
                         }
                     }
                 }
+                coordinates(i, &mut shares);
                 let mut z = z.row_mut(i);
                 for node in 0..nodes {
                     if log_weight[node] == f64::NEG_INFINITY {
                         continue;
                     }
-                    let (lattice, remaining) = coordinate(i, node);
-                    let Some(draw) = draw_interval(low[node], high[node], lattice, remaining)
+                    let Some(draw) = draw_interval(low[node], high[node], shares[node])
                         .map_err(|error| format!("orthant cubature direction {i}: {error}"))?
                     else {
                         log_weight[node] = f64::NEG_INFINITY;
@@ -1175,24 +1184,20 @@ impl OrthantRule {
         let dimension = q + tangent_dimension;
         Ok(Self {
             nodes: TiltedFace { face, tilt, tilt_status },
-            generator: kronecker_generator(dimension),
-            shifts: (0..replicates)
-                .map(|replicate| lattice_shift(replicate, dimension))
-                .collect(),
-            tangent_dimension,
+            bases: (2..).filter(|&number| is_prime(number)).take(dimension).collect(),
+            replicates,
         })
     }
 
     pub(super) fn replicates(&self) -> usize {
-        self.shifts.len()
+        self.replicates
     }
 
     pub(super) fn dimension(&self) -> usize {
         self.nodes.face.coordinate.len()
     }
 
-    /// Make nodes `first..last` of replicate lattice `replicate` and hand them
-    /// over in blocks.
+    /// Make nodes `first..last` of replicate `replicate` and hand them over in blocks.
     pub(super) fn for_each_block(
         &self,
         replicate: usize,
@@ -1200,43 +1205,50 @@ impl OrthantRule {
         last: usize,
         mut visit: impl FnMut(NodeBlock) -> Result<(), String>,
     ) -> Result<(), String> {
-        let shift = self.shifts.get(replicate).ok_or_else(|| {
-            format!(
-                "the orthant rule carries {} replicate lattices; replicate {replicate} does \
-                 not exist",
-                self.replicates()
-            )
-        })?;
+        if replicate >= self.replicates {
+            return Err(format!(
+                "the orthant rule has {} replicates; replicate {replicate} does not exist",
+                self.replicates
+            ));
+        }
+        let seed = splitmix64_hash(replicate as u64);
+        let sequence: Vec<PermutedDigits> = (0u64..)
+            .zip(&self.bases)
+            .map(|(dimension, &base)| {
+                PermutedDigits::new(base, splitmix64_hash(seed.wrapping_add(dimension)), last)
+            })
+            .collect();
         for start in (first..last).step_by(BLOCK_NODES) {
-            visit(self.block(shift, start, (last - start).min(BLOCK_NODES))?)?;
+            visit(self.block(&sequence, start, (last - start).min(BLOCK_NODES))?)?;
         }
         Ok(())
     }
 
-    fn block(&self, shift: &[f64], first: usize, nodes: usize) -> Result<NodeBlock, String> {
-        let q = self.dimension();
-        let coordinate = |dimension: usize, node: usize| {
-            folded_lattice_coordinate(
-                (first + node) as f64 + 0.5,
-                self.generator[dimension],
-                shift[dimension],
-            )
-        };
-        let (log_weight, point) = self.nodes.nodes(nodes, coordinate)?;
-        // The tent fold preserves the uniform measure, so `Φ⁻¹` of a folded
-        // coordinate is standard normal.
-        let tangent = Array2::from_shape_fn((self.tangent_dimension, nodes), |(slot, node)| {
-            let (lattice, remaining) = coordinate(q + slot, node);
-            standard_normal_quantile_from_tails(
-                lattice.max(f64::EPSILON),
-                remaining.max(f64::EPSILON),
-            )
-        });
+    fn block(
+        &self,
+        sequence: &[PermutedDigits],
+        first: usize,
+        nodes: usize,
+    ) -> Result<NodeBlock, String> {
+        let (normals, free) = sequence.split_at(self.dimension());
+        let (log_weight, point) =
+            self.nodes.nodes(nodes, |i, shares| normals[i].write(first, shares))?;
+        let mut tangent = Vec::with_capacity(free.len() * nodes);
+        let mut shares = vec![0.0; nodes];
+        for digits in free {
+            digits.write(first, &mut shares);
+            tangent.extend(shares.iter().map(|&share| {
+                let [below, above] = both_shares(share);
+                standard_normal_quantile_from_tails(below, above)
+            }));
+        }
+        let tangent = Array2::from_shape_vec((free.len(), nodes), tangent)
+            .map_err(|error| error.to_string())?;
         Ok(NodeBlock { log_weight, point, tangent })
     }
 
     /// Rows of `walls`, each in its own standard deviations, that between them exclude every node
-    /// outside `walls` on the first `replicates` lattices. None when those nodes move no moment by
+    /// outside `walls` on the first `replicates` replicates. None when those nodes move no moment by
     /// more than [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
     fn missing_walls(
         &self,
@@ -1318,61 +1330,83 @@ impl OrthantRule {
             "the moments of a {}-dimensional constraint face did not reach the certified \
              accuracy: the replicate standard error {error:.3e} still exceeds \
              {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e} at {nodes} \
-             cubature nodes over {} replicate lattices{difficulty}",
+             cubature nodes over {} replicates{difficulty}",
             self.dimension(),
             self.replicates()
         )
     }
 }
 
-/// One coordinate of the tent-periodized, shifted Kronecker lattice, as
-/// `(folded, 1 − folded)` with the second formed without a subtraction.
+/// One coordinate of a Halton sequence with permuted digits.
 ///
-/// The raw sequence leaves the integrand non-periodic across the cube face,
-/// which costs the lattice rule most of its rate; folding `x ↦ 1 − |2x − 1|`
-/// preserves the uniform measure and periodizes it.
-fn folded_lattice_coordinate(offset: f64, generator: f64, shift: f64) -> (f64, f64) {
-    let raw = offset * generator + shift;
-    let fractional = raw - raw.floor();
-    let upper_side = (2.0 * fractional - 1.0).abs();
-    (1.0 - upper_side, upper_side)
+/// Digit `d` in place `k` of a node's index, written in the base `p`, adds `π_k(d)·p^{−k−1}`. The
+/// permutations `π_k` are drawn from a seed, uniformly and one for each place, so the coordinate is
+/// uniform on `[0, 1)` at every node. Any `p^k` consecutive nodes still have one in each of `p^k`
+/// equal parts of it, as in the sequence itself (Owen, A randomized Halton algorithm in R, 2017).
+struct PermutedDigits {
+    base: usize,
+    /// What a digit adds, for every place and each digit an index has there.
+    places: Vec<Vec<f64>>,
+    /// What the places add in which every index has a zero.
+    rest: f64,
 }
 
-/// Kronecker (Richtmyer) lattice generator `α_i = frac(√p_i)` over the primes.
-/// Deterministic and table-free: the sequence is reproduced from the primes
-/// themselves, so the reported covariance does not depend on a stored vector of
-/// magic direction numbers or on any random seed.
-fn kronecker_generator(dimension: usize) -> Vec<f64> {
-    let mut generator = Vec::with_capacity(dimension);
-    let mut candidate = 2u64;
-    while generator.len() < dimension {
-        if is_prime(candidate) {
-            let root = (candidate as f64).sqrt();
-            generator.push(root - root.floor());
+impl PermutedDigits {
+    /// The coordinate at the nodes before `nodes`. A longer sequence begins with the same values.
+    fn new(base: usize, seed: u64, nodes: usize) -> Self {
+        let (mut places, mut rest) = (Vec::new(), 0.0);
+        let (mut unit, mut period) = (1.0 / base as f64, 1_usize);
+        for place in 0_u64.. {
+            if unit < f64::EPSILON / 2.0 {
+                break;
+            }
+            let seed = splitmix64_hash(seed.wrapping_add(place));
+            let below = |draw: usize, count: usize| {
+                let bits = splitmix64_hash(seed.wrapping_add(draw as u64));
+                ((u128::from(bits) * count as u128) >> 64) as usize
+            };
+            let digits = nodes.div_ceil(period).min(base);
+            if digits > 1 || place == 0 {
+                let mut order: Vec<usize> = (0..base).collect();
+                for digit in 0..digits {
+                    order.swap(digit, digit + below(digit, base - digit));
+                }
+                places.push(order[..digits].iter().map(|&digit| digit as f64 * unit).collect());
+            } else {
+                rest += below(0, base) as f64 * unit;
+            }
+            unit /= base as f64;
+            period = period.saturating_mul(base);
         }
-        candidate += 1;
+        Self { base, places, rest }
     }
-    generator
+
+    /// Write the coordinate at the nodes from `first` on.
+    fn write(&self, first: usize, values: &mut [f64]) {
+        let (lowest, higher) = self.places.split_first().expect("the lowest place is always kept");
+        let mut index = first;
+        let mut values = values.iter_mut().peekable();
+        // The higher digits stay as they are until the lowest one starts again.
+        while values.peek().is_some() {
+            let mut left = index / self.base;
+            let mut above = self.rest;
+            for place in higher {
+                above += place[left % self.base];
+                left /= self.base;
+            }
+            for (share, value) in lowest[index % self.base..].iter().zip(values.by_ref()) {
+                *value = share + above;
+            }
+            index += self.base - index % self.base;
+        }
+    }
 }
 
-/// The shift of one replicate lattice: a fixed hash of the replicate and the
-/// dimension, uniform on `[0, 1)`, which is what makes the replicates' errors
-/// independent draws of one distribution (Cranley-Patterson).
-fn lattice_shift(replicate: usize, dimension: usize) -> Vec<f64> {
-    let base = splitmix64_hash(replicate as u64);
-    (0..dimension as u64)
-        .map(|index| {
-            let bits = splitmix64_hash(base.wrapping_add(index));
-            (bits >> 11) as f64 / (1u64 << f64::MANTISSA_DIGITS) as f64
-        })
-        .collect()
-}
-
-fn is_prime(value: u64) -> bool {
+fn is_prime(value: usize) -> bool {
     if value < 2 {
         return false;
     }
-    let mut divisor = 2u64;
+    let mut divisor = 2;
     while divisor * divisor <= value {
         if value % divisor == 0 {
             return false;

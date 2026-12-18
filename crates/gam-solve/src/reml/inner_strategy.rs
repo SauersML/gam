@@ -1,12 +1,6 @@
 use super::*;
 use crate::pirls::SparsePenalizedSystemStats;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GeometryBackendKind {
-    DenseSpectral,
-    SparseExactSpd,
-}
-
 impl<'a> RemlState<'a> {
     /// Upper-triangle density of the penalized Hessian above which the sparse
     /// exact-SPD backend loses its advantage and we fall back to dense: once

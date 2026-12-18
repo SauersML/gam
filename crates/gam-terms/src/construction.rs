@@ -676,15 +676,14 @@ fn spectral_root(
     (root, eigenvalues)
 }
 
-/// The canonical forms of the penalties that charge something, with the numbers of their free
-/// directions. `nullspace_dims` has what the design declares for each
-/// ([`canonicalize_penalty_spec_declared`]).
+/// The canonical forms of the penalties that charge something. `nullspace_dims` has how many free
+/// directions the design declares for each ([`canonicalize_penalty_spec_declared`]).
 pub fn canonicalize_penalty_specs(
     specs: &[crate::PenaltySpec],
     nullspace_dims: &[usize],
     p: usize,
     context: &str,
-) -> Result<(Vec<CanonicalPenalty>, Vec<usize>), EstimationError> {
+) -> Result<Vec<CanonicalPenalty>, EstimationError> {
     if specs.len() != nullspace_dims.len() {
         crate::bail_invalid_estim!(
             "{context}: nullspace_dims length mismatch: penalties={}, nullspace_dims={}",
@@ -694,16 +693,14 @@ pub fn canonicalize_penalty_specs(
     }
 
     let mut active = Vec::with_capacity(specs.len());
-    let mut active_nullspace = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         if let Some(canonical) =
             canonicalize_penalty_spec_declared(spec, p, idx, nullspace_dims[idx], context)?
         {
-            active_nullspace.push(nullspace_dims[idx]);
             active.push(canonical);
         }
     }
-    Ok((active, active_nullspace))
+    Ok(active)
 }
 
 /// The rank of each penalty, for a fit whose penalties change with the length scales.
@@ -756,30 +753,26 @@ pub fn penalty_structural_ranks_at_rounding_band(
 /// own root, and is refused at another rank.
 pub fn canonicalize_penalty_specs_at_frozen_ranks(
     specs: &[crate::PenaltySpec],
-    nullspace_dims: &[usize],
     frozen_ranks: &[usize],
     p: usize,
     context: &str,
-) -> Result<(Vec<CanonicalPenalty>, Vec<usize>), EstimationError> {
-    if specs.len() != nullspace_dims.len() || specs.len() != frozen_ranks.len() {
+) -> Result<Vec<CanonicalPenalty>, EstimationError> {
+    if specs.len() != frozen_ranks.len() {
         crate::bail_invalid_estim!(
-            "{context}: penalty topology mismatch: penalties={}, nullspace_dims={}, frozen ranks={}",
+            "{context}: penalty topology mismatch: penalties={}, frozen ranks={}",
             specs.len(),
-            nullspace_dims.len(),
             frozen_ranks.len()
         );
     }
     let mut active = Vec::with_capacity(specs.len());
-    let mut active_nullspace = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         if let Some(canonical) =
             canonicalize_penalty_spec_at_frozen_rank(spec, p, idx, frozen_ranks[idx], context)?
         {
-            active_nullspace.push(nullspace_dims[idx]);
             active.push(canonical);
         }
     }
-    Ok((active, active_nullspace))
+    Ok(active)
 }
 
 /// The scale of a block that is a multiple of the identity, whose root needs no decomposition.

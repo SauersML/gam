@@ -905,6 +905,8 @@ pub(crate) struct RowComposition<'f> {
     time_tail: std::ops::Range<usize>,
     slices: BlockSlices,
     primary: FlexPrimarySlices,
+    /// `None` without a deviation.
+    flex: Option<FlexRows<'f>>,
     layout: ZetaLayout,
 }
 
@@ -967,6 +969,7 @@ impl SurvivalMarginalSlopeFamily {
             time_tail,
             slices,
             primary,
+            flex: self.flex_rows_at(states)?,
             layout,
         })
     }
@@ -1087,8 +1090,7 @@ impl<'f> RowComposition<'f> {
 
     /// The row's negative log-likelihood with its primary gradient and Hessian.
     pub(crate) fn primary_terms(&self, row: usize, zeta: &ZetaRow<'_>) -> Result<JointTerms, String> {
-        if self.family.flex_active() {
-            let row = self.flex_row(row, zeta)?;
+        if let Some(row) = self.flex_row(row, zeta)? {
             Ok((row.value(), row.gradient(), row.hessian()))
         } else {
             self.family
@@ -1096,29 +1098,29 @@ impl<'f> RowComposition<'f> {
         }
     }
 
-    /// The flexible row `row` in its primaries.
-    fn flex_row(&self, row: usize, zeta: &ZetaRow<'_>) -> Result<FlexRow, String> {
+    /// The flexible row `row` in its primaries, `None` without a deviation.
+    fn flex_row(&self, row: usize, zeta: &ZetaRow<'_>) -> Result<Option<FlexRow>, String> {
+        let Some(flex) = &self.flex else { return Ok(None) };
         let q = zeta.q_values();
-        let q = [q.q0, q.q1, q.qd1];
-        self.family.flex_row(row, self.states, &self.primary, q)
+        flex.at(row, [q.q0, q.q1, q.qd1], self.states[2].eta[row]).map(Some)
     }
 
-    /// The flexible row `row` with the index its latent scores move.
+    /// The flexible row `row` with the index its latent scores move, `None` without a deviation.
     pub(crate) fn flex_row_in_scores(
         &self,
         row: usize,
         zeta: &ZetaRow<'_>,
-    ) -> Result<FlexRowInScores<'_>, String> {
+    ) -> Result<Option<FlexRowInScores<'_>>, String> {
+        let Some(flex) = &self.flex else { return Ok(None) };
         let q = zeta.q_values();
-        self.family.flex_row_in_scores(row, self.states, &self.primary, [q.q0, q.q1, q.qd1])
+        flex.in_scores(row, [q.q0, q.q1, q.qd1], self.states[2].eta[row]).map(Some)
     }
 
     /// Row `row`'s calculus for ζ derivatives through order `order`.
     fn calculus(&self, row: usize, order: usize) -> Result<RowCalculus<'_>, String> {
         let family = self.family;
         let zeta = self.row(row, order)?;
-        let (gradient, hessian, third, program) = if family.flex_active() {
-            let row = self.flex_row(row, &zeta)?;
+        let (gradient, hessian, third, program) = if let Some(row) = self.flex_row(row, &zeta)? {
             (row.gradient(), row.hessian(), Vec::new(), RowProgram::Flex(row))
         } else {
             let inputs =
@@ -1235,8 +1237,7 @@ impl<'f> RowComposition<'f> {
                 let (mut value, mut gradient) = zero();
                 for row in range {
                     let zeta = self.row(row, 1)?;
-                    let (nll, primary_gradient) = if family.flex_active() {
-                        let row = self.flex_row(row, &zeta)?;
+                    let (nll, primary_gradient) = if let Some(row) = self.flex_row(row, &zeta)? {
                         (row.value(), row.gradient())
                     } else {
                         let (nll, gradient, _) =

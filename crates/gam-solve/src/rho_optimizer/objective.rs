@@ -1,6 +1,6 @@
 use super::*;
-use super::rail_face::{FaceOutcome, RailFaceLimitOutcome};
-use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
+use super::rail_face::{FaceDecline, RailFaceLimit};
+use super::zero_smoothing_face::ZeroSmoothingFace;
 
 /// A face names ρ-coordinates of the point it is asked at.
 fn require_face_in_layout(rho: &Array1<f64>, face: &[usize]) -> Result<(), EstimationError> {
@@ -141,16 +141,15 @@ pub trait OuterObjective {
     /// λ.
     ///
     /// Declining is no failure: `OutsideClosedForm` leaves room for another closed form,
-    /// `FaceUnavailable` speaks of the face itself, and the caller keeps the evidence it has.
+    /// `FaceUnavailable` speaks of the face itself, and the caller keeps the evidence it has. Only
+    /// `Failed` is an error.
     fn rail_face_limit(
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<RailFaceLimitOutcome, EstimationError> {
+    ) -> Result<RailFaceLimit, FaceDecline> {
         require_face_in_layout(rho, face)?;
-        Ok(RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "this objective has no analytic face limit".to_string(),
-        })
+        Err(FaceDecline::OutsideClosedForm("this objective has no analytic face limit".into()))
     }
 
     /// The criterion's law where the strengths in `face` go to zero (#2348).
@@ -162,11 +161,11 @@ pub trait OuterObjective {
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
+    ) -> Result<ZeroSmoothingFace, FaceDecline> {
         require_face_in_layout(rho, face)?;
-        Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
-            reason: "this objective has no analytic zero-smoothing face law".to_string(),
-        })
+        Err(FaceDecline::OutsideClosedForm(
+            "this objective has no analytic zero-smoothing face law".into(),
+        ))
     }
 
     /// Directions of the outer coordinate at `theta` along which this criterion is constant by
@@ -306,7 +305,7 @@ pub struct ClosureObjective<
                 &mut S,
                 &Array1<f64>,
                 &[usize],
-            ) -> Result<RailFaceLimitOutcome, EstimationError>,
+            ) -> Result<RailFaceLimit, FaceDecline>,
         >,
     >,
     /// Optional analytic λ→0 zero-smoothing face hook (#2348 Inc 5). `None`
@@ -317,7 +316,7 @@ pub struct ClosureObjective<
                 &mut S,
                 &Array1<f64>,
                 &[usize],
-            ) -> Result<ZeroSmoothingFaceOutcome, EstimationError>,
+            ) -> Result<ZeroSmoothingFace, FaceDecline>,
         >,
     >,
     /// Optional criterion-invariance hook (#2676). Installed by objectives whose
@@ -386,13 +385,13 @@ where
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<RailFaceLimitOutcome, EstimationError> {
+    ) -> Result<RailFaceLimit, FaceDecline> {
         require_face_in_layout(rho, face)?;
         match self.rail_face_limit_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, face),
-            None => Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "this objective does not implement an analytic face limit".to_string(),
-            }),
+            None => Err(FaceDecline::OutsideClosedForm(
+                "this objective does not implement an analytic face limit".into(),
+            )),
         }
     }
 
@@ -400,13 +399,13 @@ where
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
+    ) -> Result<ZeroSmoothingFace, FaceDecline> {
         require_face_in_layout(rho, face)?;
         match self.zero_smoothing_face_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, face),
-            None => Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
-                reason: "this objective does not implement a zero-smoothing face law".to_string(),
-            }),
+            None => Err(FaceDecline::OutsideClosedForm(
+                "this objective does not implement a zero-smoothing face law".into(),
+            )),
         }
     }
 
@@ -511,7 +510,7 @@ impl<S, Fc, Fe, Fr, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed> {
                 &mut S,
                 &Array1<f64>,
                 &[usize],
-            ) -> Result<RailFaceLimitOutcome, EstimationError>
+            ) -> Result<RailFaceLimit, FaceDecline>
             + 'static,
     {
         self.rail_face_limit_fn = Some(Box::new(limit));
@@ -525,7 +524,7 @@ impl<S, Fc, Fe, Fr, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed> {
                 &mut S,
                 &Array1<f64>,
                 &[usize],
-            ) -> Result<ZeroSmoothingFaceOutcome, EstimationError>
+            ) -> Result<ZeroSmoothingFace, FaceDecline>
             + 'static,
     {
         self.zero_smoothing_face_fn = Some(Box::new(law));
@@ -951,37 +950,30 @@ impl<'a> CanonicalizedObjective<'a> {
             &mut dyn OuterObjective,
             &Array1<f64>,
             &[usize],
-        ) -> Result<FaceOutcome<T>, EstimationError>,
+        ) -> Result<T, FaceDecline>,
         face_of: impl FnOnce(&mut T) -> &mut Vec<usize>,
-    ) -> Result<FaceOutcome<T>, EstimationError> {
+    ) -> Result<T, FaceDecline> {
         let mut native_face = Vec::with_capacity(face.len());
         for &canonical in face {
             let Some(&native) = self.perm.get(canonical) else {
-                return Ok(FaceOutcome::FaceUnavailable {
-                    reason: format!(
-                        "face coordinate {canonical} is outside the canonical permutation"
-                    ),
-                });
+                return Err(FaceDecline::FaceUnavailable(format!(
+                    "face coordinate {canonical} is outside the canonical permutation"
+                )));
             };
             native_face.push(native);
         }
         let native_rho = self.to_native(rho);
-        let mut formed = match ask(&mut *self.inner, &native_rho, &native_face)? {
-            FaceOutcome::Available(formed) => formed,
-            declined => return Ok(declined),
-        };
-        for coordinate in face_of(&mut *formed).iter_mut() {
+        let mut formed = ask(&mut *self.inner, &native_rho, &native_face)?;
+        for coordinate in face_of(&mut formed).iter_mut() {
             let Some(canonical) = self.perm.iter().position(|native| *native == *coordinate) else {
-                return Ok(FaceOutcome::FaceUnavailable {
-                    reason: format!(
-                        "the reported face names native coordinate {coordinate}, which the \
-                         permutation does not cover"
-                    ),
-                });
+                return Err(FaceDecline::FaceUnavailable(format!(
+                    "the reported face names native coordinate {coordinate}, which the \
+                     permutation does not cover"
+                )));
             };
             *coordinate = canonical;
         }
-        Ok(FaceOutcome::Available(formed))
+        Ok(formed)
     }
 }
 
@@ -1051,7 +1043,7 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<RailFaceLimitOutcome, EstimationError> {
+    ) -> Result<RailFaceLimit, FaceDecline> {
         self.ask_about_face(
             rho,
             face,
@@ -1064,7 +1056,7 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
+    ) -> Result<ZeroSmoothingFace, FaceDecline> {
         self.ask_about_face(
             rho,
             face,

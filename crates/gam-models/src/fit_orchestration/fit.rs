@@ -1,14 +1,16 @@
 use super::*;
 use crate::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::LikelihoodScaleMetadata;
-use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
+use gam_solve::estimate::{ChargedPenalty, PenaltySpending};
 use gam_terms::inference::smooth_score_test::{
     ExpectedInformation, PriorPrecision, PriorStrength, PriorUncertainty, WorkingModel,
 };
 use gam_terms::smooth::PenaltyStructureHint;
 
+mod hazards;
 mod rise_average;
 
+use hazards::{down_the_diagonal, fit_hazards, side_by_side};
 use rise_average::{RiseAverage, SolvedSurvival};
 
 /// Inner-PIRLS controls shared by the survival-transformation baseline and
@@ -42,15 +44,14 @@ fn require_certified_survival_pirls(
     Err(format!(
         "{context} did not produce a strict PIRLS convergence certificate \
          (status={:?}, iterations={}, projected_gradient_norm={:.6e}, \
-         deviance={:.6e}, min_penalized_deviance={:.6e}, last_step_size={:.6e}, \
-         last_step_halving={}, parameter_checkpoint={parameter_checkpoint:?}). The accepted \
+         deviance={:.6e}, min_penalized_deviance={:.6e}, last_step_halving={}, \
+         parameter_checkpoint={parameter_checkpoint:?}). The accepted \
          iterate is checkpoint evidence only; no fit was minted.",
         summary.status,
         summary.iterations,
         summary.lastgradient_norm,
         summary.state.deviance,
         summary.min_penalized_deviance,
-        summary.last_step_size,
         summary.last_step_halving,
     ))
 }
@@ -75,21 +76,8 @@ fn run_survival_pirls(
     options: &gam_solve::pirls::WorkingModelPirlsOptions,
     stage: &str,
 ) -> Result<gam_solve::pirls::WorkingModelPirlsResult, gam_solve::estimate::EstimationError> {
-    gam_solve::pirls::runworking_model_pirls(
-        model,
-        gam_problem::Coefficients::new(start),
-        options,
-        Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
-            log::trace!(
-                "[{stage}] iter={} deviance={:.6e} |grad|={:.6e} step={:.3e} halvings={}",
-                info.iteration,
-                info.deviance,
-                info.gradient_norm,
-                info.step_size,
-                info.step_halving
-            );
-        }),
-    )
+    log::trace!("[{stage}] inner solve");
+    gam_solve::pirls::runworking_model_pirls(model, gam_problem::Coefficients::new(start), options)
 }
 
 impl SurvivalLocationScaleProfile {
@@ -1264,173 +1252,6 @@ pub(crate) fn fit_binomial_location_scale_model(
     Ok(BinomialLocationScaleFitResult { fit, wiggle })
 }
 
-/// Penalized effective degrees of freedom of a survival transformation fit, `p − Σ_k λ_k·tr(H⁻¹
-/// S_k)`, with `H = X'W_H X + S(λ)` the converged penalized Hessian and `S_k` the penalty of block
-/// `k` without its `λ_k`. The share of a penalty starts from `rank(S_k)`, not from the width of its
-/// coefficient block, because several penalties can share one.
-fn survival_edf_from_dense_hessian(
-    h_dense: &Array2<f64>,
-    penalty_blocks: &[PenaltyBlock],
-) -> Result<(f64, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>), String> {
-    let p = h_dense.nrows();
-    // The trace is that of the fitted Hessian itself: a ridged one would be another estimand, so a
-    // singular `H` is refused with its flat direction. `X'W_H X` is the observed information, whose
-    // weights can be negative, so `H` can be indefinite. Its trace is still defined and is
-    // published with its rank bound uncertified (#2901). So the solves go through Bunch–Kaufman,
-    // which is backward stable for either sign, and not through `SymmetricMatrix::factorize`, which
-    // refuses such an `H` (#3696). The band below comes from each solve's own residual.
-    //
-    // What is factored is the symmetric part, formed once here: a symmetry band for sums of
-    // positive semidefinite pieces would not hold for the signed `X'W_H X`.
-    let symmetric_part = (h_dense + &h_dense.t()) * 0.5;
-    let factor = gam_linalg::faer_ndarray::factorize_signed_symmetric(&symmetric_part)
-        .map_err(|error| format!("survival edf: penalized-Hessian factorization failed: {error}"))?;
-    let solve_columns = |rhs: &Array2<f64>| -> Result<Array2<f64>, String> {
-        let solved = factor.solve(gam_linalg::faer_ndarray::FaerArrayView::new(rhs).as_ref());
-        let solved = Array2::from_shape_fn(rhs.dim(), |(row, column)| solved[(row, column)]);
-        if solved.iter().all(|value| value.is_finite()) {
-            Ok(solved)
-        } else {
-            Err("the symmetric factor's solve is not finite: the penalized Hessian is singular"
-                .to_string())
-        }
-    };
-    let solve = |values: &mut [f64]| -> Result<(), String> {
-        let rhs = Array2::from_shape_vec((values.len(), 1), values.to_vec())
-            .map_err(|error| error.to_string())?;
-        let solved = solve_columns(&rhs)?;
-        for (slot, value) in values.iter_mut().zip(solved.iter()) {
-            *slot = *value;
-        }
-        Ok(())
-    };
-    let inverse_one_norm = gam_linalg::condition::estimate_inverse_one_norm(p, solve, solve)
-        .map_err(|error| format!("survival edf: inverse-norm estimate failed: {error}"))?;
-    // Each block's trace, the rounding band of the solve behind it and its rank, for the shared
-    // accounting (#2470, #2901). The rank is that of the realized penalty root, as in the
-    // criterion's `rank(S_k)·ρ_k`. The declared `block.nullspace_dim` is from before the pull-back,
-    // which clears it.
-    let mut raw_traces = vec![0.0_f64; penalty_blocks.len()];
-    let mut trace_bands = vec![0.0_f64; penalty_blocks.len()];
-    let mut rank_bounds = Vec::with_capacity(penalty_blocks.len());
-    let mut block_ranks = vec![0_usize; penalty_blocks.len()];
-    // `Σ_k S_k` in the joint layout. Summed UNSCALED on purpose: the penalty
-    // null space is a structural property of the penalty geometry, so the floor
-    // it induces must not move with `λ`.
-    let mut joint_penalty = Array2::<f64>::zeros((p, p));
-    for (kk, block) in penalty_blocks.iter().enumerate() {
-        let block_cols = block.range.end - block.range.start;
-        let root = if block_cols == 0 {
-            Array2::<f64>::zeros((0, 0))
-        } else {
-            penalty_matrix_root(&block.matrix).map_err(|error| {
-                format!("survival edf: penalty {kk} rank factorization failed: {error}")
-            })?
-        };
-        let penalty_rank = root.nrows();
-        block_ranks[kk] = penalty_rank;
-        if block_cols > 0 {
-            let r = block.range.start..block.range.end;
-            let mut target = joint_penalty.slice_mut(ndarray::s![r.clone(), r]);
-            target += &block.matrix;
-        }
-        // #2901: the survival Hessian is observed information, so `H ⪰ λ_k S_k` is
-        // certified per block from the inertia of `H − λ_k S_k` shifted by its rounding
-        // band.
-        let scaled_penalty_block = if block_cols > 0 && block.lambda > 0.0 {
-            &block.matrix * block.lambda
-        } else {
-            Array2::<f64>::zeros((0, 0))
-        };
-        rank_bounds.push(
-            gam_solve::estimate::numerical_rank_bound(
-                h_dense.view(),
-                scaled_penalty_block.view(),
-                block.range.start,
-                gam_runtime::resource::MemoryGovernor::global(),
-            )
-            .map_err(|error| {
-                format!("survival edf: penalty block {kk} rank certificate failed: {error}")
-            })?,
-        );
-        if block.lambda <= 0.0 || block_cols == 0 {
-            raw_traces[kk] = 0.0;
-            continue;
-        }
-        // RHS = the root's modes (`S_k = RᵀR`) placed in the block rows of the
-        // p×rank layout, so λ_k tr(H⁻¹S_k) = λ_k Σ_c r_cᵀ H⁻¹ r_c.
-        let mut rhs = Array2::<f64>::zeros((p, penalty_rank));
-        rhs.slice_mut(ndarray::s![block.range.clone(), ..])
-            .assign(&root.t());
-        let sol = solve_columns(&rhs).map_err(|e| {
-            // A converged fit whose penalized Hessian cannot support a finite
-            // trace solve is an identifiability failure; name the flat direction
-            // (issue #2301, diag a0a9771ca) instead of the opaque solver string.
-            let spectrum_note =
-                match gam_linalg::faer_ndarray::FaerEigh::eigh(h_dense, faer::Side::Lower) {
-                    Ok((eigenvalues, eigenvectors)) => {
-                        let mut min_idx = 0usize;
-                        for (idx, value) in eigenvalues.iter().enumerate() {
-                            if value.abs() < eigenvalues[min_idx].abs() {
-                                min_idx = idx;
-                            }
-                        }
-                        let max_abs = eigenvalues
-                            .iter()
-                            .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
-                        let flat_direction: Vec<f64> =
-                            eigenvectors.column(min_idx).iter().copied().collect();
-                        format!(
-                            "penalized-Hessian spectrum: min_abs_eig={:.6e}, max_abs_eig={:.6e}, \
-                             eigenvalues={:?}, flattest direction (coefficient loadings)={:?}",
-                            eigenvalues[min_idx], max_abs, eigenvalues, flat_direction
-                        )
-                    }
-                    Err(error) => {
-                        format!("penalized-Hessian eigendecomposition also failed: {error:?}")
-                    }
-                };
-            format!(
-                "survival edf trace solve failed for penalty block {kk} \
-                 (lambda={:.6e}, block_cols={block_cols}): {e}; {spectrum_note}",
-                block.lambda
-            )
-        })?;
-        let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
-            block.lambda,
-            rhs.view(),
-            sol.view(),
-            h_dense.view(),
-            inverse_one_norm,
-        )
-        .map_err(|error| format!("survival edf: penalty block {kk} trace band failed: {error}"))?;
-        raw_traces[kk] = trace;
-        trace_bands[kk] = band;
-    }
-    let joint_penalty_rank = penalty_matrix_root(&joint_penalty)
-        .map_err(|error| format!("survival edf: joint penalty rank failed: {error}"))?
-        .nrows();
-    let bundle = gam_solve::estimate::penalized_edf_bundle_within_bands(
-        &raw_traces,
-        &trace_bands,
-        &rank_bounds,
-        &block_ranks,
-        p,
-        (p - joint_penalty_rank.min(p)) as f64,
-    )
-    .map_err(|error| format!("survival edf: {error}"))?;
-    let edf_by_block = bundle.edf_by_block;
-    let penalty_block_trace = bundle.penalty_block_trace;
-    let edf_total = bundle.edf_total;
-    if !edf_total.is_finite()
-        || edf_by_block.iter().any(|v| !v.is_finite())
-        || penalty_block_trace.iter().any(|v| !v.is_finite())
-    {
-        return Err("survival edf: non-finite effective degrees of freedom".to_string());
-    }
-    Ok((edf_total, edf_by_block, penalty_block_trace, bundle.rank_bound))
-}
-
 /// The selected strengths of a survival fit, with the evidence that their search converged, which
 /// assembly needs to certify the fit (#2301).
 ///
@@ -1442,10 +1263,6 @@ struct SurvivalSmoothingSelection {
     lambdas: Vec<f64>,
     outer_iterations: usize,
     criterion_certificate: Option<gam_solve::estimate::OuterCriterionCertificate>,
-    /// Where the fixed-strength solve that mints the fit starts: the inner mode at `lambdas`,
-    /// certified by the search's last evaluation. From the cold start that solve can crawl along
-    /// the bounds and end uncertified (#2670).
-    start: Array1<f64>,
     /// The analytic LAML ρ-Hessian the terminal mint evaluated at the selected
     /// ρ, which the fit's smoothing correction inverts (#2912).
     outer_hessian: Option<Array2<f64>>,
@@ -1598,337 +1415,6 @@ fn survival_first_inner_start(
     }
 }
 
-/// Selects one `λ` per penalty block of a transformation survival fit by LAML, over `ρ = log λ`
-/// (#563). Every inner solve keeps the structural bounds `γ ≥ 0`.
-///
-/// The LAML reads the observed information `H = X_exit'W_exit X_exit − X_entry'W_entry X_entry +
-/// events + S(λ)`. Rows that enter late subtract, so below some `λ` it is indefinite at the inner
-/// mode. That is no Laplace mode, and `unified_lamlobjective_and_rhogradient` refuses the trial
-/// point. The search then moves away by itself, so the domain of `ρ` has no bound of its own for
-/// left truncation (#1790, #1791, #2670, #2814).
-fn optimize_survival_transformation_smoothing(
-    model: &crate::survival::WorkingModelSurvival,
-    penalty_blocks: &[PenaltyBlock],
-    beta0: &Array1<f64>,
-    intercept_column: Option<usize>,
-    structural_lower_bounds: Option<&Array1<f64>>,
-    // Prices the average over the baseline's total rise instead of one mode (#4593).
-    averaged: Option<&RiseAverage>,
-) -> Result<SurvivalSmoothingSelection, FitFailure> {
-    use gam_problem::{Derivative, OuterEval};
-    use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
-    // One outer coordinate per penalty block: every block is REML-selected.
-    let num_smoothing = penalty_blocks.len();
-    if num_smoothing == 0 {
-        return Ok(SurvivalSmoothingSelection {
-            log_lambdas: Array1::zeros(0),
-            lambdas: Vec::new(),
-            outer_iterations: 0,
-            criterion_certificate: None,
-            start: beta0.clone(),
-            outer_hessian: None,
-            outer_gradient: None,
-        });
-    }
-    let seed_rho = Array1::from_vec(survival_transformation_log_lambdas(penalty_blocks)?);
-
-    // Derived per block from the exit design and the block's penalty (#2812). At an edge the block
-    // is unpenalized, or collapsed to its null space, to working precision. That can be the honest
-    // optimum: on a log-linear baseline the time block's is `λ → ∞` (#2670).
-    let (lower, upper) = model.resolvability_rho_domain();
-    if lower.len() != num_smoothing {
-        return Err(FitFailure::raised(
-            gam_problem::FailureCategory::Invariant,
-            format!(
-                "survival smoothing domain has {} coordinates for {num_smoothing} smoothing \
-                 coordinates",
-                lower.len()
-            ),
-        ));
-    }
-
-    // Every solved point with its value, its gradient and its certified inner mode: an evaluation
-    // is an inner solve over all rows, and the search asks for the same `ρ` more than once.
-    //
-    // A request for curvature, or for a gradient where only the value was asked for, evaluates
-    // again at the stored mode. P-IRLS continued from it stops at a second converged mode, whose
-    // LAML can differ by more than the outer audit admits, and value and curvature would be priced
-    // at two modes (#1082, #2912).
-    //
-    // No point is forgotten. The certificate follows the criterion away from its point and then
-    // asks for that point again, and P-IRLS from the last mode out there can stop short of the
-    // certificate's.
-    let solved_points: std::cell::RefCell<
-        Vec<(Array1<f64>, f64, Option<Array1<f64>>, Array1<f64>)>,
-    > = std::cell::RefCell::new(Vec::new());
-    // The start of the next inner solve: the last mode the LAML valued. The search moves `ρ` in
-    // steps, so that mode is near, while the cold start leaves the bounded solve unconverged once
-    // `ρ` has moved by several units (#2298).
-    //
-    // Under delayed entry one `ρ` can have several certified modes, and the start decides which is
-    // reached (#4589). The search then stays on the branch of its first mode, which
-    // `survival_first_inner_start` selects. Only a mode the LAML values moves the start, so a
-    // refused trial cannot lead it, or the published refit, to a branch where the criterion does
-    // not exist.
-    let (start_rho, first_inner_start) = if averaged.is_some() {
-        (seed_rho.clone(), beta0.clone())
-    } else {
-        survival_first_inner_start(
-            model,
-            beta0,
-            intercept_column,
-            structural_lower_bounds,
-            &seed_rho,
-            &upper,
-        )
-    };
-    let warm_beta: std::cell::RefCell<Array1<f64>> = std::cell::RefCell::new(first_inner_start);
-    // Evaluate the LAML objective at a ρ proposal, its ρ-gradient when the order
-    // asks for one, and its analytic ρ-Hessian when it asks for curvature: set the
-    // λ, re-run the constrained inner PIRLS, and evaluate the unified survival
-    // LAML. A line-search value probe discards any gradient, so it asks for none.
-    let eval_at = |rho_smooth: &Array1<f64>, order: OuterEvalOrder| -> Result<
-        (f64, Option<Array1<f64>>, Option<Array2<f64>>),
-        gam_solve::estimate::EstimationError,
-    > {
-        if let Some(averaged) = averaged {
-            return averaged.evaluate(rho_smooth, order);
-        }
-        let physical_smoothing =
-            gam_problem::checked_exp_log_strengths(rho_smooth.iter().copied())?;
-        // The memory holds no Hessian, so a curvature request always evaluates: at
-        // the point's own mode where it was solved before, otherwise from P-IRLS. A
-        // gradient request at a value probe's ρ evaluates the same way.
-        let wants_hessian = matches!(order, OuterEvalOrder::ValueGradientHessian);
-        let wants_gradient = !matches!(order, OuterEvalOrder::Value);
-        let solved = solved_points.borrow();
-        let cached_mode = match solved.iter().find(|(solved_rho, ..)| solved_rho == rho_smooth) {
-            Some((_, cached_cost, cached_grad, cached_beta)) => {
-                warm_beta.borrow_mut().clone_from(cached_beta);
-                match (wants_hessian, wants_gradient, cached_grad) {
-                    (false, false, _) => {
-                        return Ok((*cached_cost, None, None));
-                    }
-                    (false, true, Some(gradient)) => {
-                        return Ok((
-                            *cached_cost,
-                            Some(gradient.clone()),
-                            None,
-                        ));
-                    }
-                    _ => Some(cached_beta.clone()),
-                }
-            }
-            None => None,
-        };
-        drop(solved);
-        let mut candidate = model.clone();
-        candidate
-            .set_penalty_lambdas(&physical_smoothing)
-            // The model refused a strength that this trial `ρ` produced. Another `ρ` can be fine,
-            // so the refusal belongs to the trial point and the search retreats (#2531, #2590). The
-            // other error, a length mismatch, cannot happen: there is one coordinate per penalty
-            // block.
-            .map_err(|error| {
-                gam_solve::estimate::EstimationError::TrialPointRefused {
-                    reason: format!("survival smoothing trial lambda rejected: {error}"),
-                }
-            })?;
-        let beta = match cached_mode {
-            Some(beta) => beta,
-            None => {
-                let summary = run_survival_pirls(
-                    &mut candidate,
-                    warm_beta.borrow().clone(),
-                    &survival_pirls_options(structural_lower_bounds),
-                    "survival smoothing selection",
-                )?;
-                // The envelope gradient exists only at a certified optimum, so any other end is
-                // refused and the search retreats from this `ρ`. The refusal carries the solve's
-                // own status, because a solve can stop long before its iteration limit (#1561,
-                // #2705).
-                if !summary.status.is_converged() {
-                    // The exact decrement is the half of the certificate a plateau exit
-                    // misses by, so the refusal reports it on the same monotonicity rows,
-                    // curvature correction and deviance scale the LAML gate uses.
-                    let decrement = gam_solve::pirls::exact_newton_decrement_evidence(
-                        &summary.state,
-                        summary.beta.as_ref(),
-                        candidate.monotonicity_linear_constraints().as_ref(),
-                        gam_solve::pirls::WorkingModel::objective_hessian_matrix_correction(
-                            &candidate,
-                        ),
-                        gam_solve::pirls::WorkingModel::penalized_deviance_scale(&candidate)?,
-                    );
-                    let decrement_note = match decrement.decrement_sq {
-                        Some(decrement_sq) => format!("{decrement_sq:.3e}"),
-                        None => "unavailable (the face curvature did not factorize)".to_string(),
-                    };
-                    return Err(gam_solve::estimate::EstimationError::TrialPointRefused {
-                        reason: format!(
-                            "survival transformation inner P-IRLS at this trial rho ended with \
-                             status {:?} after {} of {} iteration(s) (projected gradient norm \
-                             {:.6e}, exact Newton decrement {decrement_note} against threshold \
-                             {:.3e}) without a strict convergence certificate; no envelope \
-                             gradient exists at this rho",
-                            summary.status,
-                            summary.iterations,
-                            SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
-                            summary.lastgradient_norm,
-                            decrement.threshold,
-                        ),
-                    });
-                }
-                summary.beta.as_ref().to_owned()
-            }
-        };
-        let state = candidate.update_state(&beta).map_err(|error| {
-            // Same rule as the LAML wrapper below: keep the source's
-            // classification, add only context (#2531).
-            error.wrap_preserving_trial_point("survival smoothing inner state evaluation failed")
-        })?;
-        // The proposal IS the active-penalty ρ, in block order, as the unified
-        // survival LAML evaluator requires: every block is an outer coordinate,
-        // so the evaluator sees the optimizer's ρ itself rather than an
-        // `exp`/`ln` round trip of it.
-        let mode = match order {
-            OuterEvalOrder::Value => gam_problem::EvalMode::ValueOnly,
-            OuterEvalOrder::ValueAndGradient => gam_problem::EvalMode::ValueAndGradient,
-            OuterEvalOrder::ValueGradientHessian => gam_problem::EvalMode::ValueGradientHessian,
-        };
-        let (cost, grad_full, hessian, _resolution) = candidate
-            .unified_lamlobjective_and_rhogradient(&beta, &state, rho_smooth, mode)
-            // Adding context must not change the verdict. Re-rendering the
-            // source into `InvalidInput` overwrote the producer's "this trial
-            // point, not this problem" with "this configuration is wrong", and
-            // the outer boundary reads only the variant (#2531).
-            .map_err(|error| {
-                error.wrap_preserving_trial_point("survival smoothing LAML evaluation failed")
-            })?;
-        // A gradient of the wrong length is a defect of the evaluator that no `ρ` mends, so it is
-        // fatal. It is checked before the values, whose defects belong to the trial point.
-        if grad_full.len() != num_smoothing {
-            return Err(gam_solve::estimate::EstimationError::InvalidInput(format!(
-                "survival smoothing LAML gradient has {} entries for \
-                 {num_smoothing} smoothing coordinates",
-                grad_full.len()
-            )));
-        }
-        // A non-finite cost IS rho-local, and the framework one layer down
-        // grades exactly this condition recoverable:
-        // `rho_optimizer/objective.rs` `finite_cost_or_error` returns
-        // `ObjectiveEvalError::recoverable` for it. Grading it Fatal here
-        // contradicted the layer this closure feeds (#2531/#2590).
-        if !cost.is_finite() {
-            return Err(gam_solve::estimate::EstimationError::TrialPointRefused {
-                reason: "survival smoothing LAML cost was non-finite".to_string(),
-            });
-        }
-        // A value probe's evaluator returns a placeholder gradient, which is not kept.
-        let grad = wants_gradient.then_some(grad_full);
-        // Also rho-local, and again the layer below agrees:
-        // `rho_optimizer/objective.rs` `validate_outer_first_order` returns
-        // `ObjectiveEvalError::recoverable` for a non-finite outer gradient.
-        // `InvalidInput` was the one grading that short-circuits the seed
-        // cascade (#2531/#2590).
-        if grad
-            .as_ref()
-            .is_some_and(|gradient| gradient.iter().any(|g| !g.is_finite()))
-        {
-            return Err(gam_solve::estimate::EstimationError::TrialPointRefused {
-                reason: "survival smoothing LAML gradient was non-finite".to_string(),
-            });
-        }
-        // Advance the warm start: a certified inner mode the criterion has a value
-        // at is the best available seed for the next, adjacent probe.
-        *warm_beta.borrow_mut() = beta.clone();
-        let mut solved = solved_points.borrow_mut();
-        solved.retain(|(solved_rho, ..)| solved_rho != rho_smooth);
-        solved.push((rho_smooth.to_owned(), cost, grad.clone(), beta));
-        Ok((cost, grad, hessian))
-    };
-
-    let context =
-        format!("survival transformation smoothing-parameter selection (dim={num_smoothing})");
-    // `run` returns `Ok` only with its certificate. Exhaustion is
-    // `EstimationError::RemlDidNotConverge`, which carries the last `ρ`: a seed or a best-so-far
-    // strength is never published as an estimate.
-    let problem = OuterProblem::new(num_smoothing)
-        .with_problem_size(model.n_observations(), beta0.len())
-        .with_gradient(Derivative::Analytic)
-        // The search uses the exact Hessian (#2912). On the gradient alone it stopped short of the
-        // certificate with six coupled strengths, several of them near `λ → ∞` (#3201).
-        .with_hessian(gam_problem::Derivative::Analytic)
-        .with_bounds(lower.clone(), upper.clone())
-        .with_initial_rho(start_rho);
-    let mut obj = problem.build_objective_with_eval_order(
-        (),
-        |_: &mut (), rho: &Array1<f64>| {
-            eval_at(rho, OuterEvalOrder::Value).map(|(cost, _, _)| cost)
-        },
-        |_: &mut (), rho: &Array1<f64>| {
-            let (cost, gradient, hessian) = eval_at(rho, OuterEvalOrder::ValueAndGradient)?;
-            Ok(match gradient {
-                Some(gradient) => OuterEval {
-                    cost,
-                    gradient,
-                    hessian,
-                    inner_beta_hint: None,
-                },
-                None => OuterEval::value_only(cost, rho.len(), None),
-            })
-        },
-        |_: &mut (), rho: &Array1<f64>, order: OuterEvalOrder| {
-            let (cost, gradient, hessian) = eval_at(rho, order)?;
-            Ok(match gradient {
-                Some(gradient) => OuterEval {
-                    cost,
-                    gradient,
-                    hessian,
-                    inner_beta_hint: None,
-                },
-                None => OuterEval::value_only(cost, rho.len(), None),
-            })
-        },
-        None::<fn(&mut ())>,
-    );
-    let result = problem.run(&mut obj, &context).map_err(FitFailure::from)?;
-    let outer_iterations = result.iterations;
-    let criterion_certificate = result.criterion_certificate;
-    let outer_hessian = result.final_hessian;
-    let outer_gradient = result
-        .final_measurement
-        .map(gam_solve::rho_optimizer::OuterFirstOrderMeasurement::into_gradient);
-    let selected_rho = result.rho;
-    if selected_rho.len() != num_smoothing {
-        return Err(FitFailure::raised(
-            gam_problem::FailureCategory::Invariant,
-            format!(
-                "survival transformation smoothing selector returned {} coordinates for \
-                 {num_smoothing} smoothing parameters; selected-rho checkpoint={:?}",
-                selected_rho.len(),
-                selected_rho.to_vec(),
-            ),
-        ));
-    }
-    let lambdas = gam_problem::checked_exp_log_strengths(selected_rho.iter().copied())
-        .map_err(|error| {
-            FitFailure::raised(
-                gam_problem::FailureCategory::Numerical,
-                format!("survival transformation selected rho: {error}"),
-            )
-        })?;
-    Ok(SurvivalSmoothingSelection {
-        log_lambdas: selected_rho,
-        lambdas,
-        outer_iterations,
-        criterion_certificate,
-        start: warm_beta.into_inner(),
-        outer_hessian,
-        outer_gradient,
-    })
-}
-
 /// Conditional Bayesian covariance `Vb = H⁻¹` for a converged single-cause
 /// transformation/weibull survival fit (unit dispersion; #2373 defect C).
 ///
@@ -2041,42 +1527,86 @@ fn survival_canonical_penalties(
         .collect()
 }
 
-/// The published fit of one hazard, from its final solve at the selected strengths.
+/// The published fit, from the final solves of its hazards at the selected strengths. The hazards
+/// lie side by side, with nothing between them.
 /// [`UnifiedFitResult::try_from_parts`] checks what it is given: that both searches converged, that
 /// every number is finite and that every covariance has standard errors.
 fn survival_unified_fit_result(
     spec: &SurvivalTransformationTermSpec,
-    solved: SolvedSurvival,
+    solved: Vec<SolvedSurvival>,
     selection: SurvivalSmoothingSelection,
-    penalty_blocks: &[PenaltyBlock],
-    // The coefficient lower bounds the inner solve enforced (the I-spline
+    reml_score: f64,
+    // Each hazard's penalties at its own strengths.
+    penalty_blocks: &[Vec<PenaltyBlock>],
+    // The coefficient lower bounds each inner solve enforced (the I-spline
     // baseline's monotonicity cone `β_j ≥ 0`), which truncate the posterior
     // (gam#3575). `None` when the solve was unbounded.
     coefficient_lower_bounds: Option<&Array1<f64>>,
-    // The working state at an arbitrary coefficient vector, so the published
-    // posterior mean's log-likelihood and deviance are read at the published
-    // coefficients (gam#2921).
-    evaluate_at: &dyn Fn(&Array1<f64>) -> Result<gam_solve::pirls::WorkingState, String>,
+    // The log-likelihood and the deviance at an arbitrary coefficient vector, so
+    // the published posterior mean's are read at the published coefficients
+    // (gam#2921).
+    evaluate_at: &dyn Fn(&Array1<f64>) -> Result<(f64, f64), String>,
 ) -> Result<UnifiedFitResult, String> {
-    let SolvedSurvival { beta, summary, state, likelihood, reml_score } = solved;
     let SurvivalSmoothingSelection {
         log_lambdas,
         lambdas,
-        start: _,
         outer_iterations,
         criterion_certificate,
         outer_hessian,
         outer_gradient,
     } = selection;
     let lambdas = Array1::from_vec(lambdas);
-    let penalized_objective = state.penalized_objective();
-    let mut penalized_hessian = state.hessian.to_dense();
-    gam_linalg::matrix::symmetrize_in_place(&mut penalized_hessian);
-    let (edf_total, edf_by_block, penalty_block_trace, edf_rank_bound) =
-        survival_edf_from_dense_hessian(&penalized_hessian, penalty_blocks)?;
+    let beta = side_by_side(solved.iter().map(|one| &one.beta));
+    let gradient = side_by_side(solved.iter().map(|one| &one.state.gradient));
+    let data_gradient = side_by_side(solved.iter().map(|one| &one.likelihood.gradient));
+    let sum = |of: fn(&gam_solve::pirls::WorkingState) -> f64| -> f64 {
+        solved.iter().map(|one| of(&one.state)).sum()
+    };
+    let penalized_objective = sum(|state| state.penalized_objective());
+    let mode_log_likelihood = sum(|state| state.log_likelihood);
+
+    let mut hessians = Vec::with_capacity(solved.len());
+    let mut placed_penalties = Vec::new();
+    let mut fitted_blocks = Vec::with_capacity(solved.len());
+    let (mut edf_total, mut edf_by_block) = (0.0, Vec::new());
+    let (mut penalty_block_trace, mut edf_rank_bound) = (Vec::new(), Vec::new());
+    let mut start = 0;
+    for (one, penalties) in solved.iter().zip(penalty_blocks) {
+        let mut hessian = one.state.hessian.to_dense();
+        gam_linalg::matrix::symmetrize_in_place(&mut hessian);
+        let spent = penalties
+            .iter()
+            .map(|one| ChargedPenalty::new(one.range.start, one.lambda, one.matrix.clone()))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|penalties| PenaltySpending::of(&hessian, None, &penalties, None))
+            .map_err(|error| format!("degrees of freedom of a survival fit: {error}"))?
+            .accounts;
+        hessians.push(hessian);
+        edf_total += spent.edf_total;
+        edf_by_block.extend(spent.edf_by_block);
+        penalty_block_trace.extend(spent.penalty_block_trace);
+        edf_rank_bound.extend(spent.rank_bound);
+        fitted_blocks.push(gam_solve::estimate::FittedBlock {
+            beta: one.beta.clone(),
+            role: if solved.len() == 1 {
+                gam_problem::BlockRole::Mean
+            } else {
+                gam_problem::BlockRole::Time
+            },
+            edf: spent.edf_total,
+            lambdas: penalties.iter().map(|penalty| penalty.lambda).collect(),
+        });
+        placed_penalties.extend(penalties.iter().map(|penalty| PenaltyBlock {
+            range: start + penalty.range.start..start + penalty.range.end,
+            ..penalty.clone()
+        }));
+        start += one.beta.len();
+    }
+    let penalized_hessian = down_the_diagonal(&hessians);
     // The data curvature beside `H` (gam#3346), from its own rows: `H − S(λ)` loses its digits
     // under a strength near its limit. The smooth-term score test reads it.
-    let weighted_gram = likelihood.hessian.to_dense();
+    let grams: Vec<_> = solved.iter().map(|one| one.likelihood.hessian.to_dense()).collect();
+    let weighted_gram = down_the_diagonal(&grams);
 
     // The conditional covariance `Vb = H⁻¹` at unit dispersion, from the `H` whose traces are taken
     // above. Every prediction with an uncertainty reads it (#2373). The gauge is the identity, so
@@ -2093,9 +1623,9 @@ fn survival_unified_fit_result(
         Some(lower_bounds) => survival_bound_truncated_posterior(
             &ambient_conditional,
             &beta,
-            &state.gradient,
-            lower_bounds,
-            state.log_likelihood,
+            &gradient,
+            &side_by_side(std::iter::repeat_n(lower_bounds, solved.len())),
+            mode_log_likelihood,
         )?,
         None => None,
     };
@@ -2131,13 +1661,13 @@ fn survival_unified_fit_result(
                 &covariance_conditional,
                 gam_custom_family::LikelihoodQuadratic {
                     mode: beta.clone(),
-                    response: weighted_gram.dot(&beta) - &likelihood.gradient,
+                    response: weighted_gram.dot(&beta) - &data_gradient,
                     gram: weighted_gram.clone(),
                     criterion_gram: None,
                 },
                 &gam_custom_family::OuterOptimum {
                     strengths: lambdas.clone(),
-                    penalties: survival_canonical_penalties(penalty_blocks, beta.len())?,
+                    penalties: survival_canonical_penalties(&placed_penalties, beta.len())?,
                     searched: lambdas.len(),
                     psi_scores: None,
                     hessian,
@@ -2190,11 +1720,17 @@ fn survival_unified_fit_result(
     let (published_beta, log_likelihood, deviance) = match &geometry.constrained_posterior {
         Some(posterior) => {
             let mean = posterior.posterior_mean()?;
-            let published = evaluate_at(&mean)?;
-            (mean, published.log_likelihood, published.deviance)
+            let (log_likelihood, deviance) = evaluate_at(&mean)?;
+            (mean, log_likelihood, deviance)
         }
-        None => (beta, state.log_likelihood, state.deviance),
+        None => (beta, mode_log_likelihood, sum(|state| state.deviance)),
     };
+    let mut start = 0;
+    for block in &mut fitted_blocks {
+        let end = start + block.beta.len();
+        block.beta.assign(&published_beta.slice(s![start..end]));
+        start = end;
+    }
 
     // The columns this fit's likelihood reads as DATA: when each row was entered
     // and left, whether it was an event, and what it weighs. The covariate
@@ -2207,13 +1743,14 @@ fn survival_unified_fit_result(
         spec.event_target.mapv(f64::from).view(),
         spec.weights.view(),
     ]);
+    // Every solve is certified. Another status than the plain one says more about the fit.
+    let pirls_status = solved
+        .iter()
+        .map(|one| one.summary.status)
+        .find(|status| *status != gam_solve::pirls::PirlsStatus::Converged)
+        .unwrap_or(gam_solve::pirls::PirlsStatus::Converged);
     UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-        blocks: vec![gam_solve::estimate::FittedBlock {
-            beta: published_beta,
-            role: gam_problem::BlockRole::Mean,
-            edf: edf_total,
-            lambdas: lambdas.clone(),
-        }],
+        blocks: fitted_blocks,
         training_sample_size: gam_solve::model_types::weighted_row_count(spec.weights.view()),
         training_response_fingerprint: Some(training_response_fingerprint),
         log_lambdas,
@@ -2224,7 +1761,7 @@ fn survival_unified_fit_result(
         log_likelihood,
         deviance,
         reml_score: Some(reml_score),
-        stable_penalty_term: state.penalty_term,
+        stable_penalty_term: sum(|state| state.penalty_term),
         penalized_objective: Some(penalized_objective),
         // The counts are the selection's, not those of the inner solve (#2301). A fit without a
         // smoothing coordinate has only the inner residual to report.
@@ -2233,7 +1770,7 @@ fn survival_unified_fit_result(
         outer_gradient_norm: criterion_certificate
             .as_ref()
             .map(|certificate| certificate.stationarity.projected_norm())
-            .or(Some(summary.lastgradient_norm)),
+            .or(Some(solved.iter().map(|one| one.summary.lastgradient_norm).fold(0.0, f64::hypot))),
         standard_deviation: 1.0,
         covariance_conditional: Some(covariance_conditional),
         covariance_corrected,
@@ -2241,8 +1778,8 @@ fn survival_unified_fit_result(
         fitted_link: FittedLinkState::Standard(None),
         geometry: Some(geometry),
         block_states: Vec::new(),
-        pirls_status: summary.status,
-        max_abs_eta: summary.max_abs_eta,
+        pirls_status,
+        max_abs_eta: solved.iter().map(|one| one.summary.max_abs_eta).fold(0.0, f64::max),
         constraint_kkt: None,
         artifacts: gam_solve::estimate::FitArtifacts {
             criterion_certificate,
@@ -2301,186 +1838,6 @@ impl SurvivalFixedPredictor {
             derivative_exit: self.derivative.view(),
         }
     }
-}
-
-/// One log cumulative hazard per cause, each with its own coefficients on the shared
-/// `[time | covariates]` design. For cause `k` an event of another cause is a censored row.
-/// Every cause carries the same penalties at strengths of its own.
-fn fit_cause_specific_hazards(
-    spec: &SurvivalTransformationTermSpec,
-    dense_cov_design: &Array2<f64>,
-    fixed: &SurvivalFixedPredictor,
-    penalty_blocks: &[PenaltyBlock],
-    // One pair per cause: the log-strengths and the coefficients its block starts at.
-    cause_starts: Vec<(Array1<f64>, Array1<f64>)>,
-) -> Result<UnifiedFitResult, FitFailure> {
-    let n = spec.event_target.len();
-    let cause_count = cause_starts.len();
-    let time = &spec.time_build;
-    let p = time.x_exit_time.ncols() + dense_cov_design.ncols();
-
-    // The joint designs are `[time | covariates]` at entry and exit, and `[time | 0]`
-    // for the time derivative, where covariates do not enter. Each is written once,
-    // straight from the time design's row chunks, and charged on the memory governor's
-    // ledger for the life of the fit. Every cause's family block, block spec and channel
-    // Jacobian shares them (#2900).
-    let joint_design_charge = gam_runtime::resource::MemoryGovernor::global()
-        .try_reserve_dense_f64_copies(n, p, 3, "cause-specific survival joint designs")
-        .map_err(|error| {
-            FitFailure::input(format!(
-                "cause-specific survival: refusing three {n}x{p} joint designs: {error}"
-            ))
-        })?;
-    let joint = |design, covariates| {
-        joint_time_covariate_design(design, covariates, p)
-            .map(std::sync::Arc::new)
-            .map_err(FitFailure::invariant)
-    };
-    let x_entry = joint(&time.x_entry_time, Some(dense_cov_design))?;
-    let x_exit = joint(&time.x_exit_time, Some(dense_cov_design))?;
-    let x_derivative = joint(&time.x_derivative_time, None)?;
-
-    let mut family_blocks = Vec::with_capacity(cause_count);
-    let mut block_specs = Vec::with_capacity(cause_count);
-    for (cause, (initial_log_lambdas, beta_start)) in cause_starts.into_iter().enumerate() {
-        let cause_code = (cause + 1) as u8;
-        family_blocks.push(crate::survival::CauseSpecificRoystonParmarBlock {
-            age_entry: spec.age_entry.clone(),
-            age_exit: spec.age_exit.clone(),
-            event_target: spec
-                .event_target
-                .mapv(|observed| u8::from(observed == cause_code)),
-            sampleweight: spec.weights.clone(),
-            x_entry: std::sync::Arc::clone(&x_entry),
-            x_exit: std::sync::Arc::clone(&x_exit),
-            x_derivative: std::sync::Arc::clone(&x_derivative),
-            offset_eta_entry: fixed.entry.clone(),
-            offset_eta_exit: fixed.exit.clone(),
-            offset_derivative_exit: fixed.derivative.clone(),
-            derivative_floor: survival_derivative_guard_for_likelihood(spec.likelihood_mode),
-            // The I-spline baseline rises when its coefficients are nonnegative. A
-            // Weibull baseline is one `log t` column and has no such cone.
-            structural_time_columns: if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
-                0
-            } else {
-                time.x_exit_time.ncols()
-            },
-        });
-        let penalties = penalty_blocks
-            .iter()
-            .enumerate()
-            .map(|(idx, block)| {
-                PenaltyMatrix::Blockwise {
-                    local: block.matrix.clone(),
-                    factor: None,
-                    col_range: block.range.clone(),
-                    total_dim: p,
-                }
-                .with_precision_label(cause_specific_penalty_label(cause, idx))
-            })
-            .collect();
-        // The causes share one time-basis design, but the likelihood sends each to
-        // its own risk set and event mask, so each gets its own output channel.
-        block_specs.push(ParameterBlockSpec {
-            name: format!("time_cause_{}", cause + 1),
-            design: gam_linalg::matrix::DesignMatrix::from(std::sync::Arc::clone(&x_exit)),
-            offset: fixed.exit.clone(),
-            penalties,
-            nullspace_dims: penalty_blocks.iter().map(|block| block.nullspace_dim).collect(),
-            initial_log_lambdas,
-            initial_beta: Some(beta_start),
-            gauge_priority: 100u8
-                .saturating_add(u8::try_from(cause_count - cause).unwrap_or(u8::MAX)),
-            jacobian_callback: Some(std::sync::Arc::new(AdditiveBlockJacobian {
-                design: std::sync::Arc::clone(&x_exit),
-                own_output: cause,
-                n_family_outputs: cause_count,
-            })),
-            ..ParameterBlockSpec::defaults()
-        });
-    }
-
-    // Its endpoint, block and constraint-size refusals are different kinds.
-    let family = crate::survival::CauseSpecificRoystonParmarFamily::new(family_blocks)
-        .map_err(FitFailure::unclassified)?;
-    let fit_options = BlockwiseFitOptions {
-        // Joint posterior prediction and CIF uncertainty consume the complete
-        // cross-cause conditional covariance. Computing it here is part of the
-        // fitted competing-risks model contract; reconstructing independent
-        // per-cause approximations at prediction time would discard the
-        // cross-cause blocks and misstate CIF uncertainty (#2298).
-        compute_covariance: true,
-        ..Default::default()
-    };
-    let rho_prior = cause_specific_survival_rho_prior(
-        cause_count,
-        penalty_blocks.len(),
-        &spec.penalty_block_gamma_priors,
-    )
-    // The Gamma precision hyperpriors are the caller's configuration.
-    .map_err(|error| FitFailure::input(error.to_string()))?;
-    let mut fit = crate::custom_family::fit_custom_family_arming_on_evidence_with_rho_prior(
-        &family,
-        &block_specs,
-        &fit_options,
-        rho_prior,
-    )
-    .map_err(|err| {
-        FitFailure::from(err).context("cause-specific survival custom-family fit failed")
-    })?;
-    fit.likelihood_family = Some(LikelihoodSpec::royston_parmar());
-    drop(joint_design_charge);
-    Ok(fit)
-}
-
-/// The name of one cause's penalty, which `penalty_block_gamma_priors` addresses.
-fn cause_specific_penalty_label(cause: usize, penalty_idx: usize) -> String {
-    format!("cause_specific_survival_cause_{}_penalty_{penalty_idx}", cause + 1)
-}
-
-/// `[time | covariates]`, or `[time | 0]` when `covariates` is `None`, written straight
-/// from the time design's row chunks, with no dense copy of the time design in between.
-fn joint_time_covariate_design(
-    time_design: &gam_linalg::matrix::DesignMatrix,
-    covariates: Option<&Array2<f64>>,
-    p: usize,
-) -> Result<Array2<f64>, String> {
-    let n = time_design.nrows();
-    let p_time = time_design.ncols();
-    let mut joint = Array2::<f64>::zeros((n, p));
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p_time, n);
-    for start in (0..n).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n);
-        time_design
-            .row_chunk_into(start..end, joint.slice_mut(s![start..end, ..p_time]))
-            .map_err(|error| format!("survival time design rows {start}..{end}: {error}"))?;
-    }
-    if let Some(covariates) = covariates {
-        joint.slice_mut(s![.., p_time..]).assign(covariates);
-    }
-    Ok(joint)
-}
-
-fn cause_specific_survival_rho_prior(
-    cause_count: usize,
-    penalty_count: usize,
-    penalty_block_gamma_priors: &[(String, f64, f64)],
-) -> Result<gam_problem::RhoPrior, gam_problem::BasisError> {
-    use gam_problem::RhoPrior;
-    if penalty_block_gamma_priors.is_empty() {
-        return Ok(RhoPrior::Flat);
-    }
-    let labels: Vec<String> = (0..cause_count)
-        .flat_map(|cause| {
-            (0..penalty_count).map(move |idx| cause_specific_penalty_label(cause, idx))
-        })
-        .collect();
-    let keyed = gam_terms::smooth::penalty_priors::keyed_gamma_precision_priors(
-        penalty_block_gamma_priors,
-        &labels.iter().map(String::as_str).collect(),
-    )?;
-    let prior = |label: &String| keyed.get(label.as_str()).cloned().unwrap_or(RhoPrior::Flat);
-    Ok(RhoPrior::Independent(labels.iter().map(prior).collect()))
 }
 
 fn survival_transformation_log_lambdas(
@@ -2668,51 +2025,19 @@ pub(crate) fn fit_survival_transformation_model(
             .map_err(FitFailure::from)?;
     }
 
-    let (fit, time_beta) = if cause_count > 1 || !spec.penalty_block_gamma_priors.is_empty() {
-        // The likelihood is a sum over the causes, each with the other causes censored,
-        // so each cause selects its start as a fit of that cause alone does.
-        let seed_rho = Array1::from_vec(survival_transformation_log_lambdas(&penalty_blocks)?);
-        let upper_rho = model.resolvability_rho_domain().1;
-        let cause_starts = (1..=cause_count)
-            .map(|cause| {
-                let events = spec
-                    .event_target
-                    .mapv(|observed| u8::from(usize::from(observed) == cause));
-                survival_first_inner_start(
-                    &model.clone().with_events(events),
-                    &beta0,
-                    intercept_column,
-                    lower_bounds.as_ref(),
-                    &seed_rho,
-                    &upper_rho,
-                )
-            })
-            .collect();
-        drop(model);
-        let fit = fit_cause_specific_hazards(
-            &spec,
-            &dense_cov_design,
-            &fixed,
-            &penalty_blocks,
-            cause_starts,
-        )?;
-        // The saved baseline holds one scale and shape, so the first cause's stand for
-        // all; prediction reads each cause's own coefficients.
-        let first = fit.blocks.first().ok_or_else(|| {
-            FitFailure::invariant("cause-specific survival fit produced no coefficient blocks")
-        })?;
-        let time_beta = first.beta.slice(s![..p_time]).to_owned();
-        (fit, time_beta)
-    } else {
-        fit_single_hazard(
-            &spec,
-            model,
-            penalty_blocks,
-            &beta0,
-            lower_bounds,
-            intercept_column,
-        )?
-    };
+    // One hazard per cause, in which an event of another cause is a censored row. The saved baseline
+    // holds one scale and shape, so the first cause's stand for all; prediction reads each cause's
+    // own coefficients.
+    let events_of = |cause: usize| spec.event_target.mapv(|code| u8::from(usize::from(code) == cause));
+    let hazards = (1..=cause_count).map(|cause| model.clone().with_events(events_of(cause)));
+    let (fit, time_beta) = fit_hazards(
+        &spec,
+        hazards.collect(),
+        &penalty_blocks,
+        &beta0,
+        lower_bounds.as_ref(),
+        intercept_column,
+    )?;
     // A Weibull fit's scale and shape are its fitted time coefficient, not the start
     // (#689, #690, #899).
     if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
@@ -2824,109 +2149,6 @@ fn profile_survival_baseline(
     // A candidate that stopped the search raises its own failure. Otherwise the search's
     // typed verdict, or its configuration refusal, stands.
     searched.map_err(|search| candidate_failure.unwrap_or_else(|| FitFailure::from(search)))
-}
-
-/// Select the smoothing strengths of one hazard by REML/LAML, solve at the selected
-/// strengths and assemble the fit. Also returns the time block's fitted coefficients.
-fn fit_single_hazard(
-    spec: &SurvivalTransformationTermSpec,
-    mut model: crate::survival::WorkingModelSurvival,
-    mut penalty_blocks: Vec<PenaltyBlock>,
-    beta0: &Array1<f64>,
-    lower_bounds: Option<Array1<f64>>,
-    intercept_column: Option<usize>,
-) -> Result<(UnifiedFitResult, Array1<f64>), FitFailure> {
-    // When every row enters late, the best fit can lie at a baseline that does not rise at all,
-    // where there is no mode to price. Every such fit is averaged over the total rise (#4593).
-    let averaged = RiseAverage::of(&model, &penalty_blocks, intercept_column)?;
-    let selection = optimize_survival_transformation_smoothing(
-        &model,
-        &penalty_blocks,
-        beta0,
-        intercept_column,
-        lower_bounds.as_ref(),
-        averaged.as_ref(),
-    )?;
-    // The final solve reads the selected strengths in the model, the edf in `penalty_blocks`.
-    model
-        .set_penalty_lambdas(&selection.lambdas)
-        .map_err(FitFailure::from)?;
-    for (block, &lambda) in penalty_blocks.iter_mut().zip(&selection.lambdas) {
-        block.lambda = lambda;
-    }
-    let solved = if let Some(averaged) = averaged {
-        averaged.fit(&selection.log_lambdas)?
-    } else {
-        // The final solve is the inner problem at the selected strengths, which the selector
-        // has just certified. From that mode it is a re-certification, not a second cold
-        // solve.
-        let checkpoint = selection.log_lambdas.to_vec();
-        let options = survival_pirls_options(lower_bounds.as_ref());
-        let start = selection.start.clone();
-        let summary = run_survival_pirls(&mut model, start, &options, "survival transformation final")
-            .map_err(|error| {
-                FitFailure::from(error)
-                    .context(format!(
-                        "survival transformation final fixed-lambda PIRLS failed at \
-                         parameter_checkpoint={checkpoint:?}"
-                    ))
-                    .annotated("no fit was minted")
-            })?;
-        let beta = summary.beta.as_ref().to_owned();
-        require_certified_survival_pirls(
-            &summary,
-            "survival transformation final fixed-lambda PIRLS",
-            &checkpoint,
-        )
-        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
-        let failed = |error: gam_solve::estimate::EstimationError| {
-            FitFailure::from(error).context("failed to evaluate survival optimum")
-        };
-        let state = model.update_state(&beta).map_err(failed)?;
-        // The fit reports the criterion the smoothing selection minimizes, read at the
-        // published mode, so fits of the same rows can be compared by their marginal
-        // likelihood. A fit with no smoothing coordinate has the same criterion. A
-        // stationary point where it has no value is a saddle, or leaves a coefficient
-        // direction unidentified, and is not a fit.
-        let (reml_score, _, _, _) = model
-            .unified_lamlobjective_and_rhogradient(
-                &beta,
-                &state,
-                &selection.log_lambdas,
-                gam_problem::EvalMode::ValueOnly,
-            )
-            .map_err(|error| {
-                FitFailure::from(error).context("survival criterion at the fitted mode")
-            })?;
-        model
-            .set_penalty_lambdas(&vec![0.0; selection.lambdas.len()])
-            .map_err(failed)?;
-        let likelihood = model.update_state(&beta).map_err(failed)?;
-        model.set_penalty_lambdas(&selection.lambdas).map_err(failed)?;
-        SolvedSurvival {
-            beta,
-            summary,
-            state,
-            likelihood,
-            reml_score,
-        }
-    };
-    let time_beta = solved.beta.slice(s![..spec.time_build.x_exit_time.ncols()]).to_owned();
-    let fit = survival_unified_fit_result(
-        spec,
-        solved,
-        selection,
-        &penalty_blocks,
-        lower_bounds.as_ref(),
-        &|coefficients: &Array1<f64>| {
-            model
-                .update_state(coefficients)
-                .map_err(|error| format!("survival posterior-mean state: {error}"))
-        },
-    )
-    // Result assembly from the fit's own state (#2937).
-    .map_err(FitFailure::invariant)?;
-    Ok((fit, time_beta))
 }
 
 pub(crate) fn fit_survival_location_scale_model(
@@ -3047,149 +2269,4 @@ pub(crate) fn fit_transformation_normal_model(
         &request.kappa_options,
     )
     .map_err(FitFailure::from)
-}
-
-#[cfg(test)]
-mod survival_edf_tests {
-    use super::*;
-    use crate::survival::PenaltyBlock;
-    use ndarray::array;
-
-    fn penalty_block(matrix: Array2<f64>, lambda: f64, start: usize) -> PenaltyBlock {
-        let cols = matrix.ncols();
-        PenaltyBlock {
-            matrix,
-            lambda,
-            range: start..start + cols,
-            nullspace_dim: 0,
-        }
-    }
-
-    /// Exact penalized EDF on a well-conditioned Hessian, checked against an
-    /// INDEPENDENT analytic trace (a hand-inverted 2×2 block), not the code's own
-    /// solve route.
-    #[test]
-    fn survival_edf_exact_trace_on_well_conditioned_hessian() {
-        // Block-diagonal PD H: a coupled 2×2 leading block plus an isolated
-        // third direction. Penalty is the identity on the leading block.
-        let h = array![[4.0, 1.0, 0.0], [1.0, 3.0, 0.0], [0.0, 0.0, 2.0]];
-        let blocks = vec![penalty_block(array![[1.0, 0.0], [0.0, 1.0]], 1.0, 0)];
-
-        let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
-            survival_edf_from_dense_hessian(&h, &blocks).expect("PD Hessian must compute EDF");
-        // #2901: `H − S` is `[[3, 1], [1, 2]] ⊕ [2]`, positive definite, so the block
-        // is certified numerically.
-        assert!(
-            matches!(
-                rank_bound[0],
-                gam_solve::estimate::EdfRankBound::Certified(
-                    gam_solve::estimate::EdfRankCertificate::Numerical { .. }
-                )
-            ),
-            "{rank_bound:?}"
-        );
-
-        // Leading 2×2 block [[4,1],[1,3]] has det 11 and inverse (1/11)[[3,-1],[-1,4]];
-        // tr(H⁻¹ S) over that block = (3 + 4)/11 = 7/11. p = 3, so
-        // edf_total = 3 − 7/11 = 26/11 and edf_by_block[0] = 2 − 7/11 = 15/11.
-        let expected_trace = 7.0 / 11.0;
-        assert!(
-            (penalty_block_trace[0] - expected_trace).abs() < 1e-9,
-            "penalty trace {:.9} != analytic 7/11",
-            penalty_block_trace[0]
-        );
-        assert!(
-            (edf_by_block[0] - (2.0 - expected_trace)).abs() < 1e-9,
-            "per-block EDF {:.9} != 15/11",
-            edf_by_block[0]
-        );
-        assert!(
-            (edf_total - (3.0 - expected_trace)).abs() < 1e-9,
-            "total EDF {:.9} != 26/11",
-            edf_total
-        );
-    }
-
-    /// #2901: `H ⪰ λS` is what bounds a block's trace by its rank. `H = I` against
-    /// `λS = 4I` on a rank-2 block has no certified rank bound, and its raw trace 8 publishes
-    /// with `edf_by_block = 2 − 8` unclamped, where the old clamp published the rank.
-    #[test]
-    fn survival_edf_publishes_an_uncertified_trace_unclamped_2901() {
-        let h = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let blocks = vec![penalty_block(array![[4.0, 0.0], [0.0, 4.0]], 1.0, 0)];
-        let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
-            survival_edf_from_dense_hessian(&h, &blocks)
-                .expect("an indefinite data curvature publishes its raw trace");
-        assert!(
-            matches!(
-                rank_bound[0],
-                gam_solve::estimate::EdfRankBound::Uncertified { smallest_pivot, band }
-                    if smallest_pivot < -band
-            ),
-            "{rank_bound:?}"
-        );
-        assert!((penalty_block_trace[0] - 8.0).abs() < 1e-12, "{penalty_block_trace:?}");
-        assert!((edf_by_block[0] - (2.0 - 8.0)).abs() < 1e-12, "{edf_by_block:?}");
-        assert!((edf_total - (3.0 - 8.0)).abs() < 1e-12, "{edf_total}");
-    }
-
-    /// #2901: `H ≻ 0` is certified only with the block's rank bound, and the
-    /// transformation baseline's box-constrained mode need not have it. `H = −I`
-    /// against `λS = 4I` is not certified, so its trace −8 below its band publishes raw
-    /// with `edf_by_block = 2 + 8` and `edf_total = 3 + 8` unclamped.
-    #[test]
-    fn survival_edf_publishes_an_uncertified_negative_trace_2901() {
-        let h = array![[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
-        let blocks = vec![penalty_block(array![[4.0, 0.0], [0.0, 4.0]], 1.0, 0)];
-        let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
-            survival_edf_from_dense_hessian(&h, &blocks)
-                .expect("an uncertified negative trace publishes raw");
-        assert!(
-            matches!(
-                rank_bound[0],
-                gam_solve::estimate::EdfRankBound::Uncertified { smallest_pivot, band }
-                    if smallest_pivot < -band
-            ),
-            "{rank_bound:?}"
-        );
-        assert!((penalty_block_trace[0] + 8.0).abs() < 1e-12, "{penalty_block_trace:?}");
-        assert!((edf_by_block[0] - (2.0 + 8.0)).abs() < 1e-12, "{edf_by_block:?}");
-        assert!((edf_total - (3.0 + 8.0)).abs() < 1e-12, "{edf_total}");
-    }
-}
-
-#[cfg(test)]
-mod survival_design_sharing_2900_tests {
-    use super::joint_time_covariate_design;
-    use gam_linalg::matrix::DesignMatrix;
-    use ndarray::{Array2, s};
-
-    fn time_design(n: usize, p_time: usize) -> Array2<f64> {
-        Array2::from_shape_fn((n, p_time), |(i, j)| ((i * 7 + j * 3) % 11) as f64 / 11.0 - 0.3)
-    }
-
-    /// #2900 — the cause-specific joint designs are written from the time design's row
-    /// chunks instead of densifying the time design first. They equal the concatenation
-    /// they replaced: `[time | covariates]` with covariates and `[time | 0]` without.
-    #[test]
-    fn joint_design_matches_the_densified_concatenation_2900() {
-        let n = 1300;
-        let p_time = 4;
-        let p_cov = 3;
-        let time = time_design(n, p_time);
-        let covariates = Array2::from_shape_fn((n, p_cov), |(i, j)| (i as f64).sin() + j as f64);
-        let design = DesignMatrix::from(time.clone());
-
-        let joint = joint_time_covariate_design(&design, Some(&covariates), p_time + p_cov)
-            .expect("joint design with covariates");
-        assert_eq!(joint.dim(), (n, p_time + p_cov));
-        assert_eq!(joint.slice(s![.., ..p_time]), time);
-        assert_eq!(joint.slice(s![.., p_time..]), covariates);
-
-        let derivative = joint_time_covariate_design(&design, None, p_time + p_cov)
-            .expect("joint derivative design");
-        assert_eq!(derivative.slice(s![.., ..p_time]), time);
-        assert!(derivative.slice(s![.., p_time..]).iter().all(|&v| v == 0.0));
-    }
-
 }

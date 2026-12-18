@@ -32,8 +32,9 @@ use gam_data::encode_recordswith_inferred_schema;
 use gam_linalg::utils::splitmix64;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_solve::estimate::outer_eval_capture::{
-    OuterSeedEvaluation, OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
+    OuterSeedEvaluation, OuterSeedProbe, observe_next_outer_seed,
 };
+use gam_solve::rho_optimizer::OuterEvalOrder;
 use ndarray::Array1;
 use std::sync::{Arc, Mutex};
 
@@ -219,7 +220,7 @@ fn probe_difference(
     probe: &mut dyn OuterSeedProbe,
     theta: &Array1<f64>,
     j: usize,
-    order: OuterSeedOrder,
+    order: OuterEvalOrder,
     read: fn(OuterSeedEvaluation) -> Option<Array1<f64>>,
 ) -> Result<(Array1<f64>, Stencil, f64, f64), String> {
     let (lower_j, upper_j) = (probe.layout().lower[j], probe.layout().upper[j]);
@@ -244,7 +245,7 @@ fn grade_point(
     theta: &Array1<f64>,
 ) -> Result<Vec<CoordinateGrade>, String> {
     let evaluation = probe
-        .evaluate(theta, OuterSeedOrder::ValueAndGradient)
+        .evaluate(theta, OuterEvalOrder::ValueAndGradient)
         .map_err(|error| format!("{point}: analytic evaluation: {error}"))?;
     if !evaluation.cost.is_finite() {
         return Err(format!("{point}: the criterion is not finite: {}", evaluation.cost));
@@ -255,7 +256,7 @@ fn grade_point(
     let mut grades = Vec::with_capacity(gradient.len());
     for j in 0..gradient.len() {
         let (difference, stencil, step, settle) =
-            probe_difference(probe, theta, j, OuterSeedOrder::Value, |evaluation| {
+            probe_difference(probe, theta, j, OuterEvalOrder::Value, |evaluation| {
                 Some(Array1::from_elem(1, evaluation.cost))
             })
             .map_err(|reason| format!("{point}: {reason}"))?;
@@ -277,7 +278,7 @@ fn grade_hessian(
     theta: &Array1<f64>,
 ) -> Result<Vec<HessianColumnGrade>, String> {
     let evaluation = probe
-        .evaluate(theta, OuterSeedOrder::ValueGradientHessian)
+        .evaluate(theta, OuterEvalOrder::ValueGradientHessian)
         .map_err(|error| format!("optimum: analytic Hessian evaluation: {error}"))?;
     let hessian = evaluation
         .hessian
@@ -295,7 +296,7 @@ fn grade_hessian(
             probe,
             theta,
             column,
-            OuterSeedOrder::ValueAndGradient,
+            OuterEvalOrder::ValueAndGradient,
             |evaluation| evaluation.gradient,
         )
         .map_err(|reason| format!("optimum Hessian: {reason}"))?;

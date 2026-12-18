@@ -9,6 +9,7 @@ use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 use gam_models::fit_orchestration::{
     FitConfig, FitRequest, FitResult, StandardFitResult, fit_from_formula, fit_model, materialize,
 };
+use gam_models::inference::formula_validation::validate_formula;
 use gam_models::multinomial::MultinomialFitRequest;
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 
@@ -297,7 +298,6 @@ fn a_family_that_reads_no_constraint_refuses_the_term() {
     let data = table();
     let models = [
         ("binary", with_noise(family("binomial"), "1")),
-        ("y", family("expectile(0.2, 0.8)")),
         ("y", family("transformation-normal")),
         ("binary", marginal_slope(family("bernoulli-marginal-slope"))),
         ("Surv(time, event)", survival("transformation")),
@@ -344,6 +344,7 @@ fn coefficients(
     let fit = match fit_from_formula(formula, data, config) {
         Ok(FitResult::GaussianLocationScale(fit)) => fit.fit.fit,
         Ok(FitResult::DispersionLocationScale(fit)) => fit.fit.fit,
+        Ok(FitResult::ExpectileLocationScale(fit)) => fit.location_scale.fit.fit,
         Ok(_) => panic!("{formula}: expected a location-scale fit"),
         Err(error) => panic!("{formula}: {error}"),
     };
@@ -359,6 +360,27 @@ fn a_location_scale_fit_holds_the_bound() {
         let formula = format!("{response} ~ nonnegative(x)");
         let slope = coefficients(&data, &formula, &config, BlockRole::Location)[1];
         assert!((0.0..0.05).contains(&slope), "{name}: slope {slope:e} of a falling mean");
+    }
+}
+
+/// The curves of several levels are `μ(x) + c·σ(x)`, so what holds for `μ` holds for them only while
+/// `σ` is constant. One level has no `σ`.
+#[test]
+fn every_expectile_curve_holds_the_bound_or_the_fit_is_refused() {
+    let data = table();
+    let levels = family("expectile(0.2, 0.8)");
+    for term in ["nonnegative(x)", "linear(x, min=0, max=1)", "s(x, shape=monotone_increasing)"] {
+        let formula = format!("y ~ {term}");
+        assert_refused(&data, &formula, &levels);
+        let error = validate_formula(&formula, &data, &levels).err().expect("no refusal");
+        let error = error.to_string();
+        assert!(error.contains("does not support constrained terms"), "{formula}: {error}");
+    }
+    let formula = "y ~ nonnegative(x)";
+    let together = coefficients(&data, formula, &with_noise(levels, "1"), BlockRole::Location)[1];
+    let alone = standard(&data, formula, "expectile(0.2)").fit.beta[1];
+    for (what, slope) in [("two levels", together), ("one level", alone)] {
+        assert!((0.0..0.05).contains(&slope), "{what}: slope {slope:e} of a falling response");
     }
 }
 
@@ -424,7 +446,7 @@ fn a_shape_holds_beside_a_noise_formula() {
         .collect();
     let data = encode_recordswith_inferred_schema(["x", "y"].map(String::from).to_vec(), rows)
         .expect("encode the fixture");
-    let formula = "y ~ s(x, k=12, shape=increasing)";
+    let formula = "y ~ s(x, k=12, shape=monotone_increasing)";
     let FitResult::GaussianLocationScale(fit) =
         fit_from_formula(formula, &data, &with_noise(family("gaussian"), "x")).expect("the fit")
     else {

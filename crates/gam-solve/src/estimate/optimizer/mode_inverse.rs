@@ -7,8 +7,11 @@
 //! A dense fit is priced on a factorization of the rows `B`, with `H = BᵀB` less the rows of negative
 //! weight (`crate::estimate::reml::penalized_root`), and `Z` is the root of that factorization. The
 //! formed `H` has the rounding of its largest penalty, and a direction that the data hold weakly
-//! is below that once the penalty is at its limit. A sparse fit is priced on the factor of `H`, and so is
-//! one under a Jeffreys prior, whose curvature is no sum of squares. `Z` is then the root of that factor.
+//! is below that once the penalty is at its limit. A sparse fit is priced on the factor of `H`, and `Z`
+//! is the root of that factor.
+//!
+//! `H` is `XᵀWX + S` in every fit. A Jeffreys prior bends the criterion and the mode besides, which
+//! [`ModeInverse::slopes`] takes in.
 //!
 //! # Constraints
 //! While its active rows `a` stay active, a mode answers the right-hand side of its normal equations
@@ -17,25 +20,25 @@
 //! those of the fit on that face. The trace without the constraints also counts the directions
 //! they took away, so `σ̂² = RSS/(n − edf)` read from it is too large (Meyer and Woodroofe 2000).
 
-use super::inference::{AcceptedFit, applied_penalties, uncertified};
+use super::inference::{AcceptedFit, applied_penalties};
 use super::*;
 use crate::estimate::active_face::penalty_root_on_face;
-use crate::estimate::penalty::map_hessian_to_original_basis;
 use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
 use crate::estimate::reml::reml_outer_engine::HessianFactorization;
-use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_abt, fast_atb};
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_ab, fast_abt, fast_atb};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 
-pub(super) struct ModeInverse {
+pub(in crate::estimate) struct ModeInverse {
     /// `Z`, in the conditioned original basis.
     root: Array2<f64>,
     /// `M`, orthonormal, without a column where no constraint is active.
     held: Array2<f64>,
     /// The factorization of the rows, where the criterion is priced on one.
     rows: Option<Arc<PenalizedRoot>>,
-    /// The penalties that the fit applied.
-    penalties: Arc<Vec<CanonicalPenalty>>,
+    /// The penalties that the fit applied, and `λ`.
+    pub(in crate::estimate) penalties: Arc<Vec<CanonicalPenalty>>,
+    pub(in crate::estimate) strengths: Array1<f64>,
     /// What an eigenvalue of `Q_kᵀQ_k`, which is at most one, can be off by.
     rounding: f64,
 }
@@ -64,59 +67,66 @@ fn basis_of(columns: &Array2<f64>) -> Array2<f64> {
 }
 
 impl ModeInverse {
-    /// `transformed` is the factor of the `H` that the solver formed.
-    pub(super) fn at(
-        fit: &AcceptedFit<'_, '_>,
-        transformed: &InferenceHessianFactor,
+    /// `H⁻¹` at the mode of `fit`, whose penalties have these `strengths`, as if no constraint were active.
+    pub(in crate::estimate) fn of(
+        state: &RemlState<'_>,
+        fit: &PirlsResult,
+        strengths: &Array1<f64>,
     ) -> Result<Self, EstimationError> {
-        let pirls = fit.pirls;
         let penalties = crate::estimate::reml::applied_canonical_penalties_for(
-            &pirls.reparam_result,
-            &fit.state.canonical_penalties,
+            &fit.reparam_result,
+            &state.canonical_penalties,
         )?;
-        let qs = &pirls.reparam_result.qs;
-        let dense = matches!(pirls.stabilizedhessian_transformed, SymmetricMatrix::Dense(_));
-        let (root, rows, rounding) = if dense && !fit.state.config.firth_bias_reduction {
-            let rows = match &pirls.penalized_root {
-                Some(rows) => Arc::clone(rows),
-                None => {
-                    let lambdas = fit.lambdas.to_vec();
-                    let components =
-                        PenaltyComponents { canonical: &penalties, projected: None, lambdas: &lambdas };
-                    let data = RowTriangle::of_curvature(fit.state.x(), pirls.finalweights.view())?;
-                    Arc::new(PenalizedRoot::of_curvature(&data, &components)?)
-                }
-            };
-            let root = rows.coefficients_of_the_basis().clone();
-            // `p` reflections, each of some sixteen roundings an entry (Higham, Lemma 19.3).
-            let rounding = accumulation_growth(16 * rows.dim() * rows.dim());
-            (root, Some(rows), rounding)
-        } else {
-            let formed;
-            let hessian = if fit.hessian.is_empty() {
-                formed = map_hessian_to_original_basis(pirls)?;
-                &formed
-            } else {
-                fit.hessian
-            };
-            let root = match transformed {
-                InferenceHessianFactor::Identified(inverse) => fast_ab(qs, &inverse.root()),
-                InferenceHessianFactor::Strict(_) => gam_linalg::utils::certified_spd_factorize(
-                    hessian,
+        let (root, rows, rounding) = match &fit.stabilizedhessian_transformed {
+            SymmetricMatrix::Dense(_) => {
+                let rows = match &fit.penalized_root {
+                    Some(rows) => Arc::clone(rows),
+                    None => {
+                        let lambdas = strengths.to_vec();
+                        let components = PenaltyComponents {
+                            canonical: &penalties,
+                            projected: None,
+                            lambdas: &lambdas,
+                        };
+                        let data = RowTriangle::of_curvature(state.x(), fit.finalweights.view())?;
+                        Arc::new(PenalizedRoot::of_curvature(&data, &components)?)
+                    }
+                };
+                let root = rows.coefficients_of_the_basis().clone();
+                // `p` reflections, each of some sixteen roundings an entry (Higham, Lemma 19.3).
+                let rounding = accumulation_growth(16 * rows.dim() * rows.dim());
+                (root, Some(rows), rounding)
+            }
+            // In the basis of the design.
+            SymmetricMatrix::Sparse(_) => {
+                let hessian = fit.dense_stabilizedhessian_transformed("the inverse at the mode")?;
+                let root = gam_linalg::utils::certified_spd_factorize(
+                    &hessian,
                     SymmetricAssembly::Mirrored,
                     "posterior covariance",
                 )
-                .map_err(uncertified)?
-                .inverse_root(),
-            };
-            let condition = square_sum(hessian).sqrt() * square_sum(&root);
-            (root, None, accumulation_growth(hessian.nrows()) * condition)
+                .map_err(|error| {
+                    EstimationError::RemlOptimizationFailed(format!(
+                        "posterior covariance requires an exact SPD Hessian factorization: {error}"
+                    ))
+                })?
+                .inverse_root();
+                let condition = square_sum(&hessian).sqrt() * square_sum(&root);
+                (root, None, accumulation_growth(hessian.nrows()) * condition)
+            }
         };
-        let held = match fit.nearest {
-            Some(nearest) => basis_of(&fast_abt(&fast_atb(&root, qs), &nearest.active)),
-            None => Array2::zeros((root.ncols(), 0)),
-        };
-        Ok(Self { root, held, rows, penalties, rounding })
+        let held = Array2::zeros((root.ncols(), 0));
+        Ok(Self { root, held, rows, penalties, strengths: strengths.clone(), rounding })
+    }
+
+    /// The same for the accepted fit, with the constraints that are active.
+    pub(super) fn at(fit: &AcceptedFit<'_, '_>) -> Result<Self, EstimationError> {
+        let mut inverse = Self::of(fit.state, fit.pirls, fit.lambdas)?;
+        if let Some(nearest) = fit.nearest {
+            let qs = &fit.pirls.reparam_result.qs;
+            inverse.held = basis_of(&fast_abt(&fast_atb(&inverse.root, qs), &nearest.active));
+        }
+        Ok(inverse)
     }
 
     /// `Z`.
@@ -135,6 +145,13 @@ impl ModeInverse {
         covariance
     }
 
+    /// `H⁻¹` times the penalized gradient of `fit`, the way from its coefficients to the minimum of its
+    /// parabola with the sign turned.
+    pub(super) fn step(&self, fit: &PirlsResult) -> Array1<f64> {
+        let gradient = fit.reparam_result.qs.dot(&fit.penalized_gradient_transformed);
+        self.root.dot(&self.root.t().dot(&gradient))
+    }
+
     /// What is left of rows in the basis `Z` along the directions that the active constraints leave free.
     fn free(&self, image: Array2<f64>) -> Array2<f64> {
         if self.held.is_empty() {
@@ -150,31 +167,59 @@ impl ModeInverse {
     }
 
     /// `Q_k`.
-    fn penalized(&self, index: usize, lambdas: &Array1<f64>) -> Array2<f64> {
-        let image = match &self.rows {
+    fn penalized(&self, index: usize) -> Array2<f64> {
+        match &self.rows {
             Some(rows) => rows.penalized_rows(index).to_owned(),
             None => {
                 let penalty = &self.penalties[index];
                 let root = self.root.slice(s![penalty.col_range.clone(), ..]);
-                fast_ab(&penalty.root, &root) * lambdas[index].sqrt()
+                fast_ab(&penalty.root, &root) * self.strengths[index].sqrt()
             }
-        };
-        self.free(image)
+        }
+    }
+
+    /// `J = ∂β̂/∂ρ`, one column for each strength, of the mode of `fit` without its constraints.
+    ///
+    /// `J_k = −(H − H_Φ)⁻¹·λ_k S̃_k β̂`, with `H_Φ` the curvature of a Jeffreys prior where the fit has one. `Z` is
+    /// the root for `H = XᵀWX + S` without it, so it is taken off here: `ZᵀHZ` is the identity and
+    /// `H − H_Φ` is `1 − ZᵀH_ΦZ` in this basis. There `λ_k S̃_k β̂` is `Q_kᵀ·√λ_k·R_k β̂`.
+    pub(in crate::estimate) fn slopes(
+        &self,
+        state: &RemlState<'_>,
+        fit: &PirlsResult,
+    ) -> Result<Array2<f64>, EstimationError> {
+        let mode = fit.reparam_result.qs.dot(fit.beta_transformed.as_ref());
+        let mut pulls = Array2::zeros((self.root.ncols(), self.penalties.len()));
+        for (index, penalty) in self.penalties.iter().enumerate() {
+            let held = penalty.root.dot(&mode.slice(s![penalty.col_range.clone()]));
+            let pull = self.penalized(index).t().dot(&held) * self.strengths[index].sqrt();
+            pulls.column_mut(index).assign(&pull);
+        }
+        if let Some(prior) = state.jeffreys_curvature(fit)? {
+            let left = Array2::eye(self.root.ncols())
+                - fast_atb(&self.root, &fast_ab(&prior, &self.root));
+            let factor = left.cholesky(faer::Side::Lower).map_err(|reason| {
+                EstimationError::RemlOptimizationFailed(format!(
+                    "the posterior under the Jeffreys prior has no curvature at its mode: {reason:?}"
+                ))
+            })?;
+            factor.solve_mat_in_place(&mut pulls);
+        }
+        Ok(-fast_ab(&self.root, &pulls))
     }
 
     /// The degrees of freedom of the fit, on the face that the active constraints leave.
     ///
     /// `‖Q_k‖²` is at most the rank of the penalty where no other part of `H` is negative (#2901).
-    /// Nonnegative weights without a Jeffreys term give that for every penalty. An observed weight can be
-    /// negative and the Jeffreys curvature has no sign, and then the largest eigenvalue of `Q_kQ_kᵀ`
-    /// says it.
+    /// Nonnegative weights give that for every penalty. An observed weight can be negative, and then the
+    /// largest eigenvalue of `Q_kQ_kᵀ` says it.
     pub(super) fn degrees_of_freedom(
         &self,
         fit: &AcceptedFit<'_, '_>,
     ) -> Result<EdfBundle, EstimationError> {
         let pirls = fit.pirls;
-        let structural = !fit.state.config.firth_bias_reduction
-            && pirls.finalweights.iter().all(|weight| weight.is_finite() && *weight >= 0.0);
+        let structural =
+            pirls.finalweights.iter().all(|weight| weight.is_finite() && *weight >= 0.0);
         let free = match fit.nearest {
             Some(nearest) => crate::active_set::free_basis_of_rows(&nearest.active)?,
             None => None,
@@ -190,9 +235,10 @@ impl ModeInverse {
                 }
                 None => penalty.rank(),
             };
-            let held = self.penalized(index, fit.lambdas);
+            let held = self.free(self.penalized(index));
             traces.push(square_sum(&held));
-            bands.push(self.rounding * rank as f64);
+            // Every row of `Q_k` is rounded, one along a held direction too.
+            bands.push(self.rounding * penalty.rank() as f64);
             ranks.push(rank);
             bounds.push(if structural || held.is_empty() {
                 EdfRankBound::Certified(EdfRankCertificate::Structural)
@@ -226,11 +272,7 @@ impl ModeInverse {
     /// `H⁻¹` put `H·F` 3.9% away from `XᵀWX` at `cond(H) = 2.1e8` (#2668), and a solve for it loses
     /// every digit of a column that nearly repeats others. Where `H` is known as a sum alone,
     /// `F = 1 − Z·Σ_k Q_kᵀ·√λ_k·R_k` has the same error, as long as `Z·Zᵀ·H` is the identity.
-    pub(super) fn influence(
-        &self,
-        gram: &Array2<f64>,
-        lambdas: &Array1<f64>,
-    ) -> [Array2<f64>; 2] {
+    pub(super) fn influence(&self, gram: &Array2<f64>) -> [Array2<f64>; 2] {
         let root = self.free(self.root.clone());
         let influence = match &self.rows {
             Some(rows) => {
@@ -245,8 +287,8 @@ impl ModeInverse {
             None => {
                 let mut influence = Array2::<f64>::eye(root.nrows());
                 for (index, penalty) in self.penalties.iter().enumerate() {
-                    let answer = fast_abt(&root, &self.penalized(index, lambdas));
-                    let taken = fast_ab(&answer, &penalty.root) * lambdas[index].sqrt();
+                    let answer = fast_abt(&root, &self.penalized(index));
+                    let taken = fast_ab(&answer, &penalty.root) * self.strengths[index].sqrt();
                     let mut columns = influence.slice_mut(s![.., penalty.col_range.clone()]);
                     columns -= &taken;
                 }
