@@ -113,6 +113,32 @@ struct CoordinatePenalty {
 struct Conditional {
     y: Array1<f64>,
     value: f64,
+    /// The Hessian of `F` there, over all coordinates.
+    hessian: Array2<f64>,
+}
+
+/// Where the search for a [`Conditional`] begins. A Hessian from near by serves until the end of the
+/// search, which always takes its own.
+struct Start {
+    y: Array1<f64>,
+    hessian: Array2<f64>,
+    /// Whether `hessian` is that at `y`.
+    own: bool,
+}
+
+impl Start {
+    fn at(point: &Conditional) -> Self {
+        Self { y: point.y.clone(), hessian: point.hessian.clone(), own: true }
+    }
+
+    /// The point that has gone `part` of the way from `low` to `high`.
+    fn between(low: &Conditional, high: &Conditional, part: f64) -> Self {
+        Self {
+            y: &low.y * (1.0 - part) + &high.y * part,
+            hessian: &low.hessian * (1.0 - part) + &high.hessian * part,
+            own: false,
+        }
+    }
 }
 
 /// How the held coordinates move with the log strengths: one vector per strength, one per pair.
@@ -212,25 +238,16 @@ impl<'t> Objective<'t> {
         value.is_finite().then(|| (value, fast_atv(&self.design, &scores) + &self.pull + bent))
     }
 
-    /// The Hessian of `F` over the coordinates from `held` on.
-    fn hessian(&self, weights: &Array1<f64>, held: usize) -> Array2<f64> {
-        let design = self.design.slice(s![.., held..]);
-        fast_xt_diag_x_with_parallelism(&design, weights, Par::Seq)
-            + self.bend.slice(s![held.., held..])
+    /// The Hessian of `F` at `y`.
+    fn hessian(&self, y: &Array1<f64>) -> Option<Array2<f64>> {
+        let [weights, ..] = self.rows.curvature(&self.predictor(y))?;
+        Some(fast_xt_diag_x_with_parallelism(&self.design, &weights, Par::Seq) + &self.bend)
     }
 
-    fn factor(
-        &self,
-        y: &Array1<f64>,
-        held: usize,
-        tilt: Option<&Tilt>,
-    ) -> Option<FaerCholeskyFactor> {
-        let [weights, ..] = self.rows.curvature(&self.predictor(y))?;
-        let mut hessian = self.hessian(&weights, held);
-        if let Some(tilt) = tilt {
-            hessian[[0, 0]] += tilt.stiffness;
-        }
-        hessian.cholesky(Side::Lower).ok()
+    /// A search that begins at `y`.
+    fn start(&self, y: Array1<f64>) -> Option<Start> {
+        let hessian = self.hessian(&y)?;
+        Some(Start { y, hessian, own: true })
     }
 
     /// `F` and its slope, tilted along the coordinate `held` if there is a tilt.
@@ -246,7 +263,7 @@ impl<'t> Objective<'t> {
         Some((value + tilt.energy(y[held]), slope))
     }
 
-    /// The minimum of `F` over the coordinates from `held` on, by Newton's method from `y`, and
+    /// The minimum of `F` over the coordinates from `held` on, by Newton's method from `start`, and
     /// Laplace's value over them. A factor is used again as long as each step with it leaves a
     /// hundredth of the last gain.
     ///
@@ -254,17 +271,15 @@ impl<'t> Objective<'t> {
     /// `held`, and its value is the `Ψ` of [`Line`].
     fn follow(
         &self,
-        mut y: Array1<f64>,
+        start: Start,
         held: usize,
         tilt: Option<&Tilt>,
     ) -> Option<Conditional> {
         const MOST: usize = 200;
+        let Start { mut y, mut hessian, own: mut fresh } = start;
         let (mut value, mut slope) = self.tilted(&y, held, tilt)?;
-        if held == self.size() {
-            return Some(Conditional { y, value });
-        }
-        let mut factor = self.factor(&y, held, tilt)?;
-        let (mut fresh, mut last, mut last_fresh) = (true, f64::INFINITY, f64::INFINITY);
+        let mut factor = factor_from(&hessian, held, tilt)?;
+        let (mut last, mut last_fresh) = (f64::INFINITY, f64::INFINITY);
         for _ in 0..MOST {
             let rest = slope.slice(s![held..]).to_owned();
             let step = factor.solvevec(&rest);
@@ -273,7 +288,8 @@ impl<'t> Objective<'t> {
                 return None;
             }
             if !fresh && (gain <= SETTLED || gain > 0.01 * last) {
-                factor = self.factor(&y, held, tilt)?;
+                hessian = self.hessian(&y)?;
+                factor = factor_from(&hessian, held, tilt)?;
                 fresh = true;
                 continue;
             }
@@ -283,7 +299,7 @@ impl<'t> Objective<'t> {
                 if let Some(tilt) = tilt {
                     value -= tilt.energy(y[held]) + 0.5 * first_variance(&factor).ln();
                 }
-                return Some(Conditional { y, value });
+                return Some(Conditional { y, value, hessian });
             }
             if fresh {
                 last_fresh = gain;
@@ -341,9 +357,9 @@ impl<'t> Objective<'t> {
         let (size, count) = (self.size(), self.penalties.len());
         let free = held + usize::from(line.is_some());
         let y = &point.y;
-        let [w, c, d] = self.rows.curvature(&self.predictor(y))?;
+        let [_, c, d] = self.rows.curvature(&self.predictor(y))?;
         let (_, slope) = self.value_and_slope(y)?;
-        let hessian = self.hessian(&w, 0);
+        let hessian = &point.hessian;
         let rest = self.design.slice(s![.., free..]);
         let factor = if free < size {
             Some(hessian.slice(s![free.., free..]).cholesky(Side::Lower).ok()?)
@@ -379,7 +395,7 @@ impl<'t> Objective<'t> {
         let predicted_along = along.as_ref().map(|along| fast_av(&self.design, along));
         let mut leverages = match &covariance {
             Some(covariance) => (&rest.dot(covariance) * &rest).sum_axis(Axis(1)) * 0.5,
-            None => Array1::zeros(w.len()),
+            None => Array1::zeros(c.len()),
         };
         if let Some(predicted) = &predicted_along {
             leverages += &(predicted * predicted);
@@ -508,13 +524,13 @@ impl<'t> Objective<'t> {
 
     /// The minimum of `F`.
     pub(super) fn mode(&self) -> Option<Array1<f64>> {
-        self.follow(Array1::zeros(self.size()), 0, None).map(|point| point.y)
+        self.follow(self.start(Array1::zeros(self.size()))?, 0, None).map(|point| point.y)
     }
 
     /// The rows at `y` in coordinates where the Hessian there is one.
     pub(super) fn whitened(&self, y: &Array1<f64>) -> Option<Whitened> {
-        let [weights, c, d] = self.rows.curvature(&self.predictor(y))?;
-        let root = self.hessian(&weights, 0).cholesky(Side::Lower).ok()?.lower_triangular();
+        let [_, c, d] = self.rows.curvature(&self.predictor(y))?;
+        let root = self.hessian(y)?.cholesky(Side::Lower).ok()?.lower_triangular();
         let rows = forward_substitution_lower_matrix(&root, self.design.t()).reversed_axes();
         Some(Whitened { rows, root, c, d })
     }
@@ -534,10 +550,10 @@ impl<'t> Objective<'t> {
         };
         let mut terms = Derived::zero(strengths, second);
         let (mut error, mut positions) = (0.0, 0);
-        let mut start = Array1::zeros(size);
+        let mut start = self.start(Array1::zeros(size));
         for k in 0..count {
             let missing = || SkewnessRefusal::NoConditionalMode { direction: k };
-            let center = self.follow(start, k, None).ok_or_else(missing)?;
+            let center = start.and_then(|start| self.follow(start, k, None)).ok_or_else(missing)?;
             let (before, _) =
                 self.derive(&center, k, None, &motion, second).ok_or_else(missing)?;
             let line = Line::through(self, &center, k).ok_or_else(missing)?;
@@ -553,7 +569,7 @@ impl<'t> Objective<'t> {
             terms.add(-1.0, &before);
             error += rule.error;
             positions += rule.points.len();
-            start = rule.at_mean(k);
+            start = Some(rule.at_mean(k));
         }
         Ok(Correction { terms, error, positions })
     }
@@ -619,7 +635,7 @@ struct LineRule {
 
 impl<'o, 't> Line<'o, 't> {
     fn through(objective: &'o Objective<'t>, center: &'o Conditional, k: usize) -> Option<Self> {
-        let variance = first_variance(&objective.factor(&center.y, k, None)?);
+        let variance = first_variance(&factor_from(&center.hessian, k, None)?);
         (variance > 0.0).then(|| Self { objective, center, k, unit: variance.sqrt() })
     }
 
@@ -629,7 +645,7 @@ impl<'o, 't> Line<'o, 't> {
 
     /// The position at the argument `a` of the rule, searched from `start`, and `ln` of its density
     /// in `a`.
-    fn position(&self, a: f64, start: Array1<f64>) -> Option<(f64, Conditional)> {
+    fn position(&self, a: f64, start: Start) -> Option<(f64, Conditional)> {
         let tilt = Tilt {
             stiffness: self.stiffness(),
             center: self.center.y[self.k],
@@ -648,13 +664,13 @@ impl<'o, 't> Line<'o, 't> {
         // finest step.
         let finest = 0.5_f64.powi(FINEST as i32);
         let stride = 1_i64 << (FINEST - 1);
-        let middle = self.position(0.0, self.center.y.clone())?;
+        let middle = self.position(0.0, Start::at(self.center))?;
         let side = |sign: i64| -> Option<Vec<(i64, f64, Conditional)>> {
             let mut highest = middle.0;
             let mut out: Vec<(i64, f64, Conditional)> = Vec::new();
             for step in 1.. {
                 let number = sign * step * stride;
-                let start = out.last().map_or(&self.center.y, |(.., point)| &point.y).clone();
+                let start = Start::at(out.last().map_or(self.center, |(.., point)| point));
                 let (density, point) = self.position(number as f64 * finest, start)?;
                 out.push((number, density, point));
                 highest = highest.max(density);
@@ -680,7 +696,7 @@ impl<'o, 't> Line<'o, 't> {
                     let number = (pair[0].0 + pair[1].0) / 2;
                     // The middle of two neighbours is in the range, which is convex, and right to
                     // second order.
-                    let start = (&pair[0].2.y + &pair[1].2.y) * 0.5;
+                    let start = Start::between(&pair[0].2, &pair[1].2, 0.5);
                     let (density, point) = self.position(number as f64 * finest, start)?;
                     Some((number, density, point))
                 })
@@ -768,15 +784,28 @@ impl LineRule {
     }
 
     /// Where the search for the next center starts: between the two positions beside the mean.
-    fn at_mean(&self, k: usize) -> Array1<f64> {
+    fn at_mean(&self, k: usize) -> Start {
         let above = self.points.partition_point(|(_, point)| point.y[k] < self.mean);
         let above = above.clamp(1, self.points.len() - 1);
-        let [low, high] = [above - 1, above].map(|i| &self.points[i].1.y);
-        let part = (self.mean - low[k]) / (high[k] - low[k]);
-        let mut out = low * (1.0 - part) + high * part;
-        out[k] = self.mean;
+        let [low, high] = [above - 1, above].map(|i| &self.points[i].1);
+        let part = (self.mean - low.y[k]) / (high.y[k] - low.y[k]);
+        let mut out = Start::between(low, high, part);
+        out.y[k] = self.mean;
         out
     }
+}
+
+/// The factor of `hessian` over the coordinates from `held` on, tilted along the first of them.
+fn factor_from(
+    hessian: &Array2<f64>,
+    held: usize,
+    tilt: Option<&Tilt>,
+) -> Option<FaerCholeskyFactor> {
+    let mut rest = hessian.slice(s![held.., held..]).to_owned();
+    if let Some(tilt) = tilt {
+        rest[[0, 0]] += tilt.stiffness;
+    }
+    rest.cholesky(Side::Lower).ok()
 }
 
 /// The first entry on the diagonal of the inverse.
@@ -988,7 +1017,8 @@ mod tests {
             let frame = Array2::eye(5);
             let objective = Objective::new(&rows, x.dot(&start), x, &frame, &start, strengths);
             let motion = Motion { first: vec![Array1::zeros(5); 2], second: vec![Array1::zeros(5); 4] };
-            let mode = objective.follow(Array1::zeros(5), 0, None).expect("the mode");
+            let start = objective.start(Array1::zeros(5)).expect("a Hessian");
+            let mode = objective.follow(start, 0, None).expect("the mode");
             let (mut total, _) = objective.derive(&mode, 0, None, &motion, second).expect("Laplace");
             // Each ridge has rank two.
             total.value -= rho[0] + rho[1];
