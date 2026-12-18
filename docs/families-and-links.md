@@ -165,7 +165,6 @@ For a binomial response, the link can be estimated from the data:
 | --- | --- |
 | `flexible(logit)` | A smooth correction to a base link (`logit`, `probit`, `cloglog`). |
 | `blended(logit, cloglog)` | A mixture of links. |
-| `sas` | Skewness and tail weight, starting from probit. |
 | `beta-logistic` | Skewness and tail weight, starting from logit. |
 
 ```python
@@ -173,7 +172,6 @@ fit(event.astype(float), link="flexible(logit)")
 ```
 
 Learned shapes are visible only when fitted probabilities get close to 0 or 1.
-With probabilities near one half, `sas` may fail to converge; use `logit`.
 
 **The fitted link never falls.** The correction is added to the linear
 predictor and is fitted together with the coefficients. It has no constant

@@ -358,13 +358,13 @@ impl Motion {
     pub(crate) fn new<'a>(
         designs: Vec<PsiDesignMap>,
         coefficients: impl IntoIterator<Item = ArrayView1<'a, f64>>,
-    ) -> Result<Self, String> {
-        let values = applied(&designs, coefficients)?;
-        Ok(Self { designs, values })
+    ) -> Self {
+        let values = applied(&designs, coefficients);
+        Self { designs, values }
     }
 
     /// `X_a u`.
-    fn along(&self, channels: &Channels, u: &Array1<f64>) -> Result<Vec<Array1<f64>>, String> {
+    fn along(&self, channels: &Channels, u: &Array1<f64>) -> Vec<Array1<f64>> {
         let ranges = channels.ranges.iter();
         applied(&self.designs, ranges.map(|range| u.slice(s![range.clone()])))
     }
@@ -373,13 +373,12 @@ impl Motion {
 fn applied<'a>(
     designs: &[PsiDesignMap],
     coefficients: impl IntoIterator<Item = ArrayView1<'a, f64>>,
-) -> Result<Vec<Array1<f64>>, String> {
+) -> Vec<Array1<f64>> {
     designs
         .iter()
         .zip(coefficients)
         .map(|(map, coefficients)| map.forward_mul(coefficients))
-        .collect::<Result<_, _>>()
-        .map_err(|error| error.to_string())
+        .collect()
 }
 
 /// What one row adds to the value, the score and the Hessian. Design factor 0
@@ -478,10 +477,7 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
             for (slot, map) in moved.iter_mut().zip(&motion.designs) {
                 *slot = match map {
                     PsiDesignMap::Zero { .. } => None,
-                    PsiDesignMap::Dense { matrix } => {
-                        Some(matrix.slice(s![rows.clone(), ..]).into())
-                    }
-                    PsiDesignMap::First { .. } | PsiDesignMap::Second { .. } => Some(
+                    PsiDesignMap::Operator { .. } => Some(
                         map.row_chunk(rows.clone())
                             .map_err(|error| error.to_string())?
                             .into(),
@@ -550,14 +546,12 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
     Ok((pairwise_sum(&values), score, hessian))
 }
 
-/// `V_a`, `s_a` and `H_a`. A design that moves through an implicit operator
-/// gets `H_a` as an operator too, so its derivative is never formed as a matrix.
+/// `V_a`, `s_a` and `H_a`, which is an operator as the designs' derivatives are.
 pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
     channels: &Channels,
     a: &Motion,
     rows: &[R],
 ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-    const PAIRS: [(usize, usize); 2] = [FIXED_PAIR, (1, 0)];
     let row_terms = |i: usize| {
         let row = &rows[i];
         let (gradient, hessian) = row.gradient_hessian();
@@ -568,21 +562,6 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
             curvature: [row.curvature(&[&z])?, row.straight(&[]).unwrap_or(hessian)],
         })
     };
-    let implicit = a
-        .designs
-        .iter()
-        .any(|map| matches!(map, PsiDesignMap::First { .. }));
-    if !implicit {
-        let (objective_psi, score_psi, hessian_psi) =
-            assemble(channels, &[a], PAIRS, row_terms)?;
-        return Ok(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi,
-            hessian_psi_operator: None,
-        });
-    }
-
     let n = channels.designs[0].matrix().nrows();
     let total = channels.coefficient_count();
     let count = channels.designs.len();
@@ -624,18 +603,10 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
         score_c += &channels.designs[c].transpose_times(&scores[0][c]);
         let action = match a.designs.get(c) {
             Some(map) => {
-                score_c += &map
-                    .as_linear_map_ref()
-                    .transpose_mul(scores[1][c].view());
+                score_c += &map.transpose_mul(scores[1][c].view());
                 match map {
-                    PsiDesignMap::First { action } => Some(action.clone()),
+                    PsiDesignMap::Operator { action } => Some(action.clone()),
                     PsiDesignMap::Zero { .. } => None,
-                    PsiDesignMap::Dense { .. } | PsiDesignMap::Second { .. } => {
-                        return Err(GamlssError::UnsupportedConfiguration {
-                            reason: "one ψ moves an implicit and a dense design".to_string(),
-                        }
-                        .into());
-                    }
                 }
             }
             None => None,
@@ -723,7 +694,7 @@ pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K> + Sync>(
     rows: &[R],
 ) -> Result<Array2<f64>, String> {
     let w = channels.along(u)?;
-    let moved = a.along(channels, u)?;
+    let moved = a.along(channels, u);
     let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
         let row = &rows[i];
         let w_i = channels.at(&w, i);
@@ -751,7 +722,7 @@ pub(crate) fn hessian_second_drift<const K: usize, R: ChannelRow<K> + Sync>(
     rows: &[R],
 ) -> Result<Array2<f64>, String> {
     let (along_u, along_v) = (channels.along(u)?, channels.along(v)?);
-    let (moved_u, moved_v) = (a.along(channels, u)?, a.along(channels, v)?);
+    let (moved_u, moved_v) = (a.along(channels, u), a.along(channels, v));
     let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
         let row = &rows[i];
         let [z, w_u, w_v, m_u, m_v] =
@@ -780,9 +751,9 @@ pub(crate) fn second_order_drift<const K: usize, R: ChannelRow<K> + Sync>(
     rows: &[R],
 ) -> Result<Array2<f64>, String> {
     let w = channels.along(u)?;
-    let moved_a = a.along(channels, u)?;
-    let moved_b = b.along(channels, u)?;
-    let moved_ab = ab.along(channels, u)?;
+    let moved_a = a.along(channels, u);
+    let moved_b = b.along(channels, u);
+    let moved_ab = ab.along(channels, u);
     let (_, _, hessian) =
         assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, |i| {
             let row = &rows[i];

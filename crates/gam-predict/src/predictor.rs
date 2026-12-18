@@ -771,14 +771,14 @@ mod tests {
 
     #[test]
     fn an_adaptive_link_without_its_fitted_state_is_refused() {
-        let state = gam_solve::mixture_link::sas_link_state_from_raw(0.7, -0.4).expect("a state");
-        let family = LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(state));
+        let state = gam_problem::BetaLogisticState { epsilon: 0.7, log_delta: -0.4 };
+        let family = LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::BetaLogistic(state));
         let mut fit = mean_fit(array![0.0], array![[0.25]]);
         let served = |fit: &UnifiedFitResult| {
             predict(array![[1.0]], &family, fit, None, RowTerms::default())
         };
-        assert!(refusal(served(&fit)).contains("SAS"));
-        fit.fitted_link = FittedLinkState::Sas {
+        assert!(refusal(served(&fit)).contains("beta-logistic"));
+        fit.fitted_link = FittedLinkState::BetaLogistic {
             state,
             covariance: None,
         };

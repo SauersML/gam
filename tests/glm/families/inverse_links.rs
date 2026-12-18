@@ -10,16 +10,13 @@ use gam::families::survival::lognormal_kernel::latent_cloglog_jet5;
 use gam::inference::quadrature::{
     QuadratureContext, integrated_family_moments_jet, integrated_inverse_link_mean_and_derivative,
 };
-use gam::mixture_link::{
-    inverse_link_mu_d1_for_inverse_link, sas_link_state_from_raw, sas_log_delta_domain_bound,
-    state_from_beta_logisticspec, state_from_sasspec, state_fromspec,
-};
+use gam::mixture_link::{inverse_link_mu_d1_for_inverse_link, state_fromspec};
 use gam::pirls::update_glmvectors_by_family;
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::{
-    GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent,
-    LinkFunction, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
+    BetaLogisticState, GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodSpec,
+    LinkComponent, LinkFunction, MixtureLinkSpec, ResponseFamily, StandardLink,
 };
 use gam_math::special::logistic;
 use ndarray::{Array1, array};
@@ -225,9 +222,9 @@ fn integrated_family_moments_jet_matches_lognormal_mean_for_poisson_log_link() {
 
 #[test]
 fn links_with_a_parameter_are_distribution_functions() {
-    let sas = sas_link_state_from_raw(0.7, 2.0).expect("a link");
+    let shape = BetaLogisticState { epsilon: 0.7, log_delta: 2.0 };
     let latent = LatentCLogLogState::new(1.0).expect("a link");
-    for link in [InverseLink::Sas(sas), InverseLink::LatentCLogLog(latent)] {
+    for link in [InverseLink::BetaLogistic(shape), InverseLink::LatentCLogLog(latent)] {
         let mean = |eta: f64| inverse_link_mu_d1_for_inverse_link(&link, eta).expect("a mean").0;
         let p: Vec<f64> = (-500..=500).map(|i| mean(0.08 * f64::from(i))).collect();
         assert!(p.windows(2).all(|pair| pair[0] <= pair[1] + 1e-15), "{link:?} falls: {p:?}");
@@ -253,14 +250,4 @@ fn a_blend_has_weights_that_sum_to_one_and_a_named_link() {
     let error = blend(&[LinkComponent::Cauchit, LinkComponent::LogLog], array![0.0]);
     let error = error.expect_err("no named link").to_ascii_lowercase();
     assert!(error.contains("cauchit") || error.contains("loglog"), "{error}");
-}
-
-#[test]
-fn the_exponent_of_a_link_is_bounded() {
-    let far = SasLinkSpec { initial_epsilon: 0.3, initial_log_delta: 100.0 };
-    let most = sas_log_delta_domain_bound().exp();
-    for link in [state_from_sasspec(far), state_from_beta_logisticspec(far)] {
-        let delta = link.expect("a link").delta;
-        assert!((delta - most).abs() <= 1e-12, "{delta} is not {most}");
-    }
 }

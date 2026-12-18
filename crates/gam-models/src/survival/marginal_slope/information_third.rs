@@ -227,7 +227,6 @@ impl SurvivalMarginalSlopeFamily {
             p_psi,
             0..self.n,
             label,
-            &gam_runtime::resource::ResourcePolicy::default_library(),
         )
         .map_err(|error| error.to_string())?;
         Ok(Some((block, map)))
@@ -299,12 +298,10 @@ impl SurvivalMarginalSlopeFamily {
         let map = crate::custom_family::resolve_custom_family_x_psi_psi_map(
             &derivative_blocks[block_i][local_i],
             &derivative_blocks[block_j][local_j],
-            local_j,
             self.n,
             p_psi,
             0..self.n,
             label,
-            &gam_runtime::resource::ResourcePolicy::default_library(),
         )
         .map_err(|error| error.to_string())?;
         Ok(Some((axis_i, axis_j, Some((block_i, map)))))

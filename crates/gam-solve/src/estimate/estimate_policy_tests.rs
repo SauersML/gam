@@ -272,17 +272,17 @@ fn a_smooth_separates_by_its_linear_part_only() {
 /// is estimated has no such prior, and its separation stays a refusal (#2654).
 #[test]
 fn separation_arms_the_jeffreys_prior_before_any_solve_3129() {
-    let sas = SasLinkSpec { initial_epsilon: 0.0, initial_log_delta: 0.0 };
-    let shaped = InverseLink::Sas(state_from_sasspec(sas).expect("a SAS link"));
+    let logit = BetaLogisticState::default();
+    let shaped = InverseLink::BetaLogistic(logit);
     let (y, ones) = (array![0.0_f64, 0.0, 1.0, 1.0], Array1::<f64>::ones(4));
     let separated = array![[1.0_f64, -2.0], [1.0, -1.0], [1.0, 1.0], [1.0, 2.0]];
     let overlapping = array![[1.0_f64, -2.0], [1.0, 1.0], [1.0, -1.0], [1.0, 2.0]];
-    let decide = |link: InverseLink, sas_link: Option<SasLinkSpec>, x: &Array2<f64>| {
+    let decide = |link: InverseLink, beta_logistic: Option<BetaLogisticState>, x: &Array2<f64>| {
         let options = ExternalOptimOptions {
             family: LikelihoodSpec::new(ResponseFamily::Binomial, link),
             fit: FitOptions {
-                optimize_sas: sas_link.is_some(),
-                sas_link,
+                optimize_beta_logistic: beta_logistic.is_some(),
+                beta_logistic,
                 compute_inference: false,
                 ..FitOptions::default()
             },
@@ -305,7 +305,7 @@ fn separation_arms_the_jeffreys_prior_before_any_solve_3129() {
         let (evidence, armed) = decide(InverseLink::Standard(link), None, &overlapping);
         assert!(matches!(evidence, Ok(None)) && !armed, "{link:?}: {evidence:?}");
     }
-    let (refusal, armed) = decide(shaped, Some(sas), &separated);
+    let (refusal, armed) = decide(shaped, Some(logit), &separated);
     let named = matches!(
         refusal,
         Err(EstimationError::PrefitPerfectSeparationDetected { column_index: 1, .. })

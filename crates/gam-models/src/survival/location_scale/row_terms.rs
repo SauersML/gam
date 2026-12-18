@@ -193,7 +193,7 @@ impl LinkLog {
             format!("inverse-link shape partials failed at eta={eta}: {error}")
         };
         let moved = match link.param_partials(eta).map_err(failed)? {
-            Some(LinkParamPartials::Sas(partials)) => {
+            Some(LinkParamPartials::BetaLogistic(partials)) => {
                 vec![partials.djet_depsilon, partials.djet_dlog_delta]
             }
             Some(LinkParamPartials::Mixture(partials)) => partials.djet_drho,

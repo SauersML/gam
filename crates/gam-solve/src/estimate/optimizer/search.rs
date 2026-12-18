@@ -41,7 +41,7 @@ impl SearchProblem<'_> {
         let domain = &self.domain;
         let tail = shape.map_or(0, ShapeSearch::dim);
         let (lower, upper) = shape.map_or_else(Default::default, |shape| {
-            shape.bounds(self.cfg.link_function())
+            shape.bounds()
         });
         let limits = |of_rho: &[bool]| [of_rho, &vec![false; tail]].concat();
         OuterProblem::new(domain.lower.len() + tail)
@@ -333,8 +333,8 @@ fn seed_inner_beta(
 /// the link state stores them through its smooth bounds.
 pub(super) enum ShapeSearch {
     Mixture(MixtureLinkSpec),
-    /// `(ε, ln δ)` of a sinh-arcsinh or beta-logistic link.
-    Sas(SasLinkSpec),
+    /// `(ε, ln δ)` of a beta-logistic link.
+    BetaLogistic(BetaLogisticState),
     /// `(ln(σ/s₀), ln ν)` at the response's own scale `s₀`
     /// ([`pirls::student_t_reference_scale`]). The shift leaves every
     /// derivative in `ln σ` alone and makes the coordinate, its box and its zero
@@ -349,7 +349,7 @@ impl ShapeSearch {
     /// The shape `opts` asks this fit to search, if any.
     pub(super) fn of(
         opts: &ExternalOptimOptions,
-        sas_link: Option<SasLinkSpec>,
+        beta_logistic: Option<BetaLogisticState>,
         cfg: &RemlConfig,
         y: ArrayView1<'_, f64>,
         offset: ArrayView1<'_, f64>,
@@ -360,11 +360,11 @@ impl ShapeSearch {
             .mixture_link
             .clone()
             .filter(|spec| opts.fit.optimize_mixture && !spec.initial_rho.is_empty());
-        let sas = sas_link.filter(|_| opts.fit.optimize_sas);
+        let beta_logistic = beta_logistic.filter(|_| opts.fit.optimize_beta_logistic);
         Ok(if let Some(spec) = mixture {
             Some(Self::Mixture(spec))
-        } else if let Some(spec) = sas {
-            Some(Self::Sas(spec))
+        } else if let Some(state) = beta_logistic {
+            Some(Self::BetaLogistic(state))
         } else if cfg.likelihood.student_t_parameters().is_some() {
             Some(Self::StudentT(pirls::student_t_reference_scale(
                 y, offset, w,
@@ -391,7 +391,7 @@ impl ShapeSearch {
     fn dim(&self) -> usize {
         match self {
             Self::Mixture(spec) => spec.initial_rho.len(),
-            Self::Sas(_) | Self::StudentT(_) => 2,
+            Self::BetaLogistic(_) | Self::StudentT(_) => 2,
             Self::NegativeBinomial(_) => 1,
         }
     }
@@ -399,31 +399,24 @@ impl ShapeSearch {
     pub(super) fn start(&self) -> Vec<f64> {
         match self {
             Self::Mixture(spec) => spec.initial_rho.to_vec(),
-            Self::Sas(spec) => vec![spec.initial_epsilon, spec.initial_log_delta],
+            Self::BetaLogistic(state) => vec![state.epsilon, state.log_delta],
             Self::StudentT(_) => vec![0.0, 0.0],
             Self::NegativeBinomial(_) => vec![0.0],
         }
     }
 
     /// Each is a log-scale or shape coordinate with no penalty spectrum, so it
-    /// takes the precision box (#2902, #4482), except that sinh-arcsinh's
-    /// `ln δ` passes a smooth bound and stops moving at the edge of its support.
-    fn bounds(&self, link: LinkFunction) -> (Vec<f64>, Vec<f64>) {
+    /// takes the precision box (#2902, #4482).
+    fn bounds(&self) -> (Vec<f64>, Vec<f64>) {
         let (lower, upper) = precision_box();
-        let mut bounds = (vec![lower; self.dim()], vec![upper; self.dim()]);
-        if matches!(self, Self::Sas(_)) && !matches!(link, LinkFunction::BetaLogistic) {
-            (bounds.0[1], bounds.1[1]) = crate::mixture_link::smooth_bound_support(
-                crate::mixture_link::sas_log_delta_domain_bound(),
-            );
-        }
-        bounds
+        (vec![lower; self.dim()], vec![upper; self.dim()])
     }
 
     fn context(&self) -> &'static str {
         match self {
             Self::StudentT(_) => "Student-t scale and degrees of freedom",
             Self::NegativeBinomial(_) => "negative-binomial overdispersion",
-            Self::Mixture(_) | Self::Sas(_) => "mixture/SAS flexible link",
+            Self::Mixture(_) | Self::BetaLogistic(_) => "shape of the link",
         }
     }
 
@@ -435,8 +428,8 @@ impl ShapeSearch {
     ) -> Result<RemlConfig, EstimationError> {
         let mut cfg = cfg.clone();
         let family_link = cfg.link_function();
-        let link = |mixture: Option<&MixtureLinkSpec>, sas: Option<SasLinkSpec>| {
-            resolved_external_inverse_link(family_link, None, mixture, sas)
+        let link = |mixture: Option<&MixtureLinkSpec>, shape: Option<BetaLogisticState>| {
+            resolved_external_inverse_link(family_link, None, mixture, shape)
         };
         match self {
             Self::Mixture(spec) => {
@@ -446,14 +439,9 @@ impl ShapeSearch {
                 };
                 cfg.link_kind = link(Some(&spec), None)?;
             }
-            Self::Sas(_) => {
-                cfg.link_kind = link(
-                    None,
-                    Some(SasLinkSpec {
-                        initial_epsilon: at[0],
-                        initial_log_delta: at[1],
-                    }),
-                )?;
+            Self::BetaLogistic(_) => {
+                let shape = BetaLogisticState { epsilon: at[0], log_delta: at[1] };
+                cfg.link_kind = link(None, Some(shape))?;
             }
             Self::StudentT(reference) => {
                 cfg.likelihood = cfg
@@ -472,7 +460,7 @@ impl ShapeSearch {
 pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
     state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
-        cfg.link_kind.sas_state().copied(),
+        cfg.link_kind.beta_logistic_state().copied(),
     );
     state.set_likelihood_parameters(&cfg.likelihood);
 }
@@ -711,28 +699,27 @@ mod certified_shape_tests {
             let t = 2.0 * (i as f64 + 0.5) / n as f64 - 1.0;
             [1.0, 2.0 * t, (5.0 * t).sin()][j]
         });
-        let link = |epsilon: f64, log_delta: f64| SasLinkSpec {
-            initial_epsilon: epsilon,
-            initial_log_delta: log_delta,
-        };
-        let truth = state_from_sasspec(link(0.3, -0.25)).expect("a valid shape");
+        let truth = BetaLogisticState { epsilon: 0.3, log_delta: -0.25 };
         let y = x.dot(&array![-0.2, 1.1, 0.5]).mapv(|eta| {
-            let mean = crate::mixture_link::sas_inverse_link_jet(eta, truth.epsilon, truth.log_delta)
-                .expect("a finite predictor")
-                .mu;
+            let mean = crate::mixture_link::beta_logistic_inverse_link_jet(
+                eta,
+                truth.log_delta,
+                truth.epsilon,
+            )
+            .mu;
             (trials * mean).round() / trials
         });
         let w = Array1::from_elem(n, trials);
         let offset = Array1::zeros(n);
         let penalties = || vec![BlockwisePenalty::new(1..3, Array2::eye(2))];
-        let options = |start: SasLinkSpec, optimize_sas: bool| ExternalOptimOptions {
+        let options = |start: BetaLogisticState, optimize_beta_logistic: bool| ExternalOptimOptions {
             family: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
-                InverseLink::Sas(state_from_sasspec(start).expect("a valid start")),
+                InverseLink::BetaLogistic(start),
             ),
             fit: FitOptions {
-                sas_link: Some(start),
-                optimize_sas,
+                beta_logistic: Some(start),
+                optimize_beta_logistic,
                 compute_inference: false,
                 max_iter: 200,
                 tol: 1e-8,
@@ -747,11 +734,11 @@ mod certified_shape_tests {
             offset.view(),
             penalties(),
             None,
-            &options(link(0.0, 0.0), true),
+            &options(BetaLogisticState::default(), true),
         )
         .expect("a certified fit");
-        let FittedLinkState::Sas { state, .. } = fit.fitted_link else {
-            panic!("a sinh-arcsinh fit reports its link");
+        let FittedLinkState::BetaLogistic { state, .. } = fit.fitted_link else {
+            panic!("a beta-logistic fit reports its link");
         };
         let at_reported_shape = crate::estimate::evaluate_externalcost(
             y.view(),
@@ -759,7 +746,7 @@ mod certified_shape_tests {
             x,
             offset.view(),
             &penalties(),
-            &options(link(state.epsilon, state.log_delta), false),
+            &options(state, false),
             &fit.log_lambdas,
         )
         .expect("the criterion at the reported point");

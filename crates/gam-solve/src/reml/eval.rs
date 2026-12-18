@@ -67,16 +67,8 @@ impl<'a> RemlState<'a> {
     /// suppressed has none, and is an error here.
     pub(crate) fn compute_lamlhessian(&self, rho: &Array1<f64>) -> Result<Array2<f64>, EstimationError> {
         let bundle = self.obtain_outer_eval_bundle(rho)?;
-        self.compute_lamlhessian_from_bundle(rho, &bundle)
-    }
-
-    pub(super) fn compute_lamlhessian_from_bundle(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-    ) -> Result<Array2<f64>, EstimationError> {
         let mode = super::reml_outer_engine::EvalMode::ValueGradientHessian;
-        let result = self.evaluate_unified(rho, bundle, mode)?;
+        let result = self.evaluate_unified(rho, &bundle, mode)?;
         result
             .hessian
             .ok_or_else(|| {

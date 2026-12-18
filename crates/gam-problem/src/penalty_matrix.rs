@@ -361,6 +361,33 @@ impl From<Array2<f64>> for PenaltyPsiDerivative {
     }
 }
 
+/// A derivative of one penalty over all coefficients of its block, in the form its builder has.
+#[derive(Clone, Debug)]
+pub enum PenaltyRate {
+    Whole(PenaltyPsiDerivative),
+    /// `left ⊗ right`, the derivative of a tensor penalty of which one factor moves. A block has
+    /// one for every pair of its axes, so the product is formed only where it is used.
+    Kronecker {
+        left: Arc<Array2<f64>>,
+        right: Arc<Array2<f64>>,
+    },
+}
+
+impl From<PenaltyPsiDerivative> for PenaltyRate {
+    fn from(derivative: PenaltyPsiDerivative) -> Self {
+        Self::Whole(derivative)
+    }
+}
+
+impl PenaltyRate {
+    pub fn whole(&self) -> PenaltyPsiDerivative {
+        match self {
+            Self::Whole(derivative) => derivative.clone(),
+            Self::Kronecker { left, right } => kronecker_product(left, right).into(),
+        }
+    }
+}
+
 impl PenaltyPsiDerivative {
     fn mapped(
         &self,

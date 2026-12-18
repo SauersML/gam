@@ -15,7 +15,6 @@ use crate::gamlss::{
 };
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    SavedLatentZNormalization,
     SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
@@ -35,7 +34,7 @@ use gam_problem::types::{
 };
 use gam_solve::estimate::{
     FittedLinkState, UnifiedFitResult, saved_latent_cloglog_state_from_fit,
-    saved_mixture_state_from_fit, saved_sas_state_from_fit,
+    saved_mixture_state_from_fit, saved_beta_logistic_state_from_fit,
 };
 use gam_terms::inference::formula_dsl::{
     parse_formula, parse_surv_interval_response, parse_surv_response,
@@ -160,7 +159,6 @@ fn fitted_inverse_link(state: &FittedLinkState) -> Option<InverseLink> {
         FittedLinkState::Standard(Some(link)) => Some(InverseLink::Standard(*link)),
         FittedLinkState::Standard(None) => None,
         FittedLinkState::LatentCLogLog { state } => Some(InverseLink::LatentCLogLog(*state)),
-        FittedLinkState::Sas { state, .. } => Some(InverseLink::Sas(*state)),
         FittedLinkState::BetaLogistic { state, .. } => Some(InverseLink::BetaLogistic(*state)),
         FittedLinkState::Mixture { state, .. } => Some(InverseLink::Mixture(state.clone())),
     }
@@ -494,7 +492,7 @@ pub fn assemble_standard_payload(
             link: StandardLink::try_from(family.link_function()).ok(),
             latent_cloglog_state,
             mixture_state: saved_mixture_state_from_fit(&fit),
-            sas_state: saved_sas_state_from_fit(&fit),
+            beta_logistic_state: saved_beta_logistic_state_from_fit(&fit),
         },
         family_label,
     );
@@ -531,7 +529,7 @@ pub fn assemble_residual_cascade_payload(
             link: None,
             latent_cloglog_state: None,
             mixture_state: None,
-            sas_state: None,
+            beta_logistic_state: None,
         },
         "gaussian".to_string(),
     );
@@ -615,10 +613,7 @@ pub(crate) fn payload_for_bernoulli_marginal_slope(
     let mut payload = new_payload(formula, family, label, result.fit, dataset, fit_config);
     payload.slope_formula = Some(slope_formula);
     payload.z_columns = vec![z_column];
-    payload.latent_z_normalization = Some(SavedLatentZNormalization {
-        mean: result.z_normalization.mean,
-        sd: result.z_normalization.sd,
-    });
+    payload.latent_z_normalization = Some(result.z_normalization);
     payload.latent_measure = Some(result.latent_measure);
     payload.latent_law_consumed = Some(result.latent_law_consumed);
     payload.latent_z_conditional_calibration = result.latent_z_conditional_calibration;
@@ -842,10 +837,7 @@ pub(crate) fn payload_for_survival_marginal_slope(
     }
     payload.slope_time_basis = result.slope_time_basis;
     payload.slope_formula = Some(slope_formula);
-    payload.latent_z_normalization = Some(SavedLatentZNormalization {
-        mean: result.z_normalization.mean,
-        sd: result.z_normalization.sd,
-    });
+    payload.latent_z_normalization = Some(result.z_normalization);
     // The law the rows were integrated against (gam#2923): the standard normal of the closed form,
     // or the declared finite law, with the atoms it was compressed from (gam#2928). The two maps of
     // the score are applied before either.

@@ -1020,12 +1020,6 @@ impl<'a> RemlState<'a> {
         )?;
 
         let root = self.penalized_root(rho, bundle)?;
-        if let Some(penalty) = root.lost_penalty() {
-            crate::bail_invalid_estim!(
-                "penalty {penalty} acts on a direction that nothing else sees, and at its strength \
-                 that direction is below the rounding of the other rows: log|H| cannot count it"
-            );
-        }
         // The Jeffreys remainder reads single directions, so with it the criterion takes the
         // eigenpairs of that factorization.
         let spectral = match bundle.firth_dense_operator {
@@ -1802,7 +1796,7 @@ impl<'a> RemlState<'a> {
         };
         let ext_coords = self.build_link_ext_coords(&columns)?;
 
-        // #1876: the SAS/mixture flexible-link inner β̂ is certified at a finite
+        // #1876: the inner β̂ of a link with a shape is certified at a finite
         // KKT tolerance; the link-parameter gradient is hypersensitive to the
         // remaining residual (`coord.g ~ 1e4`+), so a ~1e-4 β̂ error
         // silently collapses the ε gradient to near-zero and the optimizer

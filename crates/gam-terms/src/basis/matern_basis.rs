@@ -38,10 +38,9 @@ fn matern_row_kernel(
     }
 }
 
-/// What a Matérn build settles before it evaluates a row. The value build and both
-/// ψ-derivative builds take it from here, so their columns agree by construction:
-/// the rank reduction (#755) and the periodic copies decide the column count, and
-/// the transform and the anisotropy are resolved over the surviving centers.
+/// What a Matérn build settles before it evaluates a row: the centers after the rank reduction
+/// (#755), the periodic copies, the transform and the anisotropy. The values and both kinds of
+/// ψ-derivatives take it from here, so their columns agree.
 struct MaternGeometry {
     length_scale: f64,
     /// The surviving centers without their periodic copies, as the metadata keeps them.
@@ -63,23 +62,12 @@ fn matern_geometry(
     })?;
     validate_matern_length_scale(length_scale)?;
     let selected_centers = select_centers_by_strategy(data, &spec.center_strategy)?;
-    // Drop redundant centers when an over-specified `centers=K` exceeds the
-    // Matérn kernel's numerical rank on the data cloud (#755). Reducing the base
-    // (pre-periodic-expansion) center set keeps the stored metadata, the
-    // periodic replication, the identifiability transform, and the penalty all
-    // built from the same full-rank center subset. The contrasts used for the
-    // rank Gram come from the selected centers so anisotropy is honored.
+    // Leave out the centers that the kernel can't tell apart on these data (#755), before the
+    // periodic copies are made, so that all that follows is built from the same centers.
     //
-    // The reduction depends on the realized kernel rank over *this* data cloud,
-    // so it must run exactly once — at the cold (train-time) build that also
-    // builds the identifiability transform over the surviving centers. A
-    // `FrozenTransform` build replays a fit whose centers (pinned `UserProvided`)
-    // and transform were already reduced and frozen mutually consistently; the
-    // prediction/replay data cloud is different (and often smaller or degenerate)
-    // and re-running RRQR here would prune to a *different* count (e.g. 16→0),
-    // leaving a stale N-row transform over a reduced-column basis and a hard
-    // "centers vs transform rows" dimension mismatch at predict time (#1090).
-    // When frozen, keep the pinned centers verbatim.
+    // This happens once, in the fit. A `FrozenTransform` belongs to the centers of the fit, which
+    // are reduced already. On the rows of a prediction the rank can be another one, and the
+    // transform would no longer fit the columns (#1090).
     let base_centers = if matches!(
         spec.identifiability,
         MaternIdentifiability::FrozenTransform { .. }
@@ -96,11 +84,9 @@ fn matern_geometry(
         )?
     };
     let centers = expand_periodic_centers(&base_centers, spec.periodic.as_deref())?;
-    // Resolve the anisotropy contrasts for the forward design (see
-    // `resolve_matern_forward_aniso` / [`AnisoSeedMode`]): `Literal` honors an
-    // explicit all-zero η as the isotropic metric (#1042), while
-    // `AutoSeedFromGeometry` (the default for internal/fit builds) seeds η from
-    // the knot cloud — the κ-optimizer's seeding sentinel.
+    // `Literal` takes contrasts of zero as they stand, an isotropic metric (#1042).
+    // `AutoSeedFromGeometry` reads them as a request to start from the shape of the centers
+    // ([`AnisoSeedMode`]).
     let aniso = resolve_matern_forward_aniso(
         aniso_seed_mode,
         centers.view(),
@@ -279,12 +265,9 @@ pub fn build_matern_basis_log_kappa_derivatives(
     ))
 }
 
-/// Build per-axis ψ_a design-matrix derivatives for anisotropic Matérn terms.
-///
-/// The optimized coordinates are the raw per-axis log-scales `psi_a`, so the
-/// isotropic all-ones direction is part of this coordinate system. For Matérn
-/// kernels there is no extra isotropic prefactor, so the raw-`psi` derivatives
-/// are exactly the familiar shape-only terms.
+/// The derivatives of the design in the log scale `psi_a` of each axis. These are the raw scales,
+/// so moving all of them together is one of the directions. A Matérn kernel has no other factor
+/// that depends on them.
 pub(crate) fn build_matern_design_psi_aniso_derivatives(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -363,60 +346,28 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
     result.penalties_cross_pairs = cross_pairs;
     result.penalties_cross_provider = Some(cross_provider);
 
-    // gam#1376 — NO cross-axis centering of the per-axis ψ derivatives.
+    // The derivatives in `psi_a` are not centered over the axes (gam#1376).
     //
-    // The κ-optimizer's per-axis coordinate is the RAW `psi_a`, decoded by
-    // `spatial_term_psi_to_length_scale_and_aniso` into BOTH halves of the
-    // metric at once: the global length scale `ℓ = exp(−mean(psi))` AND the
-    // centered contrast `eta_a = psi_a − mean(psi)` (which is then passed as
-    // `aniso_log_scales`, already mean-zero). In the kernel argument these two
-    // recombine. The Matérn design uses `x = r/ℓ` with the centered-contrast
-    // distance `r = √(Σ_a exp(2·eta_a)·h_a²)` (`centered_aniso_metric_weights`), so
+    // `spatial_term_psi_to_length_scale_and_aniso` makes both the length scale
+    // `ℓ = exp(−mean(psi))` and the contrasts `eta_a = psi_a − mean(psi)` from the raw `psi`. In
+    // the argument of the kernel the mean cancels:
     //
-    //   x² = r²/ℓ² = Σ_a exp(2·(psi_a − mean(psi)))·exp(2·mean(psi))·h_a²
-    //              = Σ_a exp(2·psi_a)·h_a²,
+    // x² = r²/ℓ² = Σ_a exp(2·(psi_a − mean(psi)))·exp(2·mean(psi))·h_a² = Σ_a exp(2·psi_a)·h_a².
     //
-    // i.e. the `mean(psi)` cancels EXACTLY and the effective per-axis exponent
-    // is the raw `psi_a`. Therefore the criterion derivative w.r.t. the
-    // optimizer coordinate `psi_a` is the NATIVE, un-centered per-axis ψ
-    // derivative `∂φ/∂psi_a = q·s_a` that the per-axis builders already produce
-    // (`design_first`, `penalties_first`, `penalties_second_diag`, and the cross
-    // provider).
-    //
-    // An earlier #1376 change installed the centering projection
-    // `P = I − 11ᵀ/d` (∂F/∂η_a = ∂F/∂ψ_a − (1/d)Σ_b ∂F/∂ψ_b) on the reasoning
-    // that a uniform η-shift is a no-op of the centered metric. That reasoning
-    // omits the length-scale half of the coordinate map: a uniform shift of the
-    // optimizer coordinate `psi` is NOT a no-op — it rescales `ℓ`. P annihilated
-    // the all-ones (global-scale) direction, making the analytic outer gradient
-    // sum-zero / antisymmetric while the FD of the full criterion (which moves
-    // raw `psi`, hence both `ℓ` and the contrast) is not, yielding the rel≈0.85
-    // FD gap. Removing the projection restores agreement; the per-axis contrast
-    // `g_signal − g_noise` (an FD-visible descent direction) is unchanged by the
-    // removal, since centering only subtracts a common mean from every axis.
+    // So the derivative is `∂φ/∂psi_a = q·s_a`, which the builders give. Moving all `psi` together
+    // changes `ℓ`. The projection `I − 11ᵀ/d` would take that direction out of the gradient, and it
+    // would no longer be the slope of the criterion.
 
     Ok(result)
 }
 
-/// Drop redundant Matérn centers when an over-specified `centers=K` exceeds the
-/// kernel's numerical rank on the data cloud (#755).
+/// The centers without those that the kernel can't tell apart on `data` (#755).
 ///
-/// The Matérn kernel has a fixed `length_scale` (default 1.0 on standardized
-/// inputs), so packing too many centers into a tight data cloud produces
-/// overlapping, near-identical radial basis functions. The realized kernel
-/// design `K(data, centers)` then carries exactly linearly-dependent columns,
-/// which the downstream identifiability audit hard-FATALs as intra-block rank
-/// deficiency. (Duchon is scale-free and never hits this.)
-///
-/// We detect the deficiency on the *realized* kernel design block (the same
-/// matrix the audit RRQRs, before the identifiability transform) via a
-/// column-pivoted rank-revealing QR at the crate-standard rank tolerance, so
-/// the reduction fires exactly when — and only when — the audit would have
-/// FATAL'd. When `rank < K`, we keep the leading `rank` pivoted centers
-/// (restored to ascending original order so the basis layout stays
-/// deterministic) and drop the redundant remainder. Returning a full-rank
-/// center subset keeps the design, penalty, and identifiability machinery
-/// mutually consistent because they are all rebuilt from the same centers.
+/// With a fixed length scale, many centers in a small cloud give columns that are nearly the same,
+/// and the check of the fit's columns refuses a design whose columns depend on each other. The rank
+/// is that of the kernel's columns on the data, by a QR with pivoting at the tolerance of that
+/// check, so centers go exactly where it would refuse. The first `rank` pivots stay, in their old
+/// order.
 pub(crate) fn matern_rank_reduce_centers(
     data: ArrayView2<'_, f64>,
     centers: &Array2<f64>,
@@ -426,10 +377,8 @@ pub(crate) fn matern_rank_reduce_centers(
 ) -> Result<Array2<f64>, BasisError> {
     let k = centers.nrows();
     let n = data.nrows();
-    // A 0/1-center basis can never be internally deficient.  Otherwise always
-    // inspect the realized n × K kernel block, including the low-n / K > n
-    // case: its column rank is at most n, and leaving all K centers in place
-    // simply defers the inevitable rank-deficiency to the fit audit.
+    // One column can't depend on others. With more centers than rows the rank is at most the number
+    // of rows, so that case is checked like any other.
     if k <= 1 {
         return Ok(centers.clone());
     }
@@ -455,15 +404,9 @@ pub(crate) fn matern_rank_reduce_centers(
     if rrqr.rank >= k {
         return Ok(centers.clone());
     }
-    // Rank 0 means the realized kernel design has no numerically independent
-    // columns at all: every center collapses to the same (near-constant) radial
-    // response on this data cloud at the chosen `length_scale`, so the Matérn
-    // term carries no usable signal. Emitting a 0-center basis here would leave a
-    // degenerate term whose 0-column design desyncs against its identifiability
-    // transform and silently corrupts the fit (#1090). Fail loudly with an
-    // actionable message instead — a length_scale this large relative to the data
-    // spread (or a near-degenerate coordinate cloud) needs the user to widen the
-    // domain, shrink the length scale, or drop the term.
+    // Every center gives the same values on these data, so there is nothing to fit. A smooth
+    // without columns would not fit its own transform (#1090). The length scale is far too large
+    // for the data, or the points nearly coincide, and the user has to know.
     if rrqr.rank == 0 {
         crate::bail_invalid_basis!(
             "Matérn smooth has data-supported numerical rank 0: all {k} center(s) are \
@@ -488,10 +431,8 @@ pub(crate) fn matern_rank_reduce_centers(
     Ok(reduced)
 }
 
-/// The Matérn centers a cold forward build realizes over `data`: the selected
-/// centers reduced to the kernel's data-supported numerical rank (#755), with
-/// the rank Gram under the anisotropy contrasts the forward design resolves for
-/// `aniso_seed_mode`.
+/// The centers that a fit on `data` uses: the chosen ones after the rank reduction (#755), in the
+/// metric that the design has for `aniso_seed_mode`.
 pub(crate) fn matern_realized_centers(
     data: ArrayView2<'_, f64>,
     selected_centers: &Array2<f64>,
@@ -612,9 +553,9 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             .expect("Matérn κ-derivative bundle")
             .implicit_operator
             .expect("design derivative operator");
-        let first = operator.materialize_first(0).expect("first derivative");
+        let first = operator.matrix(PsiDerivative::First(0)).expect("first derivative");
         let second = operator
-            .materialize_second_diag(0)
+            .matrix(PsiDerivative::Second(0, 0))
             .expect("second derivative");
         for i in 0..n {
             for j in 0..k {

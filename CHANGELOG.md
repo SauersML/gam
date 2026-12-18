@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
+  the one before a search over length scales, only say where the next search starts. They still corrected their
+  criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
+  rows and 120 columns one step of that took 85 seconds.
 - **The rows of a survival marginal slope are always computed on the processor.** A graphics card could save at
   most 2% of such a fit. The matrix products still use one, and `config={"gpu": "required"}` no longer
   refuses a survival slope that varies along follow-up or has a declared law of the score.
@@ -49,12 +53,17 @@
   size. The default `mjs()` missed the spiral, the rolled sheet and the plane by at least twice as much as
   the default `duchon()`, which is the name the refusal of a formula with `mjs` gives.
   `gamfit.smooth.MeasureJet` no longer exists, and a saved model with such a term has to be refitted.
-- **The shape of a `sas`, `beta-logistic` or `blended(...)` link is chosen by a criterion with a lower
-  limit.** The old one kept falling along shapes that only stretch the linear predictor, and along shapes
-  that bend the link until the curvature of the likelihood cancels. The search followed them away from the
-  data, and many fits with `sas` ended in an error. The criterion now reads the expected curvature, and
+- **The `sas` link is gone; use `beta-logistic`.** It learns the same two properties, skewness and tail
+  weight. Of 18 made-up tables with 300 rows `sas` refused three, and on four its probabilities were two
+  to eight times as far from the true ones as those of `probit`. Those of `beta-logistic` were never more
+  than 1.5 times as far. A saved model with `sas` has to be refitted. In Rust `BetaLogisticState` takes the
+  place of `SasLinkSpec` and `SasLinkState`, and the option `sas_link` is now `beta_logistic`.
+- **The shape of a `beta-logistic` or `blended(...)` link is chosen by a criterion with a lower limit.**
+  The old one kept falling along shapes that bend the link until the curvature of the likelihood cancels,
+  and the search followed them away from the data. The criterion now reads the expected curvature, and
   the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
-  `reml_score` of these fits change.
+  `reml_score` of these fits change. With few events such a fit can be slow: `beta-logistic` took over a
+  minute on one of those tables, with 19 events.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
@@ -240,7 +249,7 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 - `summary()` has one p-value for each smooth, and it hardly depends on how the other smooths were shrunk. Interactions have one, and so do smooths without a second penalty.
 - Event-history fits take a third less time: 80 s instead of 120 s for 120 people with 704 events, on seven threads. The saved model is the same.
 - A default smooth starts with a small basis and grows while the data ask for more. It now stops when everything still to be gained is too small to matter: about what a 1% larger error of the fit would be worth. In 5,400 simulated data sets with one smooth, this changed the error by at most 0.30% on average (standard error 0.10%) in any of 72 situations. In 20 simulated settings with several smooths it was 0.08% on average and 0.60% at worst.
-- A default `te(x, z)` is refined only along the covariates that its residuals ask for, with one refit for each step.
+- A default `te(x, z)` is refined only along the covariates that its residuals ask for, with one refit for each step. Where twice the resolution is too much for the data but the residuals still show a clear pattern, it now tries a step of half that size: on three of five simulated waves across both covariates (800 rows) the error fell by a quarter to almost a half, for up to two more seconds.
 - Marginal-slope fits for yes/no outcomes take about as long as in 0.1.277: 7 to 8 s instead of 6 for a plain fit with 6,000 rows, 182 to 184 s instead of 201 to 206 for 16,000 rows with 13 smoothing parameters. Small fits can take longer: 2.3 s instead of 1.7 with 768 rows. The search now looks for a better optimum far from its first solutions only once, from the best of its starts. Looking from every start gave a slightly lower criterion in 3 of 90 simulated tables, by 0.0064, 0.0014 and 0.0010; the error of the predicted risk differed by at most 0.0002 ([#4580](https://github.com/SauersML/gam/issues/4580)).
 - 44 other survival, marginal-slope and transformation fits from our tests, all with inequality constraints, took less than half the time of 0.1.277 in total (one run each). Some small survival marginal-slope fits take about twice as long.
 - Some fits take longer, because they used to stop short of their optimum. A simulated time-to-event fit of 2,000 people takes about 12 s instead of about 6.

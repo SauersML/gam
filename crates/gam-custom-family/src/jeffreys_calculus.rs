@@ -5,11 +5,11 @@
 //! Both are functions of the information `I(β, ψ)` and its coefficient derivatives, so a drift
 //! along a coefficient vector and a drift along a ψ axis are one formula, fed with the
 //! derivatives of `I` along another [`Direction`]. The information, its spectrum and its
-//! coefficient-axis derivatives are formed once per mode, and every drift reads them.
+//! coefficient-axis derivatives are formed once per mode, and every drift reads them: a derivative
+//! along a coefficient vector is a sum of those along the axes, so none of its own is asked for.
 use super::*;
 use gam_solve::estimate::reml::jeffreys_subspace::{
-    JeffreysDirectionFrame, JeffreysHphiDriftBase, JeffreysRotatedAxes,
-    JointJeffreysExplicitMixedTraceWeights, JointJeffreysPlan,
+    JeffreysDirectionFrame, JeffreysHphiDriftBase, JeffreysRotated, JeffreysRotatedAxes,
 };
 use std::sync::PoisonError;
 
@@ -35,6 +35,14 @@ pub(crate) trait JeffreysDrifts: Send + Sync {
         pairs: &[(Array1<f64>, Array1<f64>)],
         completion: bool,
     ) -> Result<Vec<Array2<f64>>, CustomFamilyError>;
+
+    /// `tr(Fᵀ·(D H_Φ[u_kl] + D² H_Φ[v_k, v_l])·F)` for each `(v_k, v_l, u_kl)`, without forming a
+    /// drift. `None` where the family does not contract its derivatives.
+    fn second_traces(
+        &self,
+        factor: &Array2<f64>,
+        triples: &[PairResponse],
+    ) -> Result<Option<Vec<f64>>, CustomFamilyError>;
 
     /// `D C[along]·v`, the completion's motion in a second mode response.
     fn completion_action(
@@ -104,7 +112,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
                 specs: specs.to_vec(),
                 strength,
                 total: specs.iter().map(|spec| spec.design.ncols()).sum(),
-                plan,
                 base,
                 trace_snapshot: OnceLock::new(),
                 kept: Mutex::new(Vec::new()),
@@ -150,28 +157,12 @@ pub(crate) struct PsiMotion {
     pub(crate) curvature: Array2<f64>,
 }
 
-/// One direction's first derivative of the information, and the share of every pair it enters.
-struct Along {
-    information: Array2<f64>,
-    frame: JeffreysDirectionFrame,
-}
-
 /// The information's explicit motion along the ψ axes.
 struct PsiInformation {
     layout: SharedCustomFamilyHyperLayout,
     workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
-    /// `∂_ψ I`.
-    first: Vec<Array2<f64>>,
-    weights: Vec<JointJeffreysExplicitMixedTraceWeights>,
     /// The axes whose moved trace Hessian the workspace contracts in one pass.
     traced: Vec<usize>,
-}
-
-/// What a second derivative reads of one ψ axis.
-struct PsiSecond {
-    /// `{∂_ψ D I[e_a]}`.
-    axes: Vec<Array2<f64>>,
-    along: Arc<Along>,
 }
 
 /// The ψ direction `Σ_j α_j ψ_j`.
@@ -179,7 +170,7 @@ pub(crate) struct PsiDirection {
     alpha: Vec<f64>,
     /// `Some(j)` for the axis `ψ_j` itself.
     axis: Option<usize>,
-    along: Arc<Along>,
+    frame: Arc<JeffreysDirectionFrame>,
 }
 
 pub struct JeffreysCalculus<F> {
@@ -188,15 +179,14 @@ pub struct JeffreysCalculus<F> {
     specs: Vec<ParameterBlockSpec>,
     strength: f64,
     total: usize,
-    plan: JointJeffreysPlan,
     base: JeffreysHphiDriftBase,
     /// The family's trace contraction prepared at this mode, where it has one (gam#2979).
     trace_snapshot: OnceLock<Option<Arc<dyn ContractedTraceHessianAtSnapshot>>>,
     /// The coordinate responses a mixed drift has met (#979).
-    kept: Mutex<Vec<(Array1<f64>, Arc<Along>)>>,
+    kept: Mutex<Vec<(Array1<f64>, Arc<JeffreysDirectionFrame>)>>,
     psi: OnceLock<PsiInformation>,
-    /// Set for a Hessian evaluation only.
-    psi_second: OnceLock<Vec<PsiSecond>>,
+    /// What a second derivative reads of each ψ axis, set for a Hessian evaluation only.
+    psi_second: OnceLock<Vec<Arc<JeffreysDirectionFrame>>>,
 }
 
 fn missing(derivative: &str) -> CustomFamilyError {
@@ -245,18 +235,6 @@ fn published<T>(motion: JeffreysInformationMotion<T>, psi: usize) -> Result<T, C
         })
 }
 
-fn combination(
-    weights: impl Iterator<Item = f64>,
-    matrices: &[Array2<f64>],
-    total: usize,
-) -> Array2<f64> {
-    let mut sum = Array2::zeros((total, total));
-    for (weight, matrix) in weights.zip(matrices).filter(|(weight, _)| *weight != 0.0) {
-        sum.scaled_add(weight, matrix);
-    }
-    sum
-}
-
 impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     fn observed(&self) -> bool {
         self.family.joint_jeffreys_information_matches_observed_hessian()
@@ -268,22 +246,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             .ok_or_else(|| missing("psi derivatives of the information"))
     }
 
-    fn psi_second(&self, psi: usize) -> Result<&PsiSecond, CustomFamilyError> {
+    fn psi_second(&self, psi: usize) -> Result<&Arc<JeffreysDirectionFrame>, CustomFamilyError> {
         self.psi_second
             .get()
             .and_then(|axes| axes.get(psi))
             .ok_or_else(|| missing("mixed psi-coefficient information derivatives"))
-    }
-
-    /// `D I[u]`.
-    fn information(&self, u: &Array1<f64>) -> Result<Array2<f64>, CustomFamilyError> {
-        self.family
-            .joint_jeffreys_information_directional_derivative_with_specs(
-                &self.states,
-                &self.specs,
-                u,
-            )?
-            .ok_or_else(|| missing("first information derivatives"))
     }
 
     /// Hand `consume` the rotated `{D²I[u, e_a]}` of every direction, all from one family request
@@ -309,57 +276,34 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         }
     }
 
-    fn alongs(&self, directions: &[Array1<f64>]) -> Result<Vec<Arc<Along>>, CustomFamilyError> {
-        let informations = directions
+    /// The derivatives along coefficient vectors, kept for the pairs that repeat them.
+    fn frames(
+        &self,
+        directions: &[Array1<f64>],
+    ) -> Result<Vec<Arc<JeffreysDirectionFrame>>, CustomFamilyError> {
+        let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let find = |of: &Array1<f64>| {
+            kept().iter().find(|(seen, _)| seen == of).map(|(_, frame)| Arc::clone(frame))
+        };
+        let new: Vec<Array1<f64>> =
+            directions.iter().filter(|direction| find(direction).is_none()).cloned().collect();
+        if !new.is_empty() {
+            self.each_rotated(&new, &mut |index, axes| {
+                let information = self.base.information(&new[index]);
+                let frame = Arc::new(self.base.direction_frame(information, axes));
+                kept().push((new[index].clone(), frame));
+                Ok(())
+            })?;
+        }
+        directions
             .iter()
-            .map(|direction| self.information(direction))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut frames: Vec<Option<JeffreysDirectionFrame>> = Vec::new();
-        frames.resize_with(directions.len(), || None);
-        self.each_rotated(directions, &mut |index, axes| {
-            frames[index] = Some(self.base.direction_frame(&informations[index], axes)?);
-            Ok(())
-        })?;
-        informations
-            .into_iter()
-            .zip(frames)
-            .map(|(information, frame)| {
-                Ok(Arc::new(Along {
-                    information,
-                    frame: frame.ok_or_else(|| missing("second information derivatives"))?,
-                }))
-            })
+            .map(|direction| find(direction).ok_or_else(|| missing("second information derivatives")))
             .collect()
     }
 
-    /// The derivatives along a coordinate response, kept for the pairs that repeat it.
-    fn kept_along(&self, u: &Array1<f64>) -> Result<Arc<Along>, CustomFamilyError> {
-        let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, along)) = kept().iter().find(|(seen, _)| seen == u) {
-            return Ok(Arc::clone(along));
-        }
-        let along = self
-            .alongs(std::slice::from_ref(u))?
-            .pop()
-            .ok_or_else(|| missing("second information derivatives"))?;
-        kept().push((u.clone(), Arc::clone(&along)));
-        Ok(along)
-    }
-
-    /// `D² I[u, v]`.
-    fn mixed_information(
-        &self,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> Result<Array2<f64>, CustomFamilyError> {
-        self.family
-            .joint_jeffreys_information_second_directional_derivative_with_specs(
-                &self.states,
-                &self.specs,
-                u,
-                v,
-            )?
-            .ok_or_else(|| missing("second information derivatives"))
+    fn frame(&self, u: &Array1<f64>) -> Result<Arc<JeffreysDirectionFrame>, CustomFamilyError> {
+        let mut frames = self.frames(std::slice::from_ref(u))?;
+        frames.pop().ok_or_else(|| missing("second information derivatives"))
     }
 
     /// The rotated `{D³ I[d, v, e_a]}`.
@@ -554,7 +498,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 self.specs[block].name
             ),
         };
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         for (block, axes) in layout.design_derivative_blocks().iter().enumerate() {
             let (start, end) = ranges[block];
             let rows = self.specs[block].design.nrows();
@@ -568,10 +511,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                     end - start,
                     0..rows,
                     label,
-                    &policy,
                 )?;
                 for direction in directions.columns() {
-                    let moved = design.forward_mul(direction)?;
+                    let moved = design.forward_mul(direction);
                     let predictor = self.specs[block].design.apply_view(direction);
                     if moved.dot(&moved) > still * still * predictor.dot(&predictor) {
                         return Err(refuse(block, "design"));
@@ -629,10 +571,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 .collect::<Result<Vec<_>, _>>()?;
             (None, first)
         };
-        let weights = first
-            .iter()
-            .map(|information| self.plan.explicit_param_mixed_trace_weights(information))
-            .collect::<Result<Vec<_>, String>>()?;
         let traced = match workspace.as_ref() {
             Some(workspace) => workspace.contracted_trace_hessian_psi_axes()?,
             None => Vec::new(),
@@ -640,32 +578,27 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         let motion = self.psi.get_or_init(|| PsiInformation {
             layout: Arc::clone(layout),
             workspace,
-            first,
-            weights,
             traced,
         });
         let mut motions = Vec::with_capacity(layout.len());
         let mut kept = Vec::new();
-        for (psi, information) in motion.first.iter().enumerate() {
+        for (psi, information) in first.iter().enumerate() {
+            let information = base.rotate(information)?;
             let axes = self.psi_axes(motion, psi)?;
             let rotated = base.rotate_axes(&axes)?;
-            let score = base.explicit_score(information, &rotated)?;
-            let mut curvature = base.curvature_drift(information, &rotated)?;
+            let score = base.explicit_score(&information, &rotated)?;
+            let mut curvature = base.curvature_drift(&information, &rotated)?;
             if completion {
-                curvature += &self.completion_psi(psi, information)?;
-            }
-            if second_order {
-                let along = Arc::new(Along {
-                    information: information.clone(),
-                    frame: base.direction_frame(information, rotated)?,
-                });
-                kept.push(PsiSecond { axes, along });
+                curvature += &self.completion_psi(psi, &information)?;
             }
             motions.push(self.scaled(PsiMotion {
-                value: self.plan.explicit_param_derivative(information)?,
+                value: base.explicit_value(&information),
                 score,
                 curvature,
             })?);
+            if second_order {
+                kept.push(Arc::new(base.direction_frame(information, rotated)));
+            }
         }
         if second_order {
             self.psi_second.get_or_init(|| kept);
@@ -688,26 +621,22 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
 
     pub(crate) fn psi_direction(&self, alpha: &[f64]) -> Result<PsiDirection, CustomFamilyError> {
         let mut moved = alpha.iter().enumerate().filter(|(_, weight)| **weight != 0.0);
-        let (axis, along) = match (moved.next(), moved.next()) {
-            (Some((psi, &1.0)), None) => (Some(psi), Arc::clone(&self.psi_second(psi)?.along)),
+        let (axis, frame) = match (moved.next(), moved.next()) {
+            (Some((psi, &1.0)), None) => (Some(psi), Arc::clone(self.psi_second(psi)?)),
             _ => {
-                let mut axes = vec![Array2::zeros((self.total, self.total)); self.total];
-                for (psi, &weight) in alpha.iter().enumerate().filter(|(_, weight)| **weight != 0.0) {
-                    for (sum, axis) in axes.iter_mut().zip(&self.psi_second(psi)?.axes) {
-                        sum.scaled_add(weight, axis);
-                    }
-                }
-                let information = combination(alpha.iter().copied(), &self.psi()?.first, self.total);
-                let frame = self
-                    .base
-                    .direction_frame(&information, self.base.rotate_axes(&axes)?)?;
-                (None, Arc::new(Along { information, frame }))
+                let frames = (0..alpha.len())
+                    .map(|psi| self.psi_second(psi))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let parts = alpha.iter().copied().zip(frames.into_iter().map(Arc::as_ref));
+                let frame = JeffreysDirectionFrame::combination(parts)
+                    .ok_or_else(|| missing("psi derivatives of the information"))?;
+                (None, Arc::new(frame))
             }
         };
         Ok(PsiDirection {
             alpha: alpha.to_vec(),
             axis,
-            along,
+            frame,
         })
     }
 
@@ -721,7 +650,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         mixed: &Array2<f64>,
         completion: bool,
     ) -> Result<PsiMotion, CustomFamilyError> {
-        let own = &self.psi_second(i)?.along;
+        let own = self.psi_second(i)?;
+        let mixed = self.base.rotate(mixed)?;
         let mut third = vec![Array2::zeros((self.total, self.total)); self.total];
         for (j, &weight) in along.alpha.iter().enumerate().filter(|(_, weight)| **weight != 0.0) {
             for (sum, axis) in third.iter_mut().zip(self.psi_psi_axes(i, j)?) {
@@ -735,9 +665,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             None => return Err(missing("completion derivatives along a combination of psi axes")),
         };
         self.scaled(PsiMotion {
-            value: self.psi()?.weights[i].contract(&along.along.information, mixed)?,
-            score: self.base.explicit_score_pair(&own.frame, &along.along.frame, mixed, &third)?,
-            curvature: self.along_both(own, &along.along, mixed, &third, completed)?,
+            value: self.base.explicit_value_pair(
+                own.information(),
+                along.frame.information(),
+                &mixed,
+            ),
+            score: self.base.explicit_score_pair(own, &along.frame, &mixed, &third)?,
+            curvature: self.along_both(own, &along.frame, &mixed, &third, completed)?,
         })
     }
 
@@ -749,10 +683,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         completion: bool,
     ) -> Result<Array2<f64>, CustomFamilyError> {
         let second = self.psi_second(psi)?;
-        let mixed = combination(v.iter().copied(), &second.axes, self.total);
+        let mixed = second.axes().along(v);
         let third = self.third(Direction::Psi(psi), v)?;
         let completed = completion.then_some((Direction::Psi(psi), Direction::Beta(v)));
-        Ok(self.along_both(&second.along, &*self.kept_along(v)?, &mixed, &third, completed)?
+        Ok(self.along_both(second, &*self.frame(v)?, &mixed, &third, completed)?
             * self.strength)
     }
 
@@ -760,17 +694,17 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     /// the strength.
     fn along_both(
         &self,
-        d: &Along,
-        e: &Along,
-        mixed: &Array2<f64>,
+        d: &JeffreysDirectionFrame,
+        e: &JeffreysDirectionFrame,
+        mixed: &JeffreysRotated,
         third: &JeffreysRotatedAxes,
         completed: Option<(Direction<'_>, Direction<'_>)>,
     ) -> Result<Array2<f64>, CustomFamilyError> {
         let base = &self.base;
-        let mut drift = base.curvature_second_drift(&d.frame, &e.frame, mixed, third)?;
+        let mut drift = base.curvature_second_drift(d, e, mixed, third)?;
         if let Some((along_d, along_e)) = completed {
             drift += &base.completion_second_drift(
-                [&d.information, &e.information, mixed],
+                [d.information(), e.information(), mixed],
                 &|weight| self.trace_hessian(weight),
                 &|weight| self.trace_along(along_d, weight),
                 &|weight| self.trace_along(along_e, weight),
@@ -861,7 +795,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     fn completion_drift(
         &self,
         d: Direction<'_>,
-        information: &Array2<f64>,
+        information: &JeffreysRotated,
     ) -> Result<Array2<f64>, String> {
         self.base.completion_drift(
             information,
@@ -876,7 +810,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     fn completion_psi(
         &self,
         psi: usize,
-        information: &Array2<f64>,
+        information: &JeffreysRotated,
     ) -> Result<Array2<f64>, CustomFamilyError> {
         let along = Direction::Psi(psi);
         if self.psi()?.traced.contains(&psi) {
@@ -900,7 +834,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     /// Whether the completion's `∂²/∂ψ∂ψ` and `∂_ψ D_β` exist for every ψ axis.
     pub(crate) fn completion_psi_curvature_is_served(&self) -> bool {
         self.psi.get().is_some_and(|motion| {
-            (0..motion.first.len()).all(|psi| motion.traced.contains(&psi))
+            (0..motion.layout.len()).all(|psi| motion.traced.contains(&psi))
         })
     }
 }
@@ -915,10 +849,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             return Ok(Vec::new());
         }
         let base = &self.base;
-        let informations = deltas
-            .iter()
-            .map(|delta| self.information(delta))
-            .collect::<Result<Vec<_>, _>>()?;
+        let informations: Vec<_> = deltas.iter().map(|delta| base.information(delta)).collect();
         let mut drifts: Vec<Option<Array2<f64>>> = vec![None; deltas.len()];
         let mut close = |index: usize, mut drift: Array2<f64>| -> Result<(), String> {
             if completion {
@@ -974,7 +905,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             })
             .collect();
         let directions: Vec<Array1<f64>> = distinct.into_iter().cloned().collect();
-        let alongs = self.alongs(&directions)?;
+        let frames = self.frames(&directions)?;
         if completion {
             // The pairs share one snapshot, so none of them prepares it.
             self.trace_snapshot()?;
@@ -984,14 +915,53 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             .par_iter()
             .zip(ends.par_iter())
             .map(|((u, v), &(at_u, at_v))| {
-                let mixed = self.mixed_information(u, v)?;
+                let mixed = frames[at_u].axes().along(v);
                 let third = self.third(Direction::Beta(u), v)?;
                 let completed = completion.then_some((Direction::Beta(u), Direction::Beta(v)));
-                Ok(self.along_both(&alongs[at_u], &alongs[at_v], &mixed, &third, completed)?
+                Ok(self.along_both(&frames[at_u], &frames[at_v], &mixed, &third, completed)?
                     * self.strength)
             })
             .collect();
         drifts.into_iter().collect()
+    }
+
+    fn second_traces(
+        &self,
+        factor: &Array2<f64>,
+        triples: &[PairResponse],
+    ) -> Result<Option<Vec<f64>>, CustomFamilyError> {
+        let Some(family) = self.family.jeffreys_third_information_derivative() else {
+            return Ok(None);
+        };
+        let mut distinct = Vec::new();
+        let pairs: Vec<(usize, usize)> = triples
+            .iter()
+            .map(|(u, v, _)| {
+                (
+                    distinct_direction_index(&mut distinct, u),
+                    distinct_direction_index(&mut distinct, v),
+                )
+            })
+            .collect();
+        let directions = as_columns(self.total, distinct.iter().copied());
+        let trace = self.base.curvature_trace(factor);
+        let Some((slope, curvature)) = family.traced_axis_derivatives(
+            &self.states,
+            &self.specs,
+            self.base.ambient_eigenbasis(),
+            trace.axis_weights(),
+            &directions,
+        )?
+        else {
+            return Ok(None);
+        };
+        let distinct: Vec<Array1<f64>> = distinct.into_iter().cloned().collect();
+        let slope = slope + trace.slope();
+        let curvature = curvature + trace.curvature(&directions, &self.frames(&distinct)?)?;
+        let of = |((_, _, second), pair): (&PairResponse, &(usize, usize))| {
+            self.strength * (slope.dot(second) + curvature[*pair])
+        };
+        Ok(Some(triples.iter().zip(&pairs).map(of).collect()))
     }
 
     fn completion_action(
@@ -1000,12 +970,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, CustomFamilyError> {
         let moved = match along {
-            Direction::Beta(u) => self.kept_along(u)?,
-            Direction::Psi(psi) => Arc::clone(&self.psi_second(psi)?.along),
+            Direction::Beta(u) => self.frame(u)?,
+            Direction::Psi(psi) => Arc::clone(self.psi_second(psi)?),
         };
         Ok(self.base.completion_drift_action(
-            &moved.information,
-            self.kept_along(v)?.frame.axes(),
+            moved.information(),
+            self.frame(v)?.axes(),
             &self.third(along, v)?,
         )? * self.strength)
     }

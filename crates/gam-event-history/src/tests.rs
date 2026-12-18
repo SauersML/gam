@@ -3831,9 +3831,10 @@ fn a_rare_rate_has_the_moments_of_its_gamma_posterior() {
     }
 }
 
-/// A forecast of a mark seen three times, over an exposure `E`, expects it `3t/E` times
-/// by `t`, with standard deviation `√3 t/E`: the moments of the rate's own posterior.
-/// The Gaussian at the mode expects 18 % more. The model's draws are held to a
+/// A mark seen three times over an exposure `E` has the baseline rate its exact posterior
+/// expects. In units of `1/E` the rate `m` has the density `m² e^{−m}` times Jeffreys'
+/// prior `√(1 − e^{−m/4})`, whose slope is the prior's share in [`events_with_prior`].
+/// The Gaussian at the mode expects about 15 % more. The model's draws are held to a
 /// twentieth of the standard deviation.
 #[test]
 fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
@@ -3850,11 +3851,17 @@ fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
     let exposure: f64 = cohort.subjects.iter().map(|subject| subject.exit - subject.entry).sum();
     let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
     assert_eq!(fit.rank(), 0, "the constant-hazard fixture must be rank zero: {:?}", fit.rank_path);
-    assert!((fit.mark_coefficients(2)[0].exp() * exposure / 3.0 - 1.0).abs() < 1e-4);
+    let mode = fit.mark_coefficients(2)[0].exp() * exposure;
+    assert!((mode / events_with_prior(3.0) - 1.0).abs() < 1e-3, "fitted at {mode} events");
+    let moment = |power: i32| -> f64 {
+        (1..60_000).map(|i| f64::from(i) * 1e-3).map(|m| m.powi(power + 2) * (-m).exp() * (-(-m / 4.0).exp_m1()).sqrt()).sum()
+    };
+    let exact = moment(1) / moment(0);
+    let sd = (moment(2) / moment(0) - exact * exact).sqrt();
     let predictor = predictor_of(&fit, &cohort);
     let mean = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates")[[0, 2]] * exposure;
-    emit(&format!("[rare mark] {seen} events cut to 3: mean rate {mean:.4}/E, 3 exact, {:.4} log-normal", 3.0 * (1.0_f64 / 6.0).exp()));
-    assert!((mean - 3.0).abs() < 2.0 * 0.05 * 3.0_f64.sqrt(), "mean rate {mean}/E for 3/E");
+    emit(&format!("[rare mark] {seen} events cut to 3: mean rate {mean:.4}/E, exact {exact:.4} ± {sd:.4}"));
+    assert!((mean - exact).abs() < 2.0 * 0.05 * sd, "mean rate {mean}/E, exact {exact}/E");
 }
 
 /// A saved predictor forecasts what the fit it came from forecasts, bit for

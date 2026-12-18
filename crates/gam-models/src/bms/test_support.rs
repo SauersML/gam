@@ -68,7 +68,6 @@ impl FlexFixture {
             slope_design,
             score_warp: Some(warp),
             link_dev: Some(link),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };

@@ -161,7 +161,6 @@ fn check_fit(law: Law) {
             ..Default::default()
         },
         &SpatialLengthScaleOptimizationOptions::default(),
-        &gam_runtime::resource::ResourcePolicy::default_library(),
     )
     .expect("family fit");
     assert!(fit.latent_z_conditional_calibration.is_some());

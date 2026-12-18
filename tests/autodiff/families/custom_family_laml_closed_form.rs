@@ -91,15 +91,7 @@ fn evaluated(family: &Quadratic, rho: Option<f64>) -> (f64, Array1<f64>) {
         spec.nullspace_dims = vec![0];
         spec.initial_log_lambdas = array![0.0];
     }
-    let still = CustomFamilyBlockPsiDerivative::new(
-        Some(0),
-        Array2::zeros((width, width)),
-        Array2::zeros((width, width)),
-        Some(Vec::new()),
-        None,
-        None,
-        None,
-    );
+    let still = CustomFamilyBlockPsiDerivative::default();
     let layout = CustomFamilyHyperLayout::new(vec![vec![still]], Vec::new(), array![family.psi])
         .expect("one design axis");
     let result = evaluate_custom_family_joint_hyper(

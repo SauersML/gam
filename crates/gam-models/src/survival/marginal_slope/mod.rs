@@ -13,7 +13,7 @@ pub(crate) use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyJointHyperModeSelection,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace,
     FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    custom_family_outer_derivatives, evaluate_custom_family_joint_hyper_best_mode_shared,
+    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper_best_mode_shared,
     fit_custom_family_fixed_log_lambda_warm_start,
     fit_custom_family_fixed_log_lambdas_from_mode_selection,
     joint_hyper_options_for_outer_tolerance,
@@ -23,13 +23,14 @@ pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
 
+pub(crate) use crate::inference::model::SavedLatentZNormalization;
 pub(crate) use crate::model_types::UnifiedFitResult;
 
 pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_xt_diag_x};
 
-pub(crate) use crate::bms::{ DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
-    LatentMeasureSpec, MarginalSlopeCovariance, MarginalSlopeCovarianceRef,
-    ScoreCovarianceField, marginal_slope_covariance_from_scores,
+pub(crate) use crate::bms::{
+    DeviationBlockConfig, DeviationRuntime, LatentMeasureSpec, MarginalSlopeCovariance,
+    MarginalSlopeCovarianceRef, ScoreCovarianceField, marginal_slope_covariance_from_scores,
     padded_deviation_seed,
 };
 

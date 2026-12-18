@@ -114,17 +114,14 @@ pub(crate) fn resolve_external_family(
 }
 
 #[inline]
-pub(crate) fn effective_sas_link_for_family(
+pub(crate) fn effective_beta_logistic_for_family(
     family: &gam_problem::LikelihoodSpec,
-    sas_link: Option<SasLinkSpec>,
-) -> Option<SasLinkSpec> {
-    if (family.is_binomial_sas() || family.is_binomial_beta_logistic()) && sas_link.is_none() {
-        Some(SasLinkSpec {
-            initial_epsilon: 0.0,
-            initial_log_delta: 0.0,
-        })
+    beta_logistic: Option<BetaLogisticState>,
+) -> Option<BetaLogisticState> {
+    if family.is_binomial_beta_logistic() {
+        Some(beta_logistic.unwrap_or_default())
     } else {
-        sas_link
+        beta_logistic
     }
 }
 
@@ -133,7 +130,7 @@ pub(crate) fn resolved_external_inverse_link(
     link: LinkFunction,
     latent_cloglog: Option<LatentCLogLogState>,
     mixture_link: Option<&MixtureLinkSpec>,
-    sas_link: Option<SasLinkSpec>,
+    beta_logistic: Option<BetaLogisticState>,
 ) -> Result<InverseLink, EstimationError> {
     if let Some(state) = latent_cloglog {
         return Ok(InverseLink::LatentCLogLog(state));
@@ -143,22 +140,14 @@ pub(crate) fn resolved_external_inverse_link(
             EstimationError::InvalidInput(format!("invalid blended inverse link: {e}"))
         })?));
     }
-    if let Some(spec) = sas_link {
-        return Ok(match link {
-            LinkFunction::BetaLogistic => {
-                InverseLink::BetaLogistic(state_from_beta_logisticspec(spec).map_err(|e| {
-                    EstimationError::InvalidInput(format!("invalid Beta-Logistic link: {e}"))
-                })?)
-            }
-            _ => InverseLink::Sas(
-                state_from_sasspec(spec)
-                    .map_err(|e| EstimationError::InvalidInput(format!("invalid SAS link: {e}")))?,
-            ),
-        });
+    if let Some(BetaLogisticState { epsilon, log_delta }) = beta_logistic {
+        return BetaLogisticState::new(epsilon, log_delta)
+            .map(InverseLink::BetaLogistic)
+            .map_err(EstimationError::InvalidInput);
     }
     Ok(InverseLink::Standard(StandardLink::try_from(link).map_err(|e| {
         EstimationError::InvalidInput(format!(
-            "inverse link resolution: {e}; supply `sas_link` or `latent_cloglog` configuration for state-bearing links"
+            "inverse link resolution: {e}; supply `beta_logistic` or `latent_cloglog` configuration for state-bearing links"
         ))
     })?))
 }
@@ -166,15 +155,15 @@ pub(crate) fn resolved_external_inverse_link(
 #[inline]
 pub(crate) fn resolved_external_config(
     opts: &ExternalOptimOptions,
-) -> Result<(RemlConfig, Option<SasLinkSpec>), EstimationError> {
+) -> Result<(RemlConfig, Option<BetaLogisticState>), EstimationError> {
     let fit = &opts.fit;
-    if fit.latent_cloglog.is_some() && (fit.mixture_link.is_some() || fit.sas_link.is_some()) {
+    if fit.latent_cloglog.is_some() && (fit.mixture_link.is_some() || fit.beta_logistic.is_some()) {
         crate::bail_invalid_estim!(
-            "latent_cloglog cannot be combined with mixture_link or sas_link"
+            "latent_cloglog cannot be combined with mixture_link or beta_logistic"
         );
     }
-    if fit.mixture_link.is_some() && fit.sas_link.is_some() {
-        crate::bail_invalid_estim!("mixture_link and sas_link are mutually exclusive");
+    if fit.mixture_link.is_some() && fit.beta_logistic.is_some() {
+        crate::bail_invalid_estim!("mixture_link and beta_logistic are mutually exclusive");
     }
     if opts.family.is_latent_cloglog() && fit.latent_cloglog.is_none() {
         crate::bail_invalid_estim!("BinomialLatentCLogLog requires latent_cloglog state");
@@ -182,7 +171,7 @@ pub(crate) fn resolved_external_config(
     if fit.latent_cloglog.is_some() && !opts.family.is_latent_cloglog() {
         crate::bail_invalid_estim!("latent_cloglog is only supported with BinomialLatentCLogLog");
     }
-    let effective_sas_link = effective_sas_link_for_family(&opts.family, fit.sas_link);
+    let effective_beta_logistic = effective_beta_logistic_for_family(&opts.family, fit.beta_logistic);
     let (likelihood, firth_active) =
         resolve_external_family(&opts.family, fit.firth_bias_reduction)?;
     let link = likelihood.link_function();
@@ -191,9 +180,9 @@ pub(crate) fn resolved_external_config(
         link,
         fit.latent_cloglog,
         fit.mixture_link.as_ref(),
-        effective_sas_link,
+        effective_beta_logistic,
     )?;
-    Ok((cfg, effective_sas_link))
+    Ok((cfg, effective_beta_logistic))
 }
 
 /// Shape/bounds validation for a single [`PenaltySpec`] against the total

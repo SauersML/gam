@@ -78,7 +78,6 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         base_link: InverseLink::Standard(gam_problem::StandardLink::Probit),
         score_warp: None,
         link_dev: None,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     }

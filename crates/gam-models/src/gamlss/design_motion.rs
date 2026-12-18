@@ -22,7 +22,6 @@ use std::sync::OnceLock;
 
 struct DesignMotionWorkspace<const K: usize, F: ChannelRowFamily<K>> {
     family: F,
-    policy: ResourcePolicy,
     block_states: Vec<ParameterBlockState>,
     hyper_layout: CustomFamilyHyperLayout,
     designs: Vec<ChannelDesign>,
@@ -56,7 +55,6 @@ pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
     }
     let mut workspace = DesignMotionWorkspace {
         family: family.clone(),
-        policy: policy.clone(),
         block_states: block_states.to_vec(),
         hyper_layout: hyper_layout.clone(),
         designs: family.channel_designs(block_states, specs, policy)?,
@@ -90,10 +88,10 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         let coefficients = self.designs.iter();
-        Motion::new(
+        Ok(Motion::new(
             designs,
             coefficients.map(|channel| self.block_states[channel.block].beta.view()),
-        )
+        ))
     }
 
     fn first_motion(&self, psi: usize) -> Result<Option<Motion>, String> {
@@ -106,7 +104,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
         let p = self.block_states[block].beta.len();
         let label = format!("design of block {block} along ψ {psi}");
         self.motion(block, |n, rows| {
-            resolve_custom_family_x_psi_map(derivative, n, p, rows, &label, &self.policy)
+            resolve_custom_family_x_psi_map(derivative, n, p, rows, &label)
         })
         .map(Some)
     }
@@ -115,7 +113,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
     /// different blocks have none.
     fn second_motion(&self, a: usize, b: usize) -> Result<Option<Motion>, String> {
         let layout = &self.hyper_layout;
-        let (Some((block, _, first)), Some((other, place, second))) =
+        let (Some((block, _, first)), Some((other, _, second))) =
             (layout.design_derivative(a), layout.design_derivative(b))
         else {
             return Ok(None);
@@ -126,9 +124,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
             if block != other {
                 return Ok(PsiDesignMap::Zero { nrows: rows.len(), ncols: p });
             }
-            resolve_custom_family_x_psi_psi_map(
-                first, second, place, n, p, rows, &label, &self.policy,
-            )
+            resolve_custom_family_x_psi_psi_map(first, second, n, p, rows, &label)
         })
         .map(Some)
     }

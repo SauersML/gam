@@ -33,7 +33,6 @@ pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlo
             ((i + 3 * j) as f64 * 0.23).cos()
         }
     });
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let family = BernoulliMarginalSlopeFamily {
         jeffreys_armed: true,
         residual: None,
@@ -50,7 +49,6 @@ pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlo
         slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
         score_warp: None,
         link_dev: None,
-        policy: policy.clone(),
         intercept_warm_starts: Some(
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),
@@ -169,7 +167,6 @@ fn flex_fixture() -> (BernoulliMarginalSlopeFamily, Array2<f64>, Array2<f64>, us
     });
     let link = link_runtime(-1.8);
     let link_width = link.basis_dim();
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let family = BernoulliMarginalSlopeFamily {
         jeffreys_armed: false,
         residual: None,
@@ -186,7 +183,6 @@ fn flex_fixture() -> (BernoulliMarginalSlopeFamily, Array2<f64>, Array2<f64>, us
         slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
         score_warp: None,
         link_dev: Some(link),
-        policy: policy.clone(),
         intercept_warm_starts: Some(
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),

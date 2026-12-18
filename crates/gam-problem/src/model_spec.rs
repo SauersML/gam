@@ -26,7 +26,7 @@ impl WigglePenaltyConfig {
 
 /// The name of a link, without its state: what the command line and the formula language parse
 /// and what [`InverseLink::link_function`] projects to. It includes the links that need a state
-/// (`Sas`, `BetaLogistic`); [`StandardLink`] is the subset that needs none.
+/// (`BetaLogistic`); [`StandardLink`] is the subset that needs none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinkFunction {
     Logit,
@@ -34,7 +34,6 @@ pub enum LinkFunction {
     CLogLog,
     LogLog,
     Cauchit,
-    Sas,
     BetaLogistic,
     Identity,
     Log,
@@ -51,7 +50,7 @@ pub enum LinkFunction {
 impl LinkFunction {
     /// Every link, in the order error messages list them. Parsers, legality listings and
     /// diagnostics take their names from this table.
-    pub const ALL: [LinkFunction; 12] = [
+    pub const ALL: [LinkFunction; 11] = [
         Self::Identity,
         Self::Log,
         Self::Sqrt,
@@ -62,7 +61,6 @@ impl LinkFunction {
         Self::CLogLog,
         Self::LogLog,
         Self::Cauchit,
-        Self::Sas,
         Self::BetaLogistic,
     ];
 
@@ -74,7 +72,6 @@ impl LinkFunction {
             Self::CLogLog => "cloglog",
             Self::LogLog => "loglog",
             Self::Cauchit => "cauchit",
-            Self::Sas => "sas",
             Self::BetaLogistic => "beta-logistic",
             Self::Identity => "identity",
             Self::Log => "log",
@@ -86,12 +83,14 @@ impl LinkFunction {
 
     /// Refused spellings, each with the link it means: one spelling per behavior (SPEC R25).
     /// [`UnknownLinkName`] uses it to name the accepted one.
-    const REMOVED_SPELLINGS: [(&'static str, Self); 8] = [
+    const REMOVED_SPELLINGS: [(&'static str, Self); 9] = [
         ("1/mu", Self::Inverse),
         ("1/mu^2", Self::InverseSquared),
         ("inv-squared", Self::InverseSquared),
         ("inv_squared", Self::InverseSquared),
         ("betalogistic", Self::BetaLogistic),
+        // A link of its own once; `beta-logistic` learns the same two properties.
+        ("sas", Self::BetaLogistic),
         ("binomial-logit", Self::Logit),
         ("binomial-probit", Self::Probit),
         ("binomial-cloglog", Self::CLogLog),
@@ -156,9 +155,8 @@ impl std::fmt::Display for UnknownLinkName {
 
 impl std::error::Error for UnknownLinkName {}
 
-/// The links that need no state, for [`InverseLink::Standard`]. `Sas` and `BetaLogistic` carry a
-/// state and have variants of their own there, so a stateless placeholder for them does not
-/// compile.
+/// The links that need no state, for [`InverseLink::Standard`]. `BetaLogistic` carries a state
+/// and has a variant of its own there, so a stateless placeholder for it does not compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StandardLink {
     Logit,
@@ -203,8 +201,8 @@ impl From<StandardLink> for LinkFunction {
     }
 }
 
-/// A link that carries a state (`Sas`, `BetaLogistic`) where a [`StandardLink`] is needed. Use
-/// [`InverseLink::Sas`] or [`InverseLink::BetaLogistic`].
+/// A link that carries a state where a [`StandardLink`] is needed. Use
+/// [`InverseLink::BetaLogistic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateBearingLinkInStandardSlot(pub LinkFunction);
 
@@ -213,7 +211,7 @@ impl std::fmt::Display for StateBearingLinkInStandardSlot {
         write!(
             f,
             "state-bearing link `{}` cannot be carried by `InverseLink::Standard`; \
-             route through `InverseLink::Sas` / `InverseLink::BetaLogistic`",
+             route through `InverseLink::BetaLogistic`",
             self.0.name()
         )
     }
@@ -237,9 +235,7 @@ impl TryFrom<LinkFunction> for StandardLink {
             LinkFunction::Sqrt => Ok(Self::Sqrt),
             LinkFunction::Inverse => Ok(Self::Inverse),
             LinkFunction::InverseSquared => Ok(Self::InverseSquared),
-            LinkFunction::Sas | LinkFunction::BetaLogistic => {
-                Err(StateBearingLinkInStandardSlot(link))
-            }
+            LinkFunction::BetaLogistic => Err(StateBearingLinkInStandardSlot(link)),
         }
     }
 }
@@ -285,26 +281,25 @@ pub struct MixtureLinkState {
     pub pi: Array1<f64>,
 }
 
-/// What a user configures of the sinh-arcsinh inverse link.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SasLinkSpec {
-    pub initial_epsilon: f64,
-    pub initial_log_delta: f64,
+/// The two shape parameters of the beta-logistic link, the distribution function of the logit of a
+/// Beta(a, b) variable, standardized. The default is the logit link, where a search starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BetaLogisticState {
+    /// The skew, `ln(b/a)/2`.
+    pub epsilon: f64,
+    /// The weight of the tails, `ln(ab)/2`.
+    pub log_delta: f64,
 }
 
-/// State of the two-parameter links `Sas` and `BetaLogistic`: the skew `epsilon` and a log scale.
-/// Derivative kernels take `log_delta`, never `delta`, whose meaning depends on the link.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SasLinkState {
-    pub epsilon: f64,
-    /// The parameter the optimizer moves. `Sas`: log tail weight before the bound is applied.
-    /// `BetaLogistic`: log of the geometric mean of the two beta shapes.
-    pub log_delta: f64,
-    /// The positive companion of `log_delta`:
-    /// - `Sas`: tail parameter `exp(g(log_delta))`, with `g` the compact-support map
-    ///   `mixture_link::smooth_bound_jet` on the domain `sas_log_delta_domain_bound`.
-    /// - `BetaLogistic`: geometric-mean beta shape `exp(log_delta) = sqrt(a*b)`.
-    pub delta: f64,
+impl BetaLogisticState {
+    pub fn new(epsilon: f64, log_delta: f64) -> Result<Self, String> {
+        if !(epsilon.is_finite() && log_delta.is_finite()) {
+            return Err(format!(
+                "the parameters of a beta-logistic link must be finite, got ({epsilon}, {log_delta})"
+            ));
+        }
+        Ok(Self { epsilon, log_delta })
+    }
 }
 
 /// Fixed standard deviation of the latent Gaussian in the exact marginal cloglog family.
@@ -330,8 +325,7 @@ impl LatentCLogLogState {
 pub enum InverseLink {
     Standard(StandardLink),
     LatentCLogLog(LatentCLogLogState),
-    Sas(SasLinkState),
-    BetaLogistic(SasLinkState),
+    BetaLogistic(BetaLogisticState),
     Mixture(MixtureLinkState),
 }
 
@@ -344,7 +338,6 @@ impl InverseLink {
         match self {
             Self::Standard(link) => link.name(),
             Self::LatentCLogLog(_) => "latent-cloglog",
-            Self::Sas(_) => "sas",
             Self::BetaLogistic(_) => "beta-logistic",
             Self::Mixture(_) => "mixture",
         }
@@ -355,7 +348,6 @@ impl InverseLink {
         match self {
             Self::Standard(link) => link.as_link_function(),
             Self::LatentCLogLog(_) => LinkFunction::CLogLog,
-            Self::Sas(_) => LinkFunction::Sas,
             Self::BetaLogistic(_) => LinkFunction::BetaLogistic,
             Self::Mixture(_) => LinkFunction::Logit,
         }
@@ -370,9 +362,9 @@ impl InverseLink {
     }
 
     #[inline]
-    pub const fn sas_state(&self) -> Option<&SasLinkState> {
+    pub const fn beta_logistic_state(&self) -> Option<&BetaLogisticState> {
         match self {
-            Self::Sas(state) | Self::BetaLogistic(state) => Some(state),
+            Self::BetaLogistic(state) => Some(state),
             _ => None,
         }
     }
@@ -398,7 +390,6 @@ impl InverseLink {
                     | StandardLink::LogLog
                     | StandardLink::Cauchit,
             ) | Self::LatentCLogLog(_)
-                | Self::Sas(_)
                 | Self::BetaLogistic(_)
                 | Self::Mixture(_)
         )
@@ -406,16 +397,10 @@ impl InverseLink {
 }
 
 /// An `InverseLink` of this name for legality questions only. `is_legal_cell` never reads the
-/// state of a link, so a neutral one (`ε = 0`, `log δ = 0`) stands in.
+/// state of a link, so the default one stands in.
 fn legality_probe(link: LinkFunction) -> InverseLink {
-    const NEUTRAL: SasLinkState = SasLinkState {
-        epsilon: 0.0,
-        log_delta: 0.0,
-        delta: 1.0,
-    };
     match link {
-        LinkFunction::Sas => InverseLink::Sas(NEUTRAL),
-        LinkFunction::BetaLogistic => InverseLink::BetaLogistic(NEUTRAL),
+        LinkFunction::BetaLogistic => InverseLink::BetaLogistic(BetaLogisticState::default()),
         LinkFunction::Logit => InverseLink::Standard(StandardLink::Logit),
         LinkFunction::Probit => InverseLink::Standard(StandardLink::Probit),
         LinkFunction::CLogLog => InverseLink::Standard(StandardLink::CLogLog),
@@ -1311,8 +1296,7 @@ pub enum FamilySpecKind {
     BinomialLogLog,
     BinomialCauchit,
     BinomialLatentCLogLog(LatentCLogLogState),
-    BinomialSas(SasLinkState),
-    BinomialBetaLogistic(SasLinkState),
+    BinomialBetaLogistic(BetaLogisticState),
     BinomialMixture(MixtureLinkState),
     /// A cell served by the generic variance × link kernel.
     GenericEdm(GenericEdmCell),
@@ -1341,7 +1325,6 @@ impl FamilySpecKind {
             Self::BinomialLogLog => "binomial-loglog",
             Self::BinomialCauchit => "binomial-cauchit",
             Self::BinomialLatentCLogLog(_) => "latent-cloglog-binomial",
-            Self::BinomialSas(_) => "binomial-sas",
             Self::BinomialBetaLogistic(_) => "binomial-beta-logistic",
             Self::BinomialMixture(_) => "binomial-blended-inverse-link",
             Self::GenericEdm(cell) => cell.name(),
@@ -1370,7 +1353,6 @@ impl FamilySpecKind {
             Self::BinomialLogLog => "Binomial LogLog",
             Self::BinomialCauchit => "Binomial Cauchit",
             Self::BinomialLatentCLogLog(_) => "Latent CLogLog Binomial",
-            Self::BinomialSas(_) => "Binomial SAS",
             Self::BinomialBetaLogistic(_) => "Binomial Beta-Logistic",
             Self::BinomialMixture(_) => "Binomial Blended Inverse-Link",
             Self::GenericEdm(cell) => cell.pretty_name(),
@@ -1387,7 +1369,6 @@ impl FamilySpecKind {
                 | Self::BinomialLogLog
                 | Self::BinomialCauchit
                 | Self::BinomialLatentCLogLog(_)
-                | Self::BinomialSas(_)
                 | Self::BinomialBetaLogistic(_)
                 | Self::BinomialMixture(_)
                 | Self::GenericEdm(GenericEdmCell::BinomialLog)
@@ -1412,11 +1393,6 @@ impl FamilySpecKind {
     #[inline]
     pub(crate) const fn is_binomial_mixture(&self) -> bool {
         matches!(self, Self::BinomialMixture(_))
-    }
-
-    #[inline]
-    pub(crate) const fn is_binomial_sas(&self) -> bool {
-        matches!(self, Self::BinomialSas(_))
     }
 
     #[inline]
@@ -1494,7 +1470,6 @@ impl LikelihoodSpec {
                     | StandardLink::InverseSquared,
                 ) => false,
                 InverseLink::LatentCLogLog(_)
-                | InverseLink::Sas(_)
                 | InverseLink::BetaLogistic(_)
                 | InverseLink::Mixture(_) => true,
             },
@@ -1717,9 +1692,6 @@ impl LikelihoodSpec {
             (ResponseFamily::Binomial, InverseLink::LatentCLogLog(state)) => {
                 FamilySpecKind::BinomialLatentCLogLog(*state)
             }
-            (ResponseFamily::Binomial, InverseLink::Sas(state)) => {
-                FamilySpecKind::BinomialSas(*state)
-            }
             (ResponseFamily::Binomial, InverseLink::BetaLogistic(state)) => {
                 FamilySpecKind::BinomialBetaLogistic(*state)
             }
@@ -1761,11 +1733,6 @@ impl LikelihoodSpec {
     #[inline]
     pub fn is_binomial_mixture(&self) -> bool {
         self.kind().is_binomial_mixture()
-    }
-
-    #[inline]
-    pub fn is_binomial_sas(&self) -> bool {
-        self.kind().is_binomial_sas()
     }
 
     #[inline]
@@ -1973,7 +1940,6 @@ pub fn inverse_link_to_binomial_spec(
             Ok(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()))
         }
         InverseLink::LatentCLogLog(_)
-        | InverseLink::Sas(_)
         | InverseLink::BetaLogistic(_)
         | InverseLink::Mixture(_) => {
             Ok(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()))
@@ -2927,7 +2893,6 @@ mod tests {
         ] {
             assert_eq!(StandardLink::try_from(link.as_link_function()), Ok(link));
         }
-        assert!(StandardLink::try_from(LinkFunction::Sas).is_err());
         assert!(StandardLink::try_from(LinkFunction::BetaLogistic).is_err());
     }
 
@@ -3248,6 +3213,7 @@ mod tests {
             ("inv_squared", "inverse-squared"),
             ("inv-squared", "inverse-squared"),
             ("betalogistic", "beta-logistic"),
+            ("sas", "beta-logistic"),
             ("inverse_squared", "inverse-squared"),
             ("Beta_Logistic", "beta-logistic"),
             ("binomial-logit", "logit"),

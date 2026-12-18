@@ -94,10 +94,12 @@ impl<'a> Snapshot<'a> {
         self.base.rotate_axes(&self.rows.axes(&self.at, directions)).expect("rotated axes")
     }
 
+    fn information(&self, directions: &[&Point]) -> JeffreysRotated {
+        self.base.rotate(&self.rows.derivative(&self.at, directions)).expect("rotated derivative")
+    }
+
     fn frame(&self, direction: &Point) -> JeffreysDirectionFrame {
-        self.base
-            .direction_frame(&self.rows.derivative(&self.at, &[direction]), self.rotated(&[direction]))
-            .expect("direction frame")
+        self.base.direction_frame(self.information(&[direction]), self.rotated(&[direction]))
     }
 
     fn completion(&self) -> Array2<f64> {
@@ -112,20 +114,20 @@ impl<'a> Snapshot<'a> {
 
     fn explicit_score(&self, u: &Point) -> Array1<f64> {
         self.base
-            .explicit_score(&self.rows.derivative(&self.at, &[u]), &self.rotated(&[u]))
+            .explicit_score(&self.information(&[u]), &self.rotated(&[u]))
             .expect("explicit score")
     }
 
     fn curvature_drift(&self, u: &Point) -> Array2<f64> {
         self.base
-            .curvature_drift(&self.rows.derivative(&self.at, &[u]), &self.rotated(&[u]))
+            .curvature_drift(&self.information(&[u]), &self.rotated(&[u]))
             .expect("curvature drift")
     }
 
     fn completion_drift(&self, u: &Point) -> Array2<f64> {
         self.base
             .completion_drift(
-                &self.rows.derivative(&self.at, &[u]),
+                &self.information(&[u]),
                 &|weight| Ok(self.rows.contracted(&self.at, &[], weight)),
                 &|weight| Ok(self.rows.contracted(&self.at, &[u], weight)),
             )
@@ -133,10 +135,9 @@ impl<'a> Snapshot<'a> {
     }
 
     fn completion_second_drift(&self, u: &Point, v: &Point) -> Array2<f64> {
-        let information = |directions: &[&Point]| self.rows.derivative(&self.at, directions);
         self.base
             .completion_second_drift(
-                [&information(&[u]), &information(&[v]), &information(&[u, v])],
+                [&self.information(&[u]), &self.information(&[v]), &self.information(&[u, v])],
                 &|weight| Ok(self.rows.contracted(&self.at, &[], weight)),
                 &|weight| Ok(self.rows.contracted(&self.at, &[u], weight)),
                 &|weight| Ok(self.rows.contracted(&self.at, &[v], weight)),
@@ -188,7 +189,7 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
             1e-6,
         );
     }
-    let along_u = here.plan.explicit_param_derivative(&rows.derivative(&at, &[&u])).unwrap();
+    let along_u = here.base.explicit_value(&here.information(&[&u]));
     assert_close(
         &format!("{name}: explicit derivative"),
         &Array2::from_elem((1, 1), along_u),
@@ -244,7 +245,7 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
     let action = here
         .base
         .completion_drift_action(
-            &rows.derivative(&at, &[&u]),
+            &here.information(&[&u]),
             &here.rotated(&[&coefficient]),
             &here.rotated(&[&u, &coefficient]),
         )
@@ -256,8 +257,10 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
         1e-9,
     );
 
+    check_sums_of_axes(name, &here, &u, &v.beta);
+    check_traces(name, &here, &[&u, &v]);
     let (frame_u, frame_v) = (here.frame(&u), here.frame(&v));
-    let mixed = rows.derivative(&at, &[&u, &v]);
+    let mixed = here.information(&[&u, &v]);
     let mixed_axes = here.rotated(&[&u, &v]);
     let pair = here.base.explicit_score_pair(&frame_u, &frame_v, &mixed, &mixed_axes).unwrap();
     assert_close(
@@ -278,13 +281,11 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
         &difference(&at, &v, |point| snapshot(point).completion_drift(&u)),
         1e-6,
     );
-    let weights =
-        here.plan.explicit_param_mixed_trace_weights(&rows.derivative(&at, &[&u])).unwrap();
-    let mixed_value = weights.contract(&rows.derivative(&at, &[&v]), &mixed).unwrap();
+    let mixed_value =
+        here.base.explicit_value_pair(frame_u.information(), frame_v.information(), &mixed);
     let reference = difference(&at, &v, |point| {
-        let information = rows.derivative(point, &[&u]);
-        let moved = snapshot(point).plan.explicit_param_derivative(&information).unwrap();
-        Array2::from_elem((1, 1), moved)
+        let moved = snapshot(point);
+        Array2::from_elem((1, 1), moved.base.explicit_value(&moved.information(&[&u])))
     });
     assert_close(
         &format!("{name}: mixed explicit derivative"),
@@ -292,6 +293,42 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
         &reference,
         1e-6,
     );
+}
+
+/// A derivative along a coefficient vector is the sum of those along the axes.
+fn check_sums_of_axes(name: &str, here: &Snapshot<'_>, u: &Point, v: &Array1<f64>) {
+    let along = Point { beta: v.clone(), s: 0.0 };
+    let close = |what: &str, sum: JeffreysRotated, formed: JeffreysRotated| {
+        assert_close(&format!("{name}: {what} as a sum"), &sum.0, &formed.0, 1e-12);
+    };
+    close("the derivative", here.base.information(v), here.information(&[&along]));
+    close("the second derivative", here.rotated(&[u]).along(v), here.information(&[u, &along]));
+}
+
+/// The contracted traces against those of the formed drifts.
+fn check_traces(name: &str, here: &Snapshot<'_>, points: &[&Point]) {
+    let factor = array![[0.7, -0.2], [0.1, 0.9], [-0.4, 0.3]];
+    let trace = here.base.curvature_trace(&factor);
+    let of = |drift: Array2<f64>| factor.t().dot(&drift.dot(&factor)).diag().sum();
+    let family = |axes: JeffreysRotatedAxes| (&axes.rows * trace.axis_weights()).sum();
+    let points: Vec<Point> =
+        points.iter().map(|point| Point { beta: point.beta.clone(), s: 0.0 }).collect();
+    let frames: Vec<_> = points.iter().map(|point| Arc::new(here.frame(point))).collect();
+    let directions = Array2::from_shape_fn((3, points.len()), |(a, u)| points[u].beta[a]);
+    let curvature = trace.curvature(&directions, &frames).unwrap();
+    for (u, point) in points.iter().enumerate() {
+        let traced = trace.slope().dot(&point.beta) + family(here.rotated(&[point]));
+        let formed = of(here.curvature_drift(point));
+        assert!((traced - formed).abs() <= 1e-9 * formed.abs(), "{name}: {traced} {formed}");
+        for (v, other) in points.iter().enumerate() {
+            let axes = here.rotated(&[point, other]);
+            let mixed = here.information(&[point, other]);
+            let formed =
+                here.base.curvature_second_drift(&frames[u], &frames[v], &mixed, &axes).unwrap();
+            let (traced, formed) = (curvature[[u, v]] + family(axes), of(formed));
+            assert!((traced - formed).abs() <= 1e-9 * formed.abs(), "{name}: {traced} {formed}");
+        }
+    }
 }
 
 /// Every derivative against differences of the one below it: on the logarithm, on the way to

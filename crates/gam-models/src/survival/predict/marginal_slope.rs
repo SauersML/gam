@@ -630,8 +630,15 @@ impl MarginalSlopeModel {
                 if !survival_in_tail(index, variance.max(0.0).sqrt()) {
                     continue;
                 }
-                let [q, b, ..] = primaries(&at_center);
-                let line = IndexLine::new(gaussian, contrast.view(), &gradients, [by_q, by_b], [q, b]);
+                let [center_q, center_b, ..] = primaries(&at_center);
+                let line = IndexLine::new(
+                    gaussian,
+                    contrast.view(),
+                    &gradients,
+                    index + by_q * (center_q - q) + by_b * (center_b - b),
+                    [by_q, by_b],
+                    [center_q, center_b],
+                );
                 if line.is_some() {
                     out.gaussian = Some(gaussian);
                 }
@@ -768,8 +775,8 @@ fn survival_in_tail(mean: f64, deviation: f64) -> bool {
     change.abs() > 2.0 * distance(mean)
 }
 
-/// How far the logarithm of a normal density falls below its highest value on a stretch before the
-/// rest of the stretch is left out: `e⁻²⁵` is 1e-11.
+/// How far the logarithm of an integrand falls below its highest value on a stretch before the rest
+/// of the stretch is left out: `e⁻²⁵` is 1e-11.
 const LINE_REACH: f64 = 25.0;
 
 /// Gauss-Legendre points per deviation of the narrowest integrand of a line, `φ(t)·S²`. Over the reach
@@ -791,6 +798,10 @@ struct IndexLine {
     partials: [f64; 2],
     /// `(q, b)` at the centre of the Gaussian.
     center: [f64; 2],
+    /// Where `φ(t)·S²` is highest, in deviations of the contrast. In its tail `S`, or its distance
+    /// from one, falls like `exp(−η²/2)`, so the peak lies towards the tail by up to `|η|/√2`, and
+    /// those of `φ(t)` and `φ(t)·S` between zero and it.
+    peak: f64,
     /// What one unit of the contrast adds to `(q, b, q', b')`.
     steps: [f64; 4],
     /// Points on `[−1, 1]` and their weights.
@@ -803,16 +814,19 @@ impl IndexLine {
         gaussian: CutGaussian<'_>,
         contrast: ArrayView1<'_, f64>,
         gradients: &Array2<f64>,
+        index_at_center: f64,
         partials: [f64; 2],
         center: [f64; 2],
     ) -> Option<Self> {
         let cut = CutLine::new(gaussian, contrast)?;
-        let narrowest = (1.0 + 2.0 * cut.deviation * cut.deviation).sqrt();
-        let points =
-            (POINTS_PER_DEVIATION * 2.0 * (2.0 * LINE_REACH).sqrt() * narrowest).ceil();
+        let bend = 1.0 + 2.0 * cut.deviation * cut.deviation;
+        let peak = -2.0 * index_at_center * cut.deviation / bend;
+        let length = peak.abs() + 2.0 * (2.0 * LINE_REACH).sqrt();
+        let points = (POINTS_PER_DEVIATION * length * bend.sqrt()).ceil();
         (points <= MAXIMUM_LINE_POINTS).then(|| Self {
             partials,
             center,
+            peak,
             steps: std::array::from_fn(|primary| cut.slope(gradients.row(primary))),
             rule: gauss_legendre(points as usize),
             cut,
@@ -834,12 +848,17 @@ impl IndexLine {
             (0..2).map(|primary| self.partials[primary] * (node[primary] - self.center[primary])).sum();
         let (low, high) = self.cut.stretch(place, slack);
         let (low, high) = (low / deviation, high / deviation);
-        let nearest = low.max(0.0) + high.min(0.0);
-        let reach = (nearest * nearest + 2.0 * LINE_REACH).sqrt();
-        let (low, high) = (low.max(-reach), high.min(reach));
         if !(low < high) {
             return None;
         }
+        let nearest = 0.0_f64.clamp(low, high);
+        // Every integrand is log-concave and bends at least as much as `φ`.
+        let around = |peak: f64| {
+            let reach = ((peak.clamp(low, high) - peak).powi(2) + 2.0 * LINE_REACH).sqrt();
+            (peak - reach, peak + reach)
+        };
+        let (center, peak) = (around(0.0), around(self.peak));
+        let (low, high) = (low.max(center.0.min(peak.0)), high.min(center.1.max(peak.1)));
         let (middle, half) = (0.5 * (low + high), 0.5 * (high - low));
         let mut out = [PosteriorMoment::EMPTY; 2];
         for (point, weight) in self.rule.0.iter().zip(&self.rule.1) {
@@ -1092,6 +1111,7 @@ mod tests {
             gaussian,
             contrast.view(),
             &gradients,
+            eta,
             [by_q, by_b],
             [center[0], center[1]],
         )
@@ -1136,6 +1156,66 @@ mod tests {
                 along.mean(),
                 direct.mean()
             );
+        }
+    }
+
+    /// Far out the survival and its square lie many deviations from the centre of the coefficients:
+    /// for an index `N(m, s²)` the first is highest at `m·s/(1 + s²)`, the second at
+    /// `2·m·s/(1 + 2s²)`. The means of `S` and `φ(η)` have closed forms.
+    #[test]
+    fn a_line_reaches_the_peaks_of_a_survival_far_from_one_half() {
+        let constraints = LinearInequalityConstraints { a: array![[1.0, 0.0]], b: array![-1e3] };
+        let gradients = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]];
+        for (mean, deviation) in [(10.0_f64, 0.7_f64), (14.0, 1.0), (25.0, 1.5), (-6.0, 0.7)] {
+            let half = 0.5 * deviation * deviation;
+            let (center, covariance) = (array![mean, 0.0], array![[half, 0.0], [0.0, half]]);
+            let gaussian =
+                CutGaussian { center: &center, covariance: &covariance, constraints: &constraints };
+            let contrast = array![1.0, 1.0];
+            let line = IndexLine::new(
+                gaussian,
+                contrast.view(),
+                &gradients,
+                mean,
+                [1.0, 1.0],
+                [mean, 0.0],
+            )
+            .expect("an index with a spread");
+            let q = mean + 0.8 * deviation;
+            let [survival, density] = line
+                .moments(
+                    |q, b| Some((q + b, 1.0, 1.0)),
+                    [q, 0.3 * deviation, 1.0, 0.0],
+                    array![q + 1e3].view(),
+                )
+                .expect("a line with a length");
+
+            let spread = (1.0 + deviation * deviation).sqrt();
+            let (exact, exact_density) =
+                (probit_survival(mean / spread), normal_pdf(mean / spread) / spread);
+            // The distance from the nearer of zero and one, so that its square keeps its digits.
+            let side = if mean < 0.0 { -1.0 } else { 1.0 };
+            let step = 1e-3;
+            let [first, second] = [1, 2].map(|power| {
+                (-40_000..=40_000)
+                    .map(|i| {
+                        let t = f64::from(i) * step;
+                        let tail = probit_survival(side * (mean + deviation * t));
+                        normal_pdf(t) * tail.powi(power) * step
+                    })
+                    .sum::<f64>()
+            });
+            let sd = (second - first * first).sqrt();
+            for (name, found, wanted) in [
+                ("the mean", survival.mean(), exact),
+                ("the deviation", survival.variance().sqrt(), sd),
+                ("the density", density.mean(), exact_density),
+            ] {
+                assert!(
+                    (found / wanted - 1.0).abs() <= 1e-4,
+                    "index {mean} ± {deviation}, {name}: {found:e} for {wanted:e}"
+                );
+            }
         }
     }
 }

@@ -535,7 +535,6 @@ pub fn default_linkwiggle_formulaspec() -> LinkWiggleFormulaSpec {
 pub struct LinkFormulaSpec {
     pub link: String,
     pub mixture_rho: Option<String>,
-    pub sas_init: Option<String>,
     pub beta_logistic_init: Option<String>,
 }
 
@@ -823,11 +822,11 @@ pub fn effectivelinkwiggle_formulaspec(
 }
 
 pub(crate) const fn linkname_supports_joint_wiggle(link: LinkFunction) -> bool {
-    !matches!(link, LinkFunction::Sas | LinkFunction::BetaLogistic)
+    !matches!(link, LinkFunction::BetaLogistic)
 }
 
 /// The base inverse links a monotone warp can be fitted over and rebuilt from at
-/// predict time. The links with fitted state of their own (SAS, BetaLogistic,
+/// predict time. The links with fitted state of their own (BetaLogistic,
 /// Mixture, LatentCLogLog) are not among them.
 pub const fn inverse_link_supports_joint_wiggle(link: &InverseLink) -> bool {
     matches!(
@@ -874,14 +873,14 @@ pub fn require_binomial_inverse_link_supports_joint_wiggle(
         Ok(())
     } else {
         Err(format!(
-            "{context} does not support identity, log, latent-cloglog, SAS, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard binomial probability links (logit/probit/cloglog/loglog/cauchit)"
+            "{context} does not support identity, log, latent-cloglog, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard binomial probability links (logit/probit/cloglog/loglog/cauchit)"
         ))
     }
 }
 
 pub fn joint_wiggle_unsupported_link_message(context: &str) -> String {
     format!(
-        "{context} does not support latent-cloglog, SAS, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard links"
+        "{context} does not support latent-cloglog, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard links"
     )
 }
 
@@ -1085,7 +1084,7 @@ fn parse_link_formulaspec(
     validate_known_term_options(
         "link",
         options,
-        &["beta_logistic_init", "rho", "sas_init", "type"],
+        &["beta_logistic_init", "rho", "type"],
         raw,
     )?;
     let text = |key: &str| options.get(key).map(|value| value.trim().to_string());
@@ -1094,7 +1093,6 @@ fn parse_link_formulaspec(
             .filter(|link| !link.is_empty())
             .ok_or_else(|| format!("link() requires type=<link-name>: {raw}"))?,
         mixture_rho: text("rho"),
-        sas_init: text("sas_init"),
         beta_logistic_init: text("beta_logistic_init"),
     })
 }
@@ -1768,7 +1766,7 @@ pub fn parse_link_choice(raw: Option<&str>) -> Result<Option<LinkChoice>, Formul
     }
     let link = parse_linkname(name)?;
     if wrapped.is_some() && !linkname_supports_joint_wiggle(link) {
-        return refuse_wiggle("sas/beta-logistic");
+        return refuse_wiggle("beta-logistic");
     }
     Ok(Some(LinkChoice {
         mode: if wrapped.is_some() { LinkMode::Flexible } else { LinkMode::Strict },

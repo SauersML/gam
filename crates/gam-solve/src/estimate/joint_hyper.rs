@@ -245,7 +245,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         reml_state.set_rho_prior(opts.fit.rho_prior.clone());
         reml_state.set_link_states(
             config.link_kind.mixture_state().cloned(),
-            config.link_kind.sas_state().copied(),
+            config.link_kind.beta_logistic_state().copied(),
         );
 
         Ok(Self {

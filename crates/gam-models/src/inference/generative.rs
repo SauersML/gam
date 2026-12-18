@@ -4,34 +4,19 @@ use gam_problem::types::{
     LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily, is_valid_tweedie_power,
 };
 use gam_solve::estimate::EstimationError;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView1};
 use rand::RngExt as _;
 
-/// THE single source of truth for the scalar dispersion the generative
-/// observation model uses for a fitted family — the value handed to
+/// The scalar noise parameter of a fitted family, the value handed to
 /// [`NoiseModel::from_likelihood`] / [`generativespec_from_predict`] as
 /// `gaussian_scale`.
 ///
-/// For every exponential-dispersion / overdispersed family the dispersion is
-/// **estimated jointly with the mean** and recorded in the fit's
-/// [`LikelihoodScaleMetadata`] (`scale`); the value embedded in the response
-/// spec (`likelihood.response`) is only the construction-time *seed* (e.g.
-/// `theta = 1.0`, `phi = 1.0`), left un-updated after the fit refreshes the
-/// estimate. Generation must therefore read the *fitted* dispersion off `scale`.
-/// Reading the seed was
-/// the shared root cause of a whole family of bugs — Gamma #678, Beta #769/#770,
-/// Tweedie #771, and the NB sibling #1124 (`Var = mu + mu^2` instead of
-/// `mu + mu^2/theta_hat`).
-///
-/// This helper exists in exactly one place precisely because that bug class
-/// recurred: the dispersion-picking logic had been duplicated across the CLI
-/// `gam generate` path and the Python `sample_replicates` path, and fixing one
-/// copy left the other drawing at the seed. Both paths now call this function,
-/// so the set of supported families and the interpretation of each dispersion
-/// parameter can never diverge again. (The per-row dispersion location-scale
-/// path, #913/#1125, is the one exception that bypasses this scalar picker — it
-/// threads a full `exp(eta_d(x))` vector via
-/// [`NoiseModel::from_likelihood_with_per_row_dispersion`] instead.)
+/// The dispersion is estimated with the mean and recorded in the fit's
+/// [`LikelihoodScaleMetadata`]. The value inside the response spec
+/// (`likelihood.response`) is only where that estimate started, so drawing with it
+/// gives data of the wrong spread (#678, #769, #770, #771, #1124). Every front door
+/// asks here. A dispersion location-scale fit has a dispersion per row instead
+/// ([`NoiseModel::from_likelihood_with_per_row_dispersion`]).
 ///
 /// `standard_deviation` is used only by a profiled Gaussian. Families without a
 /// scalar noise parameter return `Ok(None)`; unresolved or inconsistent scale
@@ -82,17 +67,12 @@ pub fn family_noise_parameter(
             LikelihoodScaleMetadata::FixedDispersion { phi }
             | LikelihoodScaleMetadata::EstimatedDispersion { phi },
         ) => positive("inverse-Gaussian dispersion phi", phi),
-        // Tweedie: `gaussian_scale` carries the *dispersion* phi; the variance
-        // power `p` is read straight off the family spec by `from_likelihood`.
-        // phi is estimated jointly with the mean (#771), so consult the fit's
-        // scale metadata; unit dispersion is the fit-free fallback.
+        // The variance power is read off the family spec by `from_likelihood`.
         (
             ResponseFamily::Tweedie { .. },
             LikelihoodScaleMetadata::EstimatedTweediePhi { phi }
             | LikelihoodScaleMetadata::FixedDispersion { phi },
         ) => positive("Tweedie dispersion phi", phi),
-        // NB overdispersion theta is estimated jointly with the mean and stored
-        // as `EstimatedNegBinTheta`; the spec theta is only the seed (#1124).
         (
             ResponseFamily::NegativeBinomial {
                 theta: _,
@@ -111,14 +91,10 @@ pub fn family_noise_parameter(
                 theta: metadata_theta,
             },
         ) => positive("negative-binomial theta", metadata_theta),
-        // Beta precision phi is estimated jointly with the mean (#567/#770); the
-        // spec phi is only the seed.
         (
             ResponseFamily::Beta { .. },
             LikelihoodScaleMetadata::EstimatedBetaPhi { phi: metadata_phi },
         ) => positive("Beta precision phi", metadata_phi),
-        // Gamma shape k is estimated jointly with the mean (#678); fall back to
-        // the residual scale only when the fit recorded no shape.
         (ResponseFamily::Gamma, LikelihoodScaleMetadata::FixedGammaShape { shape })
         | (ResponseFamily::Gamma, LikelihoodScaleMetadata::EstimatedGammaShape { shape }) => {
             positive("Gamma shape", shape)
@@ -195,24 +171,16 @@ pub enum NoiseModel {
         probabilities: Array2<f64>,
         labels: Array1<f64>,
     },
-    /// Inverse-transform sampling for a conditional transformation-normal (CTM)
-    /// model (issue #1613). The fitted latent transform `h(·|x_i)` is strictly
-    /// increasing in `y` and `h(Y|x) ~ N(0, 1)`, so a response-scale draw is
-    /// `Y = h⁻¹(Z | x_i)` with `Z ~ N(0, 1)`. The earlier generate path drew
-    /// Gaussian noise around the mean, which produced latent-scale draws whose
-    /// per-row mean moved the wrong way with the covariate; this variant instead
-    /// samples from the genuine conditional law `F(·|x)`.
+    /// Inverse-transform sampling for a conditional transformation-normal model
+    /// (#1613). The fitted transform `h(·|x_i)` is strictly increasing in `y` and
+    /// `h(Y|x) ~ N(0, 1)`, so a response-scale draw is `Y = h⁻¹(Z | x_i)` with
+    /// `Z ~ N(0, 1)`.
     ///
-    /// Both this sampler and the response-scale conditional mean `E[Y|x]` used by
-    /// `predict` (#1612) read the SAME object — a [`CtnTransformTable`], which holds
-    /// the transform's own polynomials and its affine tails — so the two paths cannot
-    /// disagree on the underlying transform, and neither of them can truncate
-    /// the predictive law at the training range.
-    ///
-    /// That truncation is what this variant used to do: a latent draw past
-    /// `h(y_hi|x)` — which happens with the model's own probability
-    /// `1 − Φ(h(y_hi|x))`, around `1/(n+1)` for a calibrated fit — returned the
-    /// support endpoint, so `y_lo` and `y_hi` were atoms of the sampled law
+    /// The conditional mean `E[Y|x]` of `predict` (#1612) reads the same
+    /// [`CtnTransformTable`], the transform's own polynomials with its affine tails.
+    /// The tails are part of the law: a latent draw past `h(y_hi|x)` comes with
+    /// probability `1 − Φ(h(y_hi|x))`, about `1/(n+1)` for a calibrated fit, and
+    /// without them the ends of the training range would be atoms of the sampled law
     /// (gam#2600).
     TransformationNormalQuantile {
         /// The fitted transform and its tails, one row per observation.
@@ -378,19 +346,17 @@ fn binomial_trials_from_prior_weights(
 }
 
 impl NoiseModel {
-    /// Single canonical mapping from a fitted `LikelihoodSpec` (response
-    /// distribution + dispersion `gaussian_scale`) to the observation
-    /// `NoiseModel` used for generative sampling.
-    ///
-    /// `nobs` is the number of observations the resulting per-observation
-    /// Gaussian `sigma` vector should span; it is ignored for families whose
-    /// noise carries no per-observation state.
+    /// The observation model of `nobs` rows of a fitted `LikelihoodSpec`, with the one
+    /// noise parameter `gaussian_scale` of [`family_noise_parameter`] for all rows.
     pub fn from_likelihood(
         likelihood: &LikelihoodSpec,
         nobs: usize,
         gaussian_scale: Option<f64>,
     ) -> Result<NoiseModel, EstimationError> {
-        match &likelihood.response {
+        let positive = |name: &str, value: Option<f64>| {
+            Self::require_positive_noise_parameter(likelihood, name, value)
+        };
+        let dispersion = match &likelihood.response {
             ResponseFamily::Gaussian => {
                 let sigma =
                     Self::require_noise_parameter(likelihood, "Gaussian sigma", gaussian_scale)?;
@@ -400,135 +366,49 @@ impl NoiseModel {
                         likelihood.pretty_name()
                     );
                 }
-                Ok(NoiseModel::Gaussian {
+                return Ok(NoiseModel::Gaussian {
                     sigma: Array1::from_elem(nobs, sigma),
-                })
+                });
             }
-            ResponseFamily::Binomial => Ok(NoiseModel::Bernoulli),
-            ResponseFamily::Poisson => Ok(NoiseModel::Poisson),
-            ResponseFamily::Tweedie { p } => {
-                let p = *p;
-                if !is_valid_tweedie_power(p) {
-                    crate::bail_invalid_estim!(
-                        "Tweedie variance power must be finite and strictly between 1 and 2; got {p}"
-                    );
-                }
-                let phi = Self::require_positive_noise_parameter(
-                    likelihood,
-                    "Tweedie dispersion phi",
-                    gaussian_scale,
-                )?;
-                Ok(NoiseModel::Tweedie {
-                    p,
-                    // Scalar-dispersion fit: broadcast one φ to every row. The
-                    // dispersion location-scale path (#1125) builds the per-row
-                    // vector directly in `run_generate_unified` instead.
-                    phi: Array1::from_elem(nobs, phi),
-                })
-            }
-            ResponseFamily::NegativeBinomial { .. } => {
-                // The NB overdispersion θ is estimated jointly with the mean and
-                // the authoritative post-fit value is handed in as
-                // `gaussian_scale` (from `likelihood_scale.negbin_theta()`);
-                // the θ embedded in the response spec is only the seed (1.0).
-                // Reading the seed was the NB sibling of the Beta #770 bug:
-                // generate drew Var = μ + μ² (θ = 1) regardless of the fitted
-                // overdispersion (#1124). Mirror the Beta arm below.
-                let theta = Self::require_positive_noise_parameter(
-                    likelihood,
-                    "negative-binomial theta",
-                    gaussian_scale,
-                )?;
-                Ok(NoiseModel::NegativeBinomial {
-                    theta: Array1::from_elem(nobs, theta),
-                })
-            }
-            ResponseFamily::Beta { .. } => {
-                // The Beta precision φ is estimated jointly with the mean
-                // (issue #567), so the authoritative value after fitting is the
-                // dispersion handed in as `gaussian_scale` — exactly as Gamma's
-                // shape and Tweedie's φ already take theirs. The `phi` embedded
-                // in the response spec is only the construction-time *seed* (left
-                // at its original value, e.g. 1.0, after the fit refreshes the
-                // estimate in `likelihood_scale`), so it serves solely as a
-                // fallback for fit-free construction where no fitted dispersion
-                // is supplied. Reading the seed instead of `gaussian_scale` was
-                // issue #770: the generative/observation path drew Beta responses
-                // with φ = 1.0 regardless of the data — nearly uniform on (0,1),
-                // ~20× too much variance — even though the fit estimated φ and
-                // the caller forwarded it here.
-                // The fallback the paragraph above PROMISES, now actually wired.
-                // The arm bound `Beta { .. }`, discarded the seed, and handed a
-                // bare `None` to a helper that hard-errors on it -- so fit-free
-                // Beta construction was impossible rather than merely unfitted,
-                // and the documented behaviour existed only in the comment.
-                // `LikelihoodSpec::fixed_dispersion()` already returns exactly
-                // `Some(phi)` for Beta; it was simply never called here.
-                //
-                // This cannot re-open #770. The fitted route reaches this
-                // function only through `family_noise_parameter`, which refuses
-                // unresolved Beta scale metadata outright, so a `None` arriving
-                // here means "no fit happened", never "the fit's phi went
-                // missing". And a SUPPLIED dispersion still wins: `or_else` only
-                // fires when nothing was handed in, so the seed can never
-                // override a caller's value, including a bad one.
-                let phi = Self::require_positive_noise_parameter(
-                    likelihood,
-                    "beta-regression phi",
-                    gaussian_scale.or_else(|| likelihood.fixed_dispersion()),
-                )?;
-                Ok(NoiseModel::Beta {
-                    phi: Array1::from_elem(nobs, phi),
-                })
-            }
-            ResponseFamily::Gamma => {
-                let shape = Self::require_positive_noise_parameter(
-                    likelihood,
-                    "Gamma shape",
-                    gaussian_scale,
-                )?;
-                Ok(NoiseModel::Gamma {
-                    shape: Array1::from_elem(nobs, shape),
-                })
-            }
-            ResponseFamily::InverseGaussian => {
-                let phi = Self::require_positive_noise_parameter(
-                    likelihood,
-                    "inverse-Gaussian dispersion phi",
-                    gaussian_scale,
-                )?;
-                Ok(NoiseModel::InverseGaussian {
-                    phi: Array1::from_elem(nobs, phi),
-                })
-            }
+            ResponseFamily::Binomial => return Ok(NoiseModel::Bernoulli),
+            ResponseFamily::Poisson => return Ok(NoiseModel::Poisson),
             ResponseFamily::StudentT { sigma, nu } => {
-                let sigma = Self::require_positive_noise_parameter(
-                    likelihood,
-                    "Student-t scale sigma",
-                    Some(*sigma),
-                )?;
-                let nu = Self::require_positive_noise_parameter(
-                    likelihood,
-                    "Student-t degrees of freedom nu",
-                    Some(*nu),
-                )?;
-                Ok(NoiseModel::StudentT { sigma, nu })
+                return Ok(NoiseModel::StudentT {
+                    sigma: positive("Student-t scale sigma", Some(*sigma))?,
+                    nu: positive("Student-t degrees of freedom nu", Some(*nu))?,
+                });
             }
-            ResponseFamily::RoystonParmar => Err(EstimationError::InvalidInput(
-                "RoystonParmar generative sampling is not exposed via generic generation"
-                    .to_string(),
-            )),
-        }
+            ResponseFamily::RoystonParmar => {
+                return Err(EstimationError::InvalidInput(
+                    "RoystonParmar generative sampling is not exposed via generic generation"
+                        .to_string(),
+                ));
+            }
+            ResponseFamily::Tweedie { .. } => positive("Tweedie dispersion phi", gaussian_scale)?,
+            ResponseFamily::NegativeBinomial { .. } => {
+                positive("negative-binomial theta", gaussian_scale)?
+            }
+            // Without a fit the spec's own precision holds. A fitted model comes through
+            // `family_noise_parameter`, which refuses a Beta scale it does not know, so
+            // `None` here never hides an estimate (#770).
+            ResponseFamily::Beta { .. } => positive(
+                "beta-regression phi",
+                gaussian_scale.or_else(|| likelihood.fixed_dispersion()),
+            )?,
+            ResponseFamily::Gamma => positive("Gamma shape", gaussian_scale)?,
+            ResponseFamily::InverseGaussian => {
+                positive("inverse-Gaussian dispersion phi", gaussian_scale)?
+            }
+        };
+        Self::from_likelihood_with_per_row_dispersion(
+            likelihood,
+            Array1::from_elem(nobs, dispersion),
+        )
     }
 
-    /// Build the observation `NoiseModel` for a dispersion location-scale fit
-    /// (#1125) from a fitted PER-ROW dispersion surface `dispersion[i]` (the
-    /// predictor's `exp(eta_d(x_i))` mapped into NoiseModel units — NB θ, Gamma
-    /// shape, Beta φ directly, Tweedie φ as the reciprocal). Unlike
-    /// `from_likelihood`, which broadcasts a single scalar dispersion to every
-    /// row, this threads the genuine per-observation precision channel so
-    /// generated data reproduces the fitted non-constant dispersion instead of
-    /// coming out homoscedastic at the seed.
+    /// The observation model of a family with a dispersion, one value per row in the
+    /// model's own units: NB θ, Gamma shape, Beta φ, inverse-Gaussian φ, Tweedie φ. A
+    /// dispersion location-scale fit (#1125) gives its fitted surface here.
     pub fn from_likelihood_with_per_row_dispersion(
         likelihood: &LikelihoodSpec,
         dispersion: Array1<f64>,
@@ -542,23 +422,21 @@ impl NoiseModel {
             }
         }
         match &likelihood.response {
-            ResponseFamily::Tweedie { p } => {
-                let p = *p;
-                if !is_valid_tweedie_power(p) {
-                    crate::bail_invalid_estim!(
-                        "Tweedie variance power must be finite and strictly between 1 and 2; got {p}"
-                    );
-                }
-                Ok(NoiseModel::Tweedie { p, phi: dispersion })
+            ResponseFamily::Tweedie { p } if is_valid_tweedie_power(*p) => {
+                Ok(NoiseModel::Tweedie { p: *p, phi: dispersion })
             }
+            ResponseFamily::Tweedie { p } => Err(EstimationError::InvalidInput(format!(
+                "Tweedie variance power must be finite and strictly between 1 and 2; got {p}"
+            ))),
             ResponseFamily::NegativeBinomial { .. } => {
                 Ok(NoiseModel::NegativeBinomial { theta: dispersion })
             }
             ResponseFamily::Beta { .. } => Ok(NoiseModel::Beta { phi: dispersion }),
             ResponseFamily::Gamma => Ok(NoiseModel::Gamma { shape: dispersion }),
+            ResponseFamily::InverseGaussian => Ok(NoiseModel::InverseGaussian { phi: dispersion }),
             other => Err(EstimationError::InvalidInput(format!(
-                "per-row dispersion generative sampling is only defined for the dispersion \
-                 location-scale families (Gamma/NegativeBinomial/Beta/Tweedie); got {other:?}"
+                "per-row dispersion generative sampling is only defined for the families with a \
+                 dispersion (Gamma/NegativeBinomial/Beta/Tweedie/InverseGaussian); got {other:?}"
             ))),
         }
     }
@@ -599,23 +477,81 @@ impl NoiseModel {
             )))
         }
     }
+
+    /// Refuse a model whose rows are not the `n` rows of the mean.
+    fn check_rows(&self, n: usize) -> Result<(), EstimationError> {
+        let (name, rows) = match self {
+            Self::Gaussian { sigma } => ("Gaussian sigma", sigma.len()),
+            Self::Tweedie { phi, .. } => ("Tweedie dispersion phi", phi.len()),
+            Self::NegativeBinomial { theta } => ("NegativeBinomial theta", theta.len()),
+            Self::Beta { phi } => ("Beta phi", phi.len()),
+            Self::Gamma { shape } => ("Gamma shape", shape.len()),
+            Self::InverseGaussian { phi } => ("inverse-Gaussian phi", phi.len()),
+            Self::BinomialProportion { trials } => ("binomial trial count", trials.len()),
+            Self::Categorical { probabilities, .. } => {
+                ("categorical probability", probabilities.nrows())
+            }
+            Self::TransformationNormalQuantile { table } => {
+                ("transformation-normal transform table", table.nrows())
+            }
+            Self::Poisson | Self::StudentT { .. } | Self::Bernoulli => return Ok(()),
+        };
+        if rows != n {
+            crate::bail_invalid_estim!("{name} length {rows} does not match mean length {n}");
+        }
+        Ok(())
+    }
 }
 
-/// Validate that a per-observation dispersion vector matches the mean length.
-/// Scalar-dispersion fits broadcast one value across all rows (length `n`);
-/// dispersion location-scale fits (#1125) carry the genuine per-row vector.
-fn check_dispersion_len(
-    dispersion: &Array1<f64>,
-    nobs: usize,
-    name: &str,
-) -> Result<(), EstimationError> {
-    if dispersion.len() != nobs {
-        crate::bail_invalid_estim!(
-            "{name} length {} does not match mean length {nobs}",
-            dispersion.len()
-        );
+/// The sampling law `built`, or its refusal by the library with the `parameters` it
+/// was built from.
+fn law<D>(
+    built: Result<D, impl std::fmt::Display>,
+    parameters: std::fmt::Arguments<'_>,
+) -> Result<D, EstimationError> {
+    built.map_err(|error| {
+        EstimationError::InvalidInput(format!("invalid {parameters}: {error}"))
+    })
+}
+
+/// The dispersion of `row`, finite and positive.
+fn row_dispersion(values: &Array1<f64>, row: usize, name: &str) -> Result<f64, EstimationError> {
+    let value = values[row];
+    if !(value.is_finite() && value > 0.0) {
+        crate::bail_invalid_estim!("invalid {name} at row {row}: {value}");
+    }
+    Ok(value)
+}
+
+/// Whether a mean on the non-negative numbers is zero, where its law is a point at zero.
+fn mean_is_zero(mean: f64, row: usize, name: &str) -> Result<bool, EstimationError> {
+    if mean < 0.0 {
+        crate::bail_invalid_estim!("{name} mean at row {row} must be non-negative, got {mean}");
+    }
+    Ok(mean == 0.0)
+}
+
+fn check_positive_mean(mean: f64, row: usize, name: &str) -> Result<(), EstimationError> {
+    if !(mean > 0.0) {
+        crate::bail_invalid_estim!("{name} mean at row {row} must be strictly positive, got {mean}");
     }
     Ok(())
+}
+
+/// A parameter formed from the row's mean and dispersion, refused where it leaves the
+/// range of the floating-point numbers.
+fn representable(
+    value: f64,
+    row: usize,
+    name: &str,
+    (mean, dispersion): (f64, f64),
+) -> Result<f64, EstimationError> {
+    if !(value.is_finite() && value > 0.0) {
+        crate::bail_invalid_estim!(
+            "{name} at row {row} is not representable: {value} at mean {mean} and dispersion {dispersion}"
+        );
+    }
+    Ok(value)
 }
 
 /// Draw one synthetic observation vector from a generative spec.
@@ -626,426 +562,226 @@ pub fn sampleobservations<R: rand::Rng + ?Sized>(
     if spec.mean.iter().any(|m| !m.is_finite()) {
         crate::bail_invalid_estim!("generative mean contains non-finite values");
     }
-    match &spec.noise {
+    spec.noise.check_rows(spec.nobs())?;
+    let mut y = Array1::<f64>::zeros(spec.nobs());
+    for (row, (value, &mean)) in y.iter_mut().zip(&spec.mean).enumerate() {
+        *value = sample_row(&spec.noise, row, mean, rng)?;
+    }
+    Ok(y)
+}
+
+/// Draw the observation of one row, whose finite mean is `mean`.
+fn sample_row<R: rand::Rng + ?Sized>(
+    noise: &NoiseModel,
+    row: usize,
+    mean: f64,
+    rng: &mut R,
+) -> Result<f64, EstimationError> {
+    use rand_distr::Distribution as _;
+    match noise {
         NoiseModel::Gaussian { sigma } => {
-            if sigma.len() != spec.mean.len() {
+            let sd = sigma[row];
+            if !(sd.is_finite() && sd >= 0.0) {
                 crate::bail_invalid_estim!(
-                    "Gaussian sigma length {} does not match mean length {}",
-                    sigma.len(),
-                    spec.mean.len()
+                    "Gaussian sigma at row {row} must be finite and non-negative, got {sd}"
                 );
             }
-            let mut y = spec.mean.clone();
-            for i in 0..y.len() {
-                let sd = sigma[i];
-                if !(sd.is_finite() && sd >= 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Gaussian sigma at row {i} must be finite and non-negative, got {sd}"
-                    );
-                }
-                if sd == 0.0 {
-                    continue;
-                }
-                let dist = rand_distr::Normal::new(0.0, sd).map_err(|e| {
-                    EstimationError::InvalidInput(format!("invalid Gaussian noise scale {sd}: {e}"))
-                })?;
-                y[i] += rand_distr::Distribution::sample(&dist, rng);
+            if sd == 0.0 {
+                return Ok(mean);
             }
-            Ok(y)
+            let normal =
+                law(rand_distr::Normal::new(0.0, sd), format_args!("Gaussian noise scale {sd}"))?;
+            Ok(mean + normal.sample(rng))
         }
         NoiseModel::Poisson => {
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            for i in 0..y.len() {
-                let lam = spec.mean[i];
-                if lam < 0.0 {
-                    crate::bail_invalid_estim!(
-                        "Poisson mean at row {i} must be non-negative, got {lam}"
-                    );
-                }
-                if lam == 0.0 {
-                    continue;
-                }
-                let dist = rand_distr::Poisson::new(lam).map_err(|e| {
-                    EstimationError::InvalidInput(format!("invalid Poisson rate {lam}: {e}"))
-                })?;
-                let draw = rand_distr::Distribution::sample(&dist, rng);
-                y[i] = draw;
+            if mean_is_zero(mean, row, "Poisson")? {
+                return Ok(0.0);
             }
-            Ok(y)
+            Ok(law(rand_distr::Poisson::new(mean), format_args!("Poisson rate {mean}"))?
+                .sample(rng))
         }
+        // A Poisson number of Gamma jumps.
         NoiseModel::Tweedie { p, phi } => {
-            if !(p.is_finite() && *p >= 1.0 && *p <= 2.0) {
+            if !is_valid_tweedie_power(*p) {
                 crate::bail_invalid_estim!("invalid Tweedie power p: {p}");
             }
-            check_dispersion_len(phi, spec.mean.len(), "Tweedie dispersion phi")?;
-            for (i, &phi_i) in phi.iter().enumerate() {
-                if !(phi_i.is_finite() && phi_i > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "invalid Tweedie dispersion phi at row {i}: {phi_i}"
-                    );
-                }
+            let phi = row_dispersion(phi, row, "Tweedie dispersion phi")?;
+            if mean_is_zero(mean, row, "Tweedie")? {
+                return Ok(0.0);
             }
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            // The compound-Poisson sampler below divides by `p − 1` and takes
-            // `ln(2 − p)`, so its two limits are separate distributions exactly at
-            // `p = 1` and `p = 2`; every other admissible `p` is sampled as written.
-            if *p == 1.0 {
-                for i in 0..y.len() {
-                    let phi_i = phi[i];
-                    let mu = spec.mean[i];
-                    if mu < 0.0 {
-                        crate::bail_invalid_estim!(
-                            "Tweedie-Poisson mean at row {i} must be non-negative, got {mu}"
-                        );
-                    }
-                    if mu == 0.0 {
-                        continue;
-                    }
-                    let lam = mu / phi_i;
-                    if !(lam.is_finite() && lam > 0.0) {
-                        crate::bail_invalid_estim!(
-                            "Tweedie-Poisson rate at row {i} is not representable: {mu}/{phi_i}"
-                        );
-                    }
-                    let dist = rand_distr::Poisson::new(lam).map_err(|e| {
-                        EstimationError::InvalidInput(format!(
-                            "invalid Tweedie-Poisson rate {lam}: {e}"
-                        ))
-                    })?;
-                    y[i] = phi_i * rand_distr::Distribution::sample(&dist, rng);
-                }
-                return Ok(y);
+            let log_rate = (2.0 - *p) * mean.ln() - phi.ln() - (2.0 - *p).ln();
+            let log_scale = phi.ln() + (*p - 1.0).ln() + (*p - 1.0) * mean.ln();
+            let rate = representable(
+                log_rate.exp(),
+                row,
+                "Tweedie compound-Poisson rate",
+                (mean, phi),
+            )?;
+            let scale = representable(log_scale.exp(), row, "Tweedie jump scale", (mean, phi))?;
+            let shape = (2.0 - *p) / (*p - 1.0);
+            let jumps = law(
+                rand_distr::Poisson::new(rate),
+                format_args!("Tweedie compound-Poisson rate {rate}"),
+            )?
+            .sample(rng) as usize;
+            if jumps == 0 {
+                return Ok(0.0);
             }
-            if *p == 2.0 {
-                for i in 0..y.len() {
-                    let phi_i = phi[i];
-                    let mu = spec.mean[i];
-                    if mu < 0.0 {
-                        crate::bail_invalid_estim!(
-                            "Tweedie-Gamma mean at row {i} must be non-negative, got {mu}"
-                        );
-                    }
-                    if mu == 0.0 {
-                        continue;
-                    }
-                    let shape = 1.0 / phi_i;
-                    let scale = mu * phi_i;
-                    if !(shape.is_finite() && shape > 0.0) {
-                        crate::bail_invalid_estim!(
-                            "Tweedie-Gamma reciprocal dispersion at row {i} is not representable: 1/{phi_i}"
-                        );
-                    }
-                    if !(scale.is_finite() && scale > 0.0) {
-                        crate::bail_invalid_estim!(
-                            "Tweedie-Gamma scale at row {i} is not representable: {mu}*{phi_i}"
-                        );
-                    }
-                    let dist = rand_distr::Gamma::new(shape, scale).map_err(|e| {
-                        EstimationError::InvalidInput(format!(
-                            "invalid Tweedie-Gamma params shape={shape} scale={scale}: {e}"
-                        ))
-                    })?;
-                    y[i] = rand_distr::Distribution::sample(&dist, rng);
-                }
-                return Ok(y);
-            }
-            let alpha = (2.0 - *p) / (*p - 1.0);
-            for i in 0..y.len() {
-                let phi_i = phi[i];
-                let mu = spec.mean[i];
-                if mu < 0.0 {
-                    crate::bail_invalid_estim!(
-                        "Tweedie mean at row {i} must be non-negative, got {mu}"
-                    );
-                }
-                if mu == 0.0 {
-                    continue;
-                }
-                let log_lambda = (2.0 - *p) * mu.ln() - phi_i.ln() - (2.0 - *p).ln();
-                let log_scale = phi_i.ln() + (*p - 1.0).ln() + (*p - 1.0) * mu.ln();
-                let lambda = log_lambda.exp();
-                let scale = log_scale.exp();
-                if !(lambda.is_finite() && lambda > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Tweedie compound-Poisson rate at row {i} is not representable (log rate {log_lambda})"
-                    );
-                }
-                if !(scale.is_finite() && scale > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Tweedie jump scale at row {i} is not representable (log scale {log_scale})"
-                    );
-                }
-                let count_dist = rand_distr::Poisson::new(lambda).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid Tweedie compound-Poisson rate {lambda}: {e}"
-                    ))
-                })?;
-                let count = rand_distr::Distribution::sample(&count_dist, rng) as usize;
-                if count == 0 {
-                    continue;
-                }
-                let jump_dist = rand_distr::Gamma::new(alpha, scale).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid Tweedie jump params shape={alpha} scale={scale}: {e}"
-                    ))
-                })?;
-                y[i] = (0..count)
-                    .map(|_| rand_distr::Distribution::sample(&jump_dist, rng))
-                    .sum();
-            }
-            Ok(y)
+            let jump = law(
+                rand_distr::Gamma::new(shape, scale),
+                format_args!("Tweedie jump params shape={shape} scale={scale}"),
+            )?;
+            Ok((0..jumps).map(|_| jump.sample(rng)).sum())
         }
+        // A Poisson count at a Gamma rate.
         NoiseModel::NegativeBinomial { theta } => {
-            check_dispersion_len(theta, spec.mean.len(), "NegativeBinomial theta")?;
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            for i in 0..y.len() {
-                let theta_i = theta[i];
-                if !(theta_i.is_finite() && theta_i > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "invalid negative-binomial theta at row {i}: {theta_i}"
-                    );
-                }
-                let mu = spec.mean[i];
-                if mu < 0.0 {
-                    crate::bail_invalid_estim!(
-                        "negative-binomial mean at row {i} must be non-negative, got {mu}"
-                    );
-                }
-                if mu == 0.0 {
-                    continue;
-                }
-                let scale = mu / theta_i;
-                if !(scale.is_finite() && scale > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "negative-binomial Gamma-mixture scale at row {i} is not representable: {mu}/{theta_i}"
-                    );
-                }
-                let gamma = rand_distr::Gamma::new(theta_i, scale).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid NegativeBinomial gamma mixture params theta={theta_i} scale={scale}: {e}"
-                    ))
-                })?;
-                let lambda = rand_distr::Distribution::sample(&gamma, rng);
-                if lambda == 0.0 {
-                    continue;
-                }
-                if !lambda.is_finite() {
-                    crate::bail_invalid_estim!(
-                        "negative-binomial latent Poisson rate at row {i} is non-finite"
-                    );
-                }
-                let poisson = rand_distr::Poisson::new(lambda).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid NegativeBinomial Poisson rate {lambda}: {e}"
-                    ))
-                })?;
-                y[i] = rand_distr::Distribution::sample(&poisson, rng);
+            let theta = row_dispersion(theta, row, "negative-binomial theta")?;
+            if mean_is_zero(mean, row, "negative-binomial")? {
+                return Ok(0.0);
             }
-            Ok(y)
+            let scale = representable(
+                mean / theta,
+                row,
+                "negative-binomial Gamma-mixture scale",
+                (mean, theta),
+            )?;
+            let rate: f64 = law(
+                rand_distr::Gamma::new(theta, scale),
+                format_args!("NegativeBinomial gamma mixture params theta={theta} scale={scale}"),
+            )?
+            .sample(rng);
+            if rate == 0.0 {
+                return Ok(0.0);
+            }
+            if !rate.is_finite() {
+                crate::bail_invalid_estim!(
+                    "negative-binomial latent Poisson rate at row {row} is non-finite"
+                );
+            }
+            Ok(law(
+                rand_distr::Poisson::new(rate),
+                format_args!("NegativeBinomial Poisson rate {rate}"),
+            )?
+            .sample(rng))
         }
         NoiseModel::Beta { phi } => {
-            check_dispersion_len(phi, spec.mean.len(), "Beta phi")?;
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            for i in 0..y.len() {
-                let phi_i = phi[i];
-                if !(phi_i.is_finite() && phi_i > 0.0) {
-                    crate::bail_invalid_estim!("invalid beta-regression phi at row {i}: {phi_i}");
-                }
-                let mu = spec.mean[i];
-                if !(mu > 0.0 && mu < 1.0) {
-                    crate::bail_invalid_estim!(
-                        "Beta mean at row {i} must lie strictly in (0, 1), got {mu}"
-                    );
-                }
-                let alpha = mu * phi_i;
-                let beta = (1.0 - mu) * phi_i;
-                if !(alpha.is_finite() && alpha > 0.0 && beta.is_finite() && beta > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Beta shape parameters at row {i} are not representable: alpha={alpha}, beta={beta}"
-                    );
-                }
-                let dist = rand_distr::Beta::new(alpha, beta).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid Beta params alpha={alpha} beta={beta}: {e}"
-                    ))
-                })?;
-                y[i] = rand_distr::Distribution::sample(&dist, rng);
+            let phi = row_dispersion(phi, row, "beta-regression phi")?;
+            if !(mean > 0.0 && mean < 1.0) {
+                crate::bail_invalid_estim!(
+                    "Beta mean at row {row} must lie strictly in (0, 1), got {mean}"
+                );
             }
-            Ok(y)
+            let alpha = representable(mean * phi, row, "Beta shape alpha", (mean, phi))?;
+            let beta = representable((1.0 - mean) * phi, row, "Beta shape beta", (mean, phi))?;
+            Ok(law(
+                rand_distr::Beta::new(alpha, beta),
+                format_args!("Beta params alpha={alpha} beta={beta}"),
+            )?
+            .sample(rng))
         }
         NoiseModel::Gamma { shape } => {
-            check_dispersion_len(shape, spec.mean.len(), "Gamma shape")?;
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            for i in 0..y.len() {
-                let shape_i = shape[i];
-                if !shape_i.is_finite() || shape_i <= 0.0 {
-                    crate::bail_invalid_estim!("invalid Gamma shape at row {i}: {shape_i}");
-                }
-                let mu = spec.mean[i];
-                if !(mu > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Gamma mean at row {i} must be strictly positive, got {mu}"
-                    );
-                }
-                let scale = mu / shape_i;
-                if !(scale.is_finite() && scale > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Gamma scale at row {i} is not representable: {mu}/{shape_i}"
-                    );
-                }
-                let dist = rand_distr::Gamma::new(shape_i, scale).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid Gamma params shape={shape_i} scale={scale}: {e}"
-                    ))
-                })?;
-                y[i] = rand_distr::Distribution::sample(&dist, rng);
-            }
-            Ok(y)
+            let shape = row_dispersion(shape, row, "Gamma shape")?;
+            check_positive_mean(mean, row, "Gamma")?;
+            let scale = representable(mean / shape, row, "Gamma scale", (mean, shape))?;
+            Ok(law(
+                rand_distr::Gamma::new(shape, scale),
+                format_args!("Gamma params shape={shape} scale={scale}"),
+            )?
+            .sample(rng))
         }
         NoiseModel::InverseGaussian { phi } => {
-            check_dispersion_len(phi, spec.mean.len(), "inverse-Gaussian phi")?;
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            for i in 0..y.len() {
-                let phi_i = phi[i];
-                if !(phi_i.is_finite() && phi_i > 0.0) {
-                    crate::bail_invalid_estim!("invalid inverse-Gaussian phi at row {i}: {phi_i}");
-                }
-                let mu = spec.mean[i];
-                if !(mu.is_finite() && mu > 0.0) {
-                    crate::bail_invalid_estim!(
-                        "inverse-Gaussian mean at row {i} must be finite and strictly positive, got {mu}"
-                    );
-                }
-                // IG(μ, λ) with shape λ = 1/φ.
-                let dist = rand_distr::InverseGaussian::new(mu, 1.0 / phi_i).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid inverse-Gaussian params mean={mu} shape={}: {e}",
-                        1.0 / phi_i
-                    ))
-                })?;
-                y[i] = rand_distr::Distribution::sample(&dist, rng);
-            }
-            Ok(y)
+            let phi = row_dispersion(phi, row, "inverse-Gaussian phi")?;
+            check_positive_mean(mean, row, "inverse-Gaussian")?;
+            // IG(μ, λ) with shape λ = 1/φ.
+            let shape = 1.0 / phi;
+            Ok(law(
+                rand_distr::InverseGaussian::new(mean, shape),
+                format_args!("inverse-Gaussian params mean={mean} shape={shape}"),
+            )?
+            .sample(rng))
         }
         NoiseModel::StudentT { sigma, nu } => {
-            let dist = rand_distr::StudentT::new(*nu).map_err(|e| {
-                EstimationError::InvalidInput(format!("invalid Student-t degrees of freedom {nu}: {e}"))
-            })?;
-            Ok(spec
-                .mean
-                .mapv(|mu| mu + sigma * rand_distr::Distribution::sample(&dist, rng)))
+            let student = law(
+                rand_distr::StudentT::new(*nu),
+                format_args!("Student-t degrees of freedom {nu}"),
+            )?;
+            Ok(mean + sigma * student.sample(rng))
         }
         NoiseModel::Bernoulli => {
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            for i in 0..y.len() {
-                let p = spec.mean[i];
-                let dist = rand_distr::Bernoulli::new(p).map_err(|e| {
-                    EstimationError::InvalidInput(format!("invalid Bernoulli probability {p}: {e}"))
-                })?;
-                y[i] = if rand_distr::Distribution::sample(&dist, rng) {
-                    1.0
-                } else {
-                    0.0
-                };
-            }
-            Ok(y)
+            let event = law(
+                rand_distr::Bernoulli::new(mean),
+                format_args!("Bernoulli probability {mean}"),
+            )?
+            .sample(rng);
+            Ok(if event { 1.0 } else { 0.0 })
         }
         NoiseModel::BinomialProportion { trials } => {
-            check_dispersion_len(trials, spec.mean.len(), "binomial trial count")?;
-            let mut y = Array1::<f64>::zeros(spec.mean.len());
-            for i in 0..y.len() {
-                let (p, m) = (spec.mean[i], trials[i]);
-                if !crate::probability::is_binomial_trial_count(m) {
-                    crate::bail_invalid_estim!("invalid binomial trial count at row {i}: {m}");
-                }
-                let dist = rand_distr::Binomial::new(m as u64, p).map_err(|e| {
-                    EstimationError::InvalidInput(format!(
-                        "invalid binomial parameters trials={m} probability={p}: {e}"
-                    ))
-                })?;
-                y[i] = rand_distr::Distribution::sample(&dist, rng) as f64 / m;
+            let m = trials[row];
+            if !crate::probability::is_binomial_trial_count(m) {
+                crate::bail_invalid_estim!("invalid binomial trial count at row {row}: {m}");
             }
-            Ok(y)
+            let successes = law(
+                rand_distr::Binomial::new(m as u64, mean),
+                format_args!("binomial parameters trials={m} probability={mean}"),
+            )?
+            .sample(rng);
+            Ok(successes as f64 / m)
         }
         NoiseModel::Categorical {
             probabilities,
             labels,
-        } => {
-            let n = spec.mean.len();
-            if probabilities.nrows() != n {
-                crate::bail_invalid_estim!(
-                    "categorical probability rows {} do not match mean length {n}",
-                    probabilities.nrows()
-                );
-            }
-            if labels.is_empty() || probabilities.ncols() != labels.len() {
-                crate::bail_invalid_estim!(
-                    "categorical label/probability width mismatch: labels={}, columns={}",
-                    labels.len(),
-                    probabilities.ncols()
-                );
-            }
-            if labels.iter().any(|label| !label.is_finite()) {
-                crate::bail_invalid_estim!("categorical labels must be finite");
-            }
-            let mut y = Array1::<f64>::zeros(n);
-            for row in 0..n {
-                let probability_row = probabilities.row(row);
-                let mut total = 0.0_f64;
-                for (category, &probability) in probability_row.iter().enumerate() {
-                    if !(probability.is_finite() && probability >= 0.0) {
-                        crate::bail_invalid_estim!(
-                            "categorical probability at row {row}, category {category} must be finite and non-negative, got {probability}"
-                        );
-                    }
-                    total += probability;
-                }
-                let tolerance = 64.0 * f64::EPSILON * labels.len().max(1) as f64;
-                if !(total.is_finite() && (total - 1.0).abs() <= tolerance) {
-                    crate::bail_invalid_estim!(
-                        "categorical probabilities at row {row} sum to {total}, expected one within {tolerance}"
-                    );
-                }
-                let uniform = rng.random::<f64>();
-                let mut cumulative = 0.0_f64;
-                let mut selected = labels.len() - 1;
-                for category in 0..labels.len() - 1 {
-                    cumulative += probability_row[category];
-                    if uniform < cumulative {
-                        selected = category;
-                        break;
-                    }
-                }
-                y[row] = labels[selected];
-            }
-            Ok(y)
-        }
+        } => sample_category(probabilities.row(row), labels, row, rng),
+        // `h(Y|x) ~ N(0,1)`, so a response-scale draw is `Y = h⁻¹(Z | x)`, `Z ~ N(0,1)`.
         NoiseModel::TransformationNormalQuantile { table } => {
-            let n = spec.mean.len();
-            if table.nrows() != n {
-                crate::bail_invalid_estim!(
-                    "transformation-normal transform table has {} rows but mean length is {n}",
-                    table.nrows()
-                );
-            }
-            // `h(Y|x) ~ N(0,1)` ⇒ a response-scale draw is `Y = h⁻¹(Z | x)`,
-            // `Z ~ N(0,1)`. One independent latent draw per observation, inverted
-            // through that row's monotone transform — including through its
-            // affine tails, so the sampled law has no atoms at the fitted
-            // support endpoints.
-            let dist = rand_distr::Normal::new(0.0, 1.0).map_err(|e| {
-                EstimationError::InvalidInput(format!(
-                    "invalid standard-normal latent sampler: {e}"
-                ))
-            })?;
-            let mut y = Array1::<f64>::zeros(n);
-            for i in 0..n {
-                let z: f64 = rand_distr::Distribution::sample(&dist, rng);
-                y[i] = table.invert(i, z);
-            }
-            Ok(y)
+            let latent =
+                law(rand_distr::Normal::new(0.0, 1.0), format_args!("standard-normal latent sampler"))?;
+            Ok(table.invert(row, latent.sample(rng)))
         }
     }
+}
+
+/// Draw one of `labels` with the row's `probabilities`.
+fn sample_category<R: rand::Rng + ?Sized>(
+    probabilities: ArrayView1<'_, f64>,
+    labels: &Array1<f64>,
+    row: usize,
+    rng: &mut R,
+) -> Result<f64, EstimationError> {
+    if labels.is_empty() || probabilities.len() != labels.len() {
+        crate::bail_invalid_estim!(
+            "categorical label/probability width mismatch: labels={}, columns={}",
+            labels.len(),
+            probabilities.len()
+        );
+    }
+    if labels.iter().any(|label| !label.is_finite()) {
+        crate::bail_invalid_estim!("categorical labels must be finite");
+    }
+    let mut total = 0.0_f64;
+    for (category, &probability) in probabilities.iter().enumerate() {
+        if !(probability.is_finite() && probability >= 0.0) {
+            crate::bail_invalid_estim!(
+                "categorical probability at row {row}, category {category} must be finite and non-negative, got {probability}"
+            );
+        }
+        total += probability;
+    }
+    let tolerance = 64.0 * f64::EPSILON * labels.len() as f64;
+    if !(total.is_finite() && (total - 1.0).abs() <= tolerance) {
+        crate::bail_invalid_estim!(
+            "categorical probabilities at row {row} sum to {total}, expected one within {tolerance}"
+        );
+    }
+    let uniform = rng.random::<f64>();
+    let last = labels.len() - 1;
+    let mut cumulative = 0.0_f64;
+    for category in 0..last {
+        cumulative += probabilities[category];
+        if uniform < cumulative {
+            return Ok(labels[category]);
+        }
+    }
+    Ok(labels[last])
 }
 
 /// Derive the independent RNG seed for one globally indexed replicate.

@@ -125,7 +125,6 @@ impl Fixture {
                 (measure, Some(build))
             }
         };
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         let family = BernoulliMarginalSlopeFamily {
             jeffreys_armed: false,
             residual: Some(Arc::new(runtime)),
@@ -140,7 +139,6 @@ impl Fixture {
             slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(self.slope_x.clone())),
             score_warp: None,
             link_dev: None,
-            policy: policy.clone(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };
