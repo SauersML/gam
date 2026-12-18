@@ -4,7 +4,7 @@ use super::gram::certify_signed_weights;
 use super::operator::{DenseDesignOperator, LinearOperator, certified_quadratic_form_diag};
 use super::sparse_factor::SparseFactor;
 use gam_runtime::resource::MatrixMaterializationError;
-use ndarray::{Array1, Array2, ArrayViewMut2};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -35,73 +35,34 @@ impl RandomEffectOperator {
         }
     }
 
-    /// For a dense block X_dense (n × p_dense) and weights w, compute
-    /// X_dense' diag(w) X_re  →  (p_dense × num_groups) matrix.
-    ///
-    /// Column g of the result = Σ_{i: group\[i\]=g} w\[i\] * X_dense.row(i).
-    /// Total cost: O(n × p_dense).
-    pub(crate) fn weighted_cross_with_dense(
+    /// `out += Yᵀ·diag(weights)·X` over the rows `rows`, the ones `y` and `weights` hold, in
+    /// `O(rows × columns of Y)`.
+    pub(super) fn add_weighted_cross(
         &self,
-        dense: &Array2<f64>,
-        weights: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if dense.nrows() != self.n {
-            return Err(format!(
-                "RandomEffectOperator::weighted_cross_with_dense row mismatch: dense={}, nrows={}",
-                dense.nrows(),
-                self.n
-            ));
-        }
-        certify_signed_weights(
-            "RandomEffectOperator::weighted_cross_with_dense",
-            weights,
-            self.n,
-        )?;
-        let p_dense = dense.ncols();
-        let mut cross = Array2::<f64>::zeros((p_dense, self.num_groups));
-        for i in 0..self.n {
-            if let Some(g) = self.group_ids[i] {
-                let wi = weights[i];
-                if wi == 0.0 {
-                    continue;
-                }
-                for j in 0..p_dense {
-                    cross[[j, g]] += wi * dense[[i, j]];
-                }
+        rows: Range<usize>,
+        y: ArrayView2<'_, f64>,
+        weights: ArrayView1<'_, f64>,
+        out: &mut Array2<f64>,
+    ) {
+        for ((level, y), &weight) in self.group_ids[rows].iter().zip(y.rows()).zip(weights) {
+            if let &Some(g) = level
+                && weight != 0.0
+            {
+                out.column_mut(g).scaled_add(weight, &y);
             }
         }
-        Ok(cross)
     }
 
-    /// For two RE operators, compute X_re_a' diag(w) X_re_b → (qa × qb).
-    /// Entry (a, b) = Σ_{i: group_a\[i\]=a AND group_b\[i\]=b} w\[i\].
-    /// Cost: O(n).
-    pub(crate) fn weighted_cross_with_re(
-        &self,
-        other: &RandomEffectOperator,
-        weights: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if other.n != self.n {
-            return Err(format!(
-                "RandomEffectOperator::weighted_cross_with_re row mismatch: other={}, nrows={}",
-                other.n, self.n
-            ));
-        }
-        certify_signed_weights(
-            "RandomEffectOperator::weighted_cross_with_re",
-            weights,
-            self.n,
-        )?;
+    /// `Xᵀ·diag(weights)·Z` with the levels `Z` of another factor on the same rows: the weight of
+    /// the rows that each pair of levels shares.
+    pub(super) fn weighted_cross_with_levels(&self, other: &Self, weights: &Array1<f64>) -> Array2<f64> {
         let mut cross = Array2::<f64>::zeros((self.num_groups, other.num_groups));
-        for i in 0..self.n {
-            if let (Some(a), Some(b)) = (self.group_ids[i], other.group_ids[i]) {
-                let wi = weights[i];
-                if wi != 0.0 {
-                    cross[[a, b]] += wi;
-                }
+        for ((a, b), &weight) in self.group_ids.iter().zip(&other.group_ids).zip(weights) {
+            if let (&Some(a), &Some(b)) = (a, b) {
+                cross[[a, b]] += weight;
             }
         }
-        Ok(cross)
+        cross
     }
 }
 

@@ -2,7 +2,7 @@
 //! sparse rows. Weights may be signed. No result depends on the thread count.
 
 use crate::faer_ndarray::{
-    fast_xt_diag_x_with_parallelism, fast_xt_diag_y, in_nested_parallel_region, pool_parallelism,
+    fast_xt_diag_x_with_parallelism, in_nested_parallel_region, pool_parallelism,
     stream_weighted_crossprod_into,
 };
 use crate::pairwise_reduce::{par_deterministic_block_fold, par_deterministic_block_fold_by_work};
@@ -60,27 +60,6 @@ pub(super) fn certify_signed_weights<'a>(
     }
     FiniteSignedWeightsView::try_from_array(weights)
         .map_err(|reason| format!("{context}: {reason}"))
-}
-
-/// `leftᵀ·diag(weights)·right`.
-pub(super) fn weighted_crossprod_dense(
-    left: &Array2<f64>,
-    weights: &Array1<f64>,
-    right: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    if left.nrows() != weights.len() || right.nrows() != weights.len() {
-        return Err(MatrixError::DimensionMismatch {
-            reason: format!(
-                "weighted_crossprod_dense row mismatch: left={}, weights={}, right={}",
-                left.nrows(),
-                weights.len(),
-                right.nrows()
-            ),
-        }
-        .into());
-    }
-    certify_signed_weights("weighted_crossprod_dense", weights, left.nrows())?;
-    Ok(fast_xt_diag_y(left, weights, right))
 }
 
 /// The diagonal of `Xᵀ·diag(weights)·X`.

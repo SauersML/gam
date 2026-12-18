@@ -3,6 +3,7 @@
 // so `use super::*;` makes the sibling-concern symbols this module references
 // resolve through the parent namespace.
 use super::*;
+use gam_linalg::matrix::LinearOperator;
 use ndarray::{CowArray, Ix2};
 use std::ops::Range;
 
@@ -443,9 +444,9 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
             }
             let (a, b) = (&self.channels[pair.a], &self.channels[pair.b]);
             let block = if pair.a == pair.b {
-                xt_diag_x_design(a.design.matrix(), &pair.coeff)
+                a.design.matrix().diag_xtw_x(&pair.coeff)
             } else {
-                xt_diag_y_design(a.design.matrix(), &pair.coeff, b.design.matrix())
+                a.design.matrix().weighted_cross(&pair.coeff, b.design.matrix())
             }
             .expect("one finite coefficient per row");
             // X_bᵀ diag(coeff) X_a is the transpose of the block. Where both channels read the

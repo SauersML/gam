@@ -552,11 +552,8 @@ impl PirlsResult {
     /// result, sign-honest. `finalweights` carries the observed-information
     /// diagonal whenever the model supports it (see `exported_laplace_curvature`),
     /// and observed weights `W_obs = W_F - (y - μ) · B` can be negative for
-    /// non-canonical links. Consumers feeding this into the asymmetric
-    /// `X_iᵀ W X_j` path, `weighted_crossprod_dense_rows`, or
-    /// `xt_diag_x_signed_op` must use this typed view rather than borrowing
-    /// the raw `Array1<f64>` so the function-boundary type contract from
-    /// `linalg/matrix.rs` is construction-enforced.
+    /// non-canonical links. A consumer takes this typed view and not the raw
+    /// `Array1<f64>`, so that no product reads the weights as non-negative.
     #[inline]
     pub(crate) fn final_weights_signed(&self) -> SignedWeightsView<'_> {
         SignedWeightsView::new(self.finalweights.view())
