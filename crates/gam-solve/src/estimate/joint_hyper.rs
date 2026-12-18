@@ -405,7 +405,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         }
         let condition = move |components: &mut [crate::estimate::reml::PenaltyDerivativeComponent]| {
             for component in components {
-                let mut matrix = component.matrix.scaled_materialize(1.0);
+                let mut matrix = component.matrix.materialize();
                 if scales.iter().all(|&(column, _)| matrix[[column, column]] == 0.0) {
                     continue;
                 }

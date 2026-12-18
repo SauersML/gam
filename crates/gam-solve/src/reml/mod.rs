@@ -435,10 +435,10 @@ impl HyperPenaltyDerivative {
         self.total_dim
     }
 
-    pub(crate) fn scaled_materialize(&self, amp: f64) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.nrows(), self.ncols()));
-        self.scaled_add_to(&mut out, amp)
-            .expect("scaled materialize uses matching target shape");
+    /// The derivative on all coefficients.
+    pub(crate) fn materialize(&self) -> Array2<f64> {
+        let mut out = Array2::<f64>::zeros((self.total_dim, self.total_dim));
+        self.scaled_add_to(&mut out, 1.0).expect("the target has the shape of the penalty");
         out
     }
 
