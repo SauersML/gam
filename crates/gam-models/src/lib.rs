@@ -30,7 +30,6 @@ pub mod fit_request;
 pub mod report;
 pub mod response_geometry;
 
-pub mod bernoulli_link;
 pub mod block_layout;
 pub mod bms;
 pub mod coefficient_law;

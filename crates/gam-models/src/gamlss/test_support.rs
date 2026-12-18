@@ -10,7 +10,49 @@ use gam_problem::InverseLink;
 use gam_math::nested_dual::JetField;
 use statrs::function::gamma::ln_gamma;
 
-use super::dispersion_family::DispersionFamilyKind;
+use super::channel_rows::ChannelRow;
+use super::dispersion_family::{DispersionFamilyKind, DispersionRow};
+
+fn upper(matrix: [[f64; 2]; 2]) -> (f64, f64, f64) {
+    (matrix[0][0], matrix[0][1], matrix[1][1])
+}
+
+/// The entries `(μμ, μd, dd)` of a dispersion row's Hessian of the loss.
+pub(crate) fn dispersion_row_observed_hessian_weights(
+    kind: DispersionFamilyKind,
+    yi: f64,
+    eta_mu: f64,
+    eta_d: f64,
+    prior_weight: f64,
+) -> (f64, f64, f64) {
+    upper(DispersionRow::at(kind, yi, eta_mu, eta_d, prior_weight, 2).gradient_hessian().1)
+}
+
+/// The derivative of [`dispersion_row_observed_hessian_weights`] along `(du_mu, du_d)`.
+pub(crate) fn dispersion_row_observed_hessian_directional(
+    kind: DispersionFamilyKind,
+    yi: f64,
+    eta_mu: f64,
+    eta_d: f64,
+    prior_weight: f64,
+    du_mu: f64,
+    du_d: f64,
+) -> (f64, f64, f64) {
+    upper(DispersionRow::at(kind, yi, eta_mu, eta_d, prior_weight, 3).third(&[du_mu, du_d]))
+}
+
+/// The second derivative of [`dispersion_row_observed_hessian_weights`] along `du` and `dv`.
+pub(crate) fn dispersion_row_observed_hessian_second_directional(
+    kind: DispersionFamilyKind,
+    yi: f64,
+    eta_mu: f64,
+    eta_d: f64,
+    prior_weight: f64,
+    du: [f64; 2],
+    dv: [f64; 2],
+) -> (f64, f64, f64) {
+    upper(DispersionRow::at(kind, yi, eta_mu, eta_d, prior_weight, 4).fourth(&du, &dv))
+}
 
 /// Dense all-channel binomial location-scale oracle shared by the row-program
 /// pins and the family-level behavior tests. It spells the row NLL in predictor
