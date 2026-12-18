@@ -282,13 +282,13 @@ impl OuterObjective for TwoModes {
         analytic(1, Derivative::Unavailable).capability()
     }
 
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        Ok(0.5 * rho.dot(rho) + if self.in_the_upper { 2.6 } else { 0.0 })
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        let value = self.eval_cost(rho)?;
-        self.in_the_upper = !self.in_the_upper;
+    fn eval_with_order(
+        &mut self,
+        rho: &Array1<f64>,
+        order: OuterEvalOrder,
+    ) -> Result<OuterEval, EstimationError> {
+        let value = 0.5 * rho.dot(rho) + if self.in_the_upper { 2.6 } else { 0.0 };
+        self.in_the_upper ^= order != OuterEvalOrder::Value;
         Ok(evaluation(value, rho.clone(), None))
     }
 

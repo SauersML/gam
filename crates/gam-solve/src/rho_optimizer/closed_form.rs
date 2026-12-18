@@ -141,14 +141,6 @@ where
         self.capability.clone()
     }
 
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        self.eval_with_order(rho, OuterEvalOrder::Value).map(|told| told.cost)
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        self.eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
-    }
-
     fn eval_with_order(
         &mut self,
         rho: &Array1<f64>,
