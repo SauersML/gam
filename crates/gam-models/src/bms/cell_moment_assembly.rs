@@ -205,7 +205,7 @@ impl BernoulliMarginalSlopeFamily {
     /// ```
     ///
     /// The marginal target enters only through the link derivatives
-    /// `μ'(m) = marginal.mu1`, `μ''(m) = marginal.mu2`, so this stays correct
+    /// `μ'(m)` and `μ''(m)`, so this stays correct
     /// for any marginal link, not just probit. The observed index is
     /// `η = a + s·g·z`, hence `η_m = a_m`, `η_g = a_g + s·z`, and the
     /// second-order observed derivatives equal the intercept's (`s·g·z` is
@@ -250,7 +250,7 @@ impl BernoulliMarginalSlopeFamily {
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` to the order-`n−1` identity and
     /// solving for the top term `D·a_{(i,j)}` (`D = G_a`). The needed CDF
     /// derivatives are `Φ' = φ`, `Φ'' = −η·φ`, `Φ''' = (η²−1)·φ`. The marginal
-    /// link enters only as `μ', μ'', μ'''` (`marginal.mu1/mu2/mu3`), so this is
+    /// link enters only as `μ', μ'', μ'''`, so this is
     /// correct for any marginal link. The negative-log-likelihood chain reuses
     /// the standard-normal signed-probit scalar kernel (`u1=s·k1`, `u2=k2`,
     /// `u3=s·k3`).
@@ -286,8 +286,8 @@ impl BernoulliMarginalSlopeFamily {
     /// total operators `Dm(G_{p,r}) = G_{p+1,r}·a_m` and
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` and isolating `D·a_{(i,j)}`.
     /// Needed CDF derivatives: `Φ'=φ`, `Φ''=−ηφ`, `Φ'''=(η²−1)φ`,
-    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`
-    /// (`marginal.mu1..mu4`). The ℓ-chain uses the shared signed-probit kernel
+    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`.
+    /// The ℓ-chain uses the shared signed-probit kernel
     /// (`u1=s·k1, u2=k2, u3=s·k3, u4=k4`).
     pub(super) fn empirical_rigid_fourth_full_closed_form(
         &self,
@@ -1394,7 +1394,7 @@ impl BernoulliMarginalSlopeFamily {
         self.score_warp.is_some() || self.link_dev.is_some()
     }
 
-    /// The denested exact path is active whenever either deviation runtime is
+    /// The flexible row is active whenever either deviation runtime is
     /// configured. Zero coefficient vectors still keep the flexible geometry
     /// live so derivatives with respect to those coefficients remain available.
     pub(super) fn effective_flex_active(
