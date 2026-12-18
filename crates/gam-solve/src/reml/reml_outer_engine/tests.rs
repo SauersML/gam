@@ -2549,9 +2549,7 @@ pub(crate) fn sparse_takahashi_block_root_traces_match_dense_reference() {
     let h_sparse = gam_linalg_test_support::dense_to_upper_csc(&h);
     let factor =
         std::sync::Arc::new(gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap());
-    let sfactor = gam_linalg::sparse_exact::factorize_simplicial(&h_sparse).unwrap();
-    let taka =
-        std::sync::Arc::new(gam_linalg::sparse_exact::TakahashiInverse::compute(&sfactor).unwrap());
+    let taka = std::sync::Arc::new(factor.selected_inverse().unwrap());
     let sparse = SparseCholeskyOperator::new(factor, 0.0, h.nrows()).with_takahashi(taka);
     let dense = DenseSpectralOperator::from_symmetric(&h).unwrap();
 
@@ -2632,9 +2630,7 @@ pub(crate) fn sparse_cholesky_publishes_its_logdet_forward_error_3294() {
         .expect("the factored H and its selected inverse give the bound");
     assert_relative_eq!(solved, reference, max_relative = 1e-12);
 
-    let sfactor = gam_linalg::sparse_exact::factorize_simplicial(&h_sparse).unwrap();
-    let taka =
-        std::sync::Arc::new(gam_linalg::sparse_exact::TakahashiInverse::compute(&sfactor).unwrap());
+    let taka = std::sync::Arc::new(factor.selected_inverse().unwrap());
     let cached = SparseCholeskyOperator::new(factor, 0.0, p)
         .with_hessian(std::sync::Arc::new(h_sparse))
         .with_takahashi(taka)
