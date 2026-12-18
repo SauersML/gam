@@ -46,7 +46,10 @@ use gam_models::survival::{
     PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs,
     WorkingModelSurvival, covariate_penalty_blocks, survival_event_code_from_value,
 };
-use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
+use gam_models::inference::model_payload_builders::RealizedRawPenaltyTopology;
+use gam_models::wiggle::{
+    CentredWarp, buildwiggle_block_input_from_orders, split_wiggle_penalty_orders,
+};
 use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
 use gam_solve::estimate::{UnifiedFitResult, validate_all_finite};
 use gam_solve::pirls::LinearInequalityConstraints;
@@ -146,8 +149,7 @@ fn saved_offset(
 ///   training fit. Every other standard GLM runs Hamiltonian Monte Carlo on its
 ///   exact posterior, split around the saved mode and curvature, at the fitted
 ///   smoothing parameters and dispersion ([`crate::glm_posterior`]), inside the
-///   constraints of the fit. A link-wiggle fit draws its persisted cone-truncated
-///   posterior.
+///   constraints of the fit and together with the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
 ///   event type. Every other survival likelihood draws the Laplace posterior.
@@ -393,6 +395,11 @@ fn saved_cone<'a>(
     Ok(saved)
 }
 
+/// Whether the fit solved for fewer coefficients than it saved, because nothing identifies some.
+fn gave_up_columns(fit: &UnifiedFitResult) -> bool {
+    fit.geometry.as_ref().is_some_and(|geometry| !geometry.coefficient_gauge.is_identity())
+}
+
 /// Draws for a model class without an exact sampler: from the normal approximation of its
 /// posterior, cut to the cone of the fit where it has one.
 fn sample_approximation(
@@ -452,8 +459,9 @@ fn sample_standard(
     if is_normal {
         return sample_normal_approximation(model, cfg, "standard gaussian posterior");
     }
-    // Cut to its constraints, a Gaussian posterior is exact. That of a learned link is not.
-    if cone.is_some() && (is_gaussian || model.has_link_wiggle()) {
+    // Cut to its constraints, a Gaussian posterior is exact. A learned link that gave up columns
+    // has its constraints in the others, and the density below reads every column.
+    if cone.is_some() && (is_gaussian || gave_up_columns(&fit)) {
         return sample_truncated_approximation(&fit, cfg);
     }
 
@@ -498,7 +506,20 @@ fn sample_standard(
         .design
         .try_to_dense_governed("saved standard model HMC design")
         .map_err(|error| error.to_string())?;
-    let p = dense_design_hmc.ncols();
+    let link = model.saved_link_wiggle().map_err(|error| error.to_string())?;
+    let knots = link.as_ref().map(|link| Array1::from_vec(link.knots.clone()));
+    let degree = link.as_ref().map(|link| link.degree);
+    let warp = match (&knots, degree) {
+        (Some(knots), Some(degree)) => Some(CentredWarp::new(knots, degree)?),
+        _ => None,
+    };
+    let topology = RealizedRawPenaltyTopology::from_standard_fit(
+        &design,
+        knots.as_ref(),
+        degree,
+        model.linkwiggle_penalty_metadata.as_ref(),
+    )?;
+    let p = topology.coefficient_dim;
     // The fit records the parameters it estimated (negative-binomial θ, beta φ,
     // Student-t σ and ν) on its own family; the model's family holds the fitted link.
     let mut likelihood = model.likelihood();
@@ -515,18 +536,16 @@ fn sample_standard(
             p,
         ));
     }
-    if fit.lambdas.len() != design.penalties.len() {
+    if fit.lambdas.len() != topology.penalties.len() {
         return Err(format!(
             "standard sample: saved model has {} lambdas but rebuilt design has {} penalties",
             fit.lambdas.len(),
-            design.penalties.len(),
+            topology.penalties.len(),
         ));
     }
-    let penalty =
-        weighted_blockwise_penalty_sum(&design.penalties, fit
-            .lambdas
-            .as_slice()
-            .expect("owned Array1 is contiguous, so as_slice always succeeds"), p);
+    let penalty = weighted_blockwise_penalty_sum(&topology.penalties, &fit.lambdas.to_vec(), p);
+    // The warp's penalties are matrix products, symmetric up to their rounding.
+    let penalty = (&penalty + &penalty.t()) / 2.0;
 
     let saved_offset_vec = saved_offset(model, data, col_map)?;
     let base_offset =
@@ -559,6 +578,7 @@ fn sample_standard(
             firth_bias_reduction: fit.artifacts.firth_bias_reduction,
             offset: Some(offset_vec.view()),
             cone,
+            warp: warp.as_ref(),
         },
         cfg,
     )
@@ -887,9 +907,7 @@ fn sample_survival(
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     // The density below has no Jeffreys term and reads every column. A joint fit that armed
     // the term, or gave up columns that nothing identifies, keeps its Laplace law.
-    if fit.artifacts.jeffreys_arming_evidence.is_some()
-        || fit.geometry.as_ref().is_some_and(|geometry| !geometry.coefficient_gauge.is_identity())
-    {
+    if fit.artifacts.jeffreys_arming_evidence.is_some() || gave_up_columns(&fit) {
         return sample_approximation(model, cfg, "survival posterior");
     }
     let causes = model.survival_cause_count.unwrap_or(1);

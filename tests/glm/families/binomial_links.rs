@@ -4,6 +4,8 @@ use crate::common::{config, dataset, fit_standard, prediction_input, saved};
 use gam::estimate::BlockRole;
 use gam::inference::model::FittedModel;
 use gam::predict::FittedModelPredictExt;
+use gam::sample::{SamplingConfig, sample_saved_model};
+use gam::terms::basis::BasisOptions;
 use gam::test_support::rng::TestRng;
 use gam::types::InverseLink;
 use gam_math::probability::normal_cdf;
@@ -132,6 +134,47 @@ fn a_flexible_link_corrects_a_wrong_base() {
         let falls = mean.windows(2).into_iter().map(|w| w[0] - w[1]).fold(0.0, f64::max);
         assert!(falls <= 1e-9, "{link}: the link falls by {falls}");
     }
+}
+
+/// A smooth density integrates its own slope to zero, so in the draws the score of a coefficient
+/// with a flat prior averages to zero. The intercept has one. The walls of the link don't hold it.
+#[test]
+fn draws_of_a_flexible_link_follow_its_likelihood() {
+    let mut rng = TestRng::new(4630);
+    let [mut x, mut y] = [(); 2].map(|()| Vec::new());
+    for _ in 0..200 {
+        let at = 5.0 * rng.unit() - 2.5;
+        x.push(at);
+        y.push(f64::from(rng.unit() < -(-(1.8 * at - 0.5).exp()).exp_m1()));
+    }
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let model = saved("y ~ x + link(type=flexible(logit))", &data, &config("binomial"));
+    let headers = model.training_headers.as_ref();
+    let config = SamplingConfig { n_samples: 1000, seed: 4630 };
+    let draws =
+        sample_saved_model(&model, data.values.view(), &data.column_map(), headers, &config)
+            .expect("draws");
+    assert_eq!(draws.sampler.label(), "hmc");
+    assert!(draws.converged, "rhat {} ess {}", draws.rhat, draws.ess);
+
+    let link = model.saved_link_wiggle().expect("a saved link").expect("a flexible link");
+    let walls = link.never_falling().expect("the walls of the link");
+    let x = Array1::from_vec(x);
+    let score = |draw: ndarray::ArrayView1<'_, f64>| -> f64 {
+        let warp = draw.slice(ndarray::s![2..]);
+        let slack = walls.a.dot(&warp) - &walls.b;
+        assert!(slack.iter().all(|slack| *slack > -1e-6), "a draw has a falling link: {slack}");
+        let index = x.mapv(|x| draw[0] + draw[1] * x);
+        let basis = |options| link.constrained_basis(&index, options).expect("the link's basis");
+        let slope = basis(BasisOptions::first_derivative()).dot(&warp) + 1.0;
+        let eta = &index + &basis(BasisOptions::value()).dot(&warp);
+        let rows = eta.iter().zip(&slope).zip(&y);
+        rows.map(|((eta, slope), y)| (y - logistic(*eta)) * slope).sum()
+    };
+    let scores: Array1<f64> = draws.samples.rows().into_iter().map(score).collect();
+    let error = scores.std(1.0) / draws.ess.sqrt();
+    let mean = scores.mean().expect("draws");
+    assert!(mean.abs() < 5.0 * error, "the score averages to {mean}, {} errors", mean / error);
 }
 
 /// The joint fit of a link with knots of its own once stopped (#872). The plain link is the limit
