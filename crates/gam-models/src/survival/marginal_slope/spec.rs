@@ -211,21 +211,14 @@ pub struct SurvivalMarginalSlopeFitResult {
     /// `true` whenever no conditional calibration fired — there is then nothing
     /// to reproduce.
     pub latent_conditioning_reproducible: bool,
-    /// The pooled weighted empirical score covariance. The row program reads
-    /// [`Self::conditional_score_covariance`] instead where that is `Some`.
+    /// The pooled weighted empirical score covariance. Where the covariance of several scores moves
+    /// with the row, the row program reads the one [`Self::joint_latent_law`] holds.
     pub score_covariance: Array2<f64>,
-    /// The fitted conditional score covariance `Σ(a) = Var(z | a)`, when the
-    /// pair-wise Rao gate escalated to one (gam#2766). The coefficients belong to
-    /// a per-row `c(a) = √(1 + r(a)ᵀΣ(a)r(a))`, so prediction would have to replay
-    /// it. It exists only at `K ≥ 2`, which the saved model refuses
-    /// ([`Self::persisted_latent_z_calibrations`]).
-    pub conditional_score_covariance: Option<crate::bms::ConditionalScoreCovariance>,
     /// The joint latent law of the score vector a `K ≥ 2` per-score fit anchored
-    /// its index on (gam#2929): the pooled whitened residual law and its
+    /// its index on (gam#2929): normal, or the pooled whitened residual law and its
     /// transport `μ + L(a)·ε`, with the conditional covariance inside it when the
     /// gam#2766 gate escalated. Fit state prediction must replay, for the same
-    /// reason [`Self::latent_measure`] is; `None` whenever the fit ran the closed
-    /// form or a single score.
+    /// reason [`Self::latent_measure`] is; `None` for a single score.
     pub joint_latent_law: Option<SurvivalJointLatentLaw>,
     pub time_block_penalties_len: usize,
     pub time_wiggle_knots: Option<Array1<f64>>,
@@ -260,37 +253,6 @@ impl SurvivalMarginalSlopeFitResult {
                 .as_ref()
                 .is_some_and(|law| !law.score_calibrations.is_empty()),
         )
-    }
-
-    /// Refuse to persist a fit whose row program consumed a CONDITIONAL score
-    /// covariance (gam#2766).
-    ///
-    /// This is a refusal at the point of loss, not a silent drop. The saved
-    /// contract carries one `z_column` and its loader validates a 1×1 score
-    /// covariance, so a `K ≥ 2` model is already unloadable; what a silent write
-    /// would additionally lose is the per-row `c(a) = √(1 + r(a)ᵀΣ(a)r(a))` every
-    /// fitted coefficient is defined against, which is not recoverable from the
-    /// pooled matrix the payload does carry. Naming it here means the failure
-    /// arrives at save time with the reason attached rather than at load time as
-    /// a shape mismatch.
-    pub fn persistable_score_covariance(&self) -> Result<&Array2<f64>, String> {
-        // On the joint-law path the conditional covariance is not a per-row `c(a)`
-        // the row program consumed: it is the transport of the joint law, and it
-        // travels inside that law (gam#2929).
-        if self.conditional_score_covariance.is_some() && self.joint_latent_law.is_none() {
-            return Err(
-                "survival marginal-slope fit consumed a CONDITIONAL score covariance Σ(a) \
-                 (gam#2766), and the saved-model contract carries only a single pooled matrix: \
-                 persisting it would give prediction the pooled Σ̄ and therefore a different \
-                 c(a) = √(1 + r(a)ᵀΣ(a)r(a)) at every row than the coefficients were fitted \
-                 under. This state needs K ≥ 2 latent scores, which that contract already \
-                 refuses at load (it validates a 1×1 score covariance); the refusal is raised \
-                 here so the reason travels with it. Supply scores whose conditional covariance \
-                 does not move on the marginal-index span if this model must be saved"
-                    .to_string(),
-            );
-        }
-        Ok(&self.score_covariance)
     }
 }
 

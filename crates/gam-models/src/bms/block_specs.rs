@@ -1,7 +1,9 @@
+use super::gradient_paths::rigid_observed_scale;
 use super::*;
 use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identification};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_atb};
+use gam_linalg::matrix::DenseDesignMatrix;
 use gam_linalg::roundoff::{accumulation_growth, factor_singular_band};
 
 /// Sup-norm of the FITTED marginal linear predictor `η = X·β` at which the
@@ -42,255 +44,127 @@ pub(super) const GAUGE_PRIORITY_DEVIATION_DEFAULT: u8 = 70;
 /// `link_dev`: lowest rung, yields first among the flex deviation blocks.
 pub(super) const GAUGE_PRIORITY_LINK_DEV: u8 = 60;
 
-// ── BlockEffectiveJacobian impls for BMS ─────────────────────────────────────
-//
-// BMS has a single Bernoulli output per row (n_outputs = 1). The observed η is
-//
-//   η_i = q_i · c_i + s·g_i · z_i
-//
-// where
-//   q_i   = marginal_design[i,:] · β_m + offset_m[i]      (marginal η)
-//   g_i   = slope_design[i,:] · β_s + offset_s[i]      (slope η)
-//   s     = probit_frailty_scale(gaussian_frailty_sd)
-//   c_i   = sqrt(1 + (s·g_i)²)
-//
-// Per-block Jacobians ∂η_i / ∂β_block:
-//
-//   Marginal block  → ∂η_i/∂β_m = c_i · M_i
-//     (M_i = marginal_design row i; c_i is β-dependent but does not involve β_m)
-//
-//   Slope block  → ∂η_i/∂β_s = (q_i · s²·g_i / c_i + s·z_i) · G_i
-//     (G_i = slope_design row i)
-//
-// score_warp_dev and link_dev use IFT-corrected η, but the correction adds only a
-// direction already in the anchor span, so the identifiability audit reads their
-// raw design columns (`jacobian_callback = None`).
-
-/// β-dependent Jacobian for the BMS marginal block.
+/// The rows of an ordinary fit, as its two surfaces see them. The predictor of a row is
 ///
-/// ∂η_i/∂β_m = c_i · M\[i,:\]
-/// where c_i = sqrt(1 + (s · g_i)²),
-///       g_i = G\[i,:\] · β_s + offset_s\[i\],
-///       s   = state.probit_frailty_scale.
+/// ```text
+/// η = q·c + s·g·z,   c = √(1 + (s·g)²),   q = M·β_m + o_m,   g = G·β_s + o_s
+/// ```
 ///
-/// `probit_frailty_scale` is read from the evaluation state at call time (not
-/// captured at construction) so the callback remains correct across outer-loop
-/// σ updates without rebuilding the block spec.
+/// with the marginal design `M`, the slope design `G` and the scale `s` of a frailty. It bends in
+/// `g`, so what a block does to it depends on the coefficients: `c·M` for the marginal one and
+/// `(q·s²·g/c + s·z)·G` for the slope.
 ///
-/// Designs are pre-densified at construction to avoid repeated materialisation.
-pub struct BmsMarginalJacobian {
-    /// Dense marginal design: n × p_m.
-    pub marginal_dense: Arc<Array2<f64>>,
-    /// Dense slope design: n × p_s.
-    pub slope_dense: Arc<Array2<f64>>,
-    pub offset_m: Array1<f64>,
-    pub offset_s: Array1<f64>,
-    /// Number of marginal columns (= size of β_m slice in the full β vector).
-    pub p_marginal: usize,
-}
-
-impl BmsMarginalJacobian {
-    pub fn new(
-        marginal_dense: Arc<Array2<f64>>,
-        slope_dense: Arc<Array2<f64>>,
-        offset_m: Array1<f64>,
-        offset_s: Array1<f64>,
-        p_marginal: usize,
-    ) -> Self {
-        Self {
-            marginal_dense,
-            slope_dense,
-            offset_m,
-            offset_s,
-            p_marginal,
-        }
-    }
-}
-
-impl BlockEffectiveJacobian for BmsMarginalJacobian {
-    fn effective_jacobian_rows(
-        &self,
-        state: &FamilyLinearizationState<'_>,
-        rows: std::ops::Range<usize>,
-    ) -> Result<Array2<f64>, String> {
-        let beta = state.beta;
-        let s = state.probit_frailty_scale;
-        let p_m = self.p_marginal;
-        let p_s_block = self.slope_dense.ncols();
-        let beta_s_raw = if beta.len() > p_m {
-            &beta[p_m..]
-        } else {
-            &[][..]
-        };
-        let p_s_use = p_s_block.min(beta_s_raw.len());
-        let beta_s = &beta_s_raw[..p_s_use];
-        let n = self.marginal_dense.nrows();
-        let rows = rows.start.min(n)..rows.end.min(n);
-        let p_block = self.marginal_dense.ncols();
-
-        // ∂η_i/∂β_m = c_i · M[i,:], with c_i = sqrt(1 + (s·g_i)²) and
-        //   g_i = G[i, :p_s_use] · β_s + offset_s[i].
-        //
-        // This block owns the slope design and offset, so g_i — and hence
-        // c_i — is fully self-computable at the current β for every row,
-        // including β = 0 (where g_i = offset_s[i], which carries the fitted
-        // slope baseline and is generically nonzero).  There is no external
-        // scalar this block cannot reconstruct, so the Jacobian is evaluated
-        // directly from owned data with no caller-supplied contract.
-        let mut out = Array2::<f64>::zeros((rows.end - rows.start, p_block));
-        for i in rows.clone() {
-            let g_i = self.offset_s[i]
-                + self
-                    .slope_dense
-                    .row(i)
-                    .slice(ndarray::s![..p_s_use])
-                    .dot(&ArrayView1::from(beta_s));
-            let sg = s * g_i;
-            let c_i = (1.0 + sg * sg).sqrt();
-            // J[i,:] = c_i · M[i,:]
-            let m_row = self.marginal_dense.row(i);
-            out.row_mut(i - rows.start).assign(&m_row.mapv(|x| c_i * x));
-        }
-        Ok(out)
-    }
-
-    fn n_outputs(&self) -> usize {
-        1
-    }
-
-    fn locks_raw_width_reduction(&self) -> bool {
-        // The BMS family reads its raw-width internal `marginal_design` and
-        // `validate_exact_block_state_shapes` asserts `beta.len() ==
-        // marginal_design.ncols()`. The block's spec carries the real (non
-        // zero-placeholder) marginal design, so the `#933` gauge-composed
-        // reduction cannot silently absorb a dropped column into the callback —
-        // a reduced β would desynchronise the raw-width layout the family reads.
-        // Keep it at raw width and let the robust Jeffreys curvature regularise
-        // any weak cross-block direction (mirrors the survival marginal-slope
-        // time-wiggle block).
-        true
-    }
-}
-
-/// β-dependent Jacobian for the BMS slope block.
-///
-/// ∂η_i/∂β_s = (q_i · s²·g_i / c_i + s·z_i) · G\[i,:\]
-/// where q_i = M\[i,:\] · β_m + offset_m\[i\],
-///       g_i = G\[i,:\] · β_s + offset_s\[i\],
-///       c_i = sqrt(1 + (s·g_i)²),
-///       s   = state.probit_frailty_scale.
-///
-/// `probit_frailty_scale` is read from the evaluation state at call time.
-///
-/// Designs are pre-densified at construction to avoid repeated materialisation.
-pub struct BmsSlopeJacobian {
-    /// Dense marginal design: n × p_m.
-    pub marginal_dense: Arc<Array2<f64>>,
-    /// Dense slope design: n × p_s.
-    pub slope_dense: Arc<Array2<f64>>,
-    pub offset_m: Array1<f64>,
-    pub offset_s: Array1<f64>,
+/// The score warp and the link deviation also move the intercept of the row, but only along a
+/// direction already in the span of their anchors. The identifiability audit reads their design
+/// columns as they are, without a callback.
+pub struct BmsSurfaces {
+    pub marginal: Arc<Array2<f64>>,
+    pub slope: Arc<Array2<f64>>,
+    /// Both offsets hold the level that the fit starts from, so the slope is not zero where its
+    /// coefficients are.
+    pub marginal_offset: Array1<f64>,
+    pub slope_offset: Array1<f64>,
     pub z: Arc<Array1<f64>>,
-    /// Number of marginal columns (= start of β_s in the full β vector).
-    pub p_marginal: usize,
 }
 
-impl BmsSlopeJacobian {
-    pub fn new(
-        marginal_dense: Arc<Array2<f64>>,
-        slope_dense: Arc<Array2<f64>>,
-        offset_m: Array1<f64>,
-        offset_s: Array1<f64>,
+impl BmsSurfaces {
+    /// The marginal and the slope surface of a fit, with their offsets and the levels they start
+    /// from.
+    pub(super) fn new(
+        [marginal, slope]: [&TermCollectionDesign; 2],
+        [marginal_offset, slope_offset]: [&Array1<f64>; 2],
+        baseline: (f64, f64),
         z: Arc<Array1<f64>>,
-        p_marginal: usize,
-    ) -> Self {
-        Self {
-            marginal_dense,
-            slope_dense,
-            offset_m,
-            offset_s,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            marginal: marginal.design.try_to_dense_arc("the marginal surface")?,
+            slope: slope.design.try_to_dense_arc("the slope surface")?,
+            marginal_offset: marginal_offset + baseline.0,
+            slope_offset: slope_offset + baseline.1,
             z,
-            p_marginal,
+        })
+    }
+
+    /// How the predictor of a row moves with `q` and with `g`. Coefficients that `beta` does not
+    /// reach are zero: the audit before a fit has none.
+    fn row_slopes(&self, row: usize, beta: &[f64], probit_scale: f64) -> [f64; 2] {
+        let (beta_m, beta_s) = beta.split_at(beta.len().min(self.marginal.ncols()));
+        let beta_s = &beta_s[..beta_s.len().min(self.slope.ncols())];
+        let index = |design: &Array2<f64>, offset: &Array1<f64>, beta: &[f64]| {
+            offset[row] + design.slice(s![row, ..beta.len()]).dot(&ArrayView1::from(beta))
+        };
+        let q = index(&self.marginal, &self.marginal_offset, beta_m);
+        let g = index(&self.slope, &self.slope_offset, beta_s);
+        let c = rigid_observed_scale(g, probit_scale);
+        [c, q * probit_scale * probit_scale * g / c + probit_scale * self.z[row]]
+    }
+
+    /// The Jacobians of the marginal and of the slope block.
+    pub fn jacobians(self) -> [BmsSurfaceJacobian; 2] {
+        let surfaces = Arc::new(self);
+        [0, 1].map(|surface| BmsSurfaceJacobian { surfaces: Arc::clone(&surfaces), surface })
+    }
+}
+
+/// What the block of one surface does to the predictor of every row.
+pub struct BmsSurfaceJacobian {
+    surfaces: Arc<BmsSurfaces>,
+    /// 0 for the marginal surface, 1 for the slope.
+    surface: usize,
+}
+
+impl BmsSurfaceJacobian {
+    fn design(&self) -> &Arc<Array2<f64>> {
+        [&self.surfaces.marginal, &self.surfaces.slope][self.surface]
+    }
+
+    /// The block of this surface, with the penalties of `terms`.
+    pub(super) fn block_spec(
+        self,
+        name: &str,
+        gauge_priority: u8,
+        terms: &TermCollectionDesign,
+        initial_log_lambdas: Array1<f64>,
+        initial_beta: Option<Array1<f64>>,
+    ) -> ParameterBlockSpec {
+        let offsets = [&self.surfaces.marginal_offset, &self.surfaces.slope_offset];
+        ParameterBlockSpec {
+            name: name.to_string(),
+            design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::clone(self.design()))),
+            offset: offsets[self.surface].clone(),
+            penalties: terms.penalties_as_penalty_matrix(),
+            nullspace_dims: terms.nullspace_dims.clone(),
+            initial_log_lambdas,
+            initial_beta,
+            gauge_priority,
+            jacobian_callback: Some(Arc::new(self)),
+            ..ParameterBlockSpec::defaults()
         }
     }
 }
 
-impl BlockEffectiveJacobian for BmsSlopeJacobian {
+impl BlockEffectiveJacobian for BmsSurfaceJacobian {
     fn effective_jacobian_rows(
         &self,
         state: &FamilyLinearizationState<'_>,
         rows: std::ops::Range<usize>,
     ) -> Result<Array2<f64>, String> {
-        let beta = state.beta;
-        let s = state.probit_frailty_scale;
-        let p_m = self.p_marginal;
-        let p_m_use = p_m.min(beta.len());
-        let beta_m = &beta[..p_m_use];
-        let beta_s_raw = if beta.len() > p_m {
-            &beta[p_m..]
-        } else {
-            &[][..]
-        };
-        let p_s_block = self.slope_dense.ncols();
-        let p_s_use = p_s_block.min(beta_s_raw.len());
-        let beta_s = &beta_s_raw[..p_s_use];
-        let n = self.slope_dense.nrows();
-        let rows = rows.start.min(n)..rows.end.min(n);
-
-        // ∂η_i/∂β_s = (q_i · s²·g_i / c_i + s·z_i) · G[i,:] where
-        //   q_i = M[i,:] · β_m + offset_m[i],
-        //   g_i = G[i,:] · β_s + offset_s[i],
-        //   c_i = sqrt(1 + (s·g_i)²),
-        //   z_i = self.z[i].
-        //
-        // This block owns the marginal design, slope design, both offsets,
-        // and z, so q_i, g_i, c_i, z_i are all closed-form functions of the
-        // current β and owned data — for every row at every β, including β = 0
-        // (where g_i = offset_s[i] carries the nonzero fitted slope
-        // baseline).  The Jacobian is therefore evaluated directly from owned
-        // data with no caller-supplied scalar contract.
-        let mut out = Array2::<f64>::zeros((rows.end - rows.start, p_s_block));
-        for i in rows.clone() {
-            let q_i = self.offset_m[i]
-                + self
-                    .marginal_dense
-                    .row(i)
-                    .slice(ndarray::s![..p_m_use])
-                    .dot(&ArrayView1::from(beta_m));
-            let g_i = self.offset_s[i]
-                + self
-                    .slope_dense
-                    .row(i)
-                    .slice(ndarray::s![..p_s_use])
-                    .dot(&ArrayView1::from(beta_s));
-            let sg = s * g_i;
-            let c_i = (1.0 + sg * sg).sqrt();
-            let z_i = self.z[i];
-            // per-row scalar factor: q_i · s²·g_i / c_i + s·z_i
-            let factor = q_i * s * s * g_i / c_i + s * z_i;
-            // J[i,:] = factor · G[i,:]
-            let g_row = self.slope_dense.row(i);
-            out.row_mut(i - rows.start)
-                .assign(&g_row.mapv(|x| factor * x));
+        let design = self.design();
+        let rows = rows.start.min(design.nrows())..rows.end.min(design.nrows());
+        let mut jacobian = Array2::<f64>::zeros((rows.len(), design.ncols()));
+        for (row, mut out) in rows.zip(jacobian.rows_mut()) {
+            // σ moves during an outer search, so its scale is read here and not kept.
+            let slopes = self.surfaces.row_slopes(row, state.beta, state.probit_frailty_scale);
+            out.assign(&(&design.row(row) * slopes[self.surface]));
         }
-        Ok(out)
+        Ok(jacobian)
     }
 
-    fn n_outputs(&self) -> usize {
-        1
-    }
-
+    /// The family reads both designs at their raw width and refuses other coefficients, and the
+    /// blocks carry those designs, so a column the canonicalizer dropped would be missing there. A
+    /// slope of an intercept alone is such a column: it aliases the marginal intercept, and without
+    /// it the block would have none. The Jeffreys curvature holds the weak direction instead.
     fn locks_raw_width_reduction(&self) -> bool {
-        // The BMS family reads its raw-width internal `slope_design` and
-        // `validate_exact_block_state_shapes` asserts `beta.len() ==
-        // slope_design.ncols()`. An intercept-only slope (`slope_formula
-        // = "1"`) is a constant column perfectly aliased with the marginal
-        // intercept; the effective reduced-reparam leaves a width-1 block at raw
-        // width (a zero-width reduction would delete the score-effect surface), so
-        // the canonicaliser would otherwise column-reduce this block to width 0
-        // and hand the family a length-0 β against a width-1 design. Lock it to
-        // raw width — the robust Jeffreys curvature regularises the weak aliased
-        // direction (mirrors the survival marginal-slope time-wiggle block).
         true
     }
 }
@@ -400,91 +274,16 @@ pub(super) fn reduced_slope_saved_frame(
     Ok(gam_problem::Gauge::from_block_transforms(&transforms))
 }
 
-/// Build the reduced-basis slope reparameterization (see
-/// [`ReducedSlopeReparam`]) from the rigid-pilot EFFECTIVE Jacobian geometry,
-/// in the PIRLS row metric `W`. Extracts the dense pilot designs and delegates
-/// the geometry to [`reduced_slope_transform_effective`]. Returns `Ok(None)`
-/// when there is no slope/marginal span or no effective-confounded direction
-/// to remove (`r == p_g`); the caller then keeps the raw design. A fully
-/// confounded block (`r == 0`: the entire effective slope image is
-/// W-explained by the effective marginal span) is an error: the data identify
-/// only the sum of the marginal and score-slope surfaces, so any fitted
-/// decomposition would be an arbitrary penalty artifact.
+/// The basis in which the slope is fitted, or `None` where the data tell every slope direction from
+/// the marginal surface and it keeps its own. A slope of which they tell no direction is refused:
+/// only the sum of the two surfaces is identified, and what a fit reported of either would be the
+/// penalties' choice.
 pub(super) fn build_reduced_slope_reparam(
-    marginal_design: &TermCollectionDesign,
-    slope_design: &TermCollectionDesign,
-    z: &Array1<f64>,
+    surfaces: &BmsSurfaces,
     row_metric: &Array1<f64>,
-    marginal_offset: &Array1<f64>,
-    slope_offset: &Array1<f64>,
-    marginal_baseline: f64,
-    baseline_slope: f64,
     probit_scale: f64,
 ) -> Result<Option<ReducedSlopeReparam>, String> {
-    let marginal = marginal_design
-        .design
-        .try_to_dense_arc("build_reduced_slope_reparam::marginal")?;
-    let slope = slope_design
-        .design
-        .try_to_dense_arc("build_reduced_slope_reparam::slope")?;
-    let n = marginal.nrows();
-    if slope.nrows() != n
-        || z.len() != n
-        || row_metric.len() != n
-        || marginal_offset.len() != n
-        || slope_offset.len() != n
-    {
-        return Err(format!(
-            "reduced slope reparam row mismatch: marginal={}, slope={}, z={}, row_metric={}, marginal_offset={}, slope_offset={}",
-            marginal.nrows(),
-            slope.nrows(),
-            z.len(),
-            row_metric.len(),
-            marginal_offset.len(),
-            slope_offset.len(),
-        ));
-    }
-    let p_m = marginal.ncols();
-    let p_g = slope.ncols();
-    if p_m == 0 || p_g == 0 {
-        return Ok(None);
-    }
-    if !marginal_baseline.is_finite()
-        || !baseline_slope.is_finite()
-        || !probit_scale.is_finite()
-        || probit_scale <= 0.0
-        || z.iter().any(|v| !v.is_finite())
-        || row_metric.iter().any(|v| !v.is_finite() || *v < 0.0)
-        || marginal_offset.iter().any(|v| !v.is_finite())
-        || slope_offset.iter().any(|v| !v.is_finite())
-    {
-        return Err(
-            "reduced slope reparam requires finite pilot geometry and finite non-negative row metric"
-                .to_string(),
-        );
-    }
-
-    // The joint Hessian the inner solve factorises is built from the EFFECTIVE
-    // BMS Jacobians, not the raw design. At the rigid pilot,
-    //   ∂η_i/∂β_m = c_i · M_i,   c_i = sqrt(1 + (s·g_i)²)
-    //   ∂η_i/∂β_s = f_i · G_i,   f_i = q_i·s²·g_i/c_i + s·z_i
-    // so a raw slope direction `v` is rank-soft in the joint Hessian iff its
-    // EFFECTIVE image `diag(f)·G·v` is W-explained by `span(diag(c)·M)` — NOT iff
-    // raw `G·v` is W-explained by `span(M)`. Auditing the raw design removes the
-    // wrong directions; the reduced basis is built from the effective Schur Gram.
-    // The pure-array geometry lives in `reduced_slope_transform_effective` so
-    // it can be unit-tested directly against the raw-vs-effective counterexample.
-    match reduced_slope_transform_effective(
-        marginal.view(),
-        slope.view(),
-        z,
-        row_metric,
-        marginal_offset,
-        slope_offset,
-        marginal_baseline,
-        baseline_slope,
-        probit_scale,
-    )? {
+    match reduced_slope_transform_effective(surfaces, row_metric, probit_scale)? {
         ReducedSlopeOutcome::Reduced(transform) => {
             Ok(Some(ReducedSlopeReparam { transform }))
         }
@@ -533,80 +332,6 @@ pub(crate) fn learned_frailty_identification(
     frailty_identification(&[slope], fixed.view())
 }
 
-#[cfg(test)]
-mod learned_frailty_identifiability_tests {
-    use super::learned_frailty_identification;
-    use crate::survival::lognormal_kernel::FrailtyIdentification;
-    use ndarray::{Array1, Array2};
-
-    fn covariate(n: usize) -> Array1<f64> {
-        Array1::from_iter((0..n).map(|i| ((i as f64) * 0.37).sin() + 0.1 * i as f64))
-    }
-
-    fn verdict(slope: &Array2<f64>, offset: &Array1<f64>) -> FrailtyIdentification {
-        learned_frailty_identification(slope.view(), offset, 0.8).expect("a decision")
-    }
-
-    /// An intercept slope absorbs the pilot's constant, so σ is not identified.
-    #[test]
-    fn intercept_slope_with_constant_fixed_part_is_unidentified_3059() {
-        let n = 50;
-        let slope = Array2::from_elem((n, 1), 1.0);
-        let got = verdict(&slope, &Array1::zeros(n));
-        assert!(
-            matches!(got, FrailtyIdentification::NotIdentified { .. }),
-            "the pilot constant lies in span(1): {got:?}"
-        );
-    }
-
-    /// Without its own intercept the slope cannot absorb the pilot's constant,
-    /// which then pins the observed slope's scale.
-    #[test]
-    fn covariate_only_slope_with_constant_fixed_part_is_identified_3059() {
-        let n = 50;
-        let slope = covariate(n).insert_axis(ndarray::Axis(1));
-        let got = verdict(&slope, &Array1::zeros(n));
-        assert!(
-            matches!(got, FrailtyIdentification::IdentifiedByOffset { surface: 0, .. }),
-            "the pilot constant leaves span(x): {got:?}"
-        );
-    }
-
-    /// The fixed part is the pilot constant plus the slope offset: an offset
-    /// linear in `x` stays inside `span(1, x)`, a curved one leaves it.
-    #[test]
-    fn slope_offset_inside_the_span_is_unidentified_3059() {
-        let n = 50;
-        let x = covariate(n);
-        let mut slope = Array2::from_elem((n, 2), 1.0);
-        slope.column_mut(1).assign(&x);
-        let inside = verdict(&slope, &x.mapv(|v| 2.5 * v - 0.3));
-        assert!(
-            matches!(inside, FrailtyIdentification::NotIdentified { .. }),
-            "0.8 + 2.5x − 0.3 lies in span(1, x): {inside:?}"
-        );
-        let outside = verdict(&slope, &x.mapv(|v| v * v));
-        assert!(
-            matches!(outside, FrailtyIdentification::IdentifiedByOffset { surface: 0, .. }),
-            "0.8 + x² leaves span(1, x): {outside:?}"
-        );
-    }
-
-    /// The fixed part and the slope design must describe the same rows. The
-    /// shared span test owns that check, so this pins that the BMS entry
-    /// reaches it rather than deciding on mismatched rows.
-    #[test]
-    fn a_slope_offset_of_the_wrong_length_is_refused_3059() {
-        let slope = Array2::from_elem((50, 1), 1.0);
-        let refusal = learned_frailty_identification(slope.view(), &Array1::zeros(49), 0.8)
-            .expect_err("a 49-row offset does not describe a 50-row slope design");
-        assert!(
-            refusal.contains("frailty identification"),
-            "the shared span test must be the one that refuses: {refusal}"
-        );
-    }
-}
-
 /// Distinct outcomes of the effective slope confound audit. `FullRank`
 /// (nothing to reduce, `r == p_g`) and `FullyConfounded` (`r == 0`) must not
 /// share a signal: keeping the raw design is correct for the former, while for
@@ -643,12 +368,9 @@ pub(crate) enum ReducedSlopeOutcome {
 /// [`ReducedSlopeOutcome::VanishingMetric`]: that is the metric's degeneracy,
 /// not a confound.
 ///
-/// At the rigid pilot the effective Jacobians are
-///     M_eff = diag(c) · M,   c_i = sqrt(1 + (s·g_i)²)
-///     G_eff = diag(f) · G,   f_i = q_i·s²·g_i/c_i + s·z_i
-/// and the decision is the generalized eigenproblem `Gtt v = μ C v` (gam#3045),
-/// with `C = G_effᵀ W G_eff` and `Gtt` the Gram of the part of `√W·G_eff·v`
-/// W-orthogonal to `span(M_eff)`. `μ ∈ [0, 1]` is the fraction of direction
+/// At the rigid pilot, whose coefficients are zero, the decision is the
+/// generalized eigenproblem `Gtt v = μ C v` (gam#3045) of
+/// [`ReducedSlopeReparam`]. `μ ∈ [0, 1]` is the fraction of direction
 /// `v`'s effective energy the marginal span does not explain: `μ = sin²θ` for
 /// the principal angles `θ` between the two spans. It is computed as those
 /// angles directly, never through the squared Grams:
@@ -680,20 +402,23 @@ pub(crate) enum ReducedSlopeOutcome {
 ///
 /// `T` is an orthonormal basis of the kept generalized eigendirections, which
 /// are `C`-orthogonal to the dropped ones (the complement is coordinate-free).
-pub(crate) fn reduced_slope_transform_effective(
-    marginal: ArrayView2<'_, f64>,
-    slope: ArrayView2<'_, f64>,
-    z: &Array1<f64>,
+pub(super) fn reduced_slope_transform_effective(
+    surfaces: &BmsSurfaces,
     row_metric: &Array1<f64>,
-    marginal_offset: &Array1<f64>,
-    slope_offset: &Array1<f64>,
-    marginal_baseline: f64,
-    baseline_slope: f64,
     probit_scale: f64,
 ) -> Result<ReducedSlopeOutcome, String> {
     use gam_linalg::faer_ndarray::FaerSvd;
 
+    let BmsSurfaces { marginal, slope, marginal_offset, slope_offset, z } = surfaces;
     let n = marginal.nrows();
+    let others = [slope.nrows(), marginal_offset.len(), slope_offset.len(), z.len()];
+    if others.iter().chain([&row_metric.len()]).any(|&rows| rows != n) {
+        return Err(format!(
+            "reduced slope reparam: the marginal design has {n} rows, the slope design, the two \
+             offsets and z have {others:?} and the row metric {}",
+            row_metric.len()
+        ));
+    }
     let p_m = marginal.ncols();
     let p_g = slope.ncols();
     if p_m == 0 || p_g == 0 {
@@ -710,11 +435,7 @@ pub(crate) fn reduced_slope_transform_effective(
     let mut g_eff = Array2::<f64>::zeros((n, p_g));
     for i in 0..n {
         let root_w = row_metric[i].sqrt();
-        let q_i = marginal_offset[i] + marginal_baseline;
-        let g_i = slope_offset[i] + baseline_slope;
-        let sg = probit_scale * g_i;
-        let c_i = (1.0 + sg * sg).sqrt();
-        let f_i = q_i * probit_scale * probit_scale * g_i / c_i + probit_scale * z[i];
+        let [c_i, f_i] = surfaces.row_slopes(i, &[], probit_scale);
         for j in 0..p_m {
             m_eff[[i, j]] = root_w * c_i * marginal[[i, j]];
         }
@@ -924,7 +645,7 @@ pub(super) fn reparameterize_slope_design_reduced(
         new_nullspace_dims.push(nullspace_dim);
     }
 
-    let new_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(g_reduced));
+    let new_design = DesignMatrix::Dense(DenseDesignMatrix::from(g_reduced));
     // The reduced slope block is a single dense smooth-like surface over the
     // reparameterized coordinates; it carries no parametric/random-effect/
     // intercept structure of its own (those live in the marginal block), so the
@@ -1018,7 +739,7 @@ fn mask_parametric_columns(
 /// it never gates the abort. When `|η|∞` is below threshold the converged
 /// penalized fit is numerically trustworthy and this returns `None` — no error,
 /// even if individual coefficients are large.
-pub(crate) fn bernoulli_marginal_slope_runaway_error_from_beta(
+pub(crate) fn bernoulli_marginal_slope_runaway_error(
     block_beta: ArrayView1<'_, f64>,
     design: &TermCollectionDesign,
     spec: &TermCollectionSpec,
@@ -1075,650 +796,6 @@ pub(crate) fn bernoulli_marginal_slope_runaway_error_from_beta(
          Matérn/Duchon polynomial-nullspace or cross-block gauge-priority \
          failure."
     ))
-}
-
-pub(crate) fn bernoulli_marginal_slope_runaway_error(
-    warm_start: &CustomFamilyWarmStart,
-    design: &TermCollectionDesign,
-    spec: &TermCollectionSpec,
-    inner_converged: bool,
-    eval_label: &str,
-) -> Option<String> {
-    let block_beta = warm_start.block_beta_view(0)?;
-    bernoulli_marginal_slope_runaway_error_from_beta(
-        block_beta,
-        design,
-        spec,
-        inner_converged,
-        eval_label,
-    )
-}
-
-#[cfg(test)]
-mod runaway_tests {
-    use super::*;
-    use gam_terms::smooth::{LinearCoefficientGeometry, LinearTermSpec};
-
-    // The raw-vs-effective counterexample. With q=g=0, s=1: c_i=1 (so M_eff=M)
-    // and f_i=z_i (so G_eff=diag(z)·G). M=[1,1,1]ᵀ and a two-column slope G whose
-    // RAW columns are both linearly independent of M, while its first EFFECTIVE
-    // column diag(z)·G[:,0] equals M_eff exactly. The effective audit must drop
-    // exactly one direction (r=1), which a raw one could not see.
-    #[test]
-    pub(crate) fn effective_reduction_drops_score_weighted_confound_raw_audit_misses() {
-        // G col0 = [1,2,3], col1 = [1,2,9]  (row-major rows: [1,1],[2,2],[3,9]).
-        let m = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let g = Array2::<f64>::from_shape_vec((3, 2), vec![1.0, 1.0, 2.0, 2.0, 3.0, 9.0]).unwrap();
-        let z = Array1::from_vec(vec![1.0, 0.5, 1.0 / 3.0]);
-        let w = Array1::<f64>::ones(3);
-        let zero = Array1::<f64>::zeros(3);
-
-        // diag(z)·G[:,0] = [1·1, 0.5·2, (1/3)·3] = [1,1,1] = M_eff (fully aliased);
-        // diag(z)·G[:,1] = [1·1, 0.5·2, (1/3)·9] = [1,1,3] (NOT in span([1,1,1])).
-        let reparam = match reduced_slope_transform_effective(
-            m.view(),
-            g.view(),
-            &z,
-            &w,
-            &zero,
-            &zero,
-            0.0,
-            0.0,
-            1.0,
-        )
-        .expect("effective reduction must succeed")
-        {
-            ReducedSlopeOutcome::Reduced(t) => t,
-            other => panic!(
-                "effective audit must reduce the score-weighted confound (raw audit would not), got {}",
-                match other {
-                    ReducedSlopeOutcome::FullRank => "FullRank",
-                    ReducedSlopeOutcome::FullyConfounded => "FullyConfounded",
-                    ReducedSlopeOutcome::VanishingMetric => "VanishingMetric",
-                    ReducedSlopeOutcome::Reduced(_) => unreachable!(),
-                }
-            ),
-        };
-        assert_eq!(
-            reparam.ncols(),
-            1,
-            "exactly one effective-identifiable slope direction should survive"
-        );
-
-        // The surviving raw direction's EFFECTIVE image diag(z)·G·t must carry the
-        // non-constant ([1,1,3]) content — i.e. it is the identifiable direction,
-        // not the [1,1,1] confound. Its row variance must be clearly positive.
-        let g_eff = {
-            let mut e = Array2::<f64>::zeros((3, 2));
-            for i in 0..3 {
-                for j in 0..2 {
-                    e[[i, j]] = z[i] * g[[i, j]];
-                }
-            }
-            e
-        };
-        let img = g_eff.dot(&reparam.column(0));
-        let mean = img.iter().sum::<f64>() / 3.0;
-        let var = img.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 3.0;
-        assert!(
-            var > 1.0e-6,
-            "kept direction must be the identifiable (non-constant) effective column, var={var}"
-        );
-    }
-
-    // The single-column fully-confounded case: G=[1,2,3]ᵀ, z=[1,1/2,1/3] gives
-    // G_eff=[1,1,1]=M_eff, so the entire effective slope image is in the
-    // effective marginal span (r==0). The helper must report the distinct
-    // FullyConfounded outcome — NOT the FullRank keep-the-raw-design signal —
-    // because the data identify only the sum of the two surfaces and the
-    // caller must refuse the block.
-    #[test]
-    pub(crate) fn effective_reduction_fully_confounded_single_column_is_distinct_outcome() {
-        let m = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let g = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 2.0, 3.0]).unwrap();
-        let z = Array1::from_vec(vec![1.0, 0.5, 1.0 / 3.0]);
-        let w = Array1::<f64>::ones(3);
-        let zero = Array1::<f64>::zeros(3);
-        let outcome = reduced_slope_transform_effective(
-            m.view(),
-            g.view(),
-            &z,
-            &w,
-            &zero,
-            &zero,
-            0.0,
-            0.0,
-            1.0,
-        )
-        .expect("effective reduction must succeed");
-        assert!(
-            matches!(outcome, ReducedSlopeOutcome::FullyConfounded),
-            "fully effective-confounded slope must surface the distinct FullyConfounded outcome"
-        );
-    }
-
-    // #3217: a separated pilot's row metric underflows to zero on every row.
-    // The confounded fixture above then measures neither surface, and the audit
-    // must say the metric vanished rather than report the spans confounded;
-    // a metric live on one row still decides the confound.
-    #[test]
-    pub(crate) fn effective_reduction_on_a_vanished_metric_is_not_a_confound_3217() {
-        let m = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let g = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 2.0, 3.0]).unwrap();
-        let z = Array1::from_vec(vec![1.0, 0.5, 1.0 / 3.0]);
-        let zero = Array1::<f64>::zeros(3);
-        let audit = |w: &Array1<f64>| {
-            reduced_slope_transform_effective(
-                m.view(),
-                g.view(),
-                &z,
-                w,
-                &zero,
-                &zero,
-                0.0,
-                0.0,
-                1.0,
-            )
-            .expect("effective reduction must succeed")
-        };
-        let vanished = audit(&zero);
-        assert!(
-            matches!(vanished, ReducedSlopeOutcome::VanishingMetric),
-            "a zero metric must surface VanishingMetric, got {vanished:?}"
-        );
-        let one_row = audit(&Array1::from_vec(vec![0.0, 1.0, 0.0]));
-        assert!(
-            matches!(one_row, ReducedSlopeOutcome::FullyConfounded),
-            "a metric live on one row measures both surfaces, got {one_row:?}"
-        );
-    }
-
-    // No effective confound: both effective slope columns stay independent of
-    // M_eff, so nothing is reduced (r==p_g ⇒ None) and healthy fits are untouched.
-    #[test]
-    pub(crate) fn effective_reduction_no_confound_returns_none() {
-        let m = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        // diag(z)·col gives non-constant images for both columns under z below.
-        let g = Array2::<f64>::from_shape_vec((3, 2), vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
-        let z = Array1::from_vec(vec![1.0, 2.0, 3.0]);
-        let w = Array1::<f64>::ones(3);
-        let zero = Array1::<f64>::zeros(3);
-        let outcome = reduced_slope_transform_effective(
-            m.view(),
-            g.view(),
-            &z,
-            &w,
-            &zero,
-            &zero,
-            0.0,
-            0.0,
-            1.0,
-        )
-        .expect("effective reduction must succeed");
-        assert!(
-            matches!(outcome, ReducedSlopeOutcome::FullRank),
-            "no effective confound ⇒ FullRank (raw design kept unchanged)"
-        );
-    }
-
-    /// gam#3045: the confound decision is a property of the column space.
-    /// Rescaling G's second column by `k` (the closed form of the issue: the old
-    /// relative-eigenvalue rule dropped a direction once k > 354) must leave the
-    /// no-confound fixture FullRank at every scale.
-    #[test]
-    pub(crate) fn effective_reduction_is_invariant_to_slope_column_units_3045() {
-        let m = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let z = Array1::from_vec(vec![1.0, 2.0, 3.0]);
-        let w = Array1::<f64>::ones(3);
-        let zero = Array1::<f64>::zeros(3);
-        for k in [1.0, 355.0, 1.0e4, 1.0e8, 1.0e-8] {
-            let g = Array2::<f64>::from_shape_vec((3, 2), vec![1.0, 0.0, 0.0, k, 0.0, 0.0])
-                .unwrap();
-            let outcome = reduced_slope_transform_effective(
-                m.view(),
-                g.view(),
-                &z,
-                &w,
-                &zero,
-                &zero,
-                0.0,
-                0.0,
-                1.0,
-            )
-            .expect("effective reduction must succeed");
-            assert!(
-                matches!(outcome, ReducedSlopeOutcome::FullRank),
-                "column scale k={k} must not change the kept set, got {outcome:?}"
-            );
-        }
-    }
-
-    /// gam#3045: in a genuinely confounded fixture the dropped direction and the
-    /// kept effective image do not move with a column's units either.
-    #[test]
-    pub(crate) fn effective_reduction_keeps_the_same_image_under_rescaling_3045() {
-        let m = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let z = Array1::from_vec(vec![1.0, 0.5, 1.0 / 3.0]);
-        let w = Array1::<f64>::ones(3);
-        let zero = Array1::<f64>::zeros(3);
-        let kept_image = |k: f64| {
-            let g = Array2::<f64>::from_shape_vec((3, 2), vec![1.0, k, 2.0, 2.0 * k, 3.0, 9.0 * k])
-                .unwrap();
-            let t = match reduced_slope_transform_effective(
-                m.view(),
-                g.view(),
-                &z,
-                &w,
-                &zero,
-                &zero,
-                0.0,
-                0.0,
-                1.0,
-            )
-            .expect("effective reduction must succeed")
-            {
-                ReducedSlopeOutcome::Reduced(t) => t,
-                other => panic!("k={k}: the [1,1,1] effective column must drop, got {other:?}"),
-            };
-            assert_eq!(t.ncols(), 1, "k={k}");
-            let mut image = g.dot(&t.column(0)) * &z;
-            let norm = image.dot(&image).sqrt();
-            image /= norm * image[2].signum();
-            image
-        };
-        let reference = kept_image(1.0);
-        for k in [1.0e-6, 355.0, 1.0e6] {
-            let image = kept_image(k);
-            for i in 0..3 {
-                assert!(
-                    (image[i] - reference[i]).abs() < 1.0e-9,
-                    "k={k}: kept effective image {image:?} differs from {reference:?}"
-                );
-            }
-        }
-    }
-
-    /// gam#3045: a direction is kept or dropped on the curvature the joint Hessian
-    /// forms, not on its angle. The slope column's effective image is the marginal
-    /// column plus `δ` times an independent one, so its direction carries data
-    /// curvature `sin²θ ≈ δ²/2` of its energy. At `δ = 1e-9` that is ~5e-19, far
-    /// inside the `γ_n·‖|J|·|u|‖²` (~1e-13) an `n`-row Hessian sum forms it within,
-    /// although `sin θ ≈ 7e-10` sits far above the SVD's `max(n, k)·ε` (~9e-14):
-    /// the Hessian cannot tell the direction from a null one, so it drops and the
-    /// block is refused. At `δ = 1e-3` the curvature (~5e-7) is resolved and the
-    /// direction stays.
-    #[test]
-    pub(crate) fn effective_reduction_drops_a_direction_the_hessian_cannot_resolve_3045() {
-        let n = 400;
-        let m = Array2::<f64>::from_elem((n, 1), 1.0);
-        // With zero offsets and baselines the effective slope scale is f_i = z_i.
-        let z = Array1::from_iter((0..n).map(|i| 0.5 + ((i as f64) * 0.37).sin().abs()));
-        let w = Array1::<f64>::ones(n);
-        let zero = Array1::<f64>::zeros(n);
-        let independent = Array1::from_iter((0..n).map(|i| ((i as f64) * 0.71).cos()));
-        for (delta, resolved) in [(1.0e-9, false), (1.0e-3, true)] {
-            let g = Array2::from_shape_fn((n, 1), |(i, _)| (1.0 + delta * independent[i]) / z[i]);
-            let outcome = reduced_slope_transform_effective(
-                m.view(),
-                g.view(),
-                &z,
-                &w,
-                &zero,
-                &zero,
-                0.0,
-                0.0,
-                1.0,
-            )
-            .expect("effective reduction must succeed");
-            if resolved {
-                assert!(
-                    matches!(outcome, ReducedSlopeOutcome::FullRank),
-                    "δ={delta}: a curvature the Hessian resolves must be kept, got {outcome:?}"
-                );
-            } else {
-                assert!(
-                    matches!(outcome, ReducedSlopeOutcome::FullyConfounded),
-                    "δ={delta}: a curvature inside the Hessian's formation band must drop, got \
-                     {outcome:?}"
-                );
-            }
-        }
-    }
-
-    // ── Fitted-η separation guard fixtures ───────────────────────────────
-    //
-    // The runaway guard tests the FITTED marginal predictor sup-norm
-    // `|η|∞ = max_i |X[i,:]·β|`, not raw `|β|∞`. These helpers build minimal
-    // `TermCollectionDesign` / `TermCollectionSpec` pairs from a dense design so
-    // the criterion is exercised deterministically with no data files.
-
-    fn dense_marginal_design(
-        x: Array2<f64>,
-        intercept_range: std::ops::Range<usize>,
-        linear_ranges: Vec<(String, std::ops::Range<usize>)>,
-    ) -> TermCollectionDesign {
-        let nrows = x.nrows();
-        TermCollectionDesign {
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            affine_offset: Array1::zeros(nrows),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            penaltyinfo: Vec::new(),
-            linear_constraints: None,
-            intercept_range,
-            linear_ranges,
-            linear_function_masses: Vec::new(),
-            random_effect_ranges: Vec::new(),
-            exchangeable_ranges: Vec::new(),
-            curve_averages: Vec::new(),
-            random_effect_cells: Vec::new(),
-            smooth: gam_terms::smooth::SmoothDesign {
-                term_designs: Vec::new(),
-                terms: Vec::new(),
-            },
-        }
-    }
-
-    fn linear_term(name: &str, feature_col: usize) -> LinearTermSpec {
-        LinearTermSpec {
-            name: name.to_string(),
-            feature_cols: vec![feature_col],
-            double_penalty: false,
-            coefficient_geometry: LinearCoefficientGeometry::default(),
-            coefficient_min: None,
-            coefficient_max: None,
-            frozen_function_mass: None,
-        }
-    }
-
-    fn empty_spec() -> TermCollectionSpec {
-        TermCollectionSpec {
-            linear_terms: Vec::new(),
-            random_effect_terms: Vec::new(),
-            smooth_terms: Vec::new(),
-            level: Default::default(),
-        }
-    }
-
-    /// An ill-conditioned non-orthonormal basis (two identical columns) with a
-    /// large cancelling coefficient `β=[60,-60]` yields `Xβ ≡ 0`, a bounded
-    /// fitted predictor: the guard MUST NOT fire, however large raw `|β|∞` is.
-    #[test]
-    pub(crate) fn runaway_guard_silent_when_huge_beta_cancels_to_bounded_eta() {
-        // Two identical columns ⇒ Xβ = (β0+β1)·col; β=[60,-60] ⇒ Xβ ≡ 0.
-        let x = Array2::<f64>::from_shape_vec((4, 2), vec![1.0; 8]).unwrap();
-        let design = dense_marginal_design(x, 0..0, Vec::new());
-        let beta = Array1::from_vec(vec![60.0, -60.0]);
-
-        let msg = bernoulli_marginal_slope_runaway_error_from_beta(
-            beta.view(),
-            &design,
-            &empty_spec(),
-            true,
-            "regression-fixture",
-        );
-        assert!(
-            msg.is_none(),
-            "huge cancelling β with bounded fitted η must NOT trip the runaway guard; got {msg:?}"
-        );
-    }
-
-    /// A genuinely separating full marginal surface: a single column with a
-    /// large coefficient drives `|η|∞ = 40 ≥ 35`, so the guard fires and names
-    /// the marginal/slope coupling explanation.
-    #[test]
-    pub(crate) fn runaway_guard_fires_when_fitted_eta_exceeds_threshold() {
-        let x = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let design = dense_marginal_design(x, 0..0, Vec::new());
-        let beta = Array1::from_vec(vec![40.0]);
-
-        let msg = bernoulli_marginal_slope_runaway_error_from_beta(
-            beta.view(),
-            &design,
-            &empty_spec(),
-            true,
-            "separation-fixture",
-        )
-        .expect("fitted |η|∞=40 ≥ 35 must trip the runaway guard");
-
-        assert!(msg.contains("marginal/slope runaway"));
-        assert!(msg.contains("|η|∞"));
-        assert!(msg.contains("4.000e1"));
-        assert!(msg.contains("score is correlated with the shared surface covariates"));
-        assert!(msg.contains("not a Matérn/Duchon polynomial-nullspace"));
-        assert!(msg.contains("KKT certificate"));
-    }
-
-    /// An unpenalized parametric direction can genuinely separate (no smoothness
-    /// penalty bounding it). When its fitted contribution reaches the η scale
-    /// the parametric arm fires first and names the parametric explanation.
-    #[test]
-    pub(crate) fn runaway_guard_names_unpenalized_parametric_direction_via_fitted_eta() {
-        let x = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let design = dense_marginal_design(x, 0..0, vec![("sex".to_string(), 0..1)]);
-        let mut spec = empty_spec();
-        spec.linear_terms.push(linear_term("sex", 0));
-        let beta = Array1::from_vec(vec![41.0]);
-
-        let msg = bernoulli_marginal_slope_runaway_error_from_beta(
-            beta.view(),
-            &design,
-            &spec,
-            true,
-            "parametric-fixture",
-        )
-        .expect("parametric fitted |η|∞=41 ≥ 35 must trip the runaway guard");
-
-        assert!(msg.contains("unpenalized parametric marginal direction"));
-        assert!(msg.contains("|η|∞"));
-        assert!(msg.contains("robust Jeffreys curvature path is already installed"));
-        assert!(msg.contains("not a Matérn/Duchon polynomial-nullspace"));
-    }
-
-    /// A non-converged inner solve with a BOUNDED fitted predictor must NOT
-    /// surface the separation error — the non-convergence is reported through
-    /// the existing downstream path, not as a runaway.
-    #[test]
-    pub(crate) fn runaway_guard_silent_for_nonconverged_but_bounded_eta() {
-        let x = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let design = dense_marginal_design(x, 0..0, Vec::new());
-        let beta = Array1::from_vec(vec![5.0]);
-
-        let msg = bernoulli_marginal_slope_runaway_error_from_beta(
-            beta.view(),
-            &design,
-            &empty_spec(),
-            false,
-            "nonconverged-fixture",
-        );
-        assert!(
-            msg.is_none(),
-            "bounded fitted η must not raise the separation error even when the inner solve did not converge; got {msg:?}"
-        );
-    }
-
-    /// A genuinely separating fit that ALSO failed to converge still surfaces
-    /// the runaway error, and reports the non-converged inner status.
-    #[test]
-    pub(crate) fn runaway_guard_fires_for_nonconverged_separating_eta() {
-        let x = Array2::<f64>::from_shape_vec((3, 1), vec![1.0, 1.0, 1.0]).unwrap();
-        let design = dense_marginal_design(x, 0..0, Vec::new());
-        let beta = Array1::from_vec(vec![50.0]);
-
-        let msg = bernoulli_marginal_slope_runaway_error_from_beta(
-            beta.view(),
-            &design,
-            &empty_spec(),
-            false,
-            "nonconverged-separating-fixture",
-        )
-        .expect("separating |η|∞ at non-convergence must still trip the guard");
-
-        assert!(msg.contains(
-            "the inner solve failed while already carrying a separation-scale predictor"
-        ));
-    }
-
-    /// gam#370: the pre-fit identifiability audit evaluates every block's
-    /// effective Jacobian at zero β with `family_scalars: None`. The BMS marginal
-    /// and slope blocks own the slope design and offset, so there `g_i = offset_s[i]`,
-    /// generically nonzero, and both must compute `c_i = sqrt(1 + (s·g_i)²)` (and
-    /// the slope factor) from their own data and return a finite Jacobian.
-    #[test]
-    pub(crate) fn bms_block_jacobians_self_compute_at_audit_empty_beta_nonzero_slope_baseline() {
-        use std::sync::Arc;
-        let n = 4usize;
-        let marginal =
-            Arc::new(Array2::<f64>::from_shape_vec((n, 1), vec![1.0, 1.0, 1.0, 1.0]).unwrap());
-        let slope =
-            Arc::new(Array2::<f64>::from_shape_vec((n, 1), vec![1.0, 1.0, 1.0, 1.0]).unwrap());
-        let offset_m = Array1::<f64>::zeros(n);
-        // Nonzero slope baseline absorbed into offset_s — the exact pooled
-        // probit pilot value that is "essentially never exactly 0".
-        let g_baseline = 0.3_f64;
-        let offset_s = Array1::<f64>::from_elem(n, g_baseline);
-        let z = Arc::new(Array1::from_vec(vec![-0.7, 0.2, 0.9, 1.4]));
-        let s = 1.0_f64;
-
-        // The pre-fit audit linearization state: EMPTY β, no family scalars.
-        let beta: Vec<f64> = Vec::new();
-        let state = FamilyLinearizationState {
-            beta: &beta,
-            family_scalars: None,
-            probit_frailty_scale: s,
-        };
-
-        let marginal_jac = BmsMarginalJacobian::new(
-            Arc::clone(&marginal),
-            Arc::clone(&slope),
-            offset_m.clone(),
-            offset_s.clone(),
-            1,
-        );
-        let j_m = marginal_jac
-            .effective_jacobian_rows(&state, 0..n)
-            .expect("BMS marginal Jacobian must self-compute at audit empty β (gam#370)");
-        // ∂η_i/∂β_m = c_i · M[i,:], c_i = sqrt(1 + (s·g_baseline)²), M[i,0]=1.
-        let c_expected = (1.0 + (s * g_baseline).powi(2)).sqrt();
-        assert_eq!(j_m.dim(), (n, 1));
-        for i in 0..n {
-            assert!(
-                (j_m[[i, 0]] - c_expected).abs() < 1e-12,
-                "marginal J[{i}] = {} != closed-form c_i = {c_expected}",
-                j_m[[i, 0]]
-            );
-        }
-
-        let slope_jac = BmsSlopeJacobian::new(
-            Arc::clone(&marginal),
-            Arc::clone(&slope),
-            offset_m,
-            offset_s,
-            Arc::clone(&z),
-            1,
-        );
-        let j_s = slope_jac
-            .effective_jacobian_rows(&state, 0..n)
-            .expect("BMS slope Jacobian must self-compute at audit empty β (gam#370)");
-        // ∂η_i/∂β_s = (q_i·s²·g_i/c_i + s·z_i)·G[i,:]; at empty β, q_i = 0 and
-        // g_i = g_baseline, so the factor is s²·0·… + s·z_i = s·z_i (G[i,0]=1).
-        assert_eq!(j_s.dim(), (n, 1));
-        for i in 0..n {
-            let expected = s * z[i];
-            assert!(
-                (j_s[[i, 0]] - expected).abs() < 1e-12,
-                "slope J[{i}] = {} != closed-form factor {expected}",
-                j_s[[i, 0]]
-            );
-            assert!(j_s[[i, 0]].is_finite());
-        }
-    }
-}
-
-pub(crate) fn build_marginal_blockspec_bms(
-    design: &TermCollectionDesign,
-    baseline: f64,
-    offset: &Array1<f64>,
-    rho: Array1<f64>,
-    beta_hint: Option<Array1<f64>>,
-    slope_design: &TermCollectionDesign,
-    slope_offset: &Array1<f64>,
-    baseline_slope: f64,
-) -> Result<ParameterBlockSpec, String> {
-    let offset_m = offset + baseline;
-    let offset_s = slope_offset + baseline_slope;
-    let marginal_dense = design
-        .design
-        .try_to_dense_arc("build_marginal_blockspec_bms::marginal")?;
-    let slope_dense = slope_design
-        .design
-        .try_to_dense_arc("build_marginal_blockspec_bms::slope")?;
-    let callback: Arc<dyn BlockEffectiveJacobian> = Arc::new(BmsMarginalJacobian {
-        marginal_dense: Arc::clone(&marginal_dense),
-        slope_dense,
-        offset_m: offset_m.clone(),
-        offset_s,
-        p_marginal: marginal_dense.ncols(),
-    });
-    Ok(ParameterBlockSpec {
-        name: "marginal_surface".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            (*marginal_dense).clone(),
-        )),
-        offset: offset_m,
-        penalties: design.penalties_as_penalty_matrix(),
-        nullspace_dims: design.nullspace_dims.clone(),
-        initial_log_lambdas: rho,
-        initial_beta: beta_hint,
-        // A high-dimensional smooth here can span a direction of the slope basis;
-        // the slope block yields it (#322).
-        gauge_priority: GAUGE_PRIORITY_MARGINAL,
-        jacobian_callback: Some(callback),
-        ..ParameterBlockSpec::defaults()
-    })
-}
-
-pub(crate) fn build_slope_blockspec_bms(
-    design: &TermCollectionDesign,
-    baseline: f64,
-    offset: &Array1<f64>,
-    rho: Array1<f64>,
-    beta_hint: Option<Array1<f64>>,
-    marginal_design: &TermCollectionDesign,
-    marginal_offset: &Array1<f64>,
-    marginal_baseline: f64,
-    z: Arc<Array1<f64>>,
-) -> Result<ParameterBlockSpec, String> {
-    let offset_s = offset + baseline;
-    let offset_m = marginal_offset + marginal_baseline;
-    let marginal_dense = marginal_design
-        .design
-        .try_to_dense_arc("build_slope_blockspec_bms::marginal")?;
-    let slope_dense = design
-        .design
-        .try_to_dense_arc("build_slope_blockspec_bms::slope")?;
-    let callback: Arc<dyn BlockEffectiveJacobian> = Arc::new(BmsSlopeJacobian {
-        p_marginal: marginal_dense.ncols(),
-        marginal_dense,
-        slope_dense: Arc::clone(&slope_dense),
-        offset_m,
-        offset_s: offset_s.clone(),
-        z,
-    });
-    Ok(ParameterBlockSpec {
-        name: "slope_surface".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            (*slope_dense).clone(),
-        )),
-        offset: offset_s,
-        penalties: design.penalties_as_penalty_matrix(),
-        nullspace_dims: design.nullspace_dims.clone(),
-        initial_log_lambdas: rho,
-        initial_beta: beta_hint,
-        gauge_priority: GAUGE_PRIORITY_SLOPE,
-        jacobian_callback: Some(callback),
-        ..ParameterBlockSpec::defaults()
-    })
 }
 
 pub(crate) fn build_deviation_aux_blockspec(
@@ -1871,3 +948,6 @@ mod deviation_penalty_layout_tests {
 
     }
 }
+
+#[cfg(test)]
+mod tests;

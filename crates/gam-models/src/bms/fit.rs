@@ -3,10 +3,10 @@
 //! estimation in it.
 
 use super::block_specs::{
-    ReducedSlopeReparam, bernoulli_marginal_slope_runaway_error,
-    bernoulli_marginal_slope_runaway_error_from_beta, build_marginal_blockspec_bms,
-    build_reduced_slope_reparam, build_slope_blockspec_bms, learned_frailty_identification,
-    push_deviation_aux_blockspecs, reduced_slope_saved_frame, reparameterize_slope_design_reduced,
+    BmsSurfaces, GAUGE_PRIORITY_MARGINAL, GAUGE_PRIORITY_SLOPE, ReducedSlopeReparam,
+    bernoulli_marginal_slope_runaway_error, build_reduced_slope_reparam,
+    learned_frailty_identification, push_deviation_aux_blockspecs, reduced_slope_saved_frame,
+    reparameterize_slope_design_reduced,
 };
 use super::empirical_measure_sensitivity::{
     EmpiricalGeneratedRegressorChannel, EmpiricalZGridBuild, ScoreZetaChannels,
@@ -386,17 +386,17 @@ impl<'a> FitProblem<'a> {
             probit_scale,
         )
         .map_err(FitFailure::numerical)?;
-        let reduced_slope = build_reduced_slope_reparam(
-            marginal_design,
-            slope_design,
-            &z,
-            &pilot_irls_hessian_row_metric_at_eta(&rigid_eta, &spec.weights),
-            &spec.marginal_offset,
-            &spec.slope_offset,
-            baseline.0,
-            baseline.1,
-            probit_scale,
+        let z = Arc::new(z);
+        let reduced_slope = BmsSurfaces::new(
+            [marginal_design, slope_design],
+            [&spec.marginal_offset, &spec.slope_offset],
+            baseline,
+            Arc::clone(&z),
         )
+        .and_then(|surfaces| {
+            let row_metric = pilot_irls_hessian_row_metric_at_eta(&rigid_eta, &spec.weights);
+            build_reduced_slope_reparam(&surfaces, &row_metric, probit_scale)
+        })
         .map_err(FitFailure::numerical)?;
         let intercept_warm_starts =
             new_intercept_warm_start_cache_on_law(&law.kind, spec.y.len())
@@ -407,7 +407,7 @@ impl<'a> FitProblem<'a> {
             armed,
             y: Arc::new(spec.y.clone()),
             weights: Arc::new(spec.weights.clone()),
-            z: Arc::new(z),
+            z,
             spec,
             specs,
             designs,
@@ -463,28 +463,30 @@ impl<'a> FitProblem<'a> {
             cursor += count;
             rho.slice(s![cursor - count..cursor]).to_owned()
         };
+        let [marginal_jacobian, slope_jacobian] = BmsSurfaces::new(
+            [marginal, slope],
+            [&self.spec.marginal_offset, &self.spec.slope_offset],
+            self.baseline,
+            Arc::clone(&self.z),
+        )?
+        .jacobians();
+        // A smooth of the marginal surface can span a direction of the slope's basis. The slope
+        // yields it (#322).
         let mut blocks = vec![
-            build_marginal_blockspec_bms(
+            marginal_jacobian.block_spec(
+                "marginal_surface",
+                GAUGE_PRIORITY_MARGINAL,
                 marginal,
-                self.baseline.0,
-                &self.spec.marginal_offset,
                 take(marginal.penalties.len()),
                 start.marginal_beta.clone(),
+            ),
+            slope_jacobian.block_spec(
+                "slope_surface",
+                GAUGE_PRIORITY_SLOPE,
                 slope,
-                &self.spec.slope_offset,
-                self.baseline.1,
-            )?,
-            build_slope_blockspec_bms(
-                slope,
-                self.baseline.1,
-                &self.spec.slope_offset,
                 take(slope.penalties.len()),
                 start.slope_beta.clone(),
-                marginal,
-                &self.spec.marginal_offset,
-                self.baseline.0,
-                Arc::clone(&self.z),
-            )?,
+            ),
         ];
         if let Some(runtime) = self.residual.as_ref() {
             blocks.push(runtime.block_spec(take(1), start.residual_beta.clone())?);
@@ -710,7 +712,7 @@ impl<'a> FitProblem<'a> {
                     }
                 };
                 if let Some(block) = fit.block_states.first()
-                    && let Some(reason) = bernoulli_marginal_slope_runaway_error_from_beta(
+                    && let Some(reason) = bernoulli_marginal_slope_runaway_error(
                         block.beta.view(),
                         &designs[0],
                         &specs[0],
@@ -772,13 +774,15 @@ impl<'a> FitProblem<'a> {
                     search_refusal.replace(error.jeffreys_arming_evidence());
                     ExactJointRefusal::from(error)
                 })?;
-                if let Some(reason) = bernoulli_marginal_slope_runaway_error(
-                    &selection.result.warm_start,
-                    &designs[0],
-                    &specs[0],
-                    selection.result.inner_converged,
-                    "exact outer evaluation",
-                ) {
+                if let Some(beta) = selection.result.warm_start.block_beta_view(0)
+                    && let Some(reason) = bernoulli_marginal_slope_runaway_error(
+                        beta,
+                        &designs[0],
+                        &specs[0],
+                        selection.result.inner_converged,
+                        "exact outer evaluation",
+                    )
+                {
                     runaway.replace(Some(reason.clone()));
                     return Err(reason.into());
                 }

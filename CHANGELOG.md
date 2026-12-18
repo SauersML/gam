@@ -146,6 +146,9 @@
   They now come from the model's own likelihood, with `method == "hmc"`. A yes/no model without a
   warp or a link deviation has no constraints, and its draws carry the uncertainty of the score's
   estimated law, as before.
+- **A survival marginal slope with several normal scores can be saved.** It could be fitted, but the saved
+  model was refused, so it could neither predict nor be sampled. Scores with an estimated distribution
+  were saved before too.
 - **`gam diagnose` leaves out rows of a survival marginal slope with several scores.** It refused such a
   saved model, because it could not rebuild the likelihood of its rows.
 - **`sample()` draws from the exact posterior of the latent survival models.** With

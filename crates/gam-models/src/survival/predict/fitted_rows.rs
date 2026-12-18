@@ -8,7 +8,7 @@ use ndarray::ArrayView1;
 use super::latent_window::LatentWindows;
 use super::*;
 use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
-use crate::survival::marginal_slope::JointLatentLawRuntime;
+use crate::survival::marginal_slope::JointLawAtRows;
 
 /// An affine block at each row's entry and exit, and its time derivative at the exit.
 pub struct EntryExitBlock {
@@ -96,7 +96,7 @@ pub(crate) enum ScoreRows {
     One { score: Array1<f64>, local_law_conditioning: Option<Array2<f64>> },
     /// Several scores on the axes of the fit, one column each, and their joint law at these rows
     /// (gam#2929).
-    Joint { scores: Array2<f64>, law: Box<JointLatentLawRuntime> },
+    Joint { scores: Array2<f64>, law: JointLawAtRows },
 }
 
 pub struct LatentWindowRows {
