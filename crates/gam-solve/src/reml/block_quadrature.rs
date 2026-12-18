@@ -1511,7 +1511,7 @@ fn composite_axis_marginal_correction_on_partition<T: BlockExcessTarget + ?Sized
 #[derive(Clone, Copy)]
 enum CompositePartition<'b> {
     /// Start from the whole axis and bisect until the error resolves
-    /// `min(|Δ|, next_order_remainder)`.
+    /// `min(|Δ|, next_order_remainder)`, or is rounding below `next_order_remainder`.
     Adapt { next_order_remainder: f64 },
     /// Integrate on these interior breakpoints as given.
     Fixed { breakpoints: &'b [AxisBreakpoint] },
@@ -1711,6 +1711,12 @@ fn composite_axis_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>(
             .filter(|&c| sums.cell_errors[c] > sums.share_band(c, &shares[c], excess_bands[c]))
             .max_by(|&a, &b| sums.cell_errors[a].total_cmp(&sums.cell_errors[b]));
         let Some(worst) = worst else {
+            // No partition says more about this axis. What is left is rounding, and the value
+            // stands if the caller resolves no less: a correction near zero has no error
+            // below itself.
+            if sums.error < next_order_remainder {
+                break sums;
+            }
             let rounding_floor = (0..cells.len())
                 .map(|c| sums.share_band(c, &shares[c], excess_bands[c]))
                 .sum();
@@ -3322,6 +3328,21 @@ mod tests {
                 assert!(refusal.paired_error < 1e-12, "error {:e}", refusal.paired_error);
             }
             other => panic!("expected the rounding floor, got {other}"),
+        }
+        // A correction from 1e-15 down to nothing is no better known than rounding allows,
+        // which is far below what is asked for. Three rows with a yes among them had one.
+        for z0 in 34..=40 {
+            let faint = WallAxis {
+                lambdas: array![1.0],
+                b: 1.0,
+                z0: f64::from(z0),
+                z_step: None,
+            };
+            let marginal = composite_axis_marginal_correction(&faint, 1e-9)
+                .unwrap_or_else(|refusal| panic!("z0 = {z0}: {refusal}"))
+                .marginal;
+            let (value, error) = (marginal.value, marginal.quadrature_error);
+            assert!(value.abs() < 1e-13 && error < 1e-13, "z0 = {z0}: {value:e}, {error:e}");
         }
         // The same step against a representable target resolves.
         let resolved = composite_axis_marginal_correction(&target, 1e-10)

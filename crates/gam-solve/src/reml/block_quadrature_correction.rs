@@ -839,7 +839,10 @@ impl<'a> RemlState<'a> {
             };
             let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0)?;
             pieces.push(BlockPieceQuadrature {
-                resolution_target: quadrature.value.abs().min(resolution_band),
+                resolution_target: match composite_nodes {
+                    Some(_) => resolution_band,
+                    None => quadrature.value.abs().min(resolution_band),
+                },
                 quadrature,
                 channels,
                 composite_nodes,
@@ -1267,8 +1270,9 @@ fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) 
 /// rule, or one axis of it under the split, with its gradient channels.
 struct BlockPieceQuadrature {
     quadrature: gam_problem::laplace_sampler_contract::BlockQuadratureMarginal,
-    /// `min(|Δ_piece|, band_f)`, the error the piece's rule must resolve: its own
-    /// value or the certificate's value resolution, whichever is smaller (#3004).
+    /// The error the piece's rule must resolve: `min(|Δ_piece|, band_f)`, its own value
+    /// or the certificate's value resolution, whichever is smaller (#3004). The composite
+    /// rule has held its error to its value as far as rounding goes, so `band_f` is left.
     resolution_target: f64,
     channels: BlockTargetChannels,
     /// A composite piece's nodes, which its second-order pass differentiates;
