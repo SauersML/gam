@@ -14,12 +14,13 @@ def frontend(monkeypatch):
     def fit(*args):
         calls.append(args)
         return SimpleNamespace(
-            predictor=SimpleNamespace, subject_ids=lambda: args[3], inference_notes=lambda: []
+            predictor=SimpleNamespace, subject_ids=lambda: args[2], inference_notes=lambda: []
         )
 
-    monkeypatch.setattr(
-        _event_history, "rust_module", lambda: SimpleNamespace(fit_event_history=fit)
+    rust = SimpleNamespace(
+        fit_event_history=fit, encoded_table_from_columns=lambda columns, factors: columns
     )
+    monkeypatch.setattr(_event_history, "rust_module", lambda: rust)
     return _event_history, calls
 
 
@@ -34,6 +35,24 @@ def fit_reference(frontend, profiles, strata=None):
         reference_profiles=profiles, reference_stratum=strata,
     )
     return calls[-1][-2:]
+
+
+def test_no_events_may_be_an_empty_list_when_the_marks_are_given(frontend):
+    module, calls = frontend
+    subjects = {"id": ["a", "b"], "entry": [0.0, 0.0], "exit": [1.0, 1.0]}
+    module.fit_event_history(subjects, [], marks={"disease": "once"})
+    module.fit_event_history(subjects, {"id": [], "time": [], "mark": []}, marks={"disease": "once"})
+    assert calls[0] == calls[1]
+    with pytest.raises(ValueError, match="the mark vocabulary must be given"):
+        module.fit_event_history(subjects, [])
+
+
+def test_truth_values_are_levels(frontend):
+    module, calls = frontend
+    subjects = {"id": ["a", "b"], "entry": [0.0, 0.0], "exit": [1.0, 1.0]}
+    covariates = {"id": ["a", "b"], "start": [0.0, 0.0], "treated": [True, False]}
+    module.fit_event_history(subjects, [], covariates, "treated", marks={"disease": "once"})
+    assert calls[0][1] == [("treated", ["True", "False"])]
 
 
 def test_numpy_zero_profile_keeps_reference_normalisation(frontend):

@@ -216,10 +216,11 @@ class SurvivalPrediction:
         >>> model.predict(test).concordance(test.time, test.dead)
         """
         event_times, events = _outcomes(event_times, events)
-        if risk_score is None:
-            risk_score = self.cumulative_hazard_at(max(event_times))
-        risk_score = np.asarray(risk_score, dtype=float).reshape(-1).tolist()
-        return rust_module().survival_concordance(event_times, risk_score, events)
+        if risk_score is not None:
+            risk_score = _query_times(risk_score).tolist()
+        return rust_module().survival_concordance(
+            self.times, self.cumulative_hazard, event_times, events, risk_score
+        )
 
     def metrics(self, event_times: Any, events: Any) -> dict[str, float]:
         """How well these curves predicted what happened to their rows.
