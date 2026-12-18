@@ -2,9 +2,9 @@
 //! the base point its tangent chart sits at, the maps between the two, and an orthonormal
 //! basis of the tangent space there ([`TangentFrame`]).
 //!
-//! The sphere and the simplex have their own maps and means in their own modules. The other
-//! geometries ([`ResponseManifold`]) share one Riemannian Fréchet mean, a safeguarded
-//! Karcher iteration, and take their maps from [`RiemannianManifold`].
+//! The sphere and the simplex have means of their own in their modules. The geometries of
+//! [`ResponseManifold`] share one Riemannian Fréchet mean, a safeguarded Karcher iteration.
+//! All but the simplex take their maps from [`RiemannianManifold`].
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use opt::{BacktrackConfig, backtracking_line_search, constants};
@@ -500,7 +500,10 @@ impl ResponseGeometry {
         base: ArrayView1<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         match self {
-            Self::Sphere { .. } => crate::sphere::response_sphere_log_map(values, base),
+            Self::Sphere { columns } => {
+                let sphere = SphereManifold::new(columns.saturating_sub(1));
+                self.each_row(values, base, |value| sphere.log_map(base, value))
+            }
             Self::Simplex { .. } => crate::simplex::simplex_log_map(values, base),
             Self::ConstantCurvature { columns, curvature } => {
                 let chart = ConstantCurvature::new(*columns, *curvature);
@@ -524,7 +527,12 @@ impl ResponseGeometry {
         base: ArrayView1<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         match self {
-            Self::Sphere { .. } => crate::sphere::response_sphere_exp_map(tangents, base),
+            Self::Sphere { columns } => {
+                let sphere = SphereManifold::new(columns.saturating_sub(1));
+                // The exponential map takes any nonzero point (`SphereManifold::exp_map`).
+                sphere.require_unit(base).map_err(|error| error.to_string())?;
+                self.each_row(tangents, base, |tangent| sphere.exp_map(base, tangent))
+            }
             Self::Simplex { .. } => crate::simplex::simplex_exp_map(tangents, base),
             Self::ConstantCurvature { columns, curvature } => {
                 let chart = ConstantCurvature::new(*columns, *curvature);

@@ -537,13 +537,14 @@ impl<'a> SurvivalModel<'a, '_> {
                 && matches!(choice.link, LinkFunction::LogLog | LinkFunction::Cauchit)
         });
         if let Some(choice) = fixed
-            && matches!(choice.mode, gam_terms::inference::formula_dsl::LinkMode::Flexible)
+            && (self.parsed.linkwiggle.is_some()
+                || matches!(choice.mode, gam_terms::inference::formula_dsl::LinkMode::Flexible))
         {
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
                     "a survival {} link is a single-component mixture, not a link a link \
-                     deviation can flex, so flexible(...) is refused for it; use the plain \
-                     {} link",
+                     deviation can flex, so flexible(...) and linkwiggle(...) are refused for it; \
+                     use the plain {} link",
                     choice.link.name(),
                     choice.link.name()
                 ),

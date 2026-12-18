@@ -40,7 +40,6 @@ pub(crate) fn the_binomial_location_scale_family_computes_on_the_specs_it_is_han
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(dense(&threshold_dense)),
         log_sigma_design: Some(dense(log_sigma)),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let built_wide = family_on(&full_log_sigma_dense);
@@ -194,7 +193,6 @@ pub(crate) fn nonwiggle_family_joint_exacthessiansecond_directional_derivative_m
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(threshold_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
 
@@ -262,7 +260,6 @@ pub(crate) fn binomial_location_scale_outer_gradient_matches_finite_difference()
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design),
         log_sigma_design: Some(base.log_sigma_design),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
 
@@ -348,7 +345,6 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
         weights: array![1.0, 0.8, 1.2, 1.0, 0.7, 1.1],
         link_kind: InverseLink::Standard(StandardLink::Logit),
         warp: CentredWarp::new(&knots, degree).expect("warp"),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         straight: false,
     };
     let basis = family.wiggle_design(eta.view()).expect("wiggle basis");
@@ -440,7 +436,6 @@ pub(crate) fn binomial_location_scale_expected_info_derivatives_match_finite_dif
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -564,7 +559,6 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -689,7 +683,6 @@ pub(crate) fn expected_info_jeffreys_does_not_reward_probit_saturation() {
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -784,7 +777,6 @@ pub(crate) fn binomial_location_scale_expected_hphi_drift_matches_finite_differe
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -1181,7 +1173,6 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
         log_sigma_design: Some(log_sigma_design.clone()),
         wiggle_knots: knots,
         wiggle_degree: 2,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let q0 = Array1::from_iter(
@@ -1654,7 +1645,6 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
                 )),
                 log_sigma_design: family.log_sigma_design.clone(),
                 sigma_floor: TEST_SIGMA_FLOOR,
-                policy: gam_runtime::resource::ResourcePolicy::default_library(),
                 cached_row_scalars: std::sync::RwLock::new(None),
             };
             let states_t = vec![
@@ -1797,7 +1787,6 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
                 sigma_floor: TEST_SIGMA_FLOOR,
                 wiggle_knots: family.wiggle_knots.clone(),
                 wiggle_degree: family.wiggle_degree,
-                policy: gam_runtime::resource::ResourcePolicy::default_library(),
                 jeffreys_armed: true,
             };
             let eta_mu_t = xmu_t.dot(&states[0].beta);

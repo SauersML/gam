@@ -1517,7 +1517,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleTermBuilder {
             mu_design: Some(mean_design.design.clone()),
             log_sigma_design: Some(preparednoise_design),
             sigma_floor: self.sigma_floor,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             cached_row_scalars: std::sync::RwLock::new(None),
         }
     }
@@ -1615,7 +1614,6 @@ impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
             sigma_floor: self.sigma_floor,
             wiggle_knots: self.wiggle_knots.clone(),
             wiggle_degree: self.wiggle_degree,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: true,
         }
     }
@@ -1696,7 +1694,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleTermBuilder {
             link_kind: self.link_kind.clone(),
             threshold_design: Some(mean_design.design.clone()),
             log_sigma_design: Some(raw_log_sigma_design),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         }
     }
@@ -1787,7 +1784,6 @@ impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
             log_sigma_design: Some(raw_log_sigma_design),
             wiggle_knots: self.wiggle_knots.clone(),
             wiggle_degree: self.wiggle_degree,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         }
     }
@@ -2127,7 +2123,6 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         weights: weights.clone(),
         link_kind,
         warp: CentredWarp::new(&wiggle_knots, wiggle_degree)?,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         straight: false,
     };
     let pilot_log_lambdas =

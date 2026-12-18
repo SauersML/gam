@@ -132,22 +132,10 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-/// #740 (option B): the INDEPENDENT ground-truth gate — the analytic outer
-/// Hessian over θ=(ρ,ψ) must equal a CENTERED FINITE DIFFERENCE of the outer
-/// gradient, across pure-ψ AND mixed-ρψ directions, on a real BMS spatial
-/// length-scale fit.
-///
-/// The machine-precision operator==dense and contracted==per-pair gates certify
-/// "#740 reproduces the trusted per-pair path", but that is first-order /
-/// self-referential: only Hessian == centered-FD-of-gradient over ψ is
-/// independent ground truth that the ψψ second-order block is actually correct
-/// (gradient==FD-of-value, which other tests cover, cannot catch a ψψ Hessian
-/// error). For a change flagged highest-REML-bias-risk this is the close-out.
-///
-/// ψ = −log(length_scale): perturbing ψ rebuilds the matern design + ψ
-/// derivative blocks at the shifted length-scale (centers frozen once, so the FD
-/// is well-defined — same pattern as basis_matern_log_kappa_*_derivative_fd).
-/// The outer (ρ,ψ) gradient/Hessian come from evaluate_custom_family_joint_hyper.
+/// gam#740: the outer Hessian over `θ = (ρ, ψ)`, with `ψ = −log(length scale)`, is the difference of
+/// the outer gradient, and the gradient's `ψ` entry that of the re-solved value, on a spatial fit.
+/// Along `ρ`, along `ψ` and along both at once: only the difference of the gradient sees an error of
+/// the `ψψ` block. The centers stay frozen, so a step in `ψ` moves the kernel and nothing else.
 #[test]
 fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
     use crate::custom_family::PenaltyMatrix;
@@ -309,31 +297,11 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
         // perturbed center).
         let rho = Array1::from_elem(n_rho, 0.1_f64 + rho_offset);
 
-        // The outer ψ-gradient this gate asserts is the ENVELOPE gradient
-        // `a + ½tr(H⁻¹Ḣ) − ½tr(S⁺Ṡ)`, which equals the centered FD of the
-        // RE-SOLVED outer value ONLY when the inner solve sits at the penalized
-        // KKT point (residual r → 0): the β-response `−coord.gᵀ(H⁻¹r)` that both
-        // the analytic correction and the FD would otherwise carry is amplified
-        // by `‖H⁻¹‖` and, for this near-singular matern H (log|H|≈13), a default
-        // `inner_tol = 1e-6` (⇒ r ≈ 5e-6) inflates it to O(1.5) — swamping the
-        // true ψ-gradient and breaking the FD comparison even though the
-        // analytic envelope gradient is exact. Drive the inner solve to a tight
-        // KKT residual so the envelope identity holds and the FD-of-value is a
-        // valid ground truth for the ψ outer gradient.
-        // Drive the inner solve to a TIGHT penalized-KKT residual so the
-        // envelope identity `dV/dψ = a + ½tr(H⁻¹Ḣ) − ½tr(S⁺Ṡ)` holds and the
-        // centered FD of the re-solved outer value is a valid ground truth for
-        // the ψ outer gradient. NOTE: `evaluate_custom_family_joint_hyper` runs
-        // the inner solve at `max(outer_tol, 1e-10)` (the
-        // DIRECT_JOINT_HYPER_INNER_TOL_FLOOR in
-        // `derivative_quality_options`), so requesting a tiny
-        // `inner_tol` alone is silently clamped UP to the *default* `outer_tol`
-        // (1e-5) — five orders of magnitude looser than intended, at which the
-        // near-singular matern H (log|H|≈13) amplifies the β-response KKT term
-        // by ‖H⁻¹‖ and swamps the true ψ-gradient (the +0.12-vs-FD-(-1.39)
-        // disagreement). Pin `outer_tol` to the floor too so the effective
-        // inner target is 1e-10 (r≈5e-10 ⇒ the amplified term is ~1e-5, far
-        // below the 2e-3 gate tolerance) and the envelope gradient is exact.
+        // The outer ψ gradient is the envelope gradient `a + ½tr(H⁻¹Ḣ) − ½tr(S⁺Ṡ)`, the
+        // derivative of the re-solved value only at a penalized KKT point: a residual `r` leaves
+        // `−gᵀH⁻¹r` in the difference, and this near-singular `H` (log|H| ≈ 13) makes O(1) of the
+        // default tolerance's `r ≈ 5e-6`. The inner solve runs at `max(outer_tol, 1e-10)`, so both
+        // are tight.
         let opts = BlockwiseFitOptions {
             inner_tol: 1e-12,
             outer_tol: 1e-10,
@@ -434,45 +402,6 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
     assert!(all_match.get(), "outer Hessian must match the gradient derivative in every direction and representation; component errors printed above");
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// #1028 / #905 — Murphy–Topel generated-regressor correction assembly.
-// These pin the engine-agnostic assembly that turns the ONE outstanding
-// engine quantity (the per-row slope-score sensitivity to the calibrated score
-// s_i = ∂score_β,i/∂ζ_i) into the full correction (Vb·G)·V₁·(Vb·G)ᵀ. The only
-// missing piece for end-to-end is threading s_i out of the shared joint engine
-// (the #932 z-jet channel); everything here is exact and complete.
-
-use gam_linalg::utils::splitmix64;
-/// Deterministic splitmix64 → standard-normal sampler for the Monte-Carlo
-/// oracle below (self-contained so the test carries no RNG dev-dependency and
-/// is bit-reproducible across machines).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    /// Uniform in (0, 1).
-    fn next_unit(&mut self) -> f64 {
-        // 53-bit mantissa, shifted off exact 0.
-        ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0)
-    }
-
-    /// Standard normal via Box–Muller (one draw per call).
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit();
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// Shifts component `k` of `θ₁ = (mean_coeffs, variance stage)` by `delta`, in
 /// the order of [`LatentZConditionalCalibration::zeta_theta1_jacobian_row`]: the
 /// variance stage is `log_var_coeffs` when the Breusch-Pagan stage fired and
@@ -490,282 +419,64 @@ fn shift_theta1_component(cal: &mut LatentZConditionalCalibration, k: usize, del
     }
 }
 
-/// #1028 acceptance — Murphy–Topel generated-regressor SE correction oracle.
-///
-/// Murphy–Topel (1985) propagates the FIRST-STAGE PARAMETER uncertainty
-/// `Var(θ̂₁) = V₁` into the second-stage slope covariance,
-/// `V_β = Vb + (Vb·G) V₁ (Vb·G)ᵀ`, with the cross term
-/// `G = Σ_i (∂score_β,i/∂ζ_i)(∂ζ_i/∂θ₁)`. It models the variance β̂ inherits
-/// because the calibrated regressor `ζ̂(θ̂₁)` is built from an ESTIMATED
-/// `θ̂₁ ~ N(θ₁, V₁)`. A full "resample the whole dataset" sampling experiment
-/// does NOT isolate this: there, β̂'s variance is dominated by the
-/// errors-in-variables discrepancy `ζ̂ − ζ*` (the slope is fit on `ζ̂` while the
-/// outcome tracks the true `ζ*`), a larger, different effect that no first-order
-/// θ̂₁-propagation formula targets. This oracle isolates exactly the MT channel:
-/// hold ONE fixed dataset and ONE fitted calibration, then parametric-bootstrap
-/// the first stage `θ̂₁* ~ N(θ̂₁, V₁)`, rebuild `ζ̂(θ̂₁*)`, and refit the slope.
-/// The empirical variance of β̂ over the θ̂₁* draws is, to first order, the
-/// Murphy–Topel term, and we assert the implemented `(Vb·G) V₁ (Vb·G)ᵀ` matches
-/// it — plus a finite-difference oracle pinning the per-component sensitivity
-/// `∂β̂/∂θ₁ = Vb·G` against a refit of β̂.
+/// gam#1131: the sensitivity `∂β̂/∂θ₁ = Vb·G` of a second-stage slope to the first stage it regresses
+/// on, sign included, against refits of the slope at displaced first stages. The covariance
+/// correction is a quadratic form in it and would not notice a flipped sign.
 #[test]
-fn murphy_topel_correction_matches_two_stage_sampling_variance() {
-    // Murphy–Topel (1985) propagates the FIRST-STAGE PARAMETER uncertainty
-    // Var(θ̂₁) into the second-stage slope covariance:
-    //   V_β = Vb + (Vb·G) V₁ (Vb·G)ᵀ,  G = Σ_i (∂score_β,i/∂ζ_i)(∂ζ_i/∂θ₁).
-    // It is NOT an errors-in-variables correction: the inflation it models is the
-    // variance β̂ inherits because the calibrated regressor ζ̂(θ̂₁) is built from an
-    // ESTIMATED θ̂₁ ~ N(θ₁, V₁), holding the second-stage outcome's own noise
-    // fixed. The earlier "two-stage sampling" fixture redrew the WHOLE dataset
-    // each replicate, so its empirical Var(β̂) was dominated by the
-    // errors-in-variables discrepancy ζ̂−ζ* (the fit uses ζ̂ while y is generated
-    // from ζ*) — a different, larger effect that no first-order θ̂₁-propagation
-    // formula targets, which is why that assertion was structurally unattainable.
-    //
-    // This oracle isolates exactly the MT effect: ONE fixed dataset and ONE fitted
-    // calibration, then a parametric bootstrap of the first stage θ̂₁* ~ N(θ̂₁, V₁).
-    // For each draw we rebuild ζ̂(θ̂₁*) and refit the slope; the empirical variance
-    // of β̂ over the θ̂₁* draws is, to first order, exactly the Murphy–Topel term.
-    // We assert the implemented `(Vb·G) V₁ (Vb·G)ᵀ` matches that bootstrap
-    // variance, AND (FD oracle) that the analytic ∂β̂/∂θ₁ = Vb·G the term is built
-    // from matches a finite difference of the refit β̂ in θ̂₁.
-    let n = 400usize;
-    let gamma = 0.9_f64; // true conditional-mean slope E[z|C] = γ·C
-    let beta_true = 1.2_f64; // stage-2 slope
-    let sigma = 0.4_f64; // stage-2 residual sd
-    let z_noise_sd = 0.8_f64; // idiosyncratic part of z
-
-    let c = Array1::from_iter((0..n).map(|i| (i as f64) / (n as f64 - 1.0) * 2.0 - 1.0));
-    let a_block = c.clone().insert_axis(ndarray::Axis(1));
-
-    let mut rng = SplitMix64::new(0x1028_BEEF_C0DE_2026);
-    // --- ONE fixed dataset ---
-    let u = Array1::from_iter((0..n).map(|_| rng.next_normal()));
-    let z = Array1::from_iter((0..n).map(|i| gamma * c[i] + z_noise_sd * u[i]));
-    let y = Array1::from_iter((0..n).map(|i| beta_true * u[i] + sigma * rng.next_normal()));
-    let weights = Array1::ones(n);
-
-    // --- STAGE 1: the production conditional-location gate, fit ONCE ---
-    let cal = fit_conditional_latent_calibration_if_needed(&z, &weights, a_block.view())
-        .expect("stage-1 gate must not error")
-        .expect("stage-1 conditional gate must fire on the conditional shift");
-    let zeta = cal
-        .apply(z.view(), a_block.view())
-        .expect("stage-1 calibration applies");
-
-    // --- STAGE 2: slope on the calibrated regressor, fit ONCE ---
-    let refit_beta = |cal_ref: &LatentZConditionalCalibration| -> f64 {
-        let zh = cal_ref.apply(z.view(), a_block.view()).expect("apply");
-        let szz: f64 = zh.iter().map(|&zz| zz * zz).sum();
-        let szy: f64 = zh.iter().zip(y.iter()).map(|(&zz, &yy)| zz * yy).sum();
-        szy / szz
+fn a_slopes_sensitivity_to_its_first_stage_is_that_of_a_refit_1131() {
+    let n = 400;
+    let covariate = Array1::linspace(-1.0, 1.0, n);
+    let wave = |rate: f64| {
+        Array1::from_shape_fn(n, |i| std::f64::consts::SQRT_2 * (rate * i as f64 + 0.4).sin())
     };
-    let beta_hat = refit_beta(&cal);
-    let s_zz: f64 = zeta.iter().map(|&zz| zz * zz).sum();
-    let vb_scalar = sigma * sigma / s_zz; // naive Vb = σ²/Σζ̂²
+    let own = wave(2.3);
+    let z = &covariate * 0.9 + &own * 0.8;
+    let y = &own * 1.2 + &wave(1.1) * 0.4;
+    let conditioning = covariate.insert_axis(ndarray::Axis(1));
+    let first_stage =
+        fit_conditional_latent_calibration_if_needed(&z, &Array1::ones(n), conditioning.view())
+            .expect("first stage")
+            .expect("the score moves with the covariate");
+    let calibrated = |stage: &LatentZConditionalCalibration| {
+        stage.apply(z.view(), conditioning.view()).expect("calibrated score")
+    };
+    let refit = |stage: &LatentZConditionalCalibration| {
+        let zeta = calibrated(stage);
+        zeta.dot(&y) / zeta.dot(&zeta)
+    };
 
-    // --- the implemented Murphy–Topel term (the quantity under test) ---
-    let dim_theta1 = cal.theta1_dim();
-    let mut g = Array1::<f64>::zeros(dim_theta1);
-    for i in 0..n {
-        let dscore_dzeta = (y[i] - 2.0 * beta_hat * zeta[i]) / (sigma * sigma);
-        let jz = cal.zeta_theta1_jacobian_row(z[i], a_block.row(i));
-        for k in 0..dim_theta1 {
-            g[k] += dscore_dzeta * jz[k];
-        }
+    // At unit residual variance a row's log likelihood has `∂²/∂β∂ζ = y − 2βζ`, and the slope has
+    // the covariance `1/Σζ²`.
+    let (zeta, slope) = (calibrated(&first_stage), refit(&first_stage));
+    let score_by_zeta = (&y - &(&zeta * (2.0 * slope))).insert_axis(ndarray::Axis(1));
+    let width = first_stage.theta1_dim();
+    let mut zeta_by_stage = Array2::<f64>::zeros((n, width));
+    for (i, mut row) in zeta_by_stage.rows_mut().into_iter().enumerate() {
+        row.assign(&Array1::from(first_stage.zeta_theta1_jacobian_row(z[i], conditioning.row(i))));
     }
-    let v1 = cal.theta1_covariance();
-    let vbg = g.mapv(|gk| vb_scalar * gk); // Vb·G (row), == ∂β̂/∂θ₁ up to sign
-    let mt_correction: f64 = vbg.dot(&v1.dot(&vbg)); // (Vb·G) V₁ (Vb·G)ᵀ
-    assert!(
-        mt_correction >= -1e-14,
-        "Murphy–Topel correction must be PSD (≥0); got {mt_correction:.3e}"
-    );
+    let covariance = array![[1.0 / zeta.dot(&zeta)]];
+    let sensitivity = first_stage
+        .beta_theta1_sensitivity(score_by_zeta.view(), zeta_by_stage.view(), covariance.view())
+        .expect("sensitivity");
+    assert_eq!(sensitivity.dim(), (1, width));
 
-    // --- SIGNED FD ORACLE (#1131): ∂β̂/∂θ₁ (refit) vs the analytic Vb·G ---
-    // The MT term `(Vb·G)V₁(Vb·G)ᵀ` is invariant to the overall sign of Vb·G (it
-    // is a quadratic form), but the SIGNED sensitivity Vb·G must equal the true
-    // ∂β̂/∂θ₁ in BOTH sign and magnitude, or any signed downstream consumer (a
-    // first-order bias/coverage adjustment, a cross-covariance) gets the wrong
-    // sign. We assert the SIGNED equality fd == +vbg[k] (NOT |fd|==|analytic|).
-    // With the log-likelihood-score convention here (dscore_dzeta =
-    // ∂(log L)/∂β∂ζ = (y−2β̂ζ̂)/σ²) and vb=σ²/Σζ̂², the IFT on ∂(log L)/∂β=0 gives
-    // ∂β̂/∂θ₁ = +H_β⁻¹·G = +Vb·G.
-    let h = 1e-5_f64;
-    for k in 0..dim_theta1 {
-        let mut cal_p = cal.clone();
-        shift_theta1_component(&mut cal_p, k, h);
-        let mut cal_m = cal.clone();
-        shift_theta1_component(&mut cal_m, k, -h);
-        let fd = (refit_beta(&cal_p) - refit_beta(&cal_m)) / (2.0 * h);
-        let analytic = vbg[k];
-        // SIGNED tolerance check: fd and analytic must agree including sign.
+    let step = 1e-5;
+    let mut largest = 0.0_f64;
+    for k in 0..width {
+        let displaced = |by: f64| {
+            let mut stage = first_stage.clone();
+            shift_theta1_component(&mut stage, k, by);
+            refit(&stage)
+        };
+        let difference = (displaced(step) - displaced(-step)) / (2.0 * step);
+        let analytic = sensitivity[[0, k]];
         assert!(
-            (fd - analytic).abs() <= 1e-4 + 1e-3 * fd.abs(),
-            "MT sensitivity ∂β̂/∂θ₁[{k}] disagrees with finite difference in sign \
-             or magnitude: analytic(Vb·G)={analytic:.6e} fd={fd:.6e}"
+            (analytic - difference).abs() <= 1e-7 * (1.0 + difference.abs()),
+            "component {k}: {analytic:.9e} against {difference:.9e} from refits"
         );
-        // Lock the SIGN explicitly: when the sensitivity is non-negligible, the
-        // analytic Vb·G and the FD refit slope must share the same sign — this is
-        // the assertion that would have caught the #1131 flip (it was masked when
-        // the test reconstructed G with the LL-score sign manually; we now also
-        // cross-check the PRODUCTION assembly below).
-        if fd.abs() > 1e-6 {
-            assert!(
-                analytic.signum() == fd.signum(),
-                "MT sensitivity ∂β̂/∂θ₁[{k}] has the WRONG SIGN: \
-                 analytic(Vb·G)={analytic:.6e} fd={fd:.6e}"
-            );
-        }
+        largest = largest.max(difference.abs());
     }
-
-    // --- SIGNED FD ORACLE vs the PRODUCTION assembly (#1131) ---
-    // The block above reconstructs G from the scalar Gaussian score by hand. Here
-    // we assert the SIGNED sensitivity ∂β̂/∂θ₁ = Vb·G as assembled by the
-    // production rigid-standard-normal path (the mixed-z row jet → score_zeta
-    // sensitivity → generated-regressor chain) carries the same sign as the FD
-    // refit slope. The production `s_i` is the LOG-LIKELIHOOD-score mixed partial
-    // (#1131 negates the NLL jet at the source), so its Vb·G must be +∂β̂/∂θ₁.
-    {
-        // Production-shaped 1-D Gaussian second stage: the slope acts on the
-        // single calibrated regressor ζ̂ with σ² residual variance, so the
-        // reduced-frame score sensitivity is the scalar s_i = ∂²(log L_i)/∂β∂ζ_i =
-        // ∂/∂ζ[(y_i−βζ̂_i)ζ̂_i/σ²] at β̂ = (y_i−2β̂ζ̂_i)/σ², contracted through the
-        // unit design (p_β = 1, the slope's own regressor). This is the SAME
-        // log-likelihood-score convention the rigid-standard-normal kernel emits.
-        let s_prod = Array2::from_shape_fn((n, 1), |(i, _)| {
-            (y[i] - 2.0 * beta_hat * zeta[i]) / (sigma * sigma)
-        });
-        let vb_mat = ndarray::array![[vb_scalar]];
-        let mut j_zeta = Array2::<f64>::zeros((n, dim_theta1));
-        for i in 0..n {
-            let j_row = cal.zeta_theta1_jacobian_row(z[i], a_block.row(i));
-            assert_eq!(j_row.len(), dim_theta1);
-            for k in 0..dim_theta1 {
-                j_zeta[[i, k]] = j_row[k];
-            }
-        }
-        let vbg_prod = cal
-            .beta_theta1_sensitivity(s_prod.view(), j_zeta.view(), vb_mat.view())
-            .expect("production signed sensitivity assembles");
-        assert_eq!(vbg_prod.dim(), (1, dim_theta1));
-        for k in 0..dim_theta1 {
-            let mut cal_p = cal.clone();
-            shift_theta1_component(&mut cal_p, k, h);
-            let mut cal_m = cal.clone();
-            shift_theta1_component(&mut cal_m, k, -h);
-            let fd = (refit_beta(&cal_p) - refit_beta(&cal_m)) / (2.0 * h);
-            let analytic = vbg_prod[[0, k]];
-            assert!(
-                (fd - analytic).abs() <= 1e-4 + 1e-3 * fd.abs(),
-                "production MT signed sensitivity ∂β̂/∂θ₁[{k}] disagrees with FD: \
-                 analytic(Vb·G)={analytic:.6e} fd={fd:.6e}"
-            );
-            if fd.abs() > 1e-6 {
-                assert!(
-                    analytic.signum() == fd.signum(),
-                    "production MT signed sensitivity ∂β̂/∂θ₁[{k}] WRONG SIGN: \
-                     analytic(Vb·G)={analytic:.6e} fd={fd:.6e}"
-                );
-            }
-        }
-    }
-
-    // --- BOOTSTRAP ORACLE: parametric first-stage resampling θ̂₁* ~ N(θ̂₁, s²V₁) ---
-    // The Murphy–Topel term is the FIRST-ORDER (delta-method) propagation of the
-    // first-stage covariance into β̂: `(Vb·G) V₁ (Vb·G)ᵀ`. The refit slope β̂(θ₁) is
-    // a NONLINEAR function of θ₁ (β̂ = Σζ̂y/Σζ̂² is a ratio, and ζ̂ = (z−m)/√v is
-    // nonlinear in the variance coefficients), so the variance of β̂ under a
-    // full-magnitude Gaussian perturbation of θ̂₁ carries a second-order curvature
-    // term ON TOP of the first-order MT term — at this V₁ the curvature nearly
-    // doubles it (ratio_mt_boot≈0.54). That excess is a real higher-order effect,
-    // not an MT defect (the FD oracle above already certifies ∂β̂/∂θ₁ = Vb·G
-    // exactly), and no first-order formula can or should reproduce it.
-    //
-    // To test the channel the MT term ACTUALLY computes, shrink the perturbation
-    // by a scale `s`: with θ̂₁* = θ̂₁ + s·L·N(0,I), Var(β̂*) = s²·(Vb·G)V₁(Vb·G)ᵀ +
-    // O(s⁴) curvature. Comparing boot_var against the correspondingly-scaled
-    // first-order prediction `s²·mt_correction` isolates the first-order term: the
-    // O(s⁴) curvature is suppressed to a few percent at s=0.25 (s²≈0.0625 times
-    // the ≈0.85 curvature/first-order ratio ⇒ ≲6% residual), while MC noise stays
-    // controlled at 20000 draws. This asserts the MT formula against the exact
-    // first-order propagation variance it targets — strictly the right oracle.
-    let pert_scale = 0.25_f64;
-    let mt_first_order_scaled = pert_scale * pert_scale * mt_correction;
-    // Lower Cholesky V₁ = L Lᵀ (small dim_theta1; V₁ is the PSD stacked sandwich).
-    let chol = {
-        let p = dim_theta1;
-        let mut l = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            for j in 0..=i {
-                let mut sum = v1[[i, j]];
-                for k in 0..j {
-                    sum -= l[[i, k]] * l[[j, k]];
-                }
-                if i == j {
-                    l[[i, j]] = sum.max(0.0).sqrt();
-                } else {
-                    let ljj = l[[j, j]];
-                    l[[i, j]] = if ljj > 0.0 { sum / ljj } else { 0.0 };
-                }
-            }
-        }
-        l
-    };
-    let boot = 20000usize;
-    let mut boot_mean = 0.0_f64;
-    let mut boot_m2 = 0.0_f64;
-    for b in 0..boot {
-        // θ̂₁* = θ̂₁ + s·L·standard-normal (shrunk perturbation, see above).
-        let stdn: Vec<f64> = (0..dim_theta1).map(|_| rng.next_normal()).collect();
-        let mut cal_star = cal.clone();
-        for r in 0..dim_theta1 {
-            let mut delta = 0.0_f64;
-            for col in 0..=r {
-                delta += chol[[r, col]] * stdn[col];
-            }
-            delta *= pert_scale;
-            shift_theta1_component(&mut cal_star, r, delta);
-        }
-        let beta_star = refit_beta(&cal_star);
-        let nb = (b + 1) as f64;
-        let d = beta_star - boot_mean;
-        boot_mean += d / nb;
-        boot_m2 += d * (beta_star - boot_mean);
-    }
-    let boot_var = boot_m2 / (boot as f64 - 1.0);
-
-    println!(
-        "[MT-oracle] mt_correction={mt_correction:.6e} boot_var={boot_var:.6e} \
-         mt_first_order_scaled={mt_first_order_scaled:.6e} naive_vb={vb_scalar:.6e} \
-         pert_scale={pert_scale:.3} inflation={:.4} ratio_scaled={:.4} beta_hat={beta_hat:.5}",
-        (vb_scalar + mt_correction).sqrt() / vb_scalar.sqrt(),
-        mt_first_order_scaled / boot_var,
-    );
-
-    // (1) The correction is materially non-zero (the gate fires; θ̂₁ carries real
-    //     uncertainty into ζ̂), so the corrected slope SE strictly exceeds naive.
-    assert!(
-        mt_correction > 0.05 * vb_scalar,
-        "Murphy–Topel correction must materially inflate the naive Vb: \
-         correction={mt_correction:.6e} naive_vb={vb_scalar:.6e}"
-    );
-
-    // (2) The implemented MT term matches the FIRST-ORDER first-stage-propagation
-    //     variance of the refit slope — the core acceptance criterion. Measured by
-    //     the shrunk-perturbation bootstrap (s=0.25), whose variance is
-    //     s²·(Vb·G)V₁(Vb·G)ᵀ to leading order, compared against the matching
-    //     s²·mt_correction. The band absorbs the 20000-draw Monte-Carlo error
-    //     (≈1% on a variance) plus the residual O(s²)≈few-% curvature that the
-    //     shrink suppresses but does not fully eliminate; a structurally wrong G or
-    //     V₁ would mismatch by a factor, not a few percent.
-    let rel_err = (mt_first_order_scaled - boot_var).abs() / boot_var;
-    assert!(
-        rel_err < 0.10,
-        "Murphy–Topel correction must match the first-order first-stage bootstrap \
-         variance of β̂: mt_first_order_scaled={mt_first_order_scaled:.6e} \
-         boot_var={boot_var:.6e} (pert_scale={pert_scale:.3}, rel_err={rel_err:.4})"
-    );
+    assert!(largest > 0.1, "the slope has to depend on its first stage: {largest:e}");
 }
 
 // ── gam#979 Jeffreys wide-p contracted-trace-Hessian FD verification ──

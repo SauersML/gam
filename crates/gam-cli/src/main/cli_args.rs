@@ -336,8 +336,8 @@ pub(crate) struct FitArgs {
     )]
     pub(crate) response_columns: Vec<String>,
     /// Where to save the fitted model.
-    #[arg(long = "out", required = true)]
-    pub(crate) out: Option<PathBuf>,
+    #[arg(long = "out")]
+    pub(crate) out: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -369,7 +369,7 @@ pub(crate) struct PredictArgs {
     /// With `--uncertainty`, also write an interval for a new observation at `--level`,
     /// as `observation_lower` and `observation_upper`. A weighted model needs its
     /// weight column in NEW_DATA. A family without such an interval is refused.
-    #[arg(long = "observation-interval", default_value_t = false)]
+    #[arg(long = "observation-interval", default_value_t = false, requires = "uncertainty")]
     pub(crate) observation_interval: bool,
     /// Covariance behind the standard errors and intervals. The default is the one `gam
     /// summary` uses for this model. A mode that the model cannot supply is refused.
@@ -685,16 +685,6 @@ pub(crate) fn parse_time_basis_cli(raw: &str) -> Result<String, String> {
             "unsupported --time-basis '{other}'; accepted values: ispline, none"
         )),
     }
-}
-
-pub(crate) fn require_dataset_rows(command: &str, path: &Path, rows: usize) -> Result<(), String> {
-    if rows == 0 {
-        return Err(format!(
-            "{command} input '{}' has no rows; refusing to write an empty result",
-            path.display()
-        ));
-    }
-    Ok::<(), _>(())
 }
 
 pub(crate) fn default_output_path_from_model(model: &Path, suffix: &str) -> PathBuf {

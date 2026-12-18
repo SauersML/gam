@@ -16,7 +16,6 @@ use super::channel_rows::{self, Channels, Motion};
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
 use gam_problem::{CustomFamilyError, DriftDerivResult, ExactNewtonJointPsiTerms};
-use gam_runtime::resource::ResourcePolicy;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -34,7 +33,6 @@ struct DesignMotionWorkspace<const K: usize, F: ChannelRowFamily<K>> {
 /// The design-motion terms of `family` at `block_states`.
 pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
     family: &F,
-    policy: &ResourcePolicy,
     block_states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     hyper_layout: &CustomFamilyHyperLayout,
@@ -57,7 +55,7 @@ pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
         family: family.clone(),
         block_states: block_states.to_vec(),
         hyper_layout: hyper_layout.clone(),
-        designs: family.channel_designs(block_states, specs, policy)?,
+        designs: family.channel_designs(block_states, specs)?,
         motions: Vec::new(),
         rows: [const { OnceLock::new() }; 3],
     };
@@ -241,7 +239,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
     }
 }
 
-/// The ψ hook of a [`ChannelRowFamily`] with a `policy` field.
+/// The ψ hook of a [`ChannelRowFamily`].
 macro_rules! design_motion_hooks {
     () => {
         fn exact_newton_joint_psi_workspace(
@@ -250,7 +248,7 @@ macro_rules! design_motion_hooks {
             specs: &[ParameterBlockSpec],
             hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            design_motion::workspace(self, &self.policy, block_states, specs, hyper_layout)
+            design_motion::workspace(self, block_states, specs, hyper_layout)
         }
     };
 }

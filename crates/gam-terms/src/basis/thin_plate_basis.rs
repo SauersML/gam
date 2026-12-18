@@ -4,19 +4,16 @@ use super::*;
 
 /// Refuse a cold thin-plate basis that cannot bend across the bulk of its data.
 ///
-/// The polyharmonic kernel is global: its realized columns carry
-/// the whole covariate span `D`, while structure inside the bulk of the rows
-/// varies at the bulk's own width `w`. The reparameterization keeps a bending
-/// direction only above the numerical-rank floor `K·ε` of the metric it
-/// diagonalizes, so a direction varying at scale `h` survives only when
-/// `(h/D)^p > K·ε`, with `p` the kernel's exponent for the knot-Gram metric and twice it
-/// for the realized data metric `(KZ)ᵀ(KZ)`, which squares it. Losing the finest
-/// directions of a dense basis is ordinary; losing directions while an axis's
-/// interquartile width is itself at or below that resolvable scale means no
-/// retained direction can bend inside the middle half of the rows, and the
-/// "fit" is a straight line across the bulk set by a few outlying rows. That is
-/// refused, not fit. An axis whose middle half has no width has nothing there
-/// to resolve and is not a failure.
+/// The columns of the kernel carry the whole span `D` of the covariates, while structure inside the
+/// bulk of the rows varies at the bulk's width `w`. The reparameterization keeps a bending direction
+/// only above the rank floor `K·ε` of the metric it diagonalizes, so one that varies at scale `h`
+/// survives if `(h/D)^p > K·ε`, with `p` the kernel's exponent for the Gram matrix of the knots and
+/// twice it for `(KZ)ᵀ(KZ)`, which squares it.
+///
+/// That a dense basis loses its finest directions is ordinary. But where the interquartile width of
+/// an axis is at or below that scale, no direction that is left can bend in the middle half of the
+/// rows, and a few outlying rows would set a straight line across it. An axis whose middle half has
+/// no width has nothing there to resolve and is not refused.
 fn ensure_thin_plate_bulk_resolvable(
     data: ArrayView2<'_, f64>,
     available: usize,
@@ -312,18 +309,16 @@ pub(crate) fn build_thin_plate_penalty_matrices(
         // congruence transform preserves the thin-plate PSD construction.
         // Symmetrize to remove roundoff asymmetry without paying for a full EVD
         // on the large lazy-path penalty.
-        symmetrize_penalty(&kernel_gauge.restrict_penalty(&omega))
+        symmetrize(&kernel_gauge.restrict_penalty(&omega))
     };
     let mut penalty_bending = Array2::<f64>::zeros((total_cols, total_cols));
     penalty_bending
         .slice_mut(s![0..kernel_cols, 0..kernel_cols])
         .assign(&omega_constrained);
     let penalty_ridge = if double_penalty {
-        // The frozen centers are the compact quadrature support of this
-        // regression-spline representation. Evaluate the FINAL raw chart
-        // `[K_CC Z | P(C)]` there and use its Gram as the function metric. This
-        // is O(k²), independent of the training row count, and remains available
-        // to the n-free length-scale re-key.
+        // The metric of the functions is the Gram matrix of the final columns `[K_CC Z | P(C)]` at
+        // the frozen centers. That is `O(k²)` whatever the number of rows, and can be had without
+        // the rows when the length scale changes.
         let center_kernel_design = fast_ab(&omega, kernel_transform);
         let center_poly = order.polynomial_block(from_mean_of(centers, centers).view());
         let mut center_design = Array2::<f64>::zeros((k, total_cols));
@@ -333,7 +328,7 @@ pub(crate) fn build_thin_plate_penalty_matrices(
         center_design
             .slice_mut(s![.., kernel_cols..])
             .assign(&center_poly);
-        let function_gram = symmetrize_penalty(&fast_ata(&center_design));
+        let function_gram = symmetrize(&fast_ata(&center_design));
         function_space_nullspace_shrinkage(&penalty_bending, &function_gram)?
     } else {
         None
@@ -418,7 +413,7 @@ mod thin_plate_function_metric_tests {
             .slice_mut(s![.., 0..kernel_cols])
             .assign(&center_kernel);
         center_design.slice_mut(s![.., kernel_cols..]).assign(&poly);
-        let gram = symmetrize_penalty(&fast_ata(&center_design));
+        let gram = symmetrize(&fast_ata(&center_design));
         let mut polynomial_frame = Array2::<f64>::zeros((center_design.ncols(), poly_cols));
         for column in 0..poly_cols {
             polynomial_frame[[kernel_cols + column, column]] = 1.0;

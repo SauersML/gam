@@ -287,7 +287,7 @@ fn gamma_log_outer_hessian_matches_gradient_fd() {
     // surface is `V(ρ; k)` at a pinned `k`.
     assert_hessian_matches_fd(
         "gamma-log",
-        spec(ResponseFamily::Gamma, StandardLink::Log).with_gamma_shape_frozen_for_search(2.0),
+        spec(ResponseFamily::Gamma, StandardLink::Log).with_scale_held(2.0),
     );
 }
 
@@ -400,12 +400,10 @@ fn assert_generic_cell_matches_fd(family: ResponseFamily, link: StandardLink) {
         "{name} must route through the generic variance × link kernel"
     );
     let likelihood = match family {
-        ResponseFamily::Gamma => base.with_gamma_shape_frozen_for_search(2.0),
-        ResponseFamily::InverseGaussian => {
-            base.with_dispersion_phi_frozen_for_search(GENERIC_IG_PHI)
-        }
+        ResponseFamily::Gamma => base.with_scale_held(2.0),
+        ResponseFamily::InverseGaussian => base.with_scale_held(GENERIC_IG_PHI),
         ResponseFamily::Gaussian => {
-            base.with_dispersion_phi_frozen_for_search(GENERIC_GAUSSIAN_SD * GENERIC_GAUSSIAN_SD)
+            base.with_scale_held(GENERIC_GAUSSIAN_SD * GENERIC_GAUSSIAN_SD)
         }
         _ => base,
     };

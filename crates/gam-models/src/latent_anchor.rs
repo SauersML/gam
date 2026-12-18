@@ -2234,14 +2234,15 @@ mod anchor_tests {
 
     /// Whatever seed a solve starts from, it returns the same root to
     /// rounding: a warm start from a neighbouring node's root is a work
-    /// choice, not a value choice.
+    /// choice, not a value choice. That holds for a stale seed so far out that
+    /// every node's `φ` and `Φ` underflow there.
     #[test]
     fn warm_started_solve_returns_the_seed_free_root() {
         let grid = skewed_grid();
         for q in [-6.0_f64, -1.5, 0.4, 3.0] {
             for observed_slope in [0.1_f64, 0.9, 2.2] {
                 let cold = solve_anchor(q, observed_slope, grid.view()).unwrap();
-                for seed in [cold + 0.3, cold - 0.25, cold + 1.5, 0.0] {
+                for seed in [cold + 0.3, cold - 0.25, cold + 1.5, 0.0, -100.0, 100.0] {
                     let warm = solve_anchor_from(q, observed_slope, grid.view(), seed).unwrap();
                     assert!(
                         (warm - cold).abs() <= 1e-12 * (1.0 + cold.abs()),
