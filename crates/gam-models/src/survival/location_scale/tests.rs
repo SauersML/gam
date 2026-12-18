@@ -3953,14 +3953,6 @@ fn link_warp_knot_crossing_gap_2695(
                 .zip(minus.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f64, f64::max),
-            // The OBJECTIVE's own term, not a matrix norm of its input. `Φ` is
-            // what `trial_penalty` subtracts and what the accept test therefore
-            // compares, so this is the quantity whose continuity the trust
-            // region needs — read on the FULL identifiable span (`Z_J = I`),
-            // which is what the inner solve installs for this family.
-            LinkWarpKnotReading::ObjectiveJeffreysTerm => {
-                (jeffreys_value_2695(&plus) - jeffreys_value_2695(&minus)).abs()
-            }
             LinkWarpKnotReading::ObjectiveJeffreysGradient => {
                 let plus_gradient = jeffreys_gradient_at(B_STAR + h, &plus);
                 let minus_gradient = jeffreys_gradient_at(B_STAR - h, &minus);
@@ -3980,23 +3972,9 @@ fn link_warp_knot_crossing_gap_2695(
 enum LinkWarpKnotReading {
     /// The joint observed information `H` the Jeffreys term is built from.
     ObservedInformation,
-    /// `Φ = ½ Σ g(λ(Z_JᵀHZ_J))`, the term of the inner objective itself.
-    ObjectiveJeffreysTerm,
-    /// `∇Φ`, the analytic gradient used by the Newton right-hand side and KKT gate.
+    /// The gradient of `Φ = ½ Σ g(λ(Z_JᵀHZ_J))`, the term of the inner objective, as the
+    /// Newton right-hand side and the KKT gate use it.
     ObjectiveJeffreysGradient,
-}
-
-/// `Φ` at a joint Hessian, on the full identifiable span, through the SAME entry
-/// point the inner solve's accept test uses.
-fn jeffreys_value_2695(h_joint: &Array2<f64>) -> f64 {
-    let p = h_joint.nrows();
-    let z = Array2::<f64>::eye(p);
-    gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
-        h_joint.view(),
-        z.view(),
-    )
-    .expect("joint Jeffreys term at the crossing fixture")
-    .value()
 }
 
 // The INDEPENDENT dense oracle `SurvivalLsJointNllProgram` is restored here
