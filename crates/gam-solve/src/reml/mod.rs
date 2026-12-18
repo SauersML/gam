@@ -3193,32 +3193,15 @@ pub(crate) struct SparseExactEvalData {
     pub(crate) det1_values: Arc<Array1<f64>>,
 }
 
-/// The predicate a dense criterion builder decided `½log|H|₊`'s rank with
-/// (#2959 D1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CriterionRankPredicate {
-    /// `H`'s identified subspace: the eigenvalues above `p·ε·‖H‖₂`, never fewer
-    /// than `rank(S_λ)` ([`reml_outer_engine::DenseSpectralOperator::identified_rank`]).
-    IdentifiedSubspace,
-    /// The root `B = [√W·X; √λ_k R_k]` itself (#2644, gam#2735): every direction it resolves.
-    RootScale,
-}
-
-/// The rank decision the dense criterion priced `½log|H|₊` with at one
-/// evaluation point, published by the builder that priced it (#2959 D1).
+/// The eigenpairs of the `H` that the dense criterion prices at one point, read off the
+/// factorization it is priced on, for the readers of single directions (#2959 D1).
 ///
-/// The identified-rank certificate (#2901 V22) certifies this decision. It used
-/// to re-rank PIRLS's stabilized Hessian with its own call to the predicate, so
-/// wherever a builder priced a different rank (the root upgrade pricing a mode the
-/// assembled band masks) the certificate vouched for a rank the criterion never
-/// used.
+/// The certificate of the identified rank (#2901 V22) certifies this rank and no other.
 pub(crate) struct CriterionRankDecision {
-    pub(crate) predicate: CriterionRankPredicate,
-    /// `rank(S_λ)`, the floor the predicate was taken at.
+    /// `rank(S_λ)`.
     pub(crate) penalty_rank: usize,
-    /// The matrix the decision was taken on, in the original basis.
+    /// `H` in the original basis.
     pub(crate) hessian: Arc<Array2<f64>>,
-    /// The operator the criterion priced: its raw eigenpairs and active set.
     pub(crate) operator: Arc<reml_outer_engine::DenseSpectralOperator>,
 }
 
@@ -3295,8 +3278,10 @@ pub(crate) struct EvalShared {
     /// factorizes the canonical-TRANSFORMED, possibly constraint-projected
     /// penalties, a genuinely different matrix, not a duplicate of this one.)
     pub(crate) penalty_pseudologdet: std::sync::OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
-    /// The spectral operator the dense criterion prices at this point and the
-    /// rank decision behind it ([`RemlState::dense_rank_decision`]).
+    /// The factorization the dense criterion is priced on where the inner solve has none
+    /// ([`RemlState::penalized_root`]).
+    pub(crate) penalized_root: std::sync::OnceLock<Arc<penalized_root::PenalizedRoot>>,
+    /// Its eigenpairs ([`RemlState::dense_rank_decision`]).
     pub(crate) criterion_rank_decision: std::sync::OnceLock<Arc<CriterionRankDecision>>,
     /// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, in the
     /// ORIGINAL coefficient frame (#2454).
@@ -3388,13 +3373,6 @@ pub(crate) fn projected_canonical_penalties(
 }
 
 impl EvalShared {
-    /// The factor of the inner solve, where the criterion is priced on it. With the Jeffreys term or
-    /// a learned link it is priced on eigenpairs.
-    pub(crate) fn penalized_root(&self) -> Option<&Arc<penalized_root::PenalizedRoot>> {
-        let own_curvature = self.firth_dense_operator.is_none() && self.expected_curvature.is_none();
-        self.pirls_result.penalized_root.as_ref().filter(|_| own_curvature)
-    }
-
     pub(crate) fn matches(&self, key: &Option<Vec<u64>>) -> bool {
         match (&self.key, key) {
             (None, None) => true,
@@ -4472,10 +4450,6 @@ pub(crate) struct RemlState<'a> {
     pub(crate) scale_log_normalizer_cache: std::sync::Mutex<Option<(u64, f64)>>,
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
-    /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian
-    /// operator, kept for the weights it was formed at. Keyed to `x`, so
-    /// `reset_surface` clears it.
-    pub(crate) data_root_cache: laml_logdet::DataRootCache,
     /// Each penalty block's structural rank, which every evaluation's `log|Sλ|₊`
     /// reads, for the list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
     pub(crate) penalty_unit_spectra: RwLock<Option<Arc<penalty_logdet::PenaltyUnitSpectra>>>,

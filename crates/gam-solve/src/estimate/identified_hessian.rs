@@ -790,11 +790,10 @@ pub(crate) struct IdentifiedRankCertificate {
 /// bounds the ratio itself, and the dropped set holds if either bound does.
 ///
 /// `root_rows` is the number of rows of the root `B`, `H' = BᵀB`, where every `H'` the step
-/// reaches has one. The criterion prices `H'` from `B` wherever the assembled spectrum leaves a
-/// mode out, and `B` resolves a singular value above `root_rows·ε·σ_max(B)`
-/// (`reml::laml_logdet`). So a full rank holds as long as `σ_p(H₋)` stays above the square of
-/// that, however far one flat `λ_k` lifts `p·ε·‖H'‖₂`. What the assembled arithmetic owes
-/// `σ_p(H₋)` is charged: the band of `H`, which `H₋` is formed from, and its own.
+/// reaches has one. The criterion prices `H'` from `B` (`reml::penalized_root`), which resolves a
+/// singular value above `root_rows·ε·σ_max(B)`. So a full rank holds as long as `σ_p(H₋)` stays
+/// above the square of that, however far one flat `λ_k` lifts `p·ε·‖H'‖₂`. What the assembled
+/// arithmetic owes `σ_p(H₋)` is charged: the band of `H`, which `H₋` is formed from, and its own.
 pub(crate) fn certify_identified_rank_locally_constant(
     eigenvalues: &[f64],
     rank: usize,
@@ -1306,26 +1305,25 @@ mod tests {
     }
 
     /// A flat strength's long step lifts the band over a direction it does not reach. The assembled
-    /// spectrum loses that direction there. The criterion takes the root, which keeps it, so the
-    /// full rank holds over the step. Without a root it does not, and neither does it with one once
-    /// a step takes the direction itself below what the root resolves.
+    /// spectrum loses that direction there, and the factorization of the rows keeps it. So the full
+    /// rank holds over the step. Without the rows it does not, and neither does it with them once a
+    /// step takes the direction itself below what they resolve.
     #[test]
     fn a_full_rank_is_judged_at_the_band_of_the_root_that_prices_it() {
-        use crate::estimate::reml::laml_logdet::{HessianRootInputs, root_scale_hessian_operator};
+        use crate::estimate::reml::penalized_root::{
+            PenalizedRoot, PenaltyComponents, RowTriangle,
+        };
         let (stiff, flat, soft, reach) = (1.0e10_f64, 1.0e9_f64, 131.0_f64, 20.0_f64);
         let lifted = [stiff, flat * reach.exp(), soft];
         assert_eq!(DenseSpectralOperator::identified_rank(&lifted, 1), 2);
         let own_root = CanonicalPenalty::from_dense_root(array![[0.0, flat.sqrt(), 0.0]], 3);
-        let inputs = HessianRootInputs {
-            design: &gam_linalg::matrix::DesignMatrix::from(root(&[stiff, 0.0, soft])),
-            weights: aview1(&[1.0; 3]),
-            penalties: &[own_root],
-            lambdas: &[reach.exp()],
-            data_root: None,
-        };
-        let kept = root_scale_hessian_operator(&inputs, &diagonal(&lifted), None)
-            .expect("the root resolves every direction at the end of the step");
-        assert!(kept.active_mask.iter().all(|&active| active));
+        let design = gam_linalg::matrix::DesignMatrix::from(root(&[stiff, 0.0, soft]));
+        let kept = PenalizedRoot::of_curvature(
+            &RowTriangle::of_curvature(&design, aview1(&[1.0; 3])).expect("finite rows"),
+            &PenaltyComponents { canonical: &[own_root], projected: None, lambdas: &[reach.exp()] },
+        )
+        .expect("a positive definite curvature");
+        assert_eq!(kept.rank(), 3, "the rows resolve every direction at the end of the step");
 
         let spectrum = [stiff, flat, soft];
         let long: Penalty<'_> = (&[0.0, flat, 0.0], reach, reach);

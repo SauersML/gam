@@ -74,7 +74,7 @@ pub(crate) fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
         let ab = a.dot(&b.t());
         &ab + &ab.t()
     };
-    let op = DenseSpectralOperator::from_symmetric_on_identified_subspace(&l.dot(&l.t()), 0)
+    let op = DenseSpectralOperator::from_symmetric_with_structural_rank(&l.dot(&l.t()), 2)
         .expect("positive semidefinite fixture");
     assert_eq!(op.active_rank(), 2);
     let (h_s, h_t, h_st) = (sym(&e, &l), sym(&g, &l), sym(&e, &g));
@@ -4620,7 +4620,7 @@ impl ConeFaceSwitchFixture {
             });
             let first = self.rows.slice(ndarray::s![0..1, ..]);
             let precision = self.precision(rho) - &(first.t().dot(&first) * self.dent);
-            let (term, lambda) = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
+            let term = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
                 .unwrap_or_else(|refusal| {
                     panic!("the fixture's constrained mode prices its term at {rho:?}: {refusal}")
                 });
@@ -4632,6 +4632,7 @@ impl ConeFaceSwitchFixture {
             solution.mode_response_op = Some(Arc::new(
                 DenseSpectralOperator::from_symmetric(&precision).expect("a finite precision"),
             ));
+            let lambda = &precision + &term.added_rows().curvature();
             solution.hessian_op = factor_joint_hessian(&lambda, PseudoLogdetMode::PositiveDefinite)
                 .expect("Λ = M + AᵀT̃A is positive definite at a strict cone minimum");
             solution.cone_normalizer = Some(Arc::new(term));
@@ -4946,7 +4947,7 @@ fn a_constrained_log_determinant_is_exact_under_a_strong_penalty_3209() {
         },
     );
     let term = solution.cone_normalizer.as_ref().expect("the term is priced");
-    let rest = DenseCholeskyOperator::from_positive_definite(&(precision + term.added_precision()))
+    let rest = DenseCholeskyOperator::from_positive_definite(&(precision + term.added_rows().curvature()))
         .expect("the rest is positive definite");
     let exact = rest.logdet() + (strength * across.dot(&rest.solve(&across))).ln_1p();
     let installed = solution.hessian_op.as_ref();
