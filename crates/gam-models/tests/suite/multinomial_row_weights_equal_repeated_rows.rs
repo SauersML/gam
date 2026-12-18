@@ -68,7 +68,7 @@ fn evaluate(family: &MultinomialFamily, rho: &Array1<f64>) -> CustomFamilyJointH
     let layout = CustomFamilyHyperLayout::new(vec![vec![]; specs.len()], vec![], Array1::zeros(0))
         .expect("rho-only layout");
     let joint_specs =
-        Arc::new(family.equivariant_class_penalty_specs().expect("class-function penalties"));
+        Arc::new(family.class_penalty_specs().expect("class-function penalties"));
     let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();
     let options = BlockwiseFitOptions {
         inner_tol: 1e-12,
@@ -101,8 +101,9 @@ fn relative_gap(a: f64, b: f64) -> f64 {
 fn check_weights_equal_repeated_rows(armed: bool) {
     let weighted = weighted_family(armed);
     let repeated = repeated_family(armed);
-    let dimension = weighted.joint_smoothing_dimension();
-    assert_eq!(dimension, repeated.joint_smoothing_dimension());
+    let count = |family: &MultinomialFamily| family.class_penalty_specs().expect("penalties").len();
+    let dimension = count(&weighted);
+    assert_eq!(dimension, count(&repeated));
     // Both families solve the inner mode to `inner_tol`; the criterion agrees to
     // what that mode accuracy leaves in it.
     let tolerance = 1e-8;

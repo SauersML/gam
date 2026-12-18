@@ -751,38 +751,11 @@ impl MultinomialFamily {
         self
     }
 
-    /// Seed PER-SPEC warm-start `log λ` values for the joint smoothing
-    /// penalties, in the builders' term-major spec order (equivariant carrier:
-    /// `s = t·K + c`; shared centered carrier: `s = t`). Overrides the shared
-    /// [`Self::with_initial_log_lambda`] seed entry-by-entry; the spec builders
-    /// reject a wrong length. This is the resume path for a joint-penalty
-    /// `rho_checkpoint` and the fixed-ρ pin for criterion diagnostics (#2349).
+    /// Seed each smoothing parameter on its own, in the order of [`Self::class_penalty_specs`], in
+    /// place of the shared [`Self::with_initial_log_lambda`].
     pub(crate) fn with_joint_initial_log_lambdas(mut self, seeds: Vec<f64>) -> Self {
         self.joint_initial_log_lambdas = Some(seeds);
         self
-    }
-
-    /// Per-spec joint warm-start seed: the override entry when present, else
-    /// the shared `initial_log_lambda`.
-    fn joint_seed(&self, spec_index: usize) -> f64 {
-        self.joint_initial_log_lambdas
-            .as_ref()
-            .and_then(|seeds| seeds.get(spec_index))
-            .copied()
-            .unwrap_or(self.initial_log_lambda)
-    }
-
-    /// Validate an override seed vector against the joint-spec count the
-    /// builder is about to produce.
-    fn validate_joint_seed_len(&self, expected: usize, carrier: &str) -> Result<(), String> {
-        match self.joint_initial_log_lambdas.as_ref() {
-            Some(seeds) if seeds.len() != expected => Err(format!(
-                "multinomial {carrier} carrier: joint_initial_log_lambdas has {} entries, \
-                 expected {expected} (one per joint spec, term-major)",
-                seeds.len()
-            )),
-            _ => Ok(()),
-        }
     }
 
     /// Build the canonical block specs for this family.
@@ -820,15 +793,8 @@ impl MultinomialFamily {
                 // so a column-reduced block would denominate β in a width the
                 // family's flat layout does not know about (#2744).
                 //
-                // The per-class blocks attach NO smooth penalty: the sole
-                // smoothing carrier is the permutation-equivariant per-class
-                // centered joint family `λ_{t,c}·(C_cᵀC_c ⊗ S_t)` (see
-                // `equivariant_class_penalty_specs`). Penalizing the ALR
-                // contrasts β_a here would re-anchor smoothness to the
-                // arbitrary reference class (#1587) — and attaching both
-                // carriers would double-count. Heterogeneous per-class
-                // smoothness (#1855) survives as the per-class λ_{t,c} on the
-                // gauge-free centered functions.
+                // The blocks carry no penalty: all of the smoothing is in
+                // `class_penalty_specs`, on the functions about their mean.
                 let mut spec = ParameterBlockSpec {
                     name: format!("class_{a}"),
                     design: DesignMatrix::Dense(DenseDesignMatrix::from(self.design.clone())),
@@ -890,151 +856,48 @@ impl MultinomialFamily {
         Ok(())
     }
 
-    /// Build the reference-symmetric ("centered") full-width smoothing
-    /// penalties `λ_t · (M ⊗ S_t)`, one per smooth term `t`, in raw stacked
-    /// (class-major) coordinates `[β_0; …; β_{K-2}]` (gam#1587).
+    /// The smoothing penalties `λ_{t,c}·γ_cᵀS_tγ_c`, term by term and within a term class by class,
+    /// on the class functions about their mean, `γ_c = β_c − (1/K)Σ_b β_b` with `β_{K−1} = 0`.
     ///
-    /// `M = I_{K-1} − J_{K-1}/K` is the closed-form CLR whitening metric of the
-    /// softmax class gauge (the multinomial analogue of the resolved ALR
-    /// sibling #1549). The quadratic form `βᵀ (M ⊗ S_t) β` equals the symmetric
-    /// CLR penalty `Σ_{k=0}^{K-1} β̃_{k}ᵀ S_t β̃_{k}` over centered coefficients
-    /// `β̃_k = β_k − (1/K)Σ_b β_b` (`β_{K-1} ≡ 0`), a symmetric function of all
-    /// `K` classes — so the penalized fit no longer depends on which class is
-    /// the arbitrary softmax reference. Block `(a, b)` of the returned
-    /// `(M·P)×(M·P)` matrix is `M[a,b]·S_t`; `M` is SPD (eigenvalues `1` with
-    /// multiplicity `K−2` and `1/K` once), so each `M ⊗ S_t` is PSD with
-    /// `nullspace_dim = (K−1)·nullspace_dim(S_t)`.
+    /// A penalty on `β_c` itself would smooth the contrast with the reference, and the fit would
+    /// depend on which class that is (#1587). Relabelling the classes permutes the pairs
+    /// `(γ_c, λ_{t,c})` instead, and every class, the reference too, keeps a smoothness of its own
+    /// (#1855). In stacked coordinates `γ_c = (r_cᵀ ⊗ I)β` with `r_c = e_c − 𝟙/K`, and `−𝟙/K` for
+    /// the reference, so the penalty is `r_c r_cᵀ ⊗ S_t`.
     ///
-    /// Every spec carries the per-term precision label `multinomial_term_{t}`
-    /// so the outer loop ties one shared `λ_t` across all classes (the gauge
-    /// the centered metric requires; an untied per-(class,term) `λ` is itself a
-    /// second source of reference dependence).
-    pub fn centered_joint_penalty_specs(
-        &self,
-    ) -> Result<Vec<gam_problem::JointPenaltySpec>, String> {
-        let m = self.active_classes();
-        let k = self.total_classes;
-        let p = self.design.ncols();
-        let metric = centered_class_metric(m, k);
-        let raw_total = m * p;
-        self.validate_joint_seed_len(self.penalties.len(), "shared centered")?;
-        self.penalties
-            .iter()
-            .enumerate()
-            .map(|(t, pen)| {
-                let s_t = pen.to_dense();
-                // rank(M ⊗ S_t) = m · rank(S_t); measure rank(S_t) with the
-                // validator's own zero classification (a structural nullity
-                // claim understates the numerical nullity for
-                // identifiability-absorbed smooths).
-                let rank_s = measured_penalty_rank(&s_t)
-                    .map_err(|e| format!("multinomial centered penalty term {t}: {e}"))?;
-                Ok(gam_problem::JointPenaltySpec {
-                    label: Some(format!("multinomial_term_{t}")),
-                    matrix: kronecker_product(&metric, &s_t),
-                    initial_log_lambda: self.joint_seed(t),
-                    nullspace_dim: raw_total - m * rank_s,
-                    // One spec per term here, but declare it anyway so the
-                    // shared-centered and equivariant carriers group alike.
-                    group: Some(t),
-                })
-            })
-            .collect()
-    }
-
-    /// The number of smoothing coordinates the OUTER search actually has.
-    ///
-    /// This is the length of the joint penalty spec list, and it is NOT
-    /// `(K − 1) · n_penalties`. Under the equivariant carrier (#1587) each
-    /// penalty component emits ONE spec PER CLASS (`s = t·K + c`), so a `K = 3`
-    /// model carries `3·n_penalties` coordinates, not `2·n_penalties`; the
-    /// `K ≤ 2` arm emits one shared centered spec per component. Any policy
-    /// keyed on "how many ρ are there" — a cost estimate, a box — and any
-    /// caller that sizes a ρ vector must read THIS and not the per-block
-    /// count the pre-#1587 layout had, which is a different number for every
-    /// `K > 2` model.
-    ///
-    /// Computed from the shapes alone, so a caller deciding a policy does not
-    /// have to materialize `n_penalties · K` dense `(m·p)²` matrices to find out
-    /// how many there will be.
-    pub fn joint_smoothing_dimension(&self) -> usize {
-        if self.total_classes <= 2 {
-            self.penalties.len()
+    /// Two classes are equally far from their mean: their penalties are proportional and only the
+    /// sum of the strengths would be identified, so they share one.
+    pub fn class_penalty_specs(&self) -> Result<Vec<gam_problem::JointPenaltySpec>, String> {
+        let (m, k) = (self.active_classes(), self.total_classes);
+        let contrast = |c: usize| {
+            let row = |b: usize| f64::from(b == c) - 1.0 / k as f64;
+            Array2::from_shape_fn((m, m), |(a, b)| row(a) * row(b))
+        };
+        let classes: Vec<(String, Array2<f64>)> = if k == 2 {
+            vec![(String::new(), centered_class_metric(m, k))]
         } else {
-            self.penalties.len().saturating_mul(self.total_classes)
+            (0..k).map(|c| (format!("_class_{c}"), contrast(c))).collect()
+        };
+        let count = self.penalties.len() * classes.len();
+        if self.joint_initial_log_lambdas.as_ref().is_some_and(|seeds| seeds.len() != count) {
+            return Err(format!("{count} smoothing parameters need as many starting values"));
         }
-    }
-
-    /// Build the permutation-EQUIVARIANT heterogeneous smoothing penalties:
-    /// for each smooth term `t`, `K` per-class penalties
-    /// `λ_{t,c} · γ_cᵀ S_t γ_c` on the CENTERED class functions
-    /// `γ_c = β_c − (1/K)Σ_b β_b` (with `β_ref ≡ 0`), one λ per class —
-    /// including the softmax reference class.
-    ///
-    /// This is the resolution of the #1587 (reference invariance) vs #1855
-    /// (heterogeneous per-class smoothness) tension. The reverted per-block
-    /// carrier penalized the ALR contrasts `β_a = γ_a − γ_ref`, whose
-    /// "per-class" smoothness is an artifact of which class is the baseline
-    /// (the family of diagonal ALR precisions is not closed under reference
-    /// changes). Penalizing the centered functions is reference-free by
-    /// construction: relabeling classes permutes the (γ_c, λ_{t,c}) pairs
-    /// together, so the fitted probabilities after label alignment are
-    /// identical, while REML still selects genuinely heterogeneous per-class
-    /// smoothness (a wiggly class takes a small λ_c, an easy class shrinks its
-    /// centered deviation toward the mean function).
-    ///
-    /// In stacked ALR coordinates `[β_0; …; β_{m−1}]` (`m = K−1`), class `c`'s
-    /// centering row is `C_a = e_aᵀ − 𝟙ᵀ/K` for an active class and
-    /// `C_ref = −𝟙ᵀ/K` for the reference, so spec `(t, c)` carries the PSD
-    /// rank-`rank(S_t)` matrix `(C_cᵀC_c) ⊗ S_t`. With all `λ_{t,c}` equal the
-    /// sum collapses exactly to the shared centered metric:
-    /// `Σ_c C_cᵀC_c = I − J/K = M`, so this family strictly generalizes
-    /// [`Self::centered_joint_penalty_specs`].
-    ///
-    /// `K = 2` is the degenerate case: `γ_ref = −γ_0`, both centered functions
-    /// have identical wiggliness, and the two per-class metrics are
-    /// proportional (only `λ_0 + λ_1` would be identified). The shared
-    /// centered spec is the correct model there, so this builder returns it.
-    pub fn equivariant_class_penalty_specs(
-        &self,
-    ) -> Result<Vec<gam_problem::JointPenaltySpec>, String> {
-        let m = self.active_classes();
-        let k = self.total_classes;
-        let p = self.design.ncols();
-        if k <= 2 {
-            return self.centered_joint_penalty_specs();
-        }
-        let raw_total = m * p;
-        self.validate_joint_seed_len(self.penalties.len() * k, "equivariant per-class")?;
-        let mut specs = Vec::with_capacity(self.penalties.len() * k);
-        for (t, pen) in self.penalties.iter().enumerate() {
-            let s_t = pen.to_dense();
-            // rank(C_cᵀC_c ⊗ S_t) = 1 · rank(S_t). The rank must agree with
-            // the spectrum the joint-penalty validator measures (a structural
-            // nullity claim understates the numerical nullity for
-            // identifiability-absorbed smooths), so measure it with the
-            // validator's own relative classification.
-            let rank_s = measured_penalty_rank(&s_t)
-                .map_err(|e| format!("multinomial equivariant penalty term {t}: {e}"))?;
-            let nullspace_dim = raw_total - rank_s;
-            for c in 0..k {
-                // Centering row for class c over the m active coordinates.
-                let row: Vec<f64> = (0..m)
-                    .map(|b| {
-                        let indicator = if c == b { 1.0 } else { 0.0 };
-                        indicator - 1.0 / (k as f64)
-                    })
-                    .collect();
-                let contrast = Array2::from_shape_fn((m, m), |(a, b)| row[a] * row[b]);
+        let mut specs = Vec::with_capacity(count);
+        for (t, penalty) in self.penalties.iter().enumerate() {
+            let s_t = penalty.to_dense();
+            // Measured by the validator's own rule: the constraints leave a smooth more null
+            // directions than its structure says.
+            let rank = measured_penalty_rank(&s_t)
+                .map_err(|e| format!("multinomial penalty of term {t}: {e}"))?;
+            for (class, contrast) in &classes {
+                let (seeds, own) = (self.joint_initial_log_lambdas.as_ref(), specs.len());
                 specs.push(gam_problem::JointPenaltySpec {
-                    label: Some(format!("multinomial_term_{t}_class_{c}")),
-                    matrix: kronecker_product(&contrast, &s_t),
-                    initial_log_lambda: self.joint_seed(t * k + c),
-                    nullspace_dim,
-                    // #2579: the K per-class specs of term `t` are one term seen
-                    // through K contrasts. A relabeling permutes them among
-                    // themselves, so a consumer needing a reference-invariant
-                    // per-term quantity aggregates over this group.
+                    label: Some(format!("multinomial_term_{t}{class}")),
+                    matrix: kronecker_product(contrast, &s_t),
+                    initial_log_lambda: seeds.map_or(self.initial_log_lambda, |s| s[own]),
+                    nullspace_dim: self.beta_flat_dim() - rank,
+                    // The penalties of one term are one term seen through its contrasts. What is to
+                    // be reference-invariant per term is summed over this group (#2579).
                     group: Some(t),
                 });
             }
@@ -1608,17 +1471,7 @@ impl CustomFamily for MultinomialFamily {
     }
 
     fn joint_penalty_specs(&self) -> Result<Vec<gam_problem::JointPenaltySpec>, String> {
-        // The smoothing carrier is the permutation-equivariant per-class
-        // centered penalty family: K per-term λ_{t,c} on the CENTERED class
-        // functions γ_c (see `equivariant_class_penalty_specs`). This restores
-        // the #1587 reference invariance the per-block ALR carrier broke
-        // (relabeling the arbitrary baseline changed fitted probabilities)
-        // while keeping the heterogeneous per-class smoothness #1855 requires
-        // — per-CLASS λ on gauge-free functions, not per-contrast λ in the
-        // reference-anchored frame. The per-class blocks attach NO smooth
-        // penalty (see `build_block_specs`); double-carrying both would
-        // penalize (I + Σ_c C_cᵀC_c) ⊗ S_t.
-        self.equivariant_class_penalty_specs()
+        self.class_penalty_specs()
     }
 
     /// The directions the multinomial's smoothing reaches, as one λ-free
@@ -1640,7 +1493,7 @@ impl CustomFamily for MultinomialFamily {
     /// both `β` and `ρ`, which is what keeps the Jeffreys derivative tower valid
     /// unchanged.
     ///
-    /// Built directly rather than by summing `equivariant_class_penalty_specs`,
+    /// Built directly rather than by summing `class_penalty_specs`,
     /// which materialises `K · T` dense `(K−1)P`-square matrices and is called
     /// on paths that run per inner-Newton cycle: this is one `P`-square sum and
     /// one `(K−1)`-square metric.
@@ -2398,7 +2251,7 @@ mod tests {
         for (k, terms) in [(2, 2), (3, 1), (4, 3)] {
             let family = family(9, p, k, terms);
             let specs = family.joint_penalty_specs().expect("penalties");
-            assert_eq!(specs.len(), family.joint_smoothing_dimension());
+            assert_eq!(specs.len(), if k == 2 { terms } else { terms * k });
             for spec in &specs {
                 spec.validate().expect("the null space it declares");
             }

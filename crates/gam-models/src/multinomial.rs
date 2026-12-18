@@ -2441,15 +2441,7 @@ pub fn fit_penalized_multinomial_formula(
     // certificate below (at the probe's selected λ) and the published `S_λ` at
     // the shipped fit's λ — the two cannot describe different penalty families.
     let n_penalty_components = penalties_arc.len();
-    let joint_specs = if n_penalty_components == 0 {
-        Vec::new()
-    } else {
-        family.equivariant_class_penalty_specs().map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "multinomial REML could not rebuild the coupled joint penalty: {error}"
-            ))
-        })?
-    };
+    let joint_specs = family.class_penalty_specs().map_err(EstimationError::InvalidInput)?;
 
     let run_firth_refit =
         |evidence: String,
