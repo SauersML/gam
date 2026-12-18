@@ -146,6 +146,61 @@ fn a_corrected_band_counts_each_smoothing_parameter_once() {
     assert!((1.0..=1.75).contains(&ratio), "{ratio}");
 }
 
+/// Eighty centers in four principal components. The truth is a surface that this smooth can draw,
+/// since no band counts what a smooth cannot draw (#2708). A correction that makes the band far too
+/// wide helps it to cover, so the width is held too: the uncertainty of the smoothing parameters
+/// adds no more variance than there was (#2728).
+#[test]
+fn the_band_of_a_smooth_of_four_components_covers_its_surface() {
+    const ROWS: usize = 2000;
+    const FITS: usize = 8;
+    let mut rng = CalibrationRng::new(0x2708);
+    let components: [Vec<f64>; 4] =
+        std::array::from_fn(|_| (0..ROWS).map(|_| rng.normal()).collect());
+    let [a, b, c, d] = &components;
+    let mut fit_around = |mean: &[f64]| {
+        let y: Vec<f64> = mean.iter().map(|mean| mean + 0.3 * rng.normal()).collect();
+        let data = dataset(&[("a", a), ("b", b), ("c", c), ("d", d), ("y", &y)]);
+        fit_standard("y ~ duchon(a, b, c, d, centers=80)", &data, &config("gaussian"))
+    };
+    let modes = [InferenceCovarianceMode::Conditional, InferenceCovarianceMode::SmoothingCorrected];
+    let predict = |fit: &StandardFitResult, covariance: InferenceCovarianceMode| {
+        predict(fit, BandRequest { level: 0.95, covariance, observation: false })
+    };
+
+    let curved = |row: usize| {
+        let [a, b, c, d] = [a, b, c, d].map(|component| component[row]);
+        let bump = (-((a - 0.3).powi(2) + (b + 0.2).powi(2) + c * c + d * d) / 1.3).exp();
+        0.55 * a - 0.4 * b + 0.3 * c + 0.2 * d + bump + 0.4 * (0.5 * TAU * a).sin()
+    };
+    let curved: Vec<f64> = (0..ROWS).map(curved).collect();
+    let truth = predict(&fit_around(&curved), modes[0]).mean.to_vec();
+
+    let (mut shares, mut variance) = ([[0.0; FITS]; 2], [0.0; 2]);
+    for replicate in 0..FITS {
+        let fit = fit_around(&truth);
+        for (mode, covariance) in modes.into_iter().enumerate() {
+            let band = predict(&fit, covariance).credible.expect("credible band");
+            for ((truth, lower), upper) in truth.iter().zip(&band.lower).zip(&band.upper) {
+                let holds = (lower..=upper).contains(&truth);
+                shares[mode][replicate] += f64::from(holds) / ROWS as f64;
+                variance[mode] += (upper - lower).powi(2);
+            }
+        }
+    }
+    for (shares, mode) in shares.iter().zip(modes) {
+        // The rows of a fit miss together, so the fits say how much of a miss is luck.
+        let mean = shares.iter().sum::<f64>() / FITS as f64;
+        let spread = shares.iter().map(|share| (share - mean).powi(2)).sum::<f64>();
+        let from_fits = (spread / (FITS * (FITS - 1)) as f64).sqrt();
+        let error = from_fits.max((0.95 * 0.05 / (FITS * ROWS) as f64).sqrt());
+        eprintln!("{mode:?}: a 95 % band holds {mean:.4} of the surface, give or take {error:.4}");
+        assert!((mean - 0.95).abs() <= 3.0 * error, "{mode:?}: {mean} within {error}");
+    }
+    let ratio = variance[1] / variance[0];
+    assert!(ratio <= 2.0, "the correction makes the variance {ratio} times what it was");
+}
+
 #[test]
 fn gaussian_predictive_interval_covers_new_observation_at_nominal() {
     let mode = InferenceCovarianceMode::SmoothingCorrected;

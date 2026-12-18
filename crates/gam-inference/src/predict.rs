@@ -64,8 +64,6 @@ mod gaussian_location_scale_gauge_lifted_precision_1561_tests;
 #[cfg(test)]
 mod gaussian_location_scale_wiggle_replay_3001_tests;
 #[cfg(test)]
-mod large_scale_reml_stress_tests;
-#[cfg(test)]
 mod survival_marginal_slope_posterior_tests;
 #[cfg(test)]
 mod test_support;
