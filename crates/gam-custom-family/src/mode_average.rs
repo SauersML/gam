@@ -1,5 +1,7 @@
-//! The criterion of a posterior with two solutions.
+//! The criterion of a posterior as an average along a line: one with two solutions, or one that the
+//! data leave open along one direction.
 //!
+//! # Two solutions
 //! Laplace's rule prices `∫ e^{−f} dβ` as a normal density around one minimum of `f`. Where `f`
 //! has a second minimum that counts, this is only a part of the integral. The value also jumps
 //! where the two minima are equally low, because the rule goes over to the other one. A search
@@ -14,18 +16,30 @@
 //! Averaged with the shares of the places `c`, the gradient is `E[V′]` and the Hessian
 //! `E[V″] − Cov(V′)`. A search keeps its line, so its criterion is smooth.
 //!
+//! # A sum that the data leave open
+//! For a sum `s = vᵀβ > 0` whose density is far from normal the hold is in proportion to its place,
+//! `h_c(β) = ½κ(s/c − 1)²`. Over `u = ln c`,
+//!
+//! `∫ e^{−h_c(β)} du = ∫ e^{−κ(z−1)²/2} dz/z = √(2π/κ)·(1 + O(1/κ))`
+//!
+//! whatever `β` is, so the same average holds with the weight `√(κ/2π)`. The places are even steps of
+//! `x` in `c = a·ln(1 + eˣ)`: even steps of `s` where it is large and of `ln s` towards zero, where
+//! the density dies out as a power of `s`. `a` is a part of the standard deviation of `s`
+//! ([`JointPoint::line_over_a_sum`]).
+//!
 //! # Which fits
 //! Every search over an objective that may have several minima ends with one question: does the
 //! posterior at its last point have a second solution that counts
 //! ([`ModeLine::through_two_solutions`])? It is asked whether the search certified that point or
 //! not. With a second solution the search goes on from there with the integral, and the fit
 //! publishes the average's mean and covariance ([`average_of_held_modes`]). Without one, Laplace's
-//! rule has priced the whole posterior. A fit with a volume along one direction is averaged along
-//! that direction in the end, and is not asked.
+//! rule has priced the whole posterior. A search that averages over a sum from its start is not
+//! asked for a second solution in another direction.
 //!
 //! Of three or more solutions the line passes the two with the most mass. The others count as far
 //! as the held fits meet them.
 use super::*;
+use gam_math::special::softplus;
 use gam_problem::{HeldDirection, JointPenaltyBundle};
 use gam_solve::estimate::outer_eval_capture::{
     CertificateCriterion, CertificateEvidence, InnerFactorCondition, InnerResidualCharge,
@@ -36,15 +50,51 @@ use gam_solve::line_average::{
     HOLD_OVER_DATA, Line, LineError, LinePoint, average_over_line,
 };
 
-/// The line through two minima of one objective.
+/// The first step along a sum, in its standard deviations. Longer ones are mostly halved, and
+/// shorter ones only cost fits.
+const STEP: f64 = 0.7;
+
+/// How a fit is held at a place `x` of a line.
+#[derive(Clone, Copy, Debug)]
+enum Hold {
+    /// `½τ(vᵀβ − x)²` with this `τ`.
+    Constant(f64),
+    /// `½κ(vᵀβ/c − 1)²` at `c = unit·ln(1 + eˣ)`, with `κ` the `stiffness`.
+    InProportion { stiffness: f64, unit: f64 },
+}
+
+impl Hold {
+    /// The strength of the hold at `x`, the size it holds `vᵀβ` at, and the log of the weight that
+    /// the fit there has per unit of `x`.
+    fn at(self, x: f64) -> [f64; 3] {
+        let half_log = |strength: f64| 0.5 * (strength / std::f64::consts::TAU).ln();
+        match self {
+            Self::Constant(strength) => [strength, x, half_log(strength)],
+            Self::InProportion { stiffness, unit } => {
+                let size = unit * softplus(x);
+                // `du/dx` for `u = ln c`.
+                let stretch = -softplus(-x) - softplus(x).ln();
+                [stiffness / (size * size), size, half_log(stiffness) + stretch]
+            }
+        }
+    }
+
+    /// What the average is over.
+    fn over(self) -> &'static str {
+        match self {
+            Self::Constant(_) => "two solutions of the coefficients",
+            Self::InProportion { .. } => "a sum of coefficients that the data leave open",
+        }
+    }
+}
+
+/// The line that a criterion is averaged along: through two minima of one objective, or over a sum
+/// of the coefficients.
 #[derive(Clone, Debug)]
 pub struct ModeLine {
-    /// `d`, from the first minimum to the second.
-    way: Array1<f64>,
-    /// `v`, with `vᵀd = 1`.
+    /// `v`. With `d` the way from the first minimum to the second, `vᵀd = 1`.
     direction: Array1<f64>,
-    /// `τ`.
-    strength: f64,
+    hold: Hold,
     line: Line,
     /// The largest error of the average, in log density.
     resolution: f64,
@@ -82,8 +132,8 @@ pub(crate) struct HeldFits {
 }
 
 impl ModeLine {
-    /// `None` where the two are one minimum: closer together than `resolution` posterior standard
-    /// deviations.
+    /// The line through two minima, and the way from the first to the second. `None` where the two
+    /// are one minimum: closer together than `resolution` posterior standard deviations.
     ///
     /// With `H` the mean of the two curvatures, `v` is proportional to `H·d`. The minima held at
     /// the places of the line then lie on the straight way where `f` is quadratic, and near it
@@ -93,7 +143,7 @@ impl ModeLine {
         joint: Option<&JointPenaltyBundle>,
         minima: [&BlockwiseInnerResult; 2],
         resolution: f64,
-    ) -> Result<Option<Self>, CustomFamilyError> {
+    ) -> Result<Option<(Self, Array1<f64>)>, CustomFamilyError> {
         let [first, second] =
             minima.map(|minimum| flatten_state_betas(&minimum.block_states, specs));
         let way = &second - &first;
@@ -109,14 +159,14 @@ impl ModeLine {
         let direction = pull / length;
         let start = direction.dot(&first);
         let line = Line::Whole { centre: start, scale: 1.0, reach: [start, start + 1.0] };
-        let mut through = Self { way, direction, strength: 0.0, line, resolution };
-        through.hold_against(pulls.iter().map(|pull| through.way.dot(pull)).fold(0.0, f64::max));
-        Ok(Some(through))
+        let mut through = Self { direction, hold: Hold::Constant(0.0), line, resolution };
+        through.hold_against(pulls.iter().map(|pull| way.dot(pull)).fold(0.0, f64::max));
+        Ok(Some((through, way)))
     }
 
     /// Hold against an objective that bends along the way by `steepest` at most.
     fn hold_against(&mut self, steepest: f64) {
-        self.strength = HOLD_OVER_DATA * steepest;
+        self.hold = Hold::Constant(HOLD_OVER_DATA * steepest);
         if let Line::Whole { scale, .. } = &mut self.line {
             *scale = steepest.sqrt().recip();
         }
@@ -130,7 +180,6 @@ impl ModeLine {
         start: Option<&ConstrainedWarmStart>,
         eval_mode: EvalMode,
     ) -> Result<HeldFits, CustomFamilyError> {
-        let own_share = 0.5 * (self.strength / std::f64::consts::TAU).ln();
         let average = average_over_line(
             self.line,
             self.resolution,
@@ -142,6 +191,7 @@ impl ModeLine {
                 let fit = HeldFit::at(self.holding(point, place)?, |options| {
                     point.price(options, point.certified_mode(options, start)?, eval_mode)
                 })?;
+                let [.., own_share] = self.hold.at(place);
                 Ok(LinePoint {
                     cost: fit.evaluation.objective - own_share,
                     mean: Array1::zeros(0),
@@ -153,11 +203,13 @@ impl ModeLine {
         .map_err(|error| match error {
             LineError::Point(error) => error,
             error => CustomFamilyError::trial_point(format!(
-                "the average over two solutions of the coefficients: {error}"
+                "the average over {}: {error}",
+                self.hold.over(),
             )),
         })?;
         log::debug!(
-            "[mode average] rho={:.6e}: criterion {:.6e} over {} places",
+            "[average over {}] rho={:.6e}: criterion {:.6e} over {} places",
+            self.hold.over(),
             point.rho(),
             average.cost,
             average.nodes.len(),
@@ -179,13 +231,10 @@ impl ModeLine {
         let options = point.options();
         let bundle = match options.joint_penalties.as_deref() {
             Some(bundle) => Ok(bundle.clone()),
-            None => JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), self.way.len()),
+            None => JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), self.direction.len()),
         };
-        let hold = HeldDirection {
-            direction: self.direction.clone(),
-            strength: self.strength,
-            place,
-        };
+        let [strength, place, _] = self.hold.at(place);
+        let hold = HeldDirection { direction: self.direction.clone(), strength, place };
         let bundle = bundle
             .and_then(|bundle| bundle.holding(hold))
             .map_err(CustomFamilyError::trial_point)?;
@@ -193,9 +242,11 @@ impl ModeLine {
     }
 
     /// The line with a hold that is stiff against the objective at every place that counts, and not
-    /// only at the two solutions: next to a fold the objective hardly bends at them.
+    /// only at the two solutions: next to a fold the objective hardly bends at them. `way` leads from
+    /// the first to the second.
     fn settled<P: SearchPoint>(
         mut self,
+        way: &Array1<f64>,
         point: &P,
         start: &ConstrainedWarmStart,
     ) -> Result<Self, CustomFamilyError> {
@@ -205,15 +256,70 @@ impl ModeLine {
             let mut steepest = 0.0_f64;
             for fit in average.fits.iter().filter(|fit| fit.share > self.resolution) {
                 let pull =
-                    curvature_along(point.specs(), joint, &fit.evaluation.inner, &self.way)?;
-                steepest = steepest.max(self.way.dot(&pull));
+                    curvature_along(point.specs(), joint, &fit.evaluation.inner, way)?;
+                steepest = steepest.max(way.dot(&pull));
             }
             // Half as stiff as asked for is stiff enough, so this ends.
-            if HOLD_OVER_DATA * steepest <= 2.0 * self.strength {
+            let [strength, ..] = self.hold.at(0.0);
+            if HOLD_OVER_DATA * steepest <= 2.0 * strength {
                 return Ok(self);
             }
             self.hold_against(steepest);
         }
+    }
+
+    /// The line over `vᵀβ > 0`, with `v` the `direction`, for a sum with the mean and the standard
+    /// deviation `around`.
+    fn around(
+        direction: &Array1<f64>,
+        stiffness: f64,
+        around: [f64; 2],
+        resolution: f64,
+    ) -> Self {
+        let [mean, spread] = around;
+        let unit = STEP * spread;
+        // `ln(1 + eˣ) = mean/unit`.
+        let steps = mean / unit;
+        let centre = steps + (-(-steps).exp_m1()).ln();
+        Self {
+            direction: direction.clone(),
+            hold: Hold::InProportion { stiffness, unit },
+            line: Line::Whole { centre, scale: 1.0, reach: [centre; 2] },
+            resolution,
+        }
+    }
+
+    /// See [`JointPoint::line_over_a_sum`].
+    pub(crate) fn over_a_sum<P: SearchPoint>(
+        point: &P,
+        direction: &Array1<f64>,
+        stiffness: f64,
+        guess: [f64; 2],
+    ) -> Result<Self, CustomFamilyError> {
+        // The error is read off the sum over every second place. The sum over all of them has at most
+        // about its square, which is what the data resolve.
+        let resolution =
+            gam_solve::rho_optimizer::criterion_statistical_resolution(point.observations())
+                .ok_or_else(|| {
+                    CustomFamilyError::trial_point("an average over no observations".to_string())
+                })?
+                .sqrt();
+        let first = Self::around(direction, stiffness, guess, resolution)
+            .average(point, None, EvalMode::ValueOnly)?;
+        let sizes: Vec<[f64; 2]> = first
+            .fits
+            .iter()
+            .map(|fit| {
+                let beta = flatten_state_betas(&fit.evaluation.inner.block_states, point.specs());
+                [fit.share, direction.dot(&beta)]
+            })
+            .collect();
+        let mean: f64 = sizes.iter().map(|[share, size]| share * size).sum();
+        let square: f64 = sizes.iter().map(|[share, size]| share * (size - mean).powi(2)).sum();
+        let spread = square.sqrt();
+        let line = Self::around(direction, stiffness, [mean, spread], resolution);
+        log::debug!("[average over {}] it is {mean:.3e} ± {spread:.3e}", line.hold.over());
+        Ok(line)
     }
 
     /// The line through the solution with the most mass at `point` and the second one, with that
@@ -229,13 +335,10 @@ impl ModeLine {
         starts: &[Option<&ConstrainedWarmStart>],
     ) -> Result<Option<(Self, ConstrainedWarmStart)>, CustomFamilyError> {
         let joint = point.options().joint_penalties.as_deref();
-        let has_a_volume = joint.is_some_and(|joint| joint.volume().is_some());
         let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(
             point.observations(),
         );
-        let Some(resolution) =
-            resolution.filter(|_| point.may_have_several_modes() && !has_a_volume)
-        else {
+        let Some(resolution) = resolution.filter(|_| point.may_have_several_modes()) else {
             return Ok(None);
         };
         let line = |first: &OuterObjectiveEvalResult, second: &BlockwiseInnerResult| {
@@ -289,7 +392,7 @@ impl ModeLine {
         if !has_mass && !second.inner.objective.resolvably_below(&first.inner.objective) {
             return Ok(None);
         }
-        let Some(line) = line(first, &second.inner)? else {
+        let Some((line, way)) = line(first, &second.inner)? else {
             return Ok(None);
         };
         log::info!(
@@ -298,7 +401,7 @@ impl ModeLine {
             point.rho(),
         );
         let start = constrained_warm_start_from_inner(point.rho(), &first.inner);
-        Ok(Some((line.settled(point, &start)?, start)))
+        Ok(Some((line.settled(&way, point, &start)?, start)))
     }
 }
 
