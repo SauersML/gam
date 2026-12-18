@@ -834,7 +834,7 @@ pub(crate) fn finalize_survival_location_scale_fit(
             })
         })
         .transpose()?;
-    survival_fit_from_parts(SurvivalLocationScaleFitResultParts {
+    let mut finalized = survival_fit_from_parts(SurvivalLocationScaleFitResultParts {
         training_sample_size: fit.training_sample_size(),
         log_lambdas: fit.log_lambdas.clone(),
         beta_time,
@@ -880,7 +880,12 @@ pub(crate) fn finalize_survival_location_scale_fit(
             .inference
             .as_ref()
             .and_then(|inference| inference.weighted_gram.clone()),
-    })
+    })?;
+    let (kept, from) = (&mut finalized.artifacts, &fit.artifacts);
+    kept.jeffreys_arming_evidence = from.jeffreys_arming_evidence.clone();
+    kept.jeffreys_span = from.jeffreys_span.clone();
+    kept.curvature_beside_penalties = from.curvature_beside_penalties.clone();
+    Ok(finalized)
 }
 
 pub(crate) fn validatewiggle_block(

@@ -451,8 +451,8 @@ fn sample_approximation(
 
 /// Draws of a location-scale model that is no survival model from its own likelihood.
 ///
-/// Two kinds of fit stay with the approximation. One armed its Jeffreys prior, a term the density
-/// does not have. The other holds joint expectiles, whose Gaussian likelihood is only a working one.
+/// A fit of joint expectiles stays with the approximation: its Gaussian likelihood is only a working
+/// one.
 fn sample_location_scale(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -461,9 +461,7 @@ fn sample_location_scale(
     cfg: &SamplingConfig,
 ) -> Result<PosteriorSamples, String> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    if *model.estimator() != FittedEstimator::Likelihood
-        || fit.artifacts.jeffreys_arming_evidence.is_some()
-    {
+    if *model.estimator() != FittedEstimator::Likelihood {
         return sample_approximation(model, cfg, "location-scale posterior");
     }
     saved_cone(model, &fit).map_err(|reason| format!("location-scale posterior: {reason}"))?;
@@ -515,8 +513,7 @@ fn saved_rows<'a>(
     })
 }
 
-/// Draws of a location-scale survival model from its own likelihood. A fit that armed its Jeffreys
-/// prior stays with the approximation, since the density has no such term.
+/// Draws of a location-scale survival model from its own likelihood.
 fn sample_survival_location_scale(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -526,9 +523,6 @@ fn sample_survival_location_scale(
 ) -> Result<PosteriorSamples, String> {
     const CONTEXT: &str = "location-scale survival posterior";
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    if fit.artifacts.jeffreys_arming_evidence.is_some() {
-        return sample_approximation(model, cfg, CONTEXT);
-    }
     saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
     let posterior = survival_location_scale_posterior(model, data, col_map, training_headers)
         .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
@@ -550,8 +544,7 @@ fn survival_location_scale_posterior(
     SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
 }
 
-/// Draws of a latent survival model from its own likelihood. A fit that armed its Jeffreys prior
-/// stays with the approximation, since the density has no such term.
+/// Draws of a latent survival model from its own likelihood.
 fn sample_latent_survival(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -561,9 +554,6 @@ fn sample_latent_survival(
 ) -> Result<PosteriorSamples, String> {
     const CONTEXT: &str = "latent survival posterior";
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    if fit.artifacts.jeffreys_arming_evidence.is_some() {
-        return sample_approximation(model, cfg, CONTEXT);
-    }
     saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
     let rows = saved_survival_rows(model, data, col_map, training_headers)?;
     let events = saved_event_codes(model, data, col_map, 1)?;

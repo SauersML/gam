@@ -8,9 +8,9 @@ use ndarray::{Array1, Array2};
 /// The log prior `−½ (β − a)ᵀ P (β − a)` of the saved coefficients `β = Tθ + a`.
 ///
 /// On the active coordinates `θ` its precision is what the saved penalized Hessian has beyond the
-/// curvature of the likelihood. A fit saves both in the same coordinates and units, so neither the
-/// penalties nor their strengths are needed here. `P` is that precision on the range of `T`, where
-/// every coefficient vector of the fit lies.
+/// curvature of the likelihood and what the fit says came from elsewhere. It saves them all in the
+/// same coordinates and units, so neither the penalties nor their strengths are needed here. `P` is
+/// that precision on the range of `T`, where every coefficient vector of the fit lies.
 pub(crate) struct SavedPrior {
     precision: Array2<f64>,
     center: Array1<f64>,
@@ -32,8 +32,10 @@ impl SavedPrior {
         gauge.validate()?;
         let map = &gauge.t_full;
         let active = map.ncols();
+        let beside = fit.artifacts.curvature_beside_penalties.as_ref();
         if hessian.dim() != (active, active)
             || likelihood.dim() != (active, active)
+            || beside.is_some_and(|beside| beside.dim() != (active, active))
             || fit.beta.len() != map.nrows()
         {
             return Err(format!(
@@ -51,7 +53,11 @@ impl SavedPrior {
             .cholesky(Side::Lower)
             .map_err(|error| format!("the map to the saved coefficients loses some: {error}"))?
             .solve_mat(&map.t().to_owned());
-        let precision = to_active.t().dot(&(hessian - likelihood)).dot(&to_active);
+        let mut penalty = hessian - likelihood;
+        if let Some(beside) = beside {
+            penalty -= beside;
+        }
+        let precision = to_active.t().dot(&penalty).dot(&to_active);
         Ok(Self {
             precision: (&precision + &precision.t()) / 2.0,
             center: gauge.affine_shift.clone(),

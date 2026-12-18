@@ -227,6 +227,62 @@ impl JeffreysInformation {
     }
 }
 
+/// The Jeffreys prior of a finished fit at any coefficients, for a sampler of its posterior.
+pub struct FittedJeffreysPrior {
+    /// The blocks of the saved coefficients. A family reads their designs.
+    specs: Vec<ParameterBlockSpec>,
+    /// `Z_J` in the saved coefficients, `None` for a fit that did not arm the prior.
+    span: Option<Array2<f64>>,
+}
+
+impl FittedJeffreysPrior {
+    /// `designs` are those of the fit's blocks, with the columns of the saved coefficients.
+    pub fn of_fit(
+        fit: &gam_solve::model_types::UnifiedFitResult,
+        designs: Vec<DesignMatrix>,
+    ) -> Result<Self, String> {
+        let span = match (&fit.artifacts.jeffreys_arming_evidence, &fit.artifacts.jeffreys_span) {
+            (None, _) => None,
+            (Some(_), Some(span)) => Some(match &fit.geometry {
+                Some(geometry) => geometry.coefficient_gauge.t_full.dot(span),
+                None => span.clone(),
+            }),
+            (Some(_), None) => {
+                return Err("the fit did not save the span of its Jeffreys prior; refit".to_string());
+            }
+        };
+        let block = |design| ParameterBlockSpec { design, ..ParameterBlockSpec::defaults() };
+        Ok(Self { specs: designs.into_iter().map(block).collect(), span })
+    }
+
+    /// `ℓ + Φ` and its slopes at `states`, from those of the log likelihood `ℓ`.
+    pub fn add_to<F: CustomFamily + Sync>(
+        &self,
+        family: &F,
+        states: &[ParameterBlockState],
+        (value, slopes): (f64, Array1<f64>),
+    ) -> Result<(f64, Array1<f64>), CustomFamilyError> {
+        let Some(span) = &self.span else {
+            return Ok((value, slopes));
+        };
+        if !family.joint_jeffreys_term_required() {
+            return Err(CustomFamilyError::trial_point(
+                "the family was built without the Jeffreys prior of its fit",
+            ));
+        }
+        let information = JeffreysInformation::at(family, states, &self.specs, span)?
+            .ok_or_else(|| CustomFamilyError::trial_point("the family states no information"))?;
+        let value = value + information.value().phi;
+        if !information.is_active() {
+            return Ok((value, slopes));
+        }
+        let basis = information.plan.ambient_eigenbasis().view();
+        let rows = jeffreys_first_rotated_rows(family, states, &self.specs, basis, None)?;
+        let score = information.plan.score_from_rotated_rows(&rows)?;
+        Ok((value, slopes + score * information.strength))
+    }
+}
+
 /// The part of `−∇²Φ` that reads the information's second derivatives, from the spectrum of the
 /// value.
 ///

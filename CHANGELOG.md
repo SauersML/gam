@@ -43,6 +43,9 @@
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
   posterior, as in every other fit with a curved mean, and the prior counts in it.
+- **Draws of a separated fit with a noise formula, or of a location-scale or latent survival fit, follow its
+  exact posterior.** Such a fit has the Jeffreys prior. The first and the last fell back to a normal law. The
+  location-scale survival fit did not even say that it has that prior, and its draws left it out.
 - **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
   the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
 - **Draws of a survival model with late entry and few events reach a baseline that hardly rises.** The

@@ -1367,6 +1367,15 @@ pub struct FitArtifacts {
     /// `None` where it did not. Saved, so a model says which objective its coefficients are the
     /// mode of, and why.
     pub jeffreys_arming_evidence: Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
+    /// The directions on which that prior reads the information, as columns in the active frame of
+    /// the penalized Hessian. A sampler needs them: `Φ` moves with the coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jeffreys_span: Option<Array2<f64>>,
+    /// The part of a custom family's penalized Hessian that comes neither from its likelihood nor
+    /// from a penalty: `−∇²Φ` of that prior, and what a constrained fit added across its binding
+    /// rows. In that Hessian's active frame, `None` where there is neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curvature_beside_penalties: Option<Array2<f64>>,
     /// The evidence on which that lifecycle arms: this unarmed, unconstrained mode has a singular
     /// penalized information on the directions that no smoothing parameter reaches, so its Laplace
     /// posterior is improper (#3164). Only the lifecycle reads it, and it is not saved.
@@ -1514,6 +1523,11 @@ impl std::fmt::Debug for FitArtifacts {
                 &self.coefficient_mode_selection,
             )
             .field("jeffreys_arming_evidence", &self.jeffreys_arming_evidence)
+            .field("jeffreys_span", &self.jeffreys_span.as_ref().map(|span| span.dim()))
+            .field(
+                "curvature_beside_penalties",
+                &self.curvature_beside_penalties.as_ref().map(|curvature| curvature.dim()),
+            )
             .field("criterion_correction_trace", &self.criterion_correction_trace)
             .field(
                 "improper_penalty_null_posterior",
