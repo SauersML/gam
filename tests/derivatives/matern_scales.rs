@@ -16,8 +16,8 @@
 
 use gam::terms::basis::{
     AnisoBasisPsiDerivatives, BasisBuildResult, CenterStrategy, MaternBasisSpec,
-    MaternLengthScale, MaternNu, build_matern_basis_log_kappa_aniso_derivatives,
-    build_matern_basis,
+    MaternLengthScale, MaternNu, PsiDerivative, build_matern_basis,
+    build_matern_basis_log_kappa_aniso_derivatives,
 };
 use ndarray::{Array2, array};
 
@@ -82,11 +82,15 @@ fn largest(m: &Array2<f64>) -> f64 {
 /// `4/h²`.
 fn check_design(order: i32, h: f64) {
     let fixture = Fixture::new();
-    let analytic = fixture.analytic();
-    let analytic = if order == 1 { analytic.design_first } else { analytic.design_second_diag };
-    assert_eq!(analytic.len(), 3, "one dense derivative per axis on this small fixture");
+    let analytic = fixture.analytic().implicit_operator.expect("the derivatives of the design");
+    assert_eq!(analytic.n_axes(), 3, "one coordinate per axis");
     let center = fixture.moved(0, 0.0).design.to_dense();
-    for (axis, exact) in analytic.iter().enumerate() {
+    for axis in 0..3 {
+        let which = match order {
+            1 => PsiDerivative::First(axis),
+            _ => PsiDerivative::Second(axis, axis),
+        };
+        let exact = &analytic.matrix(which).expect("a derivative of the design");
         let difference = |h: f64| {
             let plus = fixture.moved(axis, h).design.to_dense();
             let minus = fixture.moved(axis, -h).design.to_dense();

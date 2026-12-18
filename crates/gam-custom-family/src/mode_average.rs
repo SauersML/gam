@@ -437,7 +437,7 @@ impl OuterCriterion<'_> {
         starts: &[Option<&ConstrainedWarmStart>],
     ) -> Result<Option<(ModeLine, ConstrainedWarmStart)>, CustomFamilyError> {
         let Some(resolution) = gam_solve::rho_optimizer::criterion_statistical_resolution(
-            criterion_observation_count(self.specs),
+            family.observation_count(self.specs),
         ) else {
             return Ok(None);
         };

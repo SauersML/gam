@@ -25,6 +25,10 @@ jeffreys_information_forms!(LatentBinaryFamily, third);
 /// another crate cannot be implemented for every [`LatentRowFamily`] at once.
 macro_rules! latent_family_hooks {
     () => {
+        fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+            self.weights.sum()
+        }
+
         // The self-limiting Jeffreys/Firth curvature bounds a direction the data do
         // not, but it is armed only when the unarmed fit proves it is needed (#979).
         fn joint_jeffreys_term_required(&self) -> bool {
