@@ -1069,7 +1069,7 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
+        AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FitResult, FormulaFitResult,
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
         criterion_bounds, excess_scale, fit_criterion_bounds, fit_once, joint_refinement_prefix,
