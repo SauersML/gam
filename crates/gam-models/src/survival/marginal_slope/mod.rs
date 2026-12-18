@@ -148,6 +148,7 @@ pub(crate) mod slope_geometry;
 mod spec;
 pub(crate) mod timepoint_exact;
 mod timewiggle_geometry;
+mod total_rise;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
