@@ -16,10 +16,11 @@ fn curve(fit: &StandardFitResult, rows: Range<usize>) -> Vec<f64> {
     fitted.iter().map(|value| value - mean).collect()
 }
 
-/// The degrees of freedom of each smooth.
+/// The degrees of freedom of each smooth. The summary names the levels' constants before them.
 fn spent(fit: &StandardFitResult) -> Vec<f64> {
     let rows = smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default());
-    rows.iter().map(|row| row.edf).collect()
+    let constants = fit.design.random_effect_ranges.len();
+    rows[constants..].iter().map(|row| row.edf).collect()
 }
 
 /// A line, a fast wave and nothing want strengths of their own. The rows of another level say no
