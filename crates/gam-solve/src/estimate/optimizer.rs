@@ -286,19 +286,12 @@ pub(crate) fn optimize_external_design_with_specs(
     } else {
         (false, None)
     };
-    let railed: Vec<usize> = outer
+    let mut railed = outer
         .criterion_certificate
-        .iter()
-        .flat_map(|certificate| {
-            let rails = certificate.stationarity.rails().iter();
-            certificate
-                .lambdas_railed
-                .iter()
-                .copied()
-                .chain(rails.map(|rail| rail.index))
-        })
-        .filter(|&index| index < k)
-        .collect();
+        .as_ref()
+        .map(|certificate| certificate.coordinates_at_a_rail())
+        .unwrap_or_default();
+    railed.retain(|&index| index < k);
     let fit = AcceptedFit {
         state: &state,
         config: &cfg,

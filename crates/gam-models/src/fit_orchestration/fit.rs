@@ -1664,8 +1664,7 @@ fn survival_unified_fit_result(
         (None, _) => Some(Err(absence)),
         (Some(_), None) => None,
         (Some(hessian), Some(certificate)) => {
-            let mut excluded = certificate.lambdas_railed.clone();
-            excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
+            let excluded = certificate.coordinates_at_a_rail();
             let corrected = gam_custom_family::smoothing_corrected(
                 &geometry,
                 &covariance_conditional,

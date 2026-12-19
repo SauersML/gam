@@ -668,6 +668,13 @@ impl OuterCriterionCertificate {
             && self.stationarity.projected_norm() <= self.stationarity.bound()
     }
 
+    /// The coordinates without a finite variance (#2337 Thm 2.3): those at a bound of the box, and
+    /// those certified on a rail by the law of their tail.
+    pub fn coordinates_at_a_rail(&self) -> Vec<usize> {
+        let certified = self.stationarity.rails().iter().map(|rail| rail.index);
+        self.lambdas_railed.iter().copied().chain(certified).collect()
+    }
+
     /// The raw PSD verdict, `None` when no curvature question was answered.
     /// Ask [`Self::curvature`] directly to learn WHY there is no verdict.
     pub fn hessian_psd(&self) -> Option<bool> {
