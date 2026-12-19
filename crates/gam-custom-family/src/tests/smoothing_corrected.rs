@@ -144,18 +144,19 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
 }
 
 /// The variance about `mode` of one coefficient with data `G` and `r`, a ridge of fixed strength
-/// `f` and one whose strength `λ` is averaged over. With `u = G/(G + f + λ)` uniform, the
+/// `f` and one whose strength `λ` is averaged over. `λ^(−1/2)` is half-Cauchy with the median
+/// `(G + f)^(−1/2)`, so `u = G/(G + f + λ)` is `G/(G + f)·sin²φ` with `φ` uniform on `(0, π/2)`. The
 /// coefficient has mean `ur/G` and variance `u/G` under the weight `√(1 − u)·exp(ur²/2G)`.
 fn variance_by_integral(gram: f64, response: f64, fixed: f64, mode: f64) -> f64 {
-    // Simpson's rule in `t` with `u = 1 − t²`, where the weight is smooth.
-    let start = (fixed / (gram + fixed)).sqrt();
+    // Simpson's rule in `φ`.
     let steps = 2000;
     let (mut mass, mut square) = (0.0, 0.0);
     for step in 0..=steps {
-        let t = start + (1.0 - start) * f64::from(step) / f64::from(steps);
-        let u = 1.0 - t * t;
+        let angle = std::f64::consts::FRAC_PI_2 * f64::from(step) / f64::from(steps);
+        let u = gram / (gram + fixed) * angle.sin().powi(2);
         let share = if step == 0 || step == steps { 1.0 } else { 2.0 + 2.0 * f64::from(step % 2) };
-        let weight = share * t * t * (u * response * response / (2.0 * gram)).exp();
+        let weight =
+            share * (1.0 - u).max(0.0).sqrt() * (u * response * response / (2.0 * gram)).exp();
         mass += weight;
         square += weight * (u / gram + (u * response / gram - mode).powi(2));
     }

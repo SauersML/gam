@@ -447,7 +447,9 @@ fn one_strength_gets_its_average() {
         assert_close(&root.dot(&root.t()), &law, 1e-8);
         let (root, moved) = correction.root_and_shift(&inverse_root);
         assert_close(&(root.dot(&root.t()) + shift.dot(&shift.t())), &law, 1e-8);
-        assert_close(&moved.insert_axis(Axis(1)), &shift.to_owned(), 1e-8);
+        for ((moved, want), variance) in moved.iter().zip(&average.shift).zip(law.diag()) {
+            assert!((moved - want).abs() <= 1e-8 * variance.sqrt(), "{moved} is not {want}");
+        }
     }
     assert!(narrowed > 0, "no strength narrowed a direction");
 }

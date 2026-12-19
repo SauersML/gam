@@ -1410,8 +1410,8 @@ mod tests {
     }
 
     /// The draws take on a variance that was added to the published covariance, as that of a
-    /// marginal slope's estimated score law is (#2484). Three times the covariance on top of it
-    /// doubles the spread.
+    /// marginal slope's estimated score law is (#2484). Three times the covariance of the law they
+    /// are drawn from on top of it doubles the spread.
     #[test]
     fn draws_carry_a_variance_added_to_the_published_covariance() {
         let rows: Vec<[f64; 2]> = (0..40)
@@ -1423,8 +1423,9 @@ mod tests {
         let (model, data) = location_scale_model("y ~ x", &rows);
         let mut payload = model.payload().clone();
         let fit = payload.fit_result.as_mut().expect("a fitted state");
-        let published = fit.beta_covariance_corrected().or(fit.beta_covariance());
-        let added = published.expect("a covariance") * 3.0;
+        let law = fit.posterior_moments(InferenceCovarianceMode::SmoothingCorrected);
+        let (_, covariance) = law.expect("a centre").expect("a covariance");
+        let added = covariance.as_ref() * 3.0;
         fit.add_coefficient_covariance_correction(&added).expect("a covariance");
         let [plain, widened] = [model, SavedModel::from_payload(payload)]
             .map(|model| draws_of(&model, &data, 500).posterior_std);
