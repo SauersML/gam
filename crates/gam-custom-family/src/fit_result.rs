@@ -133,8 +133,7 @@ fn certified_smoothing_correction(
         ));
     }
     // A coordinate on a rail has no finite variance (#2337).
-    let mut excluded = certificate.lambdas_railed.clone();
-    excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
+    let excluded = certificate.coordinates_at_a_rail();
     let no_gradient = Array1::<f64>::zeros(0);
     let (strengths, penalties) =
         crate::covariance::strengths_with_penalties(specs, &inner.penalties, strength_of, rho)?;
