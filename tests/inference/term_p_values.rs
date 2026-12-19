@@ -282,9 +282,9 @@ impl Response {
     /// The p-values of each term without an effect are uniform, and those of all of them reject as
     /// often as they should together.
     ///
-    /// A refused fit is a fault of gam's, and each is printed. Up to `refused` of the `fits` do not
-    /// end the test, so that the p-values of the others are still looked at.
-    fn assert_no_effect_is_uniform(&self, fits: u64, refused: usize) {
+    /// A refused fit is a fault of gam's. Each is printed, and the p-values of the others are
+    /// looked at before the test fails for it.
+    fn assert_no_effect_is_uniform(&self, fits: u64) {
         let family = self.family;
         let (found, refusals): (Vec<_>, Vec<_>) =
             replicate(fits, |rep| self.p_values(rep, 0.0)).into_iter().partition(Result::is_ok);
@@ -293,7 +293,6 @@ impl Response {
         for error in refusals.iter().filter_map(|fit| fit.as_ref().err()) {
             println!("refused, {family}, noise {noise}, {error}");
         }
-        assert!(refusals.len() <= refused, "{family}, noise {noise}: too many fits are refused");
         let found: Vec<Vec<(&str, f64)>> = found.into_iter().flatten().collect();
         let term = |index: usize| -> Vec<f64> { found.iter().map(|fit| fit[index].1).collect() };
         assert_found(&format!("{family}, s(x1)"), &term(0));
@@ -318,6 +317,7 @@ impl Response {
                 "{family}, all terms: rejects {rate:.4} at level {alpha}, allowed ± {band:.4}"
             );
         }
+        assert!(refusals.is_empty(), "{family}, noise {noise}: fits are refused");
     }
 
     fn assert_an_effect_is_found(&self) {
@@ -349,30 +349,30 @@ const GAUSSIAN_WITH_NOISE_FORMULA: Response = Response {
 
 #[test]
 fn gaussian_terms_without_effect_have_uniform_p_values() {
-    GAUSSIAN.assert_no_effect_is_uniform(600, 0);
+    GAUSSIAN.assert_no_effect_is_uniform(600);
 }
 
 #[test]
 fn binomial_terms_without_effect_have_uniform_p_values() {
-    BINOMIAL.assert_no_effect_is_uniform(300, 0);
+    BINOMIAL.assert_no_effect_is_uniform(300);
 }
 
 #[test]
 fn poisson_terms_without_effect_have_uniform_p_values() {
-    POISSON.assert_no_effect_is_uniform(300, 0);
+    POISSON.assert_no_effect_is_uniform(300);
 }
 
 /// The observed curvature of mean and log σ need not be a covariance without its penalties; the
 /// expected information always is one.
 #[test]
 fn terms_of_mean_and_noise_without_effect_have_uniform_p_values() {
-    GAUSSIAN_WITH_NOISE_FORMULA.assert_no_effect_is_uniform(300, 0);
+    GAUSSIAN_WITH_NOISE_FORMULA.assert_no_effect_is_uniform(300);
 }
 
 #[test]
 fn gamma_terms_without_effect_have_uniform_p_values() {
     let draw = |f: f64, _: f64, rng: &mut StdRng| gamma(3.0, (1.0 + 0.5 * f).exp(), rng);
-    Response { family: "gamma", noise: None, draw }.assert_no_effect_is_uniform(150, 7);
+    Response { family: "gamma", noise: None, draw }.assert_no_effect_is_uniform(150);
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn negative_binomial_terms_without_effect_have_uniform_p_values() {
         let rate = gamma(2.0, (1.0 + 0.5 * f).exp(), rng);
         poisson(rate.max(1e-12), rng)
     };
-    Response { family: "negative-binomial", noise: None, draw }.assert_no_effect_is_uniform(100, 5);
+    Response { family: "negative-binomial", noise: None, draw }.assert_no_effect_is_uniform(100);
 }
 
 /// Dispersion 1 and power 1.5: a Poisson number of jumps, each Gamma of shape 1.
@@ -392,7 +392,7 @@ fn tweedie_terms_without_effect_have_uniform_p_values() {
         let jumps = poisson(2.0 * root, rng);
         if jumps > 0.0 { gamma(jumps, 0.5 * root * jumps, rng) } else { 0.0 }
     };
-    Response { family: "tweedie(p=1.5)", noise: None, draw }.assert_no_effect_is_uniform(150, 7);
+    Response { family: "tweedie(p=1.5)", noise: None, draw }.assert_no_effect_is_uniform(150);
 }
 
 #[test]
@@ -402,7 +402,7 @@ fn beta_terms_without_effect_have_uniform_p_values() {
         let y = Beta::new(10.0 * mean, 10.0 * (1.0 - mean)).expect("beta").sample(rng);
         y.clamp(1e-6, 1.0 - 1e-6)
     };
-    Response { family: "beta", noise: None, draw }.assert_no_effect_is_uniform(100, 5);
+    Response { family: "beta", noise: None, draw }.assert_no_effect_is_uniform(100);
 }
 
 #[test]
