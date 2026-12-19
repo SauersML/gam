@@ -176,9 +176,12 @@ def test_a_factor_takes_no_row_out_of_the_table():
         summary = gamfit.fit(rows, f"y ~ {terms}").summary()
         return {row["name"]: row for row in summary.smooth_terms}
 
-    expected = table("s(x) + group(g)")
-    assert set(expected) == {"g", "s(x)"} and expected["s(x)"]["p_value"] < 1e-6
-    for terms in ("factor(g) + s(x)", "g + s(x)", "s(x) + factor(g)", "factor(code) + s(x)"):
+    # Beside `group(g)` the statistic of `s(x)` is another one: its test keeps the prior of a
+    # random effect and projects a fixed factor out.
+    drawn, expected = table("s(x) + group(g)"), table("s(x) + factor(g)")
+    for rows_of in (drawn, expected):
+        assert set(rows_of) == {"g", "s(x)"} and rows_of["s(x)"]["p_value"] < 1e-6
+    for terms in ("factor(g) + s(x)", "g + s(x)", "factor(code) + s(x)"):
         found = table(terms)
         for name in ("s(x)",) if "code" in terms else ("s(x)", "g"):
             assert found[name].keys() == expected[name].keys(), terms
