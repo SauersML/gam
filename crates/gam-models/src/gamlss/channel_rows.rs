@@ -426,7 +426,7 @@ fn finite(row: usize, value: f64) -> Result<f64, GamlssError> {
 /// The terms of `rows`, all of them finite.
 fn finite_rows<const K: usize, const F: usize, const P: usize>(
     rows: Range<usize>,
-    row_terms: &(impl Fn(usize) -> Result<RowTerms<K, F, P>, String> + Sync),
+    row_terms: &(dyn Fn(usize) -> Result<RowTerms<K, F, P>, String> + Sync),
 ) -> Result<Vec<RowTerms<K, F, P>>, String> {
     rows.into_par_iter()
         .map(|row| {
@@ -471,7 +471,7 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
     channels: &Channels,
     motions: &[&Motion],
     pairs: [(usize, usize); P],
-    row_terms: impl Fn(usize) -> Result<RowTerms<K, F, P>, String> + Sync,
+    row_terms: &(dyn Fn(usize) -> Result<RowTerms<K, F, P>, String> + Sync),
 ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
     let n = channels.designs[0].matrix().nrows();
     let total = channels.coefficient_count();
@@ -481,7 +481,7 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
     let mut half = Array2::<f64>::zeros((total, total));
     for start in (0..n).step_by(chunk) {
         let rows = start..(start + chunk).min(n);
-        let terms = finite_rows(rows.clone(), &row_terms)?;
+        let terms = finite_rows(rows.clone(), row_terms)?;
         values.extend(terms.iter().map(|row| row.value));
         let mut factors: Vec<Vec<Option<CowArray<'_, f64, Ix2>>>> = Vec::with_capacity(F);
         factors.push(channels.design_rows(&rows).into_iter().map(Some).collect());
@@ -666,7 +666,7 @@ pub(crate) fn second_order<const K: usize, R: ChannelRow<K> + Sync>(
     rows: &[R],
 ) -> Result<ExactNewtonJointPsiSecondOrderTerms, String> {
     let (objective_psi_psi, score_psi_psi, hessian_psi_psi) =
-        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, |i| {
+        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, &|i| {
             let row = &rows[i];
             let (gradient, hessian) = row.gradient_hessian();
             let [z_a, z_b, z_ab] = [a, b, ab].map(|motion| channels.at(&motion.values, i));
@@ -709,7 +709,7 @@ pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K> + Sync>(
 ) -> Result<Array2<f64>, String> {
     let w = channels.along(u)?;
     let moved = a.along(channels, u);
-    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
+    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], &|i| {
         let row = &rows[i];
         let w_i = channels.at(&w, i);
         Ok(RowTerms::<K, 2, 2> {
@@ -737,7 +737,7 @@ pub(crate) fn hessian_second_drift<const K: usize, R: ChannelRow<K> + Sync>(
 ) -> Result<Array2<f64>, String> {
     let (along_u, along_v) = (channels.along(u)?, channels.along(v)?);
     let (moved_u, moved_v) = (a.along(channels, u), a.along(channels, v));
-    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
+    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], &|i| {
         let row = &rows[i];
         let [z, w_u, w_v, m_u, m_v] =
             [&a.values, &along_u, &along_v, &moved_u, &moved_v].map(|values| channels.at(values, i));
@@ -769,7 +769,7 @@ pub(crate) fn second_order_drift<const K: usize, R: ChannelRow<K> + Sync>(
     let moved_b = b.along(channels, u);
     let moved_ab = ab.along(channels, u);
     let (_, _, hessian) =
-        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, |i| {
+        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, &|i| {
             let row = &rows[i];
             let [w, z_a, z_b, z_ab] =
                 [&w, &a.values, &b.values, &ab.values].map(|values| channels.at(values, i));
@@ -803,7 +803,7 @@ impl Channels {
         &self,
         row: impl Fn(usize) -> Result<(f64, [f64; K], [[f64; K]; K]), String> + Sync,
     ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        assemble(self, &[], [FIXED_PAIR], |i| {
+        assemble(self, &[], [FIXED_PAIR], &|i| {
             let (value, gradient, hessian) = row(i)?;
             Ok(RowTerms::<K, 1, 1> { value, score: [gradient], curvature: [hessian] })
         })
@@ -909,7 +909,7 @@ impl Channels {
     fn congruence<const K: usize, R: RowLoss<K>>(
         &self,
         directions: i32,
-        weights: impl Fn(usize) -> Result<[[f64; K]; K], String> + Sync,
+        weights: &(dyn Fn(usize) -> Result<[[f64; K]; K], String> + Sync),
     ) -> Result<RowCoeffOperator, String> {
         let pairs = self.channel_pairs::<K, R>(directions);
         let used = pairs.iter().map(|&(_, d)| d + 1).max().unwrap_or(0);
@@ -952,7 +952,7 @@ impl Channels {
         rows: &[R],
     ) -> Result<RowCoeffOperator, String> {
         let moved = along.iter().map(|u| self.along(u)).collect::<Result<Vec<_>, _>>()?;
-        self.congruence::<K, R>(along.len() as i32, |i| {
+        self.congruence::<K, R>(along.len() as i32, &|i| {
             let steps: SmallVec<[[f64; K]; 3]> =
                 moved.iter().map(|parts| self.at(parts, i)).collect();
             rows[i].curvature(&steps.iter().collect::<SmallVec<[&[f64; K]; 3]>>())
@@ -1194,7 +1194,7 @@ impl Channels {
         rows: &[R],
     ) -> Result<RowCoeffOperator, String> {
         let pairs = self.primary_pairs::<K, R>(2);
-        self.congruence::<K, R>(2, |i| rows[i].curvature_against(&grams[i], &pairs))
+        self.congruence::<K, R>(2, &|i| rows[i].curvature_against(&grams[i], &pairs))
     }
 
     /// The slope of `tr(W H)` in the coefficients, for a fixed symmetric `W`.
