@@ -262,6 +262,7 @@ impl AnchoredRowKernel {
     }
 }
 
+#[derive(Clone)]
 pub struct BernoulliMarginalSlopePredictor {
     pub beta_marginal: Array1<f64>,
     pub beta_slope: Array1<f64>,
