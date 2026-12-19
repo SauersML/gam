@@ -129,10 +129,6 @@ impl<'a> RemlState<'a> {
         *self.skewed_directions.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = to;
     }
 
-    pub(crate) fn skewed_directions_deferred(&self) -> bool {
-        matches!(self.skewed_directions(), SkewedDirections::Deferred)
-    }
-
     /// Whether this fit's criterion has an integral in it.
     pub(crate) fn integrates_directions(&self) -> bool {
         self.skewed_directions().integrated().is_some()

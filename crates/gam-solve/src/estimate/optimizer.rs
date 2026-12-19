@@ -181,53 +181,40 @@ pub(crate) fn optimize_external_design_with_specs(
     let refused = |error| {
         if opts.family.is_binomial() { with_too_few_cases(error, y, w, p) } else { error }
     };
-    let mut restart: Option<Array1<f64>> = None;
-    let mut lower_face_probe = None;
-    let mut outer = loop {
-        let mut outer = match &shape {
-            Some(shape) if restart.is_none() => {
-                let start = shape.start(opts.fit.start_likelihood.as_ref());
-                let (mut outer, probe) =
-                    search.over_rho_and_shape(&mut state, shape, start).map_err(refused)?;
-                lower_face_probe = probe;
-                cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
-                state.install_shape(&cfg);
-                // What follows reads the certified derivatives in ρ at this shape.
-                outer.final_hessian = outer
-                    .final_hessian
-                    .map(|hessian| hessian.slice(s![..k, ..k]).to_owned());
-                outer.final_measurement = outer.final_measurement.map(|measured| {
-                    OuterFirstOrderMeasurement::new(
-                        measured.rho().slice(s![..k]).to_owned(),
-                        measured.value(),
-                        measured.gradient().slice(s![..k]).to_owned(),
-                    )
-                });
-                outer
-            }
-            _ => {
-                let (outer, probe) =
-                    search.over_rho(&mut state, restart.as_ref()).map_err(refused)?;
-                lower_face_probe = probe.or(lower_face_probe);
-                outer
-            }
-        };
-        // Integrated directions change the criterion, so the search goes on under it from this
-        // optimum (#1082), unless that is the optimum of the new one too (#4595). A fit that only
-        // starts another search leaves the directions to that one.
-        let rho = outer.rho.slice(s![..k]).to_owned();
-        if !(opts.fit.evidence_only || opts.fit.preliminary)
-            && shape.as_ref().is_none_or(ShapeSearch::takes_skewness_correction)
-            && certified_optimum(&outer)
-            && state.skewed_directions_deferred()
-            && let Some((_, gradient)) = state.choose_skewed_directions(&rho)?
-            && !search.stays_optimal(&mut outer, &gradient)
-        {
-            restart = Some(rho);
-            continue;
+    let (mut outer, lower_face_probe) = match &shape {
+        Some(shape) => {
+            let start = shape.start(opts.fit.start_likelihood.as_ref());
+            let (mut outer, probe) =
+                search.over_rho_and_shape(&mut state, shape, start).map_err(refused)?;
+            cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
+            state.install_shape(&cfg);
+            // What follows reads the certified derivatives in ρ at this shape.
+            outer.final_hessian = outer
+                .final_hessian
+                .map(|hessian| hessian.slice(s![..k, ..k]).to_owned());
+            outer.final_measurement = outer.final_measurement.map(|measured| {
+                OuterFirstOrderMeasurement::new(
+                    measured.rho().slice(s![..k]).to_owned(),
+                    measured.value(),
+                    measured.gradient().slice(s![..k]).to_owned(),
+                )
+            });
+            (outer, probe)
         }
-        break outer;
+        None => search.over_rho(&mut state).map_err(refused)?,
     };
+    // Integrated directions change the criterion, so the search goes on under it from this
+    // optimum (#1082), unless that is the optimum of the new one too (#4595). A fit that only
+    // starts another search leaves the directions to that one.
+    let laplace_rho = outer.rho.slice(s![..k]).to_owned();
+    if !(opts.fit.evidence_only || opts.fit.preliminary)
+        && shape.as_ref().is_none_or(ShapeSearch::takes_skewness_correction)
+        && certified_optimum(&outer)
+        && let Some((_, gradient)) = state.choose_skewed_directions(&laplace_rho)?
+        && !search.stays_optimal(&mut outer, &gradient)
+    {
+        outer = search.continued_from(&mut state, laplace_rho).map_err(refused)?;
+    }
     if !outer.rho.is_empty() && !certified_optimum(&outer) {
         return Err(refused(EstimationError::RemlDidNotConverge {
             context: "standard REML".to_string(),
