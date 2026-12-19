@@ -1163,6 +1163,25 @@ impl FeatureProgram {
             second,
         )
     }
+
+    fn fifth(
+        &self,
+        first: &FeatureVector<f64>,
+        second: &FeatureVector<f64>,
+        third: &FeatureVector<f64>,
+    ) -> FeatureMatrix<f64> {
+        rigid_feature_frame_fifth_contracted(
+            &self.features,
+            self.w,
+            self.w_entry,
+            self.d,
+            self.probit_scale,
+            self.follow_up_varying,
+            first,
+            second,
+            third,
+        )
+    }
 }
 
 fn feature_dot(left: &FeatureVector<f64>, right: &FeatureVector<f64>) -> f64 {
@@ -1182,6 +1201,16 @@ pub(crate) trait DirectionalScalar<const D: usize>: AnchorScalar {
         hessian: &FeatureMatrix<f64>,
         program: &FeatureProgram,
     ) -> (FeatureVector<Self>, FeatureMatrix<Self>);
+    /// The anchor `α(q, r)` from its expansion to second order, `lifted`, made exact along all
+    /// `D` directions. Through two directions the expansion is exact already.
+    fn settle_anchor(
+        lifted: Self,
+        _q: Self,
+        _drive: &[Self],
+        _log_weights: &[f64],
+    ) -> Result<Self, String> {
+        Ok(lifted)
+    }
 }
 
 impl DirectionalScalar<1> for Rate {
@@ -1261,6 +1290,159 @@ impl DirectionalScalar<2> for Rate<Rate> {
                 })
             }),
         )
+    }
+}
+
+/// Three directions: `x.v.v.t`, `x.v.t.v` and `x.t.v.v` are the rates along the first, second
+/// and third, `x.v.t.t`, `x.t.v.t` and `x.t.t.v` those along two of them, and `x.t.t.t` the rate
+/// along all three.
+type Rate3 = Rate<Rate<Rate>>;
+
+/// The eight lanes `[value, 1, 2, 12, 3, 13, 23, 123]` of a [`Rate3`].
+fn rate3(lanes: [f64; 8]) -> Rate3 {
+    let [value, l1, l2, l12, l3, l13, l23, l123] = lanes;
+    Rate {
+        v: Rate { v: Rate { v: value, t: l1 }, t: Rate { v: l2, t: l12 } },
+        t: Rate { v: Rate { v: l3, t: l13 }, t: Rate { v: l23, t: l123 } },
+    }
+}
+
+impl DirectionalScalar<3> for Rate3 {
+    fn primary(value: f64, [first, second, third]: [f64; 3]) -> Self {
+        rate3([value, first, second, 0.0, third, 0.0, 0.0, 0.0])
+    }
+    fn mixed(self) -> f64 {
+        self.t.t.t
+    }
+    /// Each lane is the sum over the partitions of its directions: a gradient entry
+    /// `∂(g ∘ f)` along `{1, 2, 3}` is `H f₁₂₃ + T[f₁, f₂₃] + T[f₂, f₁₃] + T[f₃, f₁₂] + Q[f₁, f₂, f₃]`
+    /// and the Hessian's one order higher, ending in the fifth derivative.
+    fn carry(
+        features: &FeatureVector<Self>,
+        gradient: &FeatureVector<f64>,
+        hessian: &FeatureMatrix<f64>,
+        program: &FeatureProgram,
+    ) -> (FeatureVector<Self>, FeatureMatrix<Self>) {
+        let f1 = features.map(|f| f.v.v.t);
+        let f2 = features.map(|f| f.v.t.v);
+        let f12 = features.map(|f| f.v.t.t);
+        let f3 = features.map(|f| f.t.v.v);
+        let f13 = features.map(|f| f.t.v.t);
+        let f23 = features.map(|f| f.t.t.v);
+        let f123 = features.map(|f| f.t.t.t);
+        let t1 = program.third(&f1);
+        let t2 = program.third(&f2);
+        let t3 = program.third(&f3);
+        let t12 = program.third(&f12);
+        let t13 = program.third(&f13);
+        let t23 = program.third(&f23);
+        let t123 = program.third(&f123);
+        let q12 = program.fourth(&f1, &f2);
+        let q13 = program.fourth(&f1, &f3);
+        let q23 = program.fourth(&f2, &f3);
+        let q1_23 = program.fourth(&f1, &f23);
+        let q2_13 = program.fourth(&f2, &f13);
+        let q3_12 = program.fourth(&f3, &f12);
+        let p123 = program.fifth(&f1, &f2, &f3);
+        (
+            std::array::from_fn(|a| {
+                let h = &hessian[a];
+                rate3([
+                    gradient[a],
+                    feature_dot(h, &f1),
+                    feature_dot(h, &f2),
+                    feature_dot(h, &f12) + feature_dot(&t1[a], &f2),
+                    feature_dot(h, &f3),
+                    feature_dot(h, &f13) + feature_dot(&t1[a], &f3),
+                    feature_dot(h, &f23) + feature_dot(&t2[a], &f3),
+                    feature_dot(h, &f123)
+                        + feature_dot(&t1[a], &f23)
+                        + feature_dot(&t2[a], &f13)
+                        + feature_dot(&t3[a], &f12)
+                        + feature_dot(&q12[a], &f3),
+                ])
+            }),
+            std::array::from_fn(|a| {
+                std::array::from_fn(|b| {
+                    rate3([
+                        hessian[a][b],
+                        t1[a][b],
+                        t2[a][b],
+                        t12[a][b] + q12[a][b],
+                        t3[a][b],
+                        t13[a][b] + q13[a][b],
+                        t23[a][b] + q23[a][b],
+                        t123[a][b] + q1_23[a][b] + q2_13[a][b] + q3_12[a][b] + p123[a][b],
+                    ])
+                })
+            }),
+        )
+    }
+    /// The expansion misses only the cubic part of `α`, which lies in the lane along all three
+    /// directions. There `G(α̃, q, r) = G_α · (α̃ − α)` exactly, because every other product with
+    /// that error vanishes, so one Newton step on that lane alone completes it. The lane of `G` is
+    /// read from `F′`, `F″` and `F‴`, all multiples of `φ`: no `Φ` is subtracted and the weights
+    /// are scaled by their largest, as in [`joint_anchor_formulas`].
+    fn settle_anchor(
+        lifted: Self,
+        q: Self,
+        drive: &[Self],
+        log_weights: &[f64],
+    ) -> Result<Self, String> {
+        if drive.len() != log_weights.len() {
+            return Err(format!(
+                "survival marginal-slope joint anchor has {} drives for {} log-weights",
+                drive.len(),
+                log_weights.len()
+            ));
+        }
+        let alpha = lifted.value();
+        let q0 = q.value();
+        let shift = drive
+            .iter()
+            .zip(log_weights)
+            .map(|(drive, log_weight)| {
+                let eta = alpha + drive.value();
+                log_weight - 0.5 * eta * eta
+            })
+            .fold(-0.5 * q0 * q0, f64::max);
+        // `F(x) − F(x₀)` through third order for `F(x) = Φ(−x)`: `F′ = −φ`, `F″ = xφ`,
+        // `F‴ = (1 − x²)φ`, with `φ` scaled by `e^{−shift}`.
+        let rise = |x: Self, log_weight: f64| -> (f64, f64) {
+            let x0 = x.value();
+            let density = (log_weight - shift - 0.5 * x0 * x0).exp();
+            if density == 0.0 {
+                return (0.0, 0.0);
+            }
+            let step = x - Self::real(x0);
+            let change = Self::real(-density) * step
+                + Self::real(0.5 * x0 * density) * step * step
+                + Self::real((1.0 - x0 * x0) * density / 6.0) * step * step * step;
+            (-density, change.t.t.t)
+        };
+        let mut g_alpha = 0.0;
+        let mut g_top = 0.0;
+        for (drive, log_weight) in drive.iter().zip(log_weights) {
+            let (slope, top) = rise(lifted + *drive, *log_weight);
+            g_alpha += slope;
+            g_top += top;
+        }
+        g_top -= rise(q, 0.0).1;
+        if !(g_alpha.is_finite() && g_alpha < 0.0 && g_top.is_finite()) {
+            return Err(format!(
+                "survival marginal-slope joint anchor cannot settle its third-order lane: \
+                 G_α={g_alpha:e}, G₁₂₃={g_top:e} at α={alpha}"
+            ));
+        }
+        let mut settled = lifted;
+        settled.t.t.t -= g_top / g_alpha;
+        if !settled.t.t.t.is_finite() {
+            return Err(format!(
+                "survival marginal-slope joint anchor's third-order lane is {} at α={alpha}",
+                settled.t.t.t
+            ));
+        }
+        Ok(settled)
     }
 }
 
@@ -2050,7 +2232,8 @@ pub(crate) fn per_score_row_hessian_derivative_into<const D: usize, S: Direction
             )?;
             // The anchor's own change, which every implicit derivative below is
             // differentiated through: its expansion to second order in `(q, r)`. Each
-            // direction squares to 0, so that is exact along one direction and along two.
+            // direction squares to 0, so that is exact along one direction and along two;
+            // [`DirectionalScalar::settle_anchor`] completes the third.
             let moved = |x: S| x - S::real(x.value());
             let lift = |anchor: &JointAnchorDerivatives, q: S| -> S {
                 let dq = moved(q);
@@ -2067,8 +2250,8 @@ pub(crate) fn per_score_row_hessian_derivative_into<const D: usize, S: Direction
                 }
                 S::real(anchor.alpha) + change + S::real(0.5) * bend
             };
-            let alpha0 = lift(entry, q0);
-            let alpha1 = lift(exit, q1);
+            let alpha0 = S::settle_anchor(lift(entry, q0), q0, &drive_carried[..], log_weights)?;
+            let alpha1 = S::settle_anchor(lift(exit, q1), q1, &drive_carried[..], log_weights)?;
             joint_anchor_formulas(
                 alpha0,
                 q0,
@@ -3161,9 +3344,9 @@ mod joint_latent_law_tests {
             custom_family_outer_hessian_absence(family, &BlockwiseFitOptions::default())
         };
         assert_eq!(absence(&family), None);
-        // The Jeffreys term needs one derivative more, which a slope per score doesn't have.
+        // The Jeffreys term reads one derivative more, which the rows carry along three directions.
         family.jeffreys_armed = true;
-        assert!(absence(&family).is_some());
+        assert_eq!(absence(&family), None);
     }
 
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the
@@ -3250,6 +3433,26 @@ mod joint_latent_law_tests {
             close("dH", &first(&per_score_states(&marginal, &beta)), &along(&u, &hessian), 1e-5);
             close("d2H", &exact, &along(&v, &first), 1e-5);
             close("d2H swapped", &exact, &second([&v, &u]), 1e-10);
+            // `D³_β H[u, v, w]` is the central difference of `D²_β H[u, v]` along `w`, in any order.
+            let w = Array1::from_shape_fn(beta.len(), |c| 0.06 * ((c * 3 + 2) % 5) as f64 - 0.1);
+            let third = |triple: [&Array1<f64>; 3]| {
+                family
+                    .per_score_joint_hessian_along::<3, Rate<Rate<Rate>>>(
+                        &per_score_states(&marginal, &beta),
+                        triple,
+                    )
+                    .expect("per-score d3H")
+            };
+            let second_at = |states: &[ParameterBlockState]| {
+                family
+                    .per_score_joint_hessian_along::<2, Rate<Rate>>(states, [&u, &v])
+                    .expect("per-score d2H")
+            };
+            let exact = third([&u, &v, &w]);
+            assert!(exact.iter().any(|value| value.abs() > 1e-4), "a derivative that is all zero");
+            close("d3H", &exact, &along(&w, &second_at), 1e-5);
+            close("d3H permuted", &exact, &third([&w, &u, &v]), 1e-10);
+            close("d3H permuted", &exact, &third([&v, &w, &u]), 1e-10);
         }
     }
 
@@ -3332,6 +3535,31 @@ mod joint_latent_law_tests {
                 )
                 .expect("whole second axes");
             close("whole d2H", &second, &whole(axes), &identity);
+            let v = Array1::from_shape_fn(beta.len(), |c| 0.06 * ((c * 3 + 2) % 5) as f64 - 0.1);
+            let third: Vec<_> = (0..beta.len())
+                .map(|a| {
+                    family
+                        .per_score_joint_hessian_along::<3, Rate<Rate<Rate>>>(
+                            &states,
+                            [&u, &v, &axis(a)],
+                        )
+                        .expect("per-score d3H")
+                })
+                .collect();
+            let spec = gam_problem::test_support::spec_from_dense("rows", Array2::ones((30, 1)));
+            let specs = [spec.clone(), spec.clone(), spec];
+            let derivative = family
+                .jeffreys_third_information_derivative()
+                .expect("a per-score slope has a third information derivative");
+            let axes = derivative
+                .third_directional_all_axes(&states, &specs, &u, &v)
+                .expect("whole third axes");
+            close("whole d3H", &third, &whole(axes), &identity);
+            let rotated = derivative
+                .third_directional_rotated_all_axes(&states, &specs, &u, &v, basis.view())
+                .expect("third axes")
+                .expect("the per-score third axes exist");
+            close("d3H", &third, &rotated, &basis);
         }
     }
 
