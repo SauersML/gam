@@ -61,27 +61,18 @@ impl SearchProblem<'_> {
     }
 
     /// Search ρ from one start, then from the least-penalized face when the
-    /// criterion there is below the certified optimum (#1561). A continued
-    /// search starts at `restart`, the certified Laplace optimum, with the directions
-    /// chosen there (#1082), and is not probed.
+    /// criterion there is below the certified optimum (#1561).
     pub(super) fn over_rho(
         &self,
         state: &mut RemlState<'_>,
-        restart: Option<&Array1<f64>>,
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
-        let domain = &self.domain;
-        let corrected = restart.is_some();
         let problem = self.outer_problem(state, None);
-        let first = problem
-            .clone()
-            .with_initial_rho(self.start_rho(state, restart)?);
+        let first = problem.clone().with_initial_rho(self.start_rho(state)?);
         let certified = run_over_rho(state, &first)?;
-        if corrected || domain.lower.is_empty() {
+        if self.domain.lower.is_empty() {
             return Ok((certified, None));
         }
-        // The energy of a ridge that ended below that would hide every gain of the others.
-        let mut face = self.least_penalized.clone();
-        face.zip_mut_with(&certified.rho, |edge, &rho| *edge = edge.min(rho));
+        let face = self.least_penalized_face(certified.rho.view());
         probe_face_for_a_lower_basin(
             state,
             certified,
@@ -92,6 +83,17 @@ impl SearchProblem<'_> {
                 run_over_rho(state, &from_face)
             },
         )
+    }
+
+    /// Go on from `rho`, the certified optimum of the Laplace criterion, under the criterion
+    /// with the directions chosen there (#1082). The search before this one probed the face.
+    pub(super) fn continued_from(
+        &self,
+        state: &mut RemlState<'_>,
+        rho: Array1<f64>,
+    ) -> Result<OuterResult, EstimationError> {
+        let problem = self.outer_problem(state, None).with_initial_rho(rho);
+        run_over_rho(state, &problem)
     }
 
     /// Whether the certified optimum `outer` of the Laplace criterion is also that of the
@@ -143,22 +145,18 @@ impl SearchProblem<'_> {
         face
     }
 
-    /// The one start of a ρ search: a restart's ρ, else the caller's, else the
+    /// The one start of a ρ search: the caller's ρ, else the
     /// point `ln(tr(XᵀWX_j)/tr(S_j))` that balances each penalty against the
     /// data curvature it regularizes (#2069, #1575). A coordinate that point
     /// cannot place starts at the prior weights' own log scale (#877, #893). An
     /// entry of the caller's that is not finite is placed the same way.
-    fn start_rho(
-        &self,
-        state: &RemlState<'_>,
-        restart: Option<&Array1<f64>>,
-    ) -> Result<Array1<f64>, EstimationError> {
+    fn start_rho(&self, state: &RemlState<'_>) -> Result<Array1<f64>, EstimationError> {
         let domain = &self.domain;
         let window = OrderedRhoBounds::envelope(
             domain.lower.iter().copied(),
             domain.upper.iter().copied(),
         )?;
-        let given = restart.map(|rho| rho.view()).or(self.heuristic);
+        let given = self.heuristic;
         if let Some(given) = given.filter(|given| given.iter().all(|value| value.is_finite())) {
             return Ok(given.mapv(|value| window.clamp(value)));
         }
@@ -189,7 +187,7 @@ impl SearchProblem<'_> {
         let problem = self.outer_problem(state, Some(shape));
         let first = problem
             .clone()
-            .with_initial_rho(joint(&self.start_rho(state, None)?, start));
+            .with_initial_rho(joint(&self.start_rho(state)?, start));
         let certified = self.run_over_rho_and_shape(state, &first, shape)?;
         if k == 0 {
             return Ok((certified, None));
