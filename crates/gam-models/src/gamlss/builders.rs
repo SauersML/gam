@@ -1363,8 +1363,9 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     // Exact first-order AND second-order [rho, psi] calculus is available
     // for all inverse links via the shared jet formulas plus the generic
     // exact-Newton D_βH / D²_βH closures routed through
-    // evaluate_custom_family_joint_hyper -> joint_outer_evaluate. Search consumes the exact first-order lane;
-    // the terminal certificate alone consumes the exact Hessian.
+    // evaluate_custom_family_joint_hyper -> joint_outer_evaluate. The search follows the exact
+    // Hessian: on a 600-row binomial Matérn fit with a link wiggle it took 0.68 s and 1.19 s for the
+    // two searches, where gradients alone took 1.70 s and 3.75 s, to the same criterion within 5e-4.
     //
     // Spatial log-kappa coordinates are ψ (design-moving) dimensions because
     // they rebuild the spatial basis and penalties at each outer proposal.
@@ -1379,9 +1380,6 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         .with_information_count(weights.sum())
         .with_gradient(Derivative::Analytic)
         .with_hessian(Derivative::Analytic)
-        // #2359: the family gradient consumes derivatives through order three;
-        // reserve its order-four Hessian for the terminal mint certificate.
-        .with_prefer_gradient_only(true)
         .with_psi_dim(theta_dim - rho_dim)
         .with_tolerance(options.outer_tol)
         .with_max_iter(options.outer_max_iter)
