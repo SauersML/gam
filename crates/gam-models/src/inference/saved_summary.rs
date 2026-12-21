@@ -855,10 +855,10 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         && unbounded > 0
     {
         notes.push(format!(
-            "The data do not bound how much the levels of a factor can differ, as with only two \
-             levels. The intervals of what the levels share, such as the intercept, leave out the \
-             uncertainty of {unbounded} of {rho_dimension} smoothing parameters, so they may be far \
-             too narrow."
+            "The data put no bound on how weak {unbounded} of {rho_dimension} smoothing parameters \
+             can be. The intervals of what only their penalties hold, such as the intercept beside \
+             two groups or a prediction for a new group, take them as known, so they may be far too \
+             narrow."
         ));
     }
     Ok(SummaryPayload {

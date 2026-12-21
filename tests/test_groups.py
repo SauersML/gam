@@ -84,19 +84,26 @@ def test_groups_without_an_effect_have_every_kind_of_interval():
 
 
 @pytest.mark.parametrize("levels", [2, 3])
-@pytest.mark.parametrize("formula", ["y ~ group(g)", "y ~ group(g) + x", "y ~ s(x, by=g)"])
+@pytest.mark.parametrize("formula", ["y ~ g", "y ~ group(g) + x", "y ~ s(x, by=g)", "y ~ fs(x, g)"])
 def test_the_errors_do_not_depend_on_the_order_of_the_rows(formula, levels):
-    """The intercept beside two groups had an error from 1.8 to 103, by the order of the rows (#4664).
-    What two groups share has no finite variance over their smoothing parameter, and the summary
-    says that it is left out."""
+    """No row sees what the levels of a factor share beside an intercept, and rounding there must not set
+    an error (#4664). With two levels it has no finite variance over their smoothing parameter, and the
+    summary says so."""
     table = _table(levels=levels)
     errors = []
-    for seed in range(6):
+    for seed in range(8):
         order = np.random.default_rng(seed).permutation(36)
         summary = gamfit.fit({name: column[order] for name, column in table.items()}, formula).summary()
         errors.append([row["std_error"] for row in summary.coefficients])
-        assert any("do not bound" in note for note in summary.notes) == (levels == 2)
+        assert any("no bound" in note for note in summary.notes) == (levels == 2)
     np.testing.assert_allclose(errors, np.broadcast_to(errors[0], np.shape(errors)), rtol=1e-4)
+
+
+def test_two_groups_of_counts_have_a_fit():
+    """No row sees the direction that the groups share, and the average over it must end (#4664)."""
+    data = {"g": np.repeat(["a", "b"], 20), "y": np.tile([0.0, 1.0, 2.0, 1.0], 10)}
+    summary = gamfit.fit(data, "y ~ group(g)", family="poisson").summary()
+    assert summary.coefficients[0]["std_error"] < 1.0
 
 
 def test_a_new_level_has_its_prior_mean_and_changes_nothing_else(model, tmp_path):

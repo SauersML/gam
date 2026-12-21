@@ -1633,7 +1633,7 @@ pub enum SmoothingCorrectionMethod {
     /// The first-order correction with each parameter's own part exchanged for the average over it
     /// ([`crate::strength_average`]). `first_order` of them have no average and keep their part.
     /// `unbounded` of them alone restrain a direction whose variance has no finite average, as what two
-    /// levels of a factor share beside an intercept. It keeps the variance of the fit.
+    /// levels of a factor share beside an intercept. It has that of one strength, the average of `ln λ`.
     AveragedOverStrengths { rho_dimension: usize, first_order: usize, unbounded: usize },
 }
 

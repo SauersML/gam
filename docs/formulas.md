@@ -118,8 +118,9 @@ common part is for the population the groups come from, so it includes how much 
 differ. For the groups in the data alone, use `sz(site, x)`.
 
 The prediction for an unseen level is the average over the groups that could be there, and its
-intervals include how much groups differ. Two groups say too little about that: the standard
-error of the intercept then takes the spread of the groups as known, and `summary()` says so. Rows of the same new group share its effect, so
+intervals include how much groups differ. Two groups say too little about that. The intervals
+of an unseen level and of the intercept then take the spread of the groups as known, so they may be
+far too narrow, and `summary()` says so. Rows of the same new group share its effect, so
 their errors are not independent. `mean_plugin` puts the effect at zero. In these cases the
 whole prediction still does, and the intervals of an unseen level are **too narrow**:
 location-scale, survival, marginal-slope, transformation-normal and multinomial models;

@@ -285,7 +285,7 @@ fn the_summary_says_where_intervals_have_only_the_first_order_correction() {
         let said = notes.iter().find(|note| note.contains("only the first-order correction"));
         assert_eq!(said.is_some(), which.is_some(), "{notes:?}");
         assert!(said.zip(which).is_none_or(|(said, which)| said.contains(which)), "{notes:?}");
-        let said = notes.iter().any(|note| note.contains("the uncertainty of 1 of 2 smoothing parameters"));
+        let said = notes.iter().any(|note| note.contains("no bound on how weak 1 of 2 smoothing parameters"));
         assert_eq!(said, method == unbounded, "{notes:?}");
     }
 }

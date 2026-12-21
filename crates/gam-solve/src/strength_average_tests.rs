@@ -46,6 +46,24 @@ impl QuadraticFit<'_> {
     }
 }
 
+fn shared_directions(
+    penalties: &[CanonicalPenalty],
+    strengths: &Array1<f64>,
+    index: usize,
+    reference: f64,
+) -> Directions {
+    let columns = penalties[index].total_dim;
+    let fit = QuadraticFit {
+        rows: 8,
+        gram: &Array2::eye(columns),
+        response: &Array1::zeros(columns),
+        penalties,
+        strengths,
+        noise: NoiseVariance::Known(1.0),
+    };
+    fit.shared_directions(index, reference).expect("a spectrum")
+}
+
 /// `ln det` of a symmetric positive definite matrix.
 fn log_determinant(matrix: &Array2<f64>) -> f64 {
     let (values, _) = matrix.eigh(Side::Lower).expect("a symmetric matrix");
@@ -89,6 +107,19 @@ impl Example {
         let penalties = vec![
             penalty(array![[1.0, 0.0, 0.0], [0.0, 0.7, 0.2]], 1, 4),
             penalty(array![[0.0, 0.5, 0.0], [0.0, 0.0, 0.9]], 1, 4),
+        ];
+        Self::of(design, array![0.3, -0.9, 0.4, 0.1, 1.3, 0.2, 1.9, 0.8], penalties)
+    }
+
+    /// Two of five coefficients are in no row. Both penalties restrain all five.
+    fn beside_two_unseen() -> Self {
+        let design = Array2::from_shape_fn((8, 6), |(row, column)| {
+            let x = row as f64 / 3.5 - 1.0;
+            [1.0, x, x * x - 0.4, (3.0 * x).sin(), 0.0, 0.0][column]
+        });
+        let penalties = vec![
+            penalty(Array2::eye(5), 1, 6),
+            penalty(Array2::from_diag(&array![1.0, 0.5, 0.8, 1.2, 0.7]), 1, 6),
         ];
         Self::of(design, array![0.3, -0.9, 0.4, 0.1, 1.3, 0.2, 1.9, 0.8], penalties)
     }
@@ -175,12 +206,14 @@ fn assert_close(actual: &Array2<f64>, expected: &Array2<f64>, tolerance: f64) {
 /// `ln λ`, with every fit solved anew and the prior's median read off its degrees of freedom.
 /// Along the direction that the groups have in common, pull and curvature are rounding. Three sizes
 /// of groups are there because one alone can have a pull of exactly zero. Two groups have no integral
-/// along that direction, so theirs is compared across it.
+/// along that direction, so theirs is compared across it. Where no row sees a coefficient and the other
+/// penalty is so weak that rounding hides it, the average is there all the same.
 #[test]
 fn the_average_is_the_integral_over_refits() {
     let across = Array2::eye(4) - array![[1.0], [0.0], [-1.0], [-1.0]].dot(&array![[1.0, 0.0, -1.0, -1.0]]) / 3.0;
     let examples = [
         (Example::new(), array![2.0, 0.6], Array2::eye(4)),
+        (Example::beside_two_unseen(), array![2.0, 1e-16], Array2::eye(6)),
         (Example::groups_beside_a_slope(2), array![0.3, 8.0], across),
         (Example::groups_beside_a_slope(3), array![0.3, 8.0], Array2::eye(5)),
         (Example::groups_beside_a_slope(4), array![0.3, 8.0], Array2::eye(6)),
@@ -237,16 +270,17 @@ fn the_average_is_the_integral_over_refits() {
 }
 
 /// Two groups differ in one direction alone, and its average leaves the level that they share without a
-/// variance: the integral over `d` grows like `ln d`. The level keeps the variance of the fit, the
-/// difference has its average, and neither depends on the order of the rows. Rounding left the level a
-/// pull that an order could turn into a standard error of 100.
+/// variance: the integral over `d` grows like `ln d`. The level has the averaged noise times its excess at
+/// the average of `ln λ`, the difference has its average, and neither depends on the order of the rows or
+/// on the strength of the fit.
 #[test]
-fn what_two_groups_share_keeps_the_variance_of_the_fit() {
-    let strengths = array![0.3, 8.0];
+fn what_two_groups_share_has_the_variance_at_the_average_strength() {
     let rows = 10;
-    let laws = [1, 3, 7, 9].map(|step| {
+    let cases = [(1, 8.0), (3, 8.0), (7, 8.0), (9, 8.0), (1, 0.01), (3, 1e6)];
+    let laws = cases.map(|(step, strength)| {
+        let strengths = array![0.3, strength];
         let example = Example::groups_beside_a_slope_in_the_order(2, |row| (step * row + step / 2) % rows);
-        let (_, inverse, deviance, ..) = example.at(&strengths);
+        let deviance = example.at(&strengths).2;
         let estimate = deviance / example.degrees;
         let noise = NoiseVariance::Profiled {
             estimate,
@@ -258,21 +292,19 @@ fn what_two_groups_share_keeps_the_variance_of_the_fit() {
         assert!(average.unbounded, "step {step}");
         assert!(!example.average(&strengths, 0, noise).unbounded, "step {step}");
         let (mean, law) = example.law(&strengths, &average);
-        // The level up, the groups down: only their penalty sees it.
+        // The level up, the groups down: only their penalty sees it, with a curvature of `2λ`.
         let shared = array![1.0, 0.0, -1.0, -1.0];
-        let along = |covariance: &Array2<f64>| {
-            let whole = covariance.clone().cholesky(Side::Lower).expect("a covariance");
-            shared.dot(&whole.solvevec(&shared)).recip()
-        };
-        let kept = along(&(inverse * average.noise));
-        assert!((along(&law) / kept - 1.0).abs() <= 1e-10, "{} against {kept}", along(&law));
+        let whole = law.cholesky(Side::Lower).expect("a covariance");
+        let along = shared.dot(&whole.solvevec(&shared)).recip();
+        let expected = average.noise / (2.0 * average.log_strength[0].exp());
+        assert!((along / expected - 1.0).abs() <= 1e-8, "{along} against {expected}");
         (mean, law)
     });
     let (mean, law) = &laws[0];
     for (other, covariance) in &laws[1..] {
-        assert_close(covariance, law, 1e-10);
+        assert_close(covariance, law, 1e-3);
         for ((actual, want), variance) in other.iter().zip(mean).zip(law.diag()) {
-            assert!((actual - want).abs() <= 1e-10 * variance.sqrt(), "{other} against {mean}");
+            assert!((actual - want).abs() <= 1e-3 * variance.sqrt(), "{other} against {mean}");
         }
     }
 }
@@ -387,10 +419,11 @@ fn a_strength_beside_one_at_its_limit_has_its_average() {
     assert!(largest(&gap) <= 1e-6 * size, "{found:?} for {expected:?}");
 }
 
-/// Three curves of four coefficients, each with a bend, a level and a slope, are read apart. A
-/// rotation that mixes all twelve leaves one set of them and the same directions.
+/// Three curves of four coefficients, each with a bend, a level and a slope. The ranks of the penalties add
+/// up to twelve, so no two of them share a direction, at any strengths, and also after a rotation that mixes
+/// all twelve coefficients.
 #[test]
-fn the_curves_of_a_group_smooth_have_their_own_shared_directions() {
+fn the_curves_of_a_group_smooth_share_no_direction() {
     let (curves, size) = (3, 4);
     let columns = curves * size;
     let of_each_curve = |rows: Array2<f64>| {
@@ -408,33 +441,97 @@ fn the_curves_of_a_group_smooth_have_their_own_shared_directions() {
     let normal = Array1::from_shape_fn(columns, |column| 1.0 + (column as f64).sin());
     let normal = normal.view().insert_axis(Axis(1));
     let mirror = Array2::<f64>::eye(columns) - normal.dot(&normal.t()) * (2.0 / normal.mapv(|x| x * x).sum());
-    let gram = Array2::eye(columns + 1);
-    let response = Array1::zeros(columns + 1);
-    let strengths = array![3.0, 0.2, 40.0];
-    let directions = |mix: &Array2<f64>, index: usize| {
-        let penalties = roots.each_ref().map(|root| penalty(root.dot(mix), 1, columns + 1));
-        let noise = NoiseVariance::Known(1.0);
-        let fit = QuadraticFit {
-            rows: 8,
-            gram: &gram,
-            response: &response,
-            penalties: &penalties,
-            strengths: &strengths,
-            noise,
-        };
-        let shared = fit.shared_directions(index, 0.7).expect("a spectrum");
-        let mut pairs: Vec<_> = shared.held.into_iter().zip(shared.free).collect();
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        pairs
-    };
-    for (index, root) in roots.iter().enumerate() {
-        let (apart, mixed) = (directions(&Array2::eye(columns), index), directions(&mirror, index));
-        assert_eq!((apart.len(), mixed.len()), (root.nrows(), root.nrows()));
-        for (apart, mixed) in apart.iter().zip(&mixed) {
-            let gap = (apart.0 - mixed.0).abs().max((apart.1 - mixed.1).abs());
-            assert!(gap <= 1e-12 * (1.0 + apart.0), "penalty {index}: {apart:?} against {mixed:?}");
+    for mix in [Array2::eye(columns), mirror] {
+        let penalties = roots.each_ref().map(|root| penalty(root.dot(&mix), 1, columns + 1));
+        for strengths in [[3.0, 0.2, 40.0], [1e12, 0.2, 1e-12], [3e12, 0.2, 1e-12], [3.0, 2e-6, 4e9]] {
+            for index in 0..roots.len() {
+                let shared = shared_directions(&penalties, &Array1::from_iter(strengths), index, 0.7);
+                assert!(shared.held.is_empty(), "penalty {index} at {strengths:?}: {}", shared.free);
+            }
         }
     }
+}
+
+/// The determinant of all penalties together, at `λ = 1/d²` for the first one of rank `r`, is `λ^r` times the
+/// product of `a·d² + θ` over the directions that it shares, times a factor without `λ`. Three penalties of
+/// rank 3, 3 and 2 on six coefficients leave one free. The first one shares three of its directions.
+#[test]
+fn the_shared_directions_make_up_the_determinant_of_all_penalties() {
+    let roots = [
+        array![[1.0, 0.0, 0.0, 0.0, 0.5, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0, 0.3], [0.0, 0.0, 1.0, 0.0, -0.4, 0.0]],
+        array![[0.7, 1.0, 0.0, 0.0, 0.35, 0.3], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.2, 0.0, 0.42, 0.0]],
+        array![[0.0, 0.3, 1.0, 0.0, -0.4, 0.09], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]],
+    ];
+    let penalties = roots.map(|root| penalty(root, 0, 6));
+    let reference = 0.7;
+    for others in [[2.0, 0.3], [1e6, 0.3], [0.02, 1e6]] {
+        let shared = shared_directions(&penalties, &array![1.0, others[0], others[1]], 0, reference);
+        assert_eq!(shared.held.len(), 3);
+        let rest = |strength: f64| {
+            let mut whole = &penalties[0].local * strength;
+            for (penalty, strength) in penalties[1..].iter().zip(others) {
+                whole.scaled_add(strength, &penalty.local);
+            }
+            let (values, _) = whole.eigh(Side::Lower).expect("a symmetric matrix");
+            assert!(values[0].abs() <= 1e-15 * values[5], "{values}");
+            let along = shared.denominators(strength.recip()).mapv(f64::ln).sum();
+            values.slice(s![1..]).mapv(f64::ln).sum() - 3.0 * strength.ln() - along
+        };
+        let expected = rest(reference);
+        for strength in [1e-4, 0.05, 30.0, 1e4] {
+            assert!((rest(strength) - expected).abs() <= 1e-7, "{others:?} at {strength}");
+        }
+    }
+}
+
+/// Two penalties on one coefficient: of the curvature `0.7 + λ`, the first is 0.7 and the second `λ`. Both
+/// parts have all their digits, however much larger the one is than the other.
+#[test]
+fn both_parts_of_a_shared_direction_have_their_digits() {
+    for other in [1e-18, 1e-6, 1.0, 1e6, 1e18] {
+        let penalties = [penalty(array![[1.0]], 1, 2), penalty(array![[1.0]], 1, 2)];
+        let shared = shared_directions(&penalties, &array![1.0, other], 0, 0.7);
+        let whole = 0.7 + other;
+        assert!((shared.held[0] * whole - 1.0).abs() <= 1e-12, "{} beside {other}", shared.held);
+        assert!((shared.free[0] * whole / other - 1.0).abs() <= 1e-12, "{} beside {other}", shared.free);
+    }
+}
+
+/// A ridge on three coefficients of different units, and a penalty of `1e12` on the difference of two of
+/// them. Along that difference the ridge has `1e-6` and the other `2e12`.
+#[test]
+fn a_ridge_shares_the_one_direction_that_ties_two_of_its_coefficients() {
+    let ridge = penalty(array![[1e-3, 0.0, 0.0], [0.0, 1e-3, 0.0], [0.0, 0.0, 1.0]], 0, 3);
+    let tie = penalty(array![[1.0, -1.0, 0.0]], 0, 3);
+    let reference = 3.0 / (1.0 + 2e-6);
+    let shared = shared_directions(&[ridge, tie], &array![1.0, 1e12], 0, reference);
+    assert_eq!(shared.held.len(), 1);
+    assert!((shared.held[0] / 5e-19 - 1.0).abs() <= 1e-9, "{}", shared.held);
+    assert!((shared.free[0] - 1.0).abs() <= 1e-12, "{}", shared.free);
+}
+
+/// No row sees the third coefficient, and another penalty holds the first a little. With two directions
+/// that the data see and one that the penalties share, the third has no variance over the strength. The
+/// units of the unpenalized fourth column move the strength that all is measured at, and nothing else.
+#[test]
+fn the_units_of_another_column_leave_an_unbounded_direction_unbounded() {
+    let roots = [array![[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], array![[1.0, 0.0, 0.0, 0.0]]];
+    let penalties = roots.map(|root| penalty(root, 0, 4));
+    let variances = [1.0_f64, 100.0].map(|units| {
+        let fit = QuadraticFit {
+            rows: 8,
+            gram: &Array2::from_diag(&array![1e4, 1e4, 0.0, 1e4 * units * units]),
+            response: &array![0.0, 200.0, 0.0, 0.0],
+            penalties: &penalties,
+            strengths: &array![1e4, 1e-8],
+            noise: NoiseVariance::Known(1.0),
+        };
+        let average = fit.averaged(0, None).expect("an average");
+        assert!(average.unbounded, "units {units}");
+        let along = &average.directions * &average.within.mapv(f64::sqrt);
+        along.row(2).dot(&along.row(2))
+    });
+    assert!((variances[0] / variances[1] - 1.0).abs() <= 1e-3, "{variances:?}");
 }
 
 /// A year instead of a decade in the unpenalized column changes nothing for the penalized ones.
@@ -508,7 +605,8 @@ fn one_strength_gets_its_average() {
 
 /// A level is the sum of two groups' indicators, so no row sees the direction in which it goes up and
 /// they go down. The sums over the rows leave rounding there, negative as often as not, and the
-/// groups' strength has its average all the same.
+/// groups' strength has its average all the same. At every strength the effects of the groups add up to
+/// zero, so no refit moves their sum.
 #[test]
 fn a_direction_that_only_rounding_sees_takes_no_average_away() {
     let rows = 20_000;
@@ -532,6 +630,10 @@ fn a_direction_that_only_rounding_sees_takes_no_average_away() {
         let average = fit.averaged(0, None).unwrap_or_else(|| panic!("no average in case {case}"));
         let seen = average.directions.column(0).mapv(f64::abs).sum() > 0.0;
         assert!(seen && average.within.iter().all(|variance| *variance > 0.0), "{}", average.within);
+        let moves = average.directions.dot(&average.between);
+        let (one, other) = (moves.row(1), moves.row(2));
+        let sum = (&one + &other).mapv(f64::abs).sum();
+        assert!(sum <= 1e-12 * one.mapv(f64::abs).sum(), "case {case}: the sum moves by {sum:e}");
     }
 }
 
