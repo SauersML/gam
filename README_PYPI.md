@@ -147,10 +147,3 @@ Note, this README was written mostly by Claude, with some feedback from the huma
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](https://github.com/SauersML/gam/blob/main/LICENSE).
-
-## The codebase as a city
-
-![The repository drawn as a city: files become buildings, failures become fires, and repository relationships become roads](https://raw.githubusercontent.com/SauersML/gam/main/docs/images/codebase-city-latest.png)
-
-Files are buildings, failures are fires, and roads join related parts of the
-repository.
