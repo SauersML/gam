@@ -1,7 +1,7 @@
 use super::*;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
-use gam_math::probability::normal_logcdf_derivatives;
+use gam_math::probability::{normal_logcdf_derivatives, normal_logcdf_derivatives_through_fifth};
 use gam_row_macros::row_program;
 
 /// `seed` with one more point beyond each end, half an interquartile range away and never closer than
@@ -1511,6 +1511,14 @@ pub(crate) fn unary_derivatives_sqrt(x: f64) -> [f64; 5] {
     let r7 = r5 * r2;
     [s, 0.5 * r, -0.25 * r3, 0.375 * r5, -0.9375 * r7]
 }
+
+pub(crate) fn unary_derivatives_sqrt_through_fifth(x: f64) -> [f64; 6] {
+    let [s, d1, d2, d3, d4] = unary_derivatives_sqrt(x);
+    // For x^p, d5 = (p - 4) d4 / x. Both roots already carry r = 1/√x.
+    let r = 2.0 * d1;
+    [s, d1, d2, d3, d4, -3.5 * d4 * r * r]
+}
+
 /// `x^(-1/2)` and its derivatives through the 4th.
 ///
 /// `c = √(1 + s²·V)` rescales the location index of the survival marginal slope so that the *marginal*
@@ -1531,8 +1539,23 @@ pub(crate) fn unary_derivatives_inverse_sqrt(x: f64) -> [f64; 5] {
     [r, -0.5 * r3, 0.75 * r5, -1.875 * r7, 6.5625 * r9]
 }
 
+pub(crate) fn unary_derivatives_inverse_sqrt_through_fifth(x: f64) -> [f64; 6] {
+    let [r, d1, d2, d3, d4] = unary_derivatives_inverse_sqrt(x);
+    [r, d1, d2, d3, d4, -4.5 * d4 * r * r]
+}
+
 pub(crate) fn unary_derivatives_neglog_phi(x: f64, weight: f64) -> [f64; 5] {
     signed_probit_neglog_unary_stack(x, weight)
+}
+
+pub(crate) fn unary_derivatives_neglog_phi_through_fifth(x: f64, weight: f64) -> [f64; 6] {
+    if weight == 0.0 || x == f64::INFINITY {
+        return [0.0; 6];
+    }
+    if x.is_nan() {
+        return [f64::NAN; 6];
+    }
+    normal_logcdf_derivatives_through_fifth(x).map(|d| -weight * d)
 }
 
 /// `log(x)` and its derivatives through the 4th, for `x > 0`.
@@ -1547,10 +1570,20 @@ pub(crate) fn unary_derivatives_log(x: f64) -> [f64; 5] {
     [x.ln(), inv, -inv2, 2.0 * inv2 * inv, -6.0 * inv2 * inv2]
 }
 
+pub(crate) fn unary_derivatives_log_through_fifth(x: f64) -> [f64; 6] {
+    let [value, d1, d2, d3, d4] = unary_derivatives_log(x);
+    [value, d1, d2, d3, d4, -4.0 * d4 * d1]
+}
+
 /// Derivatives of log φ(x) = -½x² - ½ln(2π) through 4th order.
 pub(crate) fn unary_derivatives_log_normal_pdf(x: f64) -> [f64; 5] {
     let c = 0.5 * (2.0 * std::f64::consts::PI).ln();
     [-0.5 * x * x - c, -x, -1.0, 0.0, 0.0]
+}
+
+pub(crate) fn unary_derivatives_log_normal_pdf_through_fifth(x: f64) -> [f64; 6] {
+    let [value, d1, d2, d3, d4] = unary_derivatives_log_normal_pdf(x);
+    [value, d1, d2, d3, d4, 0.0]
 }
 
 #[cfg(test)]
