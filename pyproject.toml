@@ -138,7 +138,7 @@ type = [
 # crates/gam-pyffi/Cargo.toml's version, which maturin reads, and uv.lock's
 # gamfit version to this first `version = ` line of the file.
 [tool.gamfit]
-version = "0.1.279"
+version = "0.1.280"
 
 [tool.maturin]
 manifest-path = "crates/gam-pyffi/Cargo.toml"
@@ -160,6 +160,9 @@ exclude = [
   { path = "crates/**/*_tests.rs", format = "sdist" },
   { path = "crates/**/*_tests_*.rs", format = "sdist" },
   { path = "crates/**/test_support.rs", format = "sdist" },
+  { path = "crates/gam-solve/src/constrained_posterior/nearest_curve.rs", format = "sdist" },
+  { path = "crates/gam-solve/src/estimate/criterion_fixture.rs", format = "sdist" },
+  { path = "crates/gam-solve/src/rho_optimizer/closed_form.rs", format = "sdist" },
   { path = "crates/**/*.json", format = "sdist" },
   { path = "crates/*/examples/**", format = "sdist" },
   { path = "crates/*/src/bin/**", format = "sdist" },

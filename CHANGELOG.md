@@ -1,6 +1,8 @@
 ## Unreleased
 
-## gamfit 0.1.279 (2026-12-20)
+## gamfit 0.1.280 (2026-12-20)
+
+The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.
 
 This release brings the main branch changes since 0.1.277 to PyPI. Some changes were also included in 0.1.278, which shipped from a separate release branch.
 
