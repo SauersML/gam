@@ -96,13 +96,19 @@ impl Example {
     /// Groups of five rows beside a slope. The level takes up what the groups have in common, so
     /// neither the data nor the slope's penalty sees that direction of theirs.
     fn groups_beside_a_slope(groups: usize) -> Self {
+        Self::groups_beside_a_slope_in_the_order(groups, |row| row)
+    }
+
+    /// The same rows, `order(i)` in place `i`.
+    fn groups_beside_a_slope_in_the_order(groups: usize, order: impl Fn(usize) -> usize) -> Self {
         let x = |row: usize| (1.7 * (row * row) as f64).sin();
-        let design = Array2::from_shape_fn((5 * groups, 2 + groups), |(row, column)| match column {
+        let design = Array2::from_shape_fn((5 * groups, 2 + groups), |(place, column)| match column {
             0 => 1.0,
-            1 => x(row),
-            _ => f64::from(u8::from(row / 5 == column - 2)),
+            1 => x(order(place)),
+            _ => f64::from(u8::from(order(place) / 5 == column - 2)),
         });
-        let y = Array1::from_shape_fn(5 * groups, |row| {
+        let y = Array1::from_shape_fn(5 * groups, |place| {
+            let row = order(place);
             let effect = 0.4 * (2.9 * (row / 5) as f64).cos();
             1.3 * x(row) + effect + 0.5 * (2.3 * row as f64).cos()
         });
@@ -168,16 +174,19 @@ fn assert_close(actual: &Array2<f64>, expected: &Array2<f64>, tolerance: f64) {
 /// The average is the ratio of integrals it stands for. Here they are sums over a fine grid of
 /// `ln λ`, with every fit solved anew and the prior's median read off its degrees of freedom.
 /// Along the direction that the groups have in common, pull and curvature are rounding. Three sizes
-/// of groups are there because one alone can have a pull of exactly zero.
+/// of groups are there because one alone can have a pull of exactly zero. Two groups have no integral
+/// along that direction, so theirs is compared across it.
 #[test]
 fn the_average_is_the_integral_over_refits() {
+    let across = Array2::eye(4) - array![[1.0], [0.0], [-1.0], [-1.0]].dot(&array![[1.0, 0.0, -1.0, -1.0]]) / 3.0;
     let examples = [
-        (Example::new(), array![2.0, 0.6]),
-        (Example::groups_beside_a_slope(3), array![0.3, 8.0]),
-        (Example::groups_beside_a_slope(4), array![0.3, 8.0]),
-        (Example::groups_beside_a_slope(5), array![0.3, 8.0]),
+        (Example::new(), array![2.0, 0.6], Array2::eye(4)),
+        (Example::groups_beside_a_slope(2), array![0.3, 8.0], across),
+        (Example::groups_beside_a_slope(3), array![0.3, 8.0], Array2::eye(5)),
+        (Example::groups_beside_a_slope(4), array![0.3, 8.0], Array2::eye(6)),
+        (Example::groups_beside_a_slope(5), array![0.3, 8.0], Array2::eye(7)),
     ];
-    for ((example, strengths), index) in examples.iter().flat_map(|case| [(case, 0), (case, 1)]) {
+    for ((example, strengths, seen), index) in examples.iter().flat_map(|case| [(case, 0), (case, 1)]) {
         let size = example.gram.nrows();
         let degrees = example.degrees;
         let refit = |log_strength: f64| {
@@ -218,9 +227,52 @@ fn the_average_is_the_integral_over_refits() {
         };
         let average = example.average(strengths, index, noise);
         let (averaged, law) = example.law(strengths, &average);
+        let [law, covariance] = [law, covariance].map(|covariance| seen.dot(&covariance).dot(seen));
+        let [averaged, mean] = [averaged, mean].map(|mean| seen.dot(&mean));
         assert_close(&law, &covariance, 1e-3);
         for ((actual, want), variance) in averaged.iter().zip(&mean).zip(covariance.diag()) {
             assert!((actual - want).abs() <= 1e-3 * variance.sqrt(), "{averaged} against {mean}");
+        }
+    }
+}
+
+/// Two groups differ in one direction alone, and its average leaves the level that they share without a
+/// variance: the integral over `d` grows like `ln d`. The level keeps the variance of the fit, the
+/// difference has its average, and neither depends on the order of the rows. Rounding left the level a
+/// pull that an order could turn into a standard error of 100.
+#[test]
+fn what_two_groups_share_keeps_the_variance_of_the_fit() {
+    let strengths = array![0.3, 8.0];
+    let rows = 10;
+    let laws = [1, 3, 7, 9].map(|step| {
+        let example = Example::groups_beside_a_slope_in_the_order(2, |row| (step * row + step / 2) % rows);
+        let (_, inverse, deviance, ..) = example.at(&strengths);
+        let estimate = deviance / example.degrees;
+        let noise = NoiseVariance::Profiled {
+            estimate,
+            deviance,
+            degrees: example.degrees,
+            floor: example.energy,
+        };
+        let average = example.average(&strengths, 1, noise);
+        assert!(average.unbounded, "step {step}");
+        assert!(!example.average(&strengths, 0, noise).unbounded, "step {step}");
+        let (mean, law) = example.law(&strengths, &average);
+        // The level up, the groups down: only their penalty sees it.
+        let shared = array![1.0, 0.0, -1.0, -1.0];
+        let along = |covariance: &Array2<f64>| {
+            let whole = covariance.clone().cholesky(Side::Lower).expect("a covariance");
+            shared.dot(&whole.solvevec(&shared)).recip()
+        };
+        let kept = along(&(inverse * average.noise));
+        assert!((along(&law) / kept - 1.0).abs() <= 1e-10, "{} against {kept}", along(&law));
+        (mean, law)
+    });
+    let (mean, law) = &laws[0];
+    for (other, covariance) in &laws[1..] {
+        assert_close(covariance, law, 1e-10);
+        for ((actual, want), variance) in other.iter().zip(mean).zip(law.diag()) {
+            assert!((actual - want).abs() <= 1e-10 * variance.sqrt(), "{other} against {mean}");
         }
     }
 }
@@ -599,7 +651,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
             None,
         )
         .expect("a correction");
-        let every = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count, first_order: 0 };
+        let every = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count, first_order: 0, unbounded: 0 };
         assert_eq!(averaged.method, every);
         averaged.matrix + &inverse * 0.4
     };
@@ -644,7 +696,7 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
     let averaged = fit
         .smoothing_correction(&root_of(&inverse), &array![[0.7]], &slopes, None)
         .expect("a correction");
-    let kept = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1 };
+    let kept = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1, unbounded: 0 };
     assert_eq!(averaged.method, kept);
     assert_close(&(&averaged.matrix + &inverse), &(slopes.dot(&slopes.t()) * 0.7 + &inverse), 1e-14);
 }
@@ -677,7 +729,7 @@ fn a_strength_of_a_constrained_coefficient_has_no_average() {
         let averaged = fit
             .smoothing_correction(&root_of(&inverse), &rho_covariance, &slopes, walls)
             .expect("a correction");
-        let expected = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order };
+        let expected = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order, unbounded: 0 };
         assert_eq!(averaged.method, expected);
         averaged.matrix
     });

@@ -252,7 +252,7 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
     assert!(fit.outer_iterations > 0, "no smoothing parameter was chosen");
     let method = fit.smoothing_correction_method();
     let averaged =
-        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1 };
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1, unbounded: 0 };
     assert_eq!(method, Some(averaged), "{:?}", fit.smoothing_correction_absence());
     assert!(fit.beta_covariance_corrected().is_some(), "no corrected covariance");
     assert_covariance(&fit);

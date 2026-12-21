@@ -31,6 +31,14 @@
 //! them is equally likely has no density at the limit. In simulations its bands were narrower around a
 //! weak bend, which they held less often, and wider around a strong one.
 //!
+//! # A direction that nothing else sees
+//! Its `a` and `γ` are zero, so `e` grows like `d²` and nothing in the likelihood holds it. With `n`
+//! directions that have an `a > 0` and `n'` with an `a' > 0`, the density of `d` falls like
+//! `d^−(n − n' + 2)`, and `d²` has an average only for `n − n' ≥ 2`. What the levels of a factor share
+//! beside an intercept is such a direction, and the average of its variance is infinite for two
+//! levels. It then keeps the variance of the fit, all other directions have their average, and
+//! [`SmoothingCorrectionMethod`] counts the strength as `unbounded`.
+//!
 //! # Several strengths
 //! Each is averaged with the others at their optimum. What an average adds to the variance of a
 //! direction is added for every strength. Where an average leaves less variance than the optimum,
@@ -278,6 +286,9 @@ pub(crate) struct StrengthAverage {
     within: Array1<f64>,
     /// A root of the covariance of the averaged fits' own coefficients.
     between: Array2<f64>,
+    /// Whether the average of `φe` is infinite along a direction that nothing else sees. `within` is
+    /// `noise·fitted` there.
+    unbounded: bool,
 }
 
 impl StrengthAverage {
@@ -301,12 +312,12 @@ impl Directions {
 
     /// The `d²` at which the directions have half of the degrees of freedom that data with this
     /// `curvature` along them can give them. Direction `i` has `w_i·d²/(d² + r_i)`, with `r = θ/a` and
-    /// `w = (WᵀGW)_ii/(aθ)`. Where `a` is within `rounding`, the data see nothing.
-    fn half_used(&self, curvature: &Array1<f64>, rounding: f64) -> f64 {
+    /// `w = (WᵀGW)_ii/(aθ)`. Where `a` is zero, the data see nothing.
+    fn half_used(&self, curvature: &Array1<f64>) -> f64 {
         let seen: Vec<(f64, f64)> = curvature
             .iter()
             .zip(self.free.iter().zip(&self.held))
-            .filter(|&(_, (&free, _))| free > rounding)
+            .filter(|&(_, (&free, _))| free > 0.0)
             .map(|(curvature, (free, held))| (curvature / (free * held), (held / free).ln()))
             .collect();
         let half = 0.5 * seen.iter().map(|(all, _)| all).sum::<f64>();
@@ -497,7 +508,7 @@ impl QuadraticFit<'_> {
         let mut shift = Array1::<f64>::zeros(p);
         let searched = rho_covariance.nrows();
         let mut slopes = slopes.slice(s![.., ..searched]).to_owned();
-        let mut first_order = 0;
+        let (mut first_order, mut unbounded) = (0, 0);
         let mut narrowing = Array2::<f64>::zeros((p, 0));
         let mut narrowed = Array2::<f64>::zeros((p, 0));
         for (index, average) in averages.into_iter().enumerate() {
@@ -509,6 +520,7 @@ impl QuadraticFit<'_> {
                 continue;
             };
             slopes.column_mut(index).fill(0.0);
+            unbounded += usize::from(average.unbounded);
             let change = average.change();
             let gained = Array2::from_diag(&change.mapv(|change| change.max(0.0).sqrt()));
             let added = householder_r(stacked(average.between.t(), gained.view()));
@@ -537,7 +549,9 @@ impl QuadraticFit<'_> {
             let axes = axes * &variances.mapv(|variance| variance.max(0.0).sqrt());
             spread.append(Axis(1), slopes.dot(&axes).view()).map_err(refused)?;
         }
-        let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: searched, first_order };
+        let rho_dimension = searched;
+        let method =
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order, unbounded };
         Ok(AveragedLaw { method, noise, at_fit, narrowing, narrowed, spread, shift })
     }
 
@@ -589,12 +603,21 @@ impl QuadraticFit<'_> {
         let moved = &others + &(&own * (reference / strength));
         let held = &own / &moved / strength;
         let lengths = (own / strength).mapv(f64::sqrt) / &moved;
+        let mut pull = pull * &lengths;
+        let mut free = others / &moved;
+        // Along a direction that nothing else sees, the pull and `a` are both rounding. The mean moves
+        // by the pull times `d²`, and without an `a` nothing stops it. With so small an `a` that is not
+        // rounding, the same terms count only from `d² = θ/a` on, which is far beyond every place that does.
+        let rounding = accumulation_growth(coefficients.nrows());
+        for (free, pull) in free.iter_mut().zip(&mut pull).filter(|(free, _)| **free <= rounding) {
+            (*free, *pull) = (0.0, 0.0);
+        }
         Ok(Some(Seen {
             directions: coefficients * &lengths,
             forces: fast_atb(&self.penalties[index].root, &turn),
-            pull: pull * &lengths,
+            pull,
             curvature: data * &lengths * &lengths,
-            own: Directions { held, free: others / &moved },
+            own: Directions { held, free },
         }))
     }
 
@@ -608,23 +631,21 @@ impl QuadraticFit<'_> {
         counted: Option<Seen>,
     ) -> Result<StrengthAverage, LineError<String>> {
         let Seen { directions, forces, pull, curvature, own } = seen;
-        let p = directions.nrows();
-        let rounding = accumulation_growth(p);
         let half = match &counted {
-            Some(counted) => counted.own.half_used(&counted.curvature, rounding),
-            None => own.half_used(&curvature, rounding),
+            Some(counted) => counted.own.half_used(&counted.curvature),
+            None => own.half_used(&curvature),
         };
         let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
+        let restrained = |directions: &Directions| directions.free.iter().filter(|&&free| free > 0.0).count();
+        let finite = restrained(&own) >= restrained(&shared) + 2;
+        let unbounded = !finite && own.free.iter().any(|&free| free == 0.0);
 
         // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
-        // every digit, also where the fit leaves no noise. Along a direction that nothing else sees,
-        // the pull and `a` can both be rounding, and the square of the one over the other larger
-        // than the deviance. With so small an `a` a term is the same up to `d² = θ/a`, which is far
-        // beyond every place that counts, so it is left out.
+        // every digit, also where the fit leaves no noise.
         let penalized = |denominators: &Array1<f64>| -> f64 {
             let terms = pull.iter().zip(&own.free).zip(denominators);
             terms
-                .filter(|&((_, &free), _)| free > rounding)
+                .filter(|&((_, &free), _)| free > 0.0)
                 .map(|((pull, free), under)| pull * pull / (free * under))
                 .sum()
         };
@@ -635,7 +656,11 @@ impl QuadraticFit<'_> {
         let point = |d: f64| {
             let squared = d * d;
             let denominators = own.denominators(squared);
-            let excess = squared / (&own.held * &denominators);
+            let mut excess = squared / (&own.held * &denominators);
+            if unbounded {
+                let unseen = (0..excess.len()).filter(|&at| own.free[at] == 0.0);
+                unseen.for_each(|at| excess[at] = fitted[at]);
+            }
             // The distance from the fit. In a fit without noise the coefficients are so many
             // standard deviations from zero that the difference of two of them is all rounding.
             let moved = (squared - fit_squared) / (&denominators * &fit_denominators);
@@ -678,6 +703,7 @@ impl QuadraticFit<'_> {
             fitted,
             within,
             between: average.root_of_the_means(),
+            unbounded,
         })
     }
 

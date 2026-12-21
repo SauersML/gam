@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **The standard error of an intercept beside a factor of two levels no longer depends on the order of the rows.**
+  The same rows in another order gave one from 1.8 to 103
+  ([#4664](https://github.com/SauersML/gam/issues/4664)). It was rounding, multiplied by a variance of the groups
+  that two levels leave without a bound. The average over that variance is infinite for what two levels share, so the
+  intercept now takes the fitted one as known, and `summary()` says that its intervals may be far too narrow. The
+  difference of the levels, and factors with three levels or more, keep their average. Saved models have to be
+  fitted again.
+
 ## gamfit 0.1.280 (2026-12-20)
 
 The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.

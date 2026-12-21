@@ -83,6 +83,22 @@ def test_groups_without_an_effect_have_every_kind_of_interval():
     assert fit.diagnose(data) is not None
 
 
+@pytest.mark.parametrize("levels", [2, 3])
+@pytest.mark.parametrize("formula", ["y ~ group(g)", "y ~ group(g) + x", "y ~ s(x, by=g)"])
+def test_the_errors_do_not_depend_on_the_order_of_the_rows(formula, levels):
+    """The intercept beside two groups had an error from 1.8 to 103, by the order of the rows (#4664).
+    What two groups share has no finite variance over their smoothing parameter, and the summary
+    says that it is left out."""
+    table = _table(levels=levels)
+    errors = []
+    for seed in range(6):
+        order = np.random.default_rng(seed).permutation(36)
+        summary = gamfit.fit({name: column[order] for name, column in table.items()}, formula).summary()
+        errors.append([row["std_error"] for row in summary.coefficients])
+        assert any("do not bound" in note for note in summary.notes) == (levels == 2)
+    np.testing.assert_allclose(errors, np.broadcast_to(errors[0], np.shape(errors)), rtol=1e-4)
+
+
 def test_a_new_level_has_its_prior_mean_and_changes_nothing_else(model, tmp_path):
     first = _add(_add(model, "delta", mean=0.3), "epsilon", mean=-0.4, variance=3.14)
     second = _add(_add(model, "epsilon", mean=-0.4, variance=3.14), "delta", mean=0.3)

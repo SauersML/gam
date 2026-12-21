@@ -836,7 +836,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }) => {
             Some("the smoothing parameters".to_string())
         }
-        Some(SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order })
+        Some(SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order, .. })
             if first_order > 0 =>
         {
             Some(format!("{first_order} of {rho_dimension} smoothing parameters"))
@@ -848,6 +848,17 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         notes.push(format!(
             "The intervals have only the first-order correction for {which}. It leaves out every \
              smoothing parameter at its limit, so they may be too narrow."
+        ));
+    }
+    if let Some(SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, unbounded, .. }) =
+        fit.smoothing_correction_method().filter(|_| scale != Some(0.0))
+        && unbounded > 0
+    {
+        notes.push(format!(
+            "The data do not bound how much the levels of a factor can differ, as with only two \
+             levels. The intervals of what the levels share, such as the intercept, leave out the \
+             uncertainty of {unbounded} of {rho_dimension} smoothing parameters, so they may be far \
+             too narrow."
         ));
     }
     Ok(SummaryPayload {

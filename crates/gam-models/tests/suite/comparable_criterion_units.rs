@@ -262,10 +262,15 @@ fn the_summary_says_where_intervals_have_only_the_first_order_correction() {
     });
     let mut payload = fit_formula_to_payload("y ~ s(z)".to_string(), &encode(rows), &config("gaussian"))
         .expect("the fit certifies");
-    let averaged = |first_order| SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order };
+    let averaged = |first_order| {
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order, unbounded: 0 }
+    };
     let first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { active_rank: 1, rho_dimension: 2 };
+    let unbounded =
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 0, unbounded: 1 };
     for (method, which) in [
         (averaged(0), None),
+        (unbounded, None),
         (averaged(1), Some("for 1 of 2 smoothing parameters.")),
         (first_order, Some("for the smoothing parameters.")),
     ] {
@@ -280,5 +285,7 @@ fn the_summary_says_where_intervals_have_only_the_first_order_correction() {
         let said = notes.iter().find(|note| note.contains("only the first-order correction"));
         assert_eq!(said.is_some(), which.is_some(), "{notes:?}");
         assert!(said.zip(which).is_none_or(|(said, which)| said.contains(which)), "{notes:?}");
+        let said = notes.iter().any(|note| note.contains("the uncertainty of 1 of 2 smoothing parameters"));
+        assert_eq!(said, method == unbounded, "{notes:?}");
     }
 }
