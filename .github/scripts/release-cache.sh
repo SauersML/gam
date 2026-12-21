@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by every release lane, including maturin's Linux container shell.
+# Sourced by the release builds that keep a compiler cache.
 
 release_cache_start() {
   local attempt
@@ -60,7 +60,7 @@ release_cache_verify_receipt() {
       # 385-390 compile requests all executed, on 80/120/387 write errors
       # from the shared backend, and Build and Release All 34373507539 the
       # same on 5. Cache history must not decide whether an artifact can be
-      # published (pypi-wheels.yml), so a write error is reported and the
+      # published, so a write error is reported and the
       # unseeded cache is named, but the receipt stands.
       errors = value["Cache errors"] + value["Cache read errors"]
       if (errors != 0) {

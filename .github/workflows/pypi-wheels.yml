@@ -3,8 +3,8 @@ name: Publish to PyPI
 # Builds and smoke-tests every wheel and the sdist, then uploads them together in
 # the `release` job, the only one that can publish.
 
-# Dispatched on main, so the compiler cache of main is visible. Every job checks
-# out the commit to release, not the ref of the workflow.
+# Each release builds from its exact source commit. The previous wheel builds
+# filled the shared compiler cache before the next release could reuse it.
 on:
   workflow_dispatch:
     inputs:
@@ -34,12 +34,6 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
-  # Measure wrapper use and cache health. A valid cold build seeds the cache;
-  # cache history must not determine whether an artifact can be published.
-  SCCACHE_GHA_ENABLED: "true"
-  # Long LTO requests must not outlive the daemon or erase its receipt.
-  # Each lane explicitly stops its daemon once compilation is finished.
-  SCCACHE_IDLE_TIMEOUT: "0"
 
 jobs:
   # Validate the immutable source commit before the matrix fans out.
@@ -78,9 +72,6 @@ jobs:
       - name: Require the source commit to be the release it publishes
         if: inputs.publish
         run: python3 scripts/gamfit_version.py release
-
-      - name: Verify release-cache policy
-        run: python3 -m unittest discover -s scripts/tests -p test_release_cache.py -v
 
       - name: Verify the version rules
         run: python3 -m unittest discover -s scripts/tests -p test_gamfit_version.py -v
@@ -147,8 +138,7 @@ jobs:
         with:
           command: build
           maturin-version: v1.14.1
-          # maturin-action sets the compiler cache up inside the container.
-          sccache: true
+          sccache: false
           target: ${{ matrix.platform.target }}
           args: >-
             --profile release-pypi
@@ -161,15 +151,9 @@ jobs:
           # name the commit being built unless the tree is marked safe.
           before-script-linux: |
             git config --global --add safe.directory '*'
-            source .github/scripts/release-cache.sh
-            # This function runs after maturin-action installs sccache and in
-            # the same container as the actual compiler and its cache daemon.
             maturin() {
-              trap 'sccache --stop-server' EXIT
-              release_cache_start || return $?
               local status=0
               command maturin "$@" || status=$?
-              release_cache_verify || status=1
               echo "Peak swap of this build: $(cat /sys/fs/cgroup/memory.swap.peak || echo unknown) bytes"
               return "$status"
             }
@@ -212,7 +196,7 @@ jobs:
         with:
           command: build
           maturin-version: v1.14.1
-          sccache: true
+          sccache: false
           target: ${{ matrix.target }}
           args: >-
             --profile release-pypi
@@ -224,13 +208,9 @@ jobs:
           # As in the manylinux job.
           before-script-linux: |
             git config --global --add safe.directory '*'
-            source .github/scripts/release-cache.sh
             maturin() {
-              trap 'sccache --stop-server' EXIT
-              release_cache_start || return $?
               local status=0
               command maturin "$@" || status=$?
-              release_cache_verify || status=1
               echo "Peak swap of this build: $(cat /sys/fs/cgroup/memory.swap.peak || echo unknown) bytes"
               return "$status"
             }
@@ -259,19 +239,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
-      - name: Set up shared compiler cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
-        with:
-          # Our measured receipt precedes explicit daemon shutdown. The action
-          # post hook would restart an empty daemon just to print zero stats.
-          disable_annotations: true
-      - name: Require reachable shared compiler cache
-        shell: bash
-        run: |
-          set -euo pipefail
-          source .github/scripts/release-cache.sh
-          release_cache_start
-          echo "RUSTC_WRAPPER=$RUSTC_WRAPPER" >> "$GITHUB_ENV"
       - name: Build macOS wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -285,21 +252,11 @@ jobs:
             --strip
             --out dist
             --manifest-path crates/gam-pyffi/Cargo.toml
-      - name: Require measured compiler-cache health
-        shell: bash
-        run: |
-          set -euo pipefail
-          source .github/scripts/release-cache.sh
-          release_cache_verify
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.platform.target }}
           path: dist/*.whl
           if-no-files-found: error
-      - name: Stop compiler cache
-        if: always()
-        shell: bash
-        run: sccache --stop-server
 
   windows:
     needs: gate
@@ -319,18 +276,6 @@ jobs:
         with:
           python-version: '3.x'
           architecture: ${{ matrix.target }}
-      - name: Set up shared compiler cache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
-        with:
-          disable_annotations: true
-      - name: Require reachable shared compiler cache
-        shell: bash
-        run: |
-          set -euo pipefail
-          source .github/scripts/release-cache.sh
-          release_cache_start
-          # Cargo is a native Windows executable, so use its native path.
-          echo "RUSTC_WRAPPER=$(cygpath -w "$RUSTC_WRAPPER")" >> "$GITHUB_ENV"
       - name: Build Windows wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -344,21 +289,11 @@ jobs:
             --strip
             --out dist
             --manifest-path crates/gam-pyffi/Cargo.toml
-      - name: Require measured compiler-cache health
-        shell: bash
-        run: |
-          set -euo pipefail
-          source .github/scripts/release-cache.sh
-          release_cache_verify
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-windows-${{ matrix.target }}
           path: dist/*.whl
           if-no-files-found: error
-      - name: Stop compiler cache
-        if: always()
-        shell: bash
-        run: sccache --stop-server
 
   sdist:
     needs: gate
