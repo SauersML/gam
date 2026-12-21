@@ -1,0 +1,14 @@
+{
+  "workflow": "Speed",
+  "publish_job_status": "success",
+  "publish_job_status_note": "status of the job that PUBLISHED these results, not the conclusion of run_id -- this job is part of that run, so the run has not concluded here",
+  "publish_job_failed_steps": "",
+  "run_id": "50794863286",
+  "run_number": "1",
+  "run_attempt": "1",
+  "event": "schedule",
+  "ref": "refs/heads/main",
+  "sha": "488fe61de09076361c53d28fd97c6e2c502c2728",
+  "completed_utc": "2026-12-21T13:31:22Z",
+  "run_url": "https://github.com/SauersML/gam/actions/runs/50794863286"
+}
