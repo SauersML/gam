@@ -593,20 +593,22 @@ impl NullModel {
         let mut values = finer.values.clone();
         Span::of_dense(averages, &mass)?.remove_from(&mut values, &mass)?;
         let rest = fast_xt_diag_x(&values, &mass);
-        let values = fast_ab(&values, &new_directions(&whole, &rest, width)?);
+        let directions = new_directions(&whole, &rest, width)?;
+        // What follows is linear in the directions, so they are applied after the sums over the
+        // cells.
+        let along = |sums: &Array2<f64>| fast_ab(&self.span.along(sums, &values), &directions);
 
-        // What the design represents of it, whose length in `W_F` is one in every direction.
-        let one = Array2::<f64>::eye(values.ncols());
+        // What the design represents of them, whose length in `W_F` is one each.
+        let one = Array2::<f64>::eye(directions.ncols());
         let (represented, rest) = match &self.spread {
             None => {
-                let represented = self.span.along(&sums, &values);
+                let represented = along(&sums);
                 let rest = one - fast_ata(&represented);
                 (represented, rest)
             }
             Some(spread) => {
-                let by_curvature = self.span.cell_sums(finer, &self.curvature);
-                let represented = self.span.along(&by_curvature, &values);
-                let crossed = fast_atb(&represented, &self.span.along(&sums, &values));
+                let represented = along(&self.span.cell_sums(finer, &self.curvature));
+                let crossed = fast_atb(&represented, &along(&sums));
                 let squared = fast_atb(&represented, &fast_ab(spread, &represented));
                 (represented, one - &crossed - crossed.t() + squared)
             }
@@ -615,7 +617,8 @@ impl NullModel {
         // direction of its own.
         let (shares, rotation) = eigen(&rest)?;
         let root = scaled_vectors(&shares, &rotation, f64::EPSILON.sqrt())?;
-        let score = fast_atv(&values, &score) - fast_atv(&represented, &self.explained);
+        let score = fast_atv(&directions, &fast_atv(&values, &score))
+            - fast_atv(&represented, &self.explained);
         Some(fast_atv(&root, &score))
     }
 }
@@ -860,11 +863,11 @@ fn new_directions(
     let whitening = inverse_root(&rescaled(rest, &scale))?;
     // The squared length of each direction for one unit of its rest.
     let whole = rescaled(whole, &scale);
-    let (lengths, rotation) = eigen(&whitening.t().dot(&whole).dot(&whitening))?;
+    let (lengths, rotation) = eigen(&fast_atb(&whitening, &fast_ab(&whole, &whitening)))?;
     let rounding = design_width.max(scale.len()) as f64 * f64::EPSILON;
     let new: Vec<usize> =
         (0..lengths.len()).filter(|&index| lengths[index] * rounding < 1.0).collect();
-    let mut directions = whitening.dot(&rotation.select(Axis(1), &new));
+    let mut directions = fast_ab(&whitening, &rotation.select(Axis(1), &new));
     directions *= &scale.insert_axis(Axis(1));
     (!new.is_empty()).then_some(directions)
 }
