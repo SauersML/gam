@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "gam-pyffi"
-version = "0.1.277"
+version = "0.1.279"
 dependencies = [
  "arrow",
  "gam",
