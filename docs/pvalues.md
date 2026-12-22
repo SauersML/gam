@@ -49,6 +49,11 @@ for row in model.summary().basis_checks:
   the p-value too small in other fits too.
 - **Linear terms** are shrunk by default, so they get the same test, reported as a
   signed value. Unpenalized coefficients get the usual t or z test.
+- **Student-t responses** are tested with the expected information of the fitted `sigma` and `nu`,
+  because outliers can leave the observed one without a valid variance. As both are estimated from
+  the same rows, the test allows for an uncertain scale, as for a Gaussian response. With few rows
+  and heavy tails the p-values are still a little too small: in simulated datasets of 32 rows without
+  an effect and with 2 or 3 degrees of freedom, 6.2% to 8.0% of them were below 0.05.
 - **Expectile regression** has no likelihood, so its p-values are approximate. Far
   from `tau = 0.5` and with few rows they are too small.
 

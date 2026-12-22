@@ -151,6 +151,9 @@ mod curv_fixed_kappa_2152_tests;
 #[cfg(test)]
 mod gaussian_location_scale_link_wiggle_startup_2921_tests;
 
+#[cfg(test)]
+mod student_t_expected_information_4667_tests;
+
 pub use deviation::*;
 use adaptive_resolution::*;
 pub use entry::*;
