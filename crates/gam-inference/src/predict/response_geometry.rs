@@ -16,6 +16,7 @@ use gam_models::fit_orchestration::{
     FitConfig, FitFailure, WorkflowError, drop_zero_weight_rows, expand_automatic_fit_formula,
 };
 use gam_models::inference::model::FittedModel;
+use gam_models::inference::saved_summary::knot_placement_notes;
 use gam_models::fit_orchestration::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_terms::inference::formula_dsl::{formula_response_column, formula_with_response};
@@ -325,8 +326,9 @@ impl ResponseGeometryModel {
 
     /// Everything the model reports: the fields of the fit without its coefficients.
     pub fn summary(&self) -> serde_json::Value {
-        let notes = self.template.payload();
-        let notes = [notes.inference_notes.as_slice(), &notes.informational_notes].concat();
+        let payload = self.template.payload();
+        let mut notes = [payload.inference_notes.as_slice(), &payload.informational_notes].concat();
+        notes.extend(knot_placement_notes(&self.template));
         serde_json::json!({
             "model_class": SAVED_RESPONSE_GEOMETRY_KIND,
             "formula": self.formula,

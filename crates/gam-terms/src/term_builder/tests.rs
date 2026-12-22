@@ -271,7 +271,7 @@ fn basis_size(margin: &BSplineBasisSpec) -> usize {
             num_internal_knots + margin.degree + 1
         }
         BSplineKnotSpec::PeriodicUniform { num_basis, .. } => *num_basis,
-        BSplineKnotSpec::Provided(knots) => knots.len().saturating_sub(margin.degree + 1),
+        BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::Placed { knots, .. } => knots.len().saturating_sub(margin.degree + 1),
         BSplineKnotSpec::NaturalCubicRegression { knots } => knots.len(),
     }
 }
@@ -2176,7 +2176,9 @@ fn square_over(lo: f64, hi: f64) -> Dataset {
 fn knot_span(spec: &BSplineBasisSpec) -> (f64, f64) {
     match &spec.knotspec {
         BSplineKnotSpec::Generate { data_range, .. } => *data_range,
-        BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::NaturalCubicRegression { knots } => {
+        BSplineKnotSpec::Provided(knots)
+        | BSplineKnotSpec::Placed { knots, .. }
+        | BSplineKnotSpec::NaturalCubicRegression { knots } => {
             (knots[0], knots[knots.len() - 1])
         }
         other => panic!("knot span is not resolved at spec time for {other:?}"),
@@ -2217,7 +2219,7 @@ fn domain_fixes_the_bspline_interval_independently_of_the_sample() {
     assert_eq!(knot_span(bspline_spec(&explicit, 0)), (0.0, 2.0));
     // Quantile interior knots come from the data, boundary knots from the domain.
     let quantile = build_formula("y ~ s(x, knot_placement=quantile, domain=[-1, 2])", &wide);
-    let BSplineKnotSpec::Provided(knots) = &bspline_spec(&quantile, 0).knotspec else {
+    let BSplineKnotSpec::Placed { knots, .. } = &bspline_spec(&quantile, 0).knotspec else {
         panic!("quantile placement on a domain resolves to an explicit knot vector");
     };
     assert_eq!((knots[0], knots[knots.len() - 1]), (-1.0, 2.0));
@@ -2508,6 +2510,69 @@ fn new_prediction_rows() -> Array2<f64> {
         1 | 2 => ((i * (j + 11)) % 37) as f64 / 36.0,
         _ => (i % 3) as f64,
     })
+}
+
+/// #4666: a fitted spec names where its knots are, wherever `knot_placement=` can choose that, and
+/// keeps the name when it is saved and built again.
+#[test]
+fn a_frozen_spec_names_its_knot_placement_4666() {
+    use crate::basis::RealizedKnotPlacement::{self, Quantile, Uniform};
+    use crate::smooth::{build_term_collection_design, freeze_term_collection_from_design};
+    let train = prediction_design_dataset(160);
+    let cases: [(&str, Option<RealizedKnotPlacement>); 26] = [
+        ("s(x)", Some(Uniform)),
+        ("s(x, k=8)", Some(Quantile)),
+        ("s(x, knots=4)", Some(Quantile)),
+        ("s(x, k=8, knot_placement=uniform)", Some(Uniform)),
+        ("s(x, k=8, knot_placement=quantile)", Some(Quantile)),
+        ("s(x, knot_placement=quantile)", Some(Quantile)),
+        ("s(x, k=8, domain=[-1, 2])", Some(Uniform)),
+        ("s(x, k=8, domain=[-1, 2], knot_placement=quantile)", Some(Quantile)),
+        ("s(x, knots=[0.3, 0.6])", None),
+        ("s(x, k=8, bs=cr)", None),
+        ("cyclic(x, k=8, period=1)", None),
+        ("s(x, k=8, by=z)", Some(Quantile)),
+        ("g + s(x, k=8, by=g)", Some(Quantile)),
+        ("s(x, g, bs=fs)", Some(Uniform)),
+        ("s(x, g, bs=fs, k=6, knot_placement=quantile)", Some(Quantile)),
+        ("s(g, x, bs=sz, k=6)", Some(Uniform)),
+        ("te(x, z, k=5)", None),
+        ("ti(x, z, k=5)", None),
+        ("te(x, z, k=5, knot_placement=uniform)", Some(Uniform)),
+        ("ti(x, z, k=5, knot_placement=quantile)", Some(Quantile)),
+        ("te(x, z, k=5, degree=2)", Some(Uniform)),
+        // `knot_placement=` would also change the natural cubic margin.
+        ("te(x, z, k=5, bs=['cr','ps'])", None),
+        ("te(x, z, k=5, bs=['cyclic','ps'])", Some(Uniform)),
+        ("te(x, z, k=5, bs=['cyclic','cyclic'])", None),
+        ("tps(x, z, centers=12)", None),
+        ("matern(x)", None),
+    ];
+    for (terms, expected) in cases {
+        let (_, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
+        assert!(!frozen.smooth_terms.is_empty(), "{terms}");
+        let text = serde_json::to_string(&frozen).expect("save");
+        let loaded: TermCollectionSpec = serde_json::from_str(&text).expect("load");
+        let design = build_term_collection_design(train.values.view(), &loaded).expect("rebuild");
+        let again = freeze_term_collection_from_design(&loaded, &design).expect("freeze");
+        for spec in [&frozen, &loaded, &again] {
+            for term in &spec.smooth_terms {
+                assert_eq!(term.basis.knot_placement(), expected, "{terms}: {}", term.name);
+            }
+        }
+    }
+
+    // A model saved before the placement was recorded has the knots alone.
+    let (_, frozen) = fitted_and_frozen("y ~ s(x, k=8)", &train);
+    let mut saved = serde_json::to_value(&frozen).expect("save");
+    let knotspec = &mut saved["smooth_terms"][0]["basis"]["BSpline1D"]["spec"]["knotspec"];
+    let knots = knotspec["Placed"]["knots"].take();
+    assert!(knots.is_object(), "{knotspec}");
+    *knotspec = serde_json::json!({ "Provided": knots });
+    let old: TermCollectionSpec = serde_json::from_value(saved).expect("load");
+    assert_eq!(old.smooth_terms[0].basis.knot_placement(), None);
+    let rows = |spec| build_term_collection_design(train.values.view(), spec).expect("design");
+    assert_eq!(rows(&old).design.to_dense(), rows(&frozen).design.to_dense());
 }
 
 /// Partial dependence evaluates one term on a grid. The other terms are not built: building them

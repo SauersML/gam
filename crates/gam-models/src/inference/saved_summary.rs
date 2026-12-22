@@ -7,6 +7,7 @@
 
 use crate::fit_orchestration::{FitFailure, WorkflowError};
 use crate::inference::coefficient_layout::coefficient_names;
+use crate::inference::summary_text::row_label;
 use crate::inference::model::{
     FittedFamily, FittedModel, GroupMetadata, PredictModelClass, SavedDeploymentExtension,
 };
@@ -571,10 +572,44 @@ fn predictor_block_smooth_terms(
             chi_sq: row.chi_sq,
             p_value: row.pvalue,
             lambdas: row.lambdas,
+            knot_placement: row.knot_placement,
             edf_rank_bound: row.edf_rank_bound,
             p_value_unavailable: row.pvalue_unavailable,
         })
         .collect())
+}
+
+/// Where the knots of every smooth of a saved model are (#4666), with the predictor and the name of
+/// its row in the table of smooths. A smooth whose formula cannot choose it is left out.
+fn saved_knot_placements(
+    model: &FittedModel,
+) -> Vec<(Option<&'static str>, &str, gam_terms::basis::RealizedKnotPlacement)> {
+    let payload = model.payload();
+    let mean = matches!(payload.family_state, FittedFamily::MarginalSlope { .. }).then_some("marginal");
+    let specs = (payload.resolved_termspec.iter().map(|spec| (mean, spec)))
+        .chain(payload.resolved_termspec_noise.iter().map(|spec| (Some("noise"), spec)))
+        .chain(payload.resolved_slopespecs.iter().map(|spec| (Some("slope"), spec)));
+    specs
+        .flat_map(|(predictor, spec)| spec.smooth_terms.iter().map(move |term| (predictor, term)))
+        .filter_map(|(predictor, term)| {
+            Some((predictor, term.name.as_str(), term.basis.knot_placement()?))
+        })
+        .collect()
+}
+
+fn knot_placement_note(
+    (predictor, name, placement): (
+        Option<&'static str>,
+        &str,
+        gam_terms::basis::RealizedKnotPlacement,
+    ),
+) -> String {
+    format!("{}: {}", row_label(predictor, name), placement.description())
+}
+
+/// A line for each smooth of a saved model whose formula can choose where its knots are (#4666).
+pub fn knot_placement_notes(model: &FittedModel) -> impl Iterator<Item = String> + '_ {
+    saved_knot_placements(model).into_iter().map(knot_placement_note)
 }
 
 /// Read the fitted κ̂ off every `curv(...)` constant-curvature smooth in the
@@ -827,6 +862,11 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     let scale = fit.scalar_dispersion_phi()?;
     let information_criteria = summary_information_criteria(&fit)?;
     let mut notes = summary_notes(model);
+    // The noise formula has no rows in the table, and some models have no table.
+    let without_a_row = saved_knot_placements(model).into_iter().filter(|(predictor, name, _)| {
+        !smooth_terms.iter().any(|row| row.predictor == *predictor && row.name == *name)
+    });
+    notes.extend(without_a_row.map(knot_placement_note));
     let constrained = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
     if constrained.is_some_and(|posterior| posterior.holds_the_mode()) {
         notes.push(HELD_BY_A_CONSTRAINT.to_string());
@@ -1139,6 +1179,10 @@ pub struct SummarySmoothTermRow {
     pub p_value: Option<f64>,
     /// The fitted smoothing parameters of the penalty blocks this term owns.
     pub lambdas: Vec<f64>,
+    /// Where the knots of a B-spline are: `"uniform"`, `"quantile"` or `"refined"` (#4666). Absent
+    /// where `knot_placement=` cannot choose it, and in a model saved before this was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knot_placement: Option<gam_terms::basis::RealizedKnotPlacement>,
     /// Why this term's `edf` is published unclamped: a penalty block it spends
     /// is not rank-bound certified (#2901).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1313,8 +1357,9 @@ pub struct SummaryPayload {
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
     /// (`informational_notes`: defaults chosen on the user's behalf), and last
-    /// what is known about its intervals: under a flexible link, and where a
-    /// constraint holds the fit. Empty when there is nothing to say.
+    /// where the knots of smooths without a row in `smooth_terms` are, and what is
+    /// known about its intervals: under a flexible link, and where a constraint
+    /// holds the fit. Empty when there is nothing to say.
     pub notes: Vec<String>,
 }
 
@@ -1506,7 +1551,7 @@ pub fn saved_model_report_input(
             lambdas: block.lambdas.to_vec(),
         })
         .collect();
-    let notes = vec![
+    let mut notes = vec![
         format!(
             "Outer iterations: {} (status: {})",
             fit.outer_iterations,
@@ -1522,6 +1567,7 @@ pub fn saved_model_report_input(
             crate::report::format_significant(fit.standard_deviation)
         ),
     ];
+    notes.extend(knot_placement_notes(model));
     let termspec = model.payload().resolved_termspec.as_ref();
     Ok(ReportInput {
         model_path,

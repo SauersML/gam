@@ -437,7 +437,13 @@ pub(super) fn shape_constraint_rows(
         (
             ShapeSpec::Joint(set),
             SmoothBasisSpec::BSpline1D {
-                spec: BSplineBasisSpec { knotspec: BSplineKnotSpec::Provided(knots), degree, .. },
+                spec:
+                    BSplineBasisSpec {
+                        knotspec:
+                            BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::Placed { knots, .. },
+                        degree,
+                        ..
+                    },
                 ..
             },
         ) => bspline_shape_set_linear_constraints(knots.view(), *degree, *set)?,
@@ -537,7 +543,7 @@ fn tensor_bspline_shape_linear_constraints(
         if set.is_empty() {
             continue;
         }
-        let CurveFunctions::Open { knots, degree } = margin else {
+        let CurveFunctions::Open { knots, degree, .. } = margin else {
             return Err(BasisError::InvalidInput(format!(
                 "tensor margin {j} is not an open B-spline, so its coefficients are not control \
                  points and cannot certify a shape"
@@ -980,8 +986,8 @@ mod shape_spec_tests {
         let kz = array![0.0, 0.0, 0.0, 0.3, 0.55, 1.0, 1.0, 1.0];
         let (qx, qz) = (kx.len() - 4, kz.len() - 3);
         let margins = [
-            CurveFunctions::Open { knots: kx.clone(), degree: 3 },
-            CurveFunctions::Open { knots: kz.clone(), degree: 2 },
+            CurveFunctions::Open { knots: kx.clone(), degree: 3, placement: None },
+            CurveFunctions::Open { knots: kz.clone(), degree: 2, placement: None },
         ];
 
         let ax = bspline_shape_linear_constraints(kx.view(), 3, MonotoneIncreasing)
@@ -1030,7 +1036,7 @@ mod shape_spec_tests {
         let kz = array![0.0, 0.2, 0.5, 0.8, 1.0];
         let qx = kx.len() - 4;
         let margins = [
-            CurveFunctions::Open { knots: kx.clone(), degree: 3 },
+            CurveFunctions::Open { knots: kx.clone(), degree: 3, placement: None },
             CurveFunctions::NaturalCubic { knots: kz.clone() },
         ];
         let ax = bspline_shape_linear_constraints(kx.view(), 3, MonotoneIncreasing)

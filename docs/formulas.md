@@ -139,7 +139,7 @@ data set its size and its smoothness.
 | --- | --- | --- |
 | `k` | from the data | Number of basis functions. |
 | `knots` | from the data | Number of interior knots, or their positions `[1, 2, 5]`. Not together with `k`. |
-| `knot_placement` | from the data | `uniform` or `quantile`. Without it, a size from the data starts with even knots and adds more where there are rows. The knots of a size you give go where the rows are. A curve that also bends where rows are few gets as many even ones instead, if the data show that these fit better. With a `domain`, or with more knots than `x` has values, they are even. |
+| `knot_placement` | from the data | `uniform` or `quantile`. Without it, a size from the data starts with even knots and adds more where there are rows. The knots of a size you give go where the rows are. A curve that also bends where rows are few gets as many even ones instead, if the data show that these fit better. With a `domain`, or with more knots than `x` has values, they are even. The [summary](#knot-placement) names the one in use. |
 | `degree` | 3 | Degree of the spline. |
 | `penalty_order` | 2 | Which derivative is penalized: 1 for slope, 2 for curvature. |
 | `double_penalty` | `true` | Lets the whole term shrink to zero. |
@@ -172,6 +172,25 @@ thin-plate, Duchon and Matérn smooths of up to three variables. With `by=site`,
 gets the size that its own rows need. These do not grow: anything with an explicit
 size, and larger radial smooths. Check those, and raise `k` when the
 p-value is small.
+
+### Which knots a fit used {#knot-placement}
+
+`model.summary()` names the knot placement of each B-spline smooth. With that name in
+the formula and the same `k`, a fit to the same data has the same basis, and one to
+other data keeps the rule and does not choose again:
+
+```python
+model = gamfit.fit(wave, "y ~ s(x, k=12)")
+placement = model.summary().smooth_terms[0]["knot_placement"]
+again = gamfit.fit(wave, f"y ~ s(x, k=12, knot_placement={placement})")
+```
+
+Without `k`, the size comes from the data too, and a fit with the name alone can take
+another one. A size from the data can also give `refined`: even knots, and more where
+there are rows. No `knot_placement` gives those. With `by=` a factor, each level has a
+name of its own, but `knot_placement` sets one for all of them. There is no name where the formula cannot choose
+the places: with `knots=[...]`, `bs=cr`, a smooth that wraps, and `te` or `ti` with a
+cubic regression side, which is their default.
 
 ### Shape constraints {#shape-constrained-smooths}
 

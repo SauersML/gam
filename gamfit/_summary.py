@@ -70,7 +70,11 @@ class Summary:
         Smooths and group effects: ``name``, ``edf``, ``ref_df``, ``lambdas``, and ``chi_sq`` and
         ``p_value`` of a test that the term is zero. Without a test both are ``None`` and
         ``p_value_unavailable`` gives the reason. ``edf_rank_bound`` is there when ``edf`` could
-        not be certified to lie between 0 and the rank of the penalty. Marginal-slope models
+        not be certified to lie between 0 and the rank of the penalty. ``knot_placement`` says
+        where the knots of a B-spline are: ``"uniform"`` or ``"quantile"``, which give the same
+        knots in the formula, or ``"refined"``, even knots and more where there are rows. It is
+        missing where the formula cannot choose it, as with ``bs=cr``, and for models saved
+        before gamfit recorded it. Marginal-slope models
         add ``predictor``, ``"marginal"`` or ``"slope"``. ``docs/pvalues.md`` describes the
         test and where it is less exact.
     curvature_estimands : list of dict
@@ -104,7 +108,8 @@ class Summary:
     deployment_extensions : list of dict
         Groups added after the fit with :meth:`gamfit.Model.extend_with_group`.
     notes : list of str
-        What the fit changed in the request, then the defaults it chose.
+        What the fit changed in the request, then the defaults it chose, and the knot placement
+        of smooths without a row in ``smooth_terms``, such as those of a ``noise_formula``.
     text : str
         The report that ``print(summary)`` and ``gam summary`` show.
     """

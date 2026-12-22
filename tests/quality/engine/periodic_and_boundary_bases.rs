@@ -137,7 +137,7 @@ fn endpoint_conditions_hold_exactly_in_every_combination() {
             let (built, design) = at_ends(left, right);
             let removed = constraints(left) + constraints(right);
             assert_eq!(design.ncols() + removed, free, "{left:?}, {right:?}");
-            let BSplineKnotSpec::Provided(knots) = &built.spec.knotspec else {
+            let BSplineKnotSpec::Placed { knots, .. } = &built.spec.knotspec else {
                 panic!("not an open B-spline")
             };
             for (row, end) in [left, right].into_iter().enumerate() {

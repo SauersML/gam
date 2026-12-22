@@ -1960,7 +1960,10 @@ fn quantile_bspline_knotspec(
         });
     };
     clamped_knot_vector_from_internal_positions(domain, &interior.to_vec(), degree)
-        .map(BSplineKnotSpec::Provided)
+        .map(|knots| BSplineKnotSpec::Placed {
+            knots,
+            placement: crate::basis::RealizedKnotPlacement::Quantile,
+        })
         .map_err(|e| e.to_string())
 }
 
