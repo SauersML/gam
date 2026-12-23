@@ -25,7 +25,7 @@ use gam_solve::estimate::{
 use ndarray::{Array1, Array2, Axis};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand_distr::{Beta, Distribution, Gamma, Normal, Poisson, Uniform};
+use rand_distr::{Beta, Distribution, Gamma, Normal, Poisson, StudentT, Uniform};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use statrs::distribution::{Binomial, DiscreteCDF};
 use std::f64::consts::TAU;
@@ -347,6 +347,13 @@ const GAUSSIAN_WITH_NOISE_FORMULA: Response = Response {
     draw: |f, x1, rng| f + normal(0.3 * x1.exp(), rng),
 };
 
+/// Three degrees of freedom: the variance of the noise is finite and its fourth moment isn't.
+const STUDENT_T: Response = Response {
+    family: "student-t",
+    noise: None,
+    draw: |f, _, rng| f + 0.3 * StudentT::new(3.0).expect("degrees of freedom").sample(rng),
+};
+
 #[test]
 fn gaussian_terms_without_effect_have_uniform_p_values() {
     GAUSSIAN.assert_no_effect_is_uniform(600);
@@ -367,6 +374,16 @@ fn poisson_terms_without_effect_have_uniform_p_values() {
 #[test]
 fn terms_of_mean_and_noise_without_effect_have_uniform_p_values() {
     GAUSSIAN_WITH_NOISE_FORMULA.assert_no_effect_is_uniform(300);
+}
+
+#[test]
+fn student_t_terms_without_effect_have_uniform_p_values() {
+    STUDENT_T.assert_no_effect_is_uniform(300);
+}
+
+#[test]
+fn student_t_slopes_and_group_effects_are_detected() {
+    STUDENT_T.assert_an_effect_is_found();
 }
 
 #[test]

@@ -364,6 +364,7 @@ impl<'a> ScoreTestFit<'a> {
             .working_model
             .as_ref()
             .and_then(|working| Some((working, working.expected.as_ref()?)))
+            .filter(|(working, expected)| expected.mean < working.moment.len())
         else {
             let mut inputs = Self::of(fit, random_effects)?;
             inputs.averages = offset.averages(design, fit.beta.len());
@@ -417,8 +418,8 @@ impl<'a> ScoreTestFit<'a> {
             return Err(UNAVAILABLE);
         };
         let weighted_gram = inference.weighted_gram.as_ref().ok_or(UNAVAILABLE)?;
-        let working =
-            fit.artifacts.working_model.as_ref().filter(|working| working.expected.is_none());
+        let working = fit.artifacts.working_model.as_ref();
+        let expected = working.and_then(|working| working.expected.as_ref());
         if working.is_some_and(|working| working.moment.len() != fit.beta.len()) {
             return Err(UNAVAILABLE);
         }
@@ -426,6 +427,16 @@ impl<'a> ScoreTestFit<'a> {
         let gauge = geometry
             .map(|geometry| &geometry.coefficient_gauge)
             .filter(|gauge| !gauge.is_identity());
+        let restrict = |form: Cow<'a, Array2<f64>>, columns: Option<&Array2<f64>>| match columns {
+            Some(columns) => Cow::Owned(columns.t().dot(&form.dot(columns))),
+            None => form,
+        };
+        // The expected information is recorded in the frame of the design's columns.
+        let [penalized_hessian, weighted_gram] = match expected {
+            Some(expected) => [&expected.penalized, &expected.gram]
+                .map(|form| restrict(Cow::Borrowed(form), gauge.map(|gauge| &gauge.t_full))),
+            None => [Cow::Borrowed(penalized_hessian), Cow::Borrowed(weighted_gram)],
+        };
         let posterior = geometry.and_then(|geometry| geometry.constrained_posterior.as_ref());
         let (directions, face_origin) = match posterior.map(Face::of).transpose()?.flatten() {
             Some(face) => (Some(face.directions), face.origin),
@@ -475,17 +486,15 @@ impl<'a> ScoreTestFit<'a> {
             working_moment -= &on_face(weighted_gram.dot(origin));
         }
 
-        let restrict = |form: &'a Array2<f64>, columns: Option<&Array2<f64>>| match columns {
-            Some(columns) => Cow::Owned(columns.t().dot(&form.dot(columns))),
-            None => Cow::Borrowed(form),
-        };
         let score_gram = working
             .and_then(|working| working.score_gram.as_ref())
-            .map(|gram| restrict(gram, lift.as_ref()));
+            .map(|gram| restrict(Cow::Borrowed(gram), lift.as_ref()));
         let penalized_hessian = restrict(penalized_hessian, directions.as_ref());
         let weighted_gram = restrict(weighted_gram, directions.as_ref());
         // Both scales are fit-owned, so no presentation surface chooses one.
-        let residual = if score_gram.is_none() && fit.likelihood_scale.wald_scale_is_estimated() {
+        // The scale of an expected information comes from the same rows as the fit.
+        let estimated = fit.likelihood_scale.wald_scale_is_estimated() || expected.is_some();
+        let residual = if score_gram.is_none() && estimated {
             let working = working.ok_or(PValueUnavailable::ResidualDfUnavailable)?;
             let gradient = match &lift {
                 Some(lift) => lift.t().dot(&working.gradient),
@@ -892,7 +901,7 @@ mod tests {
     use crate::estimate::{FitOptions, fit_gamwith_heuristic_log_lambdas};
     use gam_linalg::matrix::DesignMatrix;
     use gam_problem::{LikelihoodSpec, LinearInequalityConstraints};
-    use gam_terms::inference::smooth_score_test::WorkingModel;
+    use gam_terms::inference::smooth_score_test::ExpectedInformation;
     use gam_terms::smooth::BlockwisePenalty;
 
     const ROWS: usize = 120;
@@ -950,25 +959,54 @@ mod tests {
         if column % 2 == 1 { angle.sin() } else { angle.cos() }
     }
 
+    /// The first ten harmonics, with a coefficient of at least 2 for the first.
+    fn held_at_its_bound() -> UnifiedFitResult {
+        let all: Vec<usize> = (0..10).collect();
+        let mut row = Array2::<f64>::zeros((1, all.len()));
+        row[[0, 1]] = 1.0;
+        let bound = LinearInequalityConstraints::new(row, Array1::from_elem(1, 2.0));
+        let held = fit(&all, &Array1::zeros(ROWS), Some(bound.expect("a finite row")));
+        assert!(held.beta[1] > 2.0 + 1e-3, "the reported mean lies inside: {}", held.beta[1]);
+        held
+    }
+
+    fn test(fit: &UnifiedFitResult, range: Range<usize>) -> SmoothTestResult {
+        let fit = ScoreTestFit::of(fit, Vec::new()).expect("the fit carries its curvatures");
+        let penalty = [Array2::eye(range.len())];
+        fit.test(range, EffectPrior::Penalties(&penalty)).expect("the term is testable")
+    }
+
+    /// The information of a Gaussian response is the same observed and expected, and so are the
+    /// tests that read it from either place, also beside a coefficient at its bound.
+    #[test]
+    fn a_recorded_expected_information_takes_the_place_of_the_observed_one() {
+        let observed = held_at_its_bound();
+        let mut expected = observed.clone();
+        let inference = observed.inference.as_ref().expect("the fit carries its curvatures");
+        let working = expected.artifacts.working_model.as_mut().expect("a working model");
+        working.expected = Some(ExpectedInformation {
+            gram: inference.weighted_gram.clone().expect("a Gram"),
+            penalized: inference.penalized_hessian.as_array().clone(),
+            mean: observed.beta.len(),
+        });
+        // Nothing may be read from the fit's own curvature any more.
+        let inference = expected.inference.as_mut().expect("the fit carries its curvatures");
+        inference.weighted_gram.as_mut().expect("a Gram").fill(f64::NAN);
+        for first in [2, 5, 7] {
+            let [got, want] = [&expected, &observed].map(|fit| test(fit, first..first + 3));
+            assert_eq!([got.statistic, got.p_value], [want.statistic, want.p_value]);
+        }
+    }
+
     /// gam#3568: a coefficient that a constraint holds at its bound is a known part of the
     /// predictor, so the score test of another term is the one of the model that has the
     /// column in its offset. The reported coefficients are a posterior mean inside the bound;
     /// read from there, the full model's unpenalized residual came out negative.
     #[test]
     fn a_coefficient_at_its_bound_is_an_offset_to_the_score_test_3568() {
-        let all: Vec<usize> = (0..10).collect();
-        let others: Vec<usize> = all.iter().copied().filter(|&j| j != 1).collect();
-        let mut row = Array2::<f64>::zeros((1, all.len()));
-        row[[0, 1]] = 1.0;
-        let bound = LinearInequalityConstraints::new(row, Array1::from_elem(1, 2.0));
-        let held = fit(&all, &Array1::zeros(ROWS), Some(bound.expect("a finite row")));
-        assert!(held.beta[1] > 2.0 + 1e-3, "the reported mean lies inside: {}", held.beta[1]);
+        let held = held_at_its_bound();
+        let others: Vec<usize> = (0..10).filter(|&j| j != 1).collect();
         let moved = fit(&others, &Array1::from_shape_fn(ROWS, |i| 2.0 * harmonic(i, 1)), None);
-        let test = |fit: &UnifiedFitResult, range: Range<usize>| {
-            let fit = ScoreTestFit::of(fit, Vec::new()).expect("the fit carries its curvatures");
-            let penalty = [Array2::eye(range.len())];
-            fit.test(range, EffectPrior::Penalties(&penalty)).expect("the term is testable")
-        };
         for first in [2, 5, 7] {
             let got = test(&held, first..first + 3);
             let want = test(&moved, first - 1..first + 2);

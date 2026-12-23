@@ -233,6 +233,12 @@ impl StudentTScale {
     }
 }
 
+/// The expected information `−E ∂²ℓ/∂η² = (ν+1)/((ν+3)σ²)` of one row, which is positive where the
+/// observed one isn't.
+pub fn student_t_expected_information(sigma: f64, nu: f64) -> f64 {
+    (nu + 1.0) / ((nu + 3.0) * sigma * sigma)
+}
+
 /// `A = νσ²` for a validated `(σ, ν)`.
 fn student_t_kernel_scale(sigma: f64, nu: f64) -> Result<f64, EstimationError> {
     let a = nu * sigma * sigma;

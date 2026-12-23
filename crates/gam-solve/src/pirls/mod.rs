@@ -77,6 +77,7 @@ pub(crate) use parameter_jet::*;
 pub use residuals::*;
 pub(crate) use sparse_system::*;
 pub(crate) use student_t::*;
+pub use student_t::student_t_expected_information;
 pub(crate) use working_model_trait::*;
 pub use workspace::*;
 
