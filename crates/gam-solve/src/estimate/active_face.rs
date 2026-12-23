@@ -275,7 +275,7 @@ mod tests {
             });
             let bounded = bounded_fit(&x, &y, family.clone(), 1.0);
             let averaged =
-                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0 };
+                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0, unbounded: 0 };
             assert_eq!(bounded.smoothing_correction_method(), Some(averaged), "slope {slope}");
             if !met {
                 let free = fit_columns(&x, &y, family.clone(), None);

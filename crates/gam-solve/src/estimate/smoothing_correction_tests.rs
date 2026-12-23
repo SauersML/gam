@@ -215,7 +215,7 @@ fn ten_smoothing_parameters_carry_the_rho_correction() {
     )
     .expect("a fit of ten smooths");
     let averaged =
-        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: SMOOTHS, first_order: 0 };
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: SMOOTHS, first_order: 0, unbounded: 0 };
     assert_eq!(fit.smoothing_correction_method(), Some(averaged));
 
     let conditional = fit.beta_covariance().expect("the covariance at the strengths");

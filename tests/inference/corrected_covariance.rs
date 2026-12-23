@@ -25,7 +25,7 @@ fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
     let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
     let formula = "y ~ bounded(x, min=0, max=1) + s(z)";
     let fit = fit_standard(formula, &data, &config("poisson")).fit;
-    assert_corrected(&fit);
+    assert_corrected(&fit, 0);
     let [conditional, corrected, correction] =
         [fit.beta_covariance(), fit.beta_covariance_corrected(), fit.smoothing_correction()]
             .map(|matrix| matrix.expect("checked above"));
@@ -59,7 +59,7 @@ fn ten_smooths_have_a_correction_for_all_their_penalties() {
         let formula = format!("y ~ {}", smooths.join(" + "));
         let fit = fit_standard(&formula, &dataset(&columns), &config("gaussian")).fit;
         assert_eq!(fit.lambdas.len(), 20);
-        assert_corrected(&fit);
+        assert_corrected(&fit, 0);
     }
 }
 
@@ -75,7 +75,7 @@ fn group_intercepts_have_a_corrected_covariance_below_and_above_the_sparse_thres
         let data = table(&[("site", site), ("y", numbers(&y))]);
         let fit = fit_standard("y ~ group(site)", &data, &config("gaussian")).fit;
         assert_eq!(fit.beta.len(), groups + 1);
-        assert_corrected(&fit);
+        assert_corrected(&fit, 0);
         let error = |g: usize| fit.beta[0] + fit.beta[g + 1] - means[g];
         let rmse = ((0..groups).map(|g| error(g).powi(2)).sum::<f64>() / groups as f64).sqrt();
         let noise = 1.0 / (size as f64).sqrt();
@@ -98,7 +98,7 @@ fn groups_without_an_effect_have_a_corrected_covariance() {
     let group = (0..300).map(|i| format!("g{}", i % 6)).collect();
     let data = table(&[("g", group), ("y", numbers(&y))]);
     let fit = fit_standard("y ~ group(g)", &data, &config("gaussian")).fit;
-    assert_averaged(&fit);
+    assert_averaged(&fit, 0);
     let size = |correction: Option<&Array2<f64>>| {
         correction.expect("a correction").iter().fold(0.0_f64, |most, v| most.max(v.abs()))
     };
@@ -141,7 +141,7 @@ fn the_errors_of_a_surface_of_four_covariates_are_near_its_spread_2728() {
         let fit = fit_standard(formula, &data, &config("gaussian"));
         let design = design_at(&fit, 5, &at).to_dense();
         if draw == 0 {
-            assert_averaged(&fit.fit);
+            assert_averaged(&fit.fit, 0);
             let covariance = fit.fit.beta_covariance_corrected().expect("checked above");
             variance = design.outer_iter().map(|row| row.dot(&covariance.dot(&row))).sum();
         }
@@ -222,7 +222,7 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
         survival_likelihood: Some("weibull".to_string()),
         ..FitConfig::default()
     };
-    assert_corrected(&survival("Surv(time, event) ~ s(x, bs='tps')", &data, &config));
+    assert_corrected(&survival("Surv(time, event) ~ s(x, bs='tps')", &data, &config), 0);
 }
 
 /// A Gompertz hazard. A Weibull one is straight in log time and leaves nothing to smooth. Draws of
@@ -252,7 +252,7 @@ fn survival_transformation_fit_publishes_smoothing_corrected_covariance_2912() {
     assert!(fit.outer_iterations > 0, "no smoothing parameter was chosen");
     let method = fit.smoothing_correction_method();
     let averaged =
-        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1 };
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1, unbounded: 0 };
     assert_eq!(method, Some(averaged), "{:?}", fit.smoothing_correction_absence());
     assert!(fit.beta_covariance_corrected().is_some(), "no corrected covariance");
     assert_covariance(&fit);

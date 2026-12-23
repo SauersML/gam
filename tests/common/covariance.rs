@@ -26,19 +26,20 @@ pub(crate) fn assert_covariance(fit: &UnifiedFitResult) {
 
 /// [`assert_averaged`], and the penalized coefficients move with their penalties.
 #[track_caller]
-pub(crate) fn assert_corrected(fit: &UnifiedFitResult) {
-    assert_averaged(fit);
+pub(crate) fn assert_corrected(fit: &UnifiedFitResult, unbounded: usize) {
+    assert_averaged(fit, unbounded);
     let first_order = fit.smoothing_correction_first_order().expect("checked above");
     assert!(first_order.iter().any(|v| *v != 0.0), "the first-order correction is zero");
 }
 
-/// The fit chose smoothing parameters, and its covariance is averaged over each of them. Its
-/// first-order correction is zero where the penalized coefficients are.
+/// The fit chose smoothing parameters, and its covariance is averaged over each of them, but for one
+/// direction of each `unbounded` one. Its first-order correction is zero where the penalized
+/// coefficients are.
 #[track_caller]
-pub(crate) fn assert_averaged(fit: &UnifiedFitResult) {
+pub(crate) fn assert_averaged(fit: &UnifiedFitResult, unbounded: usize) {
     assert!(fit.outer_iterations > 0, "no smoothing parameter was chosen");
     let rho_dimension = fit.lambdas.len();
-    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order: 0 };
+    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order: 0, unbounded };
     let absence = fit.smoothing_correction_absence();
     assert_eq!(fit.smoothing_correction_method(), Some(averaged), "{absence:?}");
     assert!(fit.beta_covariance_corrected().is_some(), "no corrected covariance");

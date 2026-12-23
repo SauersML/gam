@@ -125,7 +125,7 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
         let expected = slopes.dot(&variance).dot(&slopes.t());
         close(corrected.first_order.as_ref().expect("beside an average"), &expected, 1e-13);
         close(&corrected.correction, &expected, 1e-13);
-        let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1 };
+        let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1, unbounded: 0 };
         assert_eq!(corrected.method, method);
     }
 
@@ -183,7 +183,7 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     assert_eq!(corrected.first_order, Some(array![[0.0]]));
     assert_eq!(
         corrected.method,
-        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0 }
+        SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0, unbounded: 0 }
     );
 
     let expected = variance_by_integral(gram, response, 0.0, response / precision[[0, 0]]);
@@ -391,7 +391,7 @@ fn a_strength_is_averaged_over_only_out_of_reach_of_the_constraints() {
         let first_order = 0.5 * slope * slope;
         if averaged {
             let every =
-                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0 };
+                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 0, unbounded: 0 };
             assert_eq!(corrected.method, every);
             assert!(corrected.correction[[0, 0]] > 5.0 * first_order, "{corrected:?}");
         } else {
@@ -431,7 +431,7 @@ fn a_free_strength_beside_a_constraint_keeps_its_average() {
                 .expect("well formed")
                 .expect("a proper posterior is corrected");
             let one_of_two =
-                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1 };
+                SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order: 1, unbounded: 0 };
             assert_eq!(corrected.method, one_of_two);
             let first_order = corrected.first_order.as_ref().expect("beside an average");
             let grown = corrected.correction[[1, 1]] / first_order[[1, 1]];

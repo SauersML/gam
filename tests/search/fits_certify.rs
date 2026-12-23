@@ -160,7 +160,7 @@ fn a_clamped_spline_follows_a_wave_500() {
 fn eight_smooths_certify() {
     let data = load("pygam_conv_fuzz_additive/case0_binomial_n1000.csv");
     let smooths = [0, 1, 2, 3, 4, 5, 6, 7].map(|j| format!("s(x{j})")).join(" + ");
-    assert_corrected(&certifies(&format!("y ~ {smooths}"), &data, "binomial").fit);
+    assert_corrected(&certifies(&format!("y ~ {smooths}"), &data, "binomial").fit, 0);
 }
 
 /// The integrals over skewed directions, 0.03 here, were once switched on and off along the
@@ -239,16 +239,18 @@ fn a_step_has_a_mean_and_a_band() {
 /// One penalty is about 1e13 here. The directions of the skewness correction once came from the
 /// whole Hessian, whose rounding error is then as large as their own curvature. Later the
 /// correction had no Hessian, and the covariance none for the smoothing parameters.
+///
+/// What the two levels of the factor share, the data see as the intercept (#4664).
 #[test]
 fn rare_events_certify_with_a_corrected_covariance() {
     let (additive, with_factor) =
         ("y ~ s(debt) + s(income)", "y ~ factor(student) + s(debt) + s(income)");
-    for (formula, seeds) in
-        [(with_factor, &[1, 2, 7, 9][..]), (additive, &[1, 2, 5, 6, 7, 9, 10][..])]
+    for (formula, unbounded, seeds) in
+        [(with_factor, 1, &[1, 2, 7, 9][..]), (additive, 0, &[1, 2, 5, 6, 7, 9, 10][..])]
     {
         for &seed in seeds {
             eprintln!("seed {seed}");
-            assert_corrected(&certifies(formula, &defaults(seed), "binomial").fit);
+            assert_corrected(&certifies(formula, &defaults(seed), "binomial").fit, unbounded);
         }
     }
 }

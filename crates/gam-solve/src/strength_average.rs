@@ -31,6 +31,15 @@
 //! them is equally likely has no density at the limit. In simulations its bands were narrower around a
 //! weak bend, which they held less often, and wider around a strong one.
 //!
+//! # A direction that nothing else sees
+//! Its `a` and `γ` are zero, so `e` grows like `d²` and nothing in the likelihood holds it. With `n`
+//! directions that have an `a > 0` and `n'` with an `a' > 0`, the density of `d` falls like
+//! `d^−(n − n' + 2)`, and `d²` has an average only for `n − n' ≥ 2`. What the levels of a factor share
+//! beside an intercept is such a direction, and the average of its variance is infinite for two
+//! levels. Its `E[φe]` is then replaced by `E[φ]` times the `e` at the average of `ln λ`, which exist. All
+//! other directions have their average, and [`SmoothingCorrectionMethod`] counts the strength as
+//! `unbounded`.
+//!
 //! # Several strengths
 //! Each is averaged with the others at their optimum. What an average adds to the variance of a
 //! direction is added for every strength. Where an average leaves less variance than the optimum,
@@ -47,7 +56,6 @@
 //! `Z(ZᵀHZ)⁻¹Zᵀ` there, with `Z` the directions those rows leave free, and what they hold the
 //! coefficients at is an offset.
 
-use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
 use crate::line_average::{Line, LineError, LinePoint, average_over_line};
 use crate::model_types::{NormalLaw, SmoothingCorrectionMethod, SmoothingFactors};
@@ -59,7 +67,7 @@ use gam_linalg::faer_ndarray::{
 };
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::basis::coupled_coefficients;
-use gam_terms::construction::CanonicalPenalty;
+use gam_terms::construction::{CanonicalPenalty, PenaltyOnColumns, balanced_penalty_structural_rank};
 use ndarray::{Array1, Array2, ArrayView2, Axis, ShapeBuilder, s};
 
 /// The largest error of an averaged mean, in its standard deviations, and of a variance, relative.
@@ -278,6 +286,9 @@ pub(crate) struct StrengthAverage {
     within: Array1<f64>,
     /// A root of the covariance of the averaged fits' own coefficients.
     between: Array2<f64>,
+    /// Whether the average of `φe` is infinite along a direction that nothing else sees. There, `within` is
+    /// `noise` times the `e` at the average of `ln λ`.
+    unbounded: bool,
 }
 
 impl StrengthAverage {
@@ -299,14 +310,29 @@ impl Directions {
         &self.free * squared + &self.held
     }
 
+    /// Raises each `a` to the one that has its place, in order of size, among the `shared` directions. What
+    /// else sees the directions only adds to what other penalties do there, so no `a` is smaller than that.
+    /// Where all others are weak, rounding hides it, and with fewer `a > 0` than `a' > 0` the density of
+    /// `d` would not fall.
+    fn raise_to(&mut self, shared: &Directions) {
+        let by_size = |free: &Array1<f64>| {
+            let mut places: Vec<usize> = (0..free.len()).collect();
+            places.sort_by(|&one, &other| free[other].total_cmp(&free[one]));
+            places
+        };
+        for (at, other) in by_size(&self.free).into_iter().zip(by_size(&shared.free)) {
+            self.free[at] = self.free[at].max(shared.free[other]);
+        }
+    }
+
     /// The `d²` at which the directions have half of the degrees of freedom that data with this
     /// `curvature` along them can give them. Direction `i` has `w_i·d²/(d² + r_i)`, with `r = θ/a` and
-    /// `w = (WᵀGW)_ii/(aθ)`. Where `a` is within `rounding`, the data see nothing.
-    fn half_used(&self, curvature: &Array1<f64>, rounding: f64) -> f64 {
+    /// `w = (WᵀGW)_ii/(aθ)`. Where `a` is zero, the data see nothing.
+    fn half_used(&self, curvature: &Array1<f64>) -> f64 {
         let seen: Vec<(f64, f64)> = curvature
             .iter()
             .zip(self.free.iter().zip(&self.held))
-            .filter(|&(_, (&free, _))| free > rounding)
+            .filter(|&(_, (&free, _))| free > 0.0)
             .map(|(curvature, (free, held))| (curvature / (free * held), (held / free).ln()))
             .collect();
         let half = 0.5 * seen.iter().map(|(all, _)| all).sum::<f64>();
@@ -497,7 +523,7 @@ impl QuadraticFit<'_> {
         let mut shift = Array1::<f64>::zeros(p);
         let searched = rho_covariance.nrows();
         let mut slopes = slopes.slice(s![.., ..searched]).to_owned();
-        let mut first_order = 0;
+        let (mut first_order, mut unbounded) = (0, 0);
         let mut narrowing = Array2::<f64>::zeros((p, 0));
         let mut narrowed = Array2::<f64>::zeros((p, 0));
         for (index, average) in averages.into_iter().enumerate() {
@@ -509,6 +535,7 @@ impl QuadraticFit<'_> {
                 continue;
             };
             slopes.column_mut(index).fill(0.0);
+            unbounded += usize::from(average.unbounded);
             let change = average.change();
             let gained = Array2::from_diag(&change.mapv(|change| change.max(0.0).sqrt()));
             let added = householder_r(stacked(average.between.t(), gained.view()));
@@ -537,7 +564,9 @@ impl QuadraticFit<'_> {
             let axes = axes * &variances.mapv(|variance| variance.max(0.0).sqrt());
             spread.append(Axis(1), slopes.dot(&axes).view()).map_err(refused)?;
         }
-        let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: searched, first_order };
+        let rho_dimension = searched;
+        let method =
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension, first_order, unbounded };
         Ok(AveragedLaw { method, noise, at_fit, narrowing, narrowed, spread, shift })
     }
 
@@ -589,12 +618,21 @@ impl QuadraticFit<'_> {
         let moved = &others + &(&own * (reference / strength));
         let held = &own / &moved / strength;
         let lengths = (own / strength).mapv(f64::sqrt) / &moved;
+        let mut pull = pull * &lengths;
+        let mut free = others / &moved;
+        // Along a direction that nothing else sees, the pull and `a` are both rounding. The mean moves
+        // by the pull times `d²`, and without an `a` nothing stops it. A real `a` this small cannot be
+        // told from the rounding of the sums over the rows.
+        let rounding = accumulation_growth(coefficients.nrows());
+        for (free, pull) in free.iter_mut().zip(&mut pull).filter(|(free, _)| **free <= rounding) {
+            (*free, *pull) = (0.0, 0.0);
+        }
         Ok(Some(Seen {
             directions: coefficients * &lengths,
             forces: fast_atb(&self.penalties[index].root, &turn),
-            pull: pull * &lengths,
+            pull,
             curvature: data * &lengths * &lengths,
-            own: Directions { held, free: others / &moved },
+            own: Directions { held, free },
         }))
     }
 
@@ -607,24 +645,24 @@ impl QuadraticFit<'_> {
         seen: Seen,
         counted: Option<Seen>,
     ) -> Result<StrengthAverage, LineError<String>> {
-        let Seen { directions, forces, pull, curvature, own } = seen;
-        let p = directions.nrows();
-        let rounding = accumulation_growth(p);
+        let Seen { directions, forces, pull, curvature, mut own } = seen;
         let half = match &counted {
-            Some(counted) => counted.own.half_used(&counted.curvature, rounding),
-            None => own.half_used(&curvature, rounding),
+            Some(counted) => counted.own.half_used(&counted.curvature),
+            None => own.half_used(&curvature),
         };
         let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
+        own.raise_to(&shared);
+        let restrained = own.free.iter().filter(|&&free| free > 0.0).count();
+        let finite = restrained >= shared.free.len() + 2;
+        let unbounded: Vec<usize> =
+            (0..own.free.len()).filter(|&at| !finite && own.free[at] == 0.0).collect();
 
         // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
-        // every digit, also where the fit leaves no noise. Along a direction that nothing else sees,
-        // the pull and `a` can both be rounding, and the square of the one over the other larger
-        // than the deviance. With so small an `a` a term is the same up to `d² = θ/a`, which is far
-        // beyond every place that counts, so it is left out.
+        // every digit, also where the fit leaves no noise.
         let penalized = |denominators: &Array1<f64>| -> f64 {
             let terms = pull.iter().zip(&own.free).zip(denominators);
             terms
-                .filter(|&((_, &free), _)| free > rounding)
+                .filter(|&((_, &free), _)| free > 0.0)
                 .map(|((pull, free), under)| pull * pull / (free * under))
                 .sum()
         };
@@ -635,7 +673,8 @@ impl QuadraticFit<'_> {
         let point = |d: f64| {
             let squared = d * d;
             let denominators = own.denominators(squared);
-            let excess = squared / (&own.held * &denominators);
+            let mut excess = squared / (&own.held * &denominators);
+            unbounded.iter().for_each(|&at| excess[at] = 0.0);
             // The distance from the fit. In a fit without noise the coefficients are so many
             // standard deviations from zero that the difference of two of them is all rounding.
             let moved = (squared - fit_squared) / (&denominators * &fit_denominators);
@@ -669,6 +708,7 @@ impl QuadraticFit<'_> {
         let logs = || average.nodes.iter().map(|node| (node.weight, -2.0 * node.place.ln()));
         let centre: f64 = logs().map(|(weight, log)| weight * log).sum();
         let variance: f64 = logs().map(|(weight, log)| weight * (log - centre).powi(2)).sum();
+        unbounded.iter().for_each(|&at| within[at] = noise * (-centre).exp() / own.held[at].powi(2));
         Ok(StrengthAverage {
             log_strength: [centre, variance.sqrt()],
             shift: directions.dot(&average.mean),
@@ -678,10 +718,16 @@ impl QuadraticFit<'_> {
             fitted,
             within,
             between: average.root_of_the_means(),
+            unbounded: !unbounded.is_empty(),
         })
     }
 
-    /// The directions of penalty `index` that another penalty restrains too.
+    /// The directions of penalty `index` that other penalties restrain too. In `d`, the determinant of all
+    /// penalties together goes like the product of `a·d² + θ` over them.
+    ///
+    /// The ranks of the penalties say how many there are, at any strengths. They are the combinations of
+    /// this one's rows that vanish where all others do. With `μ` their squared lengths in the inverse of
+    /// the others, `θ = μ/(1 + μλ₀)` and `a = 1/(1 + μλ₀)`, so no part is what another leaves.
     fn shared_directions(&self, index: usize, reference: f64) -> Result<Directions, String> {
         let mut span = self.penalties[index].col_range.clone();
         let mut together = vec![index];
@@ -693,64 +739,81 @@ impl QuadraticFit<'_> {
             span = span.start.min(columns.start)..span.end.max(columns.end);
             together.push(next);
         }
-        if together.len() == 1 {
-            return Ok(Directions { held: Array1::zeros(0), free: Array1::zeros(0) });
-        }
-        // Coefficients that no row of a root ties together have directions of their own, as the levels
-        // of a group smooth do.
-        let mut tied = Array2::<f64>::zeros((span.len(), span.len()));
-        for penalty in together.iter().map(|&other| &self.penalties[other]) {
-            let before = penalty.col_range.start - span.start;
-            for row in penalty.root.rows() {
-                let mut acting = (0..row.len()).filter(|&column| row[column] != 0.0);
-                if let Some(first) = acting.next() {
-                    acting.for_each(|other| tied[[before + other, before + first]] = 1.0);
+        let mut lengths = Vec::new();
+        if together.len() > 1 {
+            // Coefficients that no row of a root ties together have directions of their own, as the
+            // levels of a group smooth do.
+            let mut tied = Array2::<f64>::zeros((span.len(), span.len()));
+            for penalty in together.iter().map(|&other| &self.penalties[other]) {
+                let before = penalty.col_range.start - span.start;
+                for row in penalty.root.rows() {
+                    let mut acting = (0..row.len()).filter(|&column| row[column] != 0.0);
+                    if let Some(first) = acting.next() {
+                        acting.for_each(|other| tied[[before + other, before + first]] = 1.0);
+                    }
                 }
             }
-        }
-        // The roots are stacked and not the penalties added: a strength at its limit is larger than
-        // the others by more than the digits of a sum.
-        let mut spectra = Vec::new();
-        for mut columns in coupled_coefficients(&tied) {
-            columns.iter_mut().for_each(|column| *column += span.start);
-            let mut stacked = Array2::<f64>::zeros((0, columns.len()));
-            for &other in &together {
-                let Some(penalty) = self.penalties[other].on_columns(&columns) else { continue };
-                let strength = if other == index { reference } else { self.strengths[other] };
-                let mut rows = Array2::<f64>::zeros((penalty.root.nrows(), columns.len()));
-                rows.slice_mut(s![.., penalty.place]).assign(&(&penalty.root * strength.sqrt()));
-                stacked.append(Axis(0), rows.view()).map_err(|error| error.to_string())?;
+            for mut columns in coupled_coefficients(&tied) {
+                columns.iter_mut().for_each(|column| *column += span.start);
+                let Some(own) = self.penalties[index].on_columns(&columns) else { continue };
+                let others: Vec<(f64, PenaltyOnColumns<'_>)> = together[1..]
+                    .iter()
+                    .filter_map(|&other| Some((self.strengths[other], self.penalties[other].on_columns(&columns)?)))
+                    .collect();
+                lengths.extend(lengths_in_the_inverse(&own, &others, columns.len())?);
             }
-            if stacked.is_empty() {
-                continue;
-            }
-            let (_, lengths, vectors) = stacked
-                .svd(false, true)
-                .map_err(|error| format!("the penalties together have no spectrum: {error:?}"))?;
-            let vectors = vectors.ok_or("the penalties together have no singular vectors")?;
-            spectra.push((columns, lengths, vectors));
         }
-        let lengths: Vec<f64> = spectra.iter().flat_map(|(_, lengths, _)| lengths.to_vec()).collect();
-        let smallest = positive_eigenvalue_threshold(&lengths);
-        let mut held = Vec::new();
-        for (columns, lengths, vectors) in &spectra {
-            let Some(own) = self.penalties[index].on_columns(columns) else { continue };
-            let resolved: Vec<usize> = (0..lengths.len()).filter(|&at| lengths[at] > smallest).collect();
-            let vectors = vectors.select(Axis(0), &resolved);
-            let part = fast_abt(&own.root, &vectors.slice(s![.., own.place]))
-                / &lengths.select(Axis(0), &resolved);
-            let (values, _) = fast_ata(&part.t())
-                .eigh(Side::Lower)
-                .map_err(|error| format!("the shared directions have no spectrum: {error}"))?;
-            held.extend(values);
-        }
-        let held = Array1::from_vec(held);
-        let free = held.mapv(|held| {
-            let free = 1.0 - reference * held;
-            if free > accumulation_growth(span.len()) { free } else { 0.0 }
-        });
-        Ok(Directions { held, free })
+        let own = Array1::from_vec(lengths);
+        let whole = 1.0 + &own * reference;
+        Ok(Directions { held: own / &whole, free: whole.recip() })
     }
+}
+
+/// The squared lengths, in the inverse of the `others` at their strengths, of the combinations of the rows
+/// of `own` that vanish where all others do.
+fn lengths_in_the_inverse<'a>(
+    own: &PenaltyOnColumns<'a>,
+    others: &[(f64, PenaltyOnColumns<'a>)],
+    columns: usize,
+) -> Result<Vec<f64>, String> {
+    let rank = |penalties: &[&PenaltyOnColumns<'a>]| {
+        let matrices = penalties.iter().map(|penalty| (penalty.local.view(), penalty.place.clone()));
+        balanced_penalty_structural_rank(matrices, columns).map_err(|error| error.to_string())
+    };
+    let beside: Vec<&PenaltyOnColumns<'a>> = others.iter().map(|(_, other)| other).collect();
+    let restrained = rank(&beside)?;
+    let shared = (rank(&[own])? + restrained)
+        .checked_sub(rank(&[&[own], &beside[..]].concat())?)
+        .ok_or("two penalties together have a larger rank than both apart")?;
+    if shared == 0 {
+        return Ok(Vec::new());
+    }
+    let stacked = |scale: &dyn Fn(f64, &PenaltyOnColumns<'a>) -> f64| -> Result<Array2<f64>, String> {
+        let mut rows = Array2::<f64>::zeros((0, columns));
+        for (strength, other) in others {
+            let mut more = Array2::<f64>::zeros((other.root.nrows(), columns));
+            more.slice_mut(s![.., other.place.clone()]).assign(&(&other.root * scale(*strength, other)));
+            rows.append(Axis(0), more.view()).map_err(|error| error.to_string())?;
+        }
+        Ok(rows)
+    };
+    let vectors = |matrix: &Array2<f64>, left: bool| {
+        let (u, _, vt) = matrix.svd(left, !left).map_err(|error| format!("no spectrum: {error:?}"))?;
+        if left { u } else { vt }.ok_or_else(|| "no singular vectors".to_string())
+    };
+    // What the others restrain, whatever their strengths are.
+    let even = stacked(&|_, other| other.root.iter().map(|value| value * value).sum::<f64>().sqrt().recip())?;
+    let range = vectors(&even, false)?.slice_move(s![..restrained, ..]).reversed_axes();
+    let mut rows = Array2::<f64>::zeros((own.root.nrows(), columns));
+    rows.slice_mut(s![.., own.place.clone()]).assign(&own.root);
+    let within = fast_ab(&rows, &range);
+    let turn = vectors(&(rows - fast_abt(&within, &range)), true)?;
+    let within = fast_atb(&turn.slice(s![.., turn.ncols() - shared..]), &within);
+    let upper = householder_r(fast_ab(&stacked(&|strength, _| strength.sqrt())?, &range));
+    let (_, lengths, _) = fast_ab(&within, &inverse_of_upper(&upper))
+        .svd(false, false)
+        .map_err(|error| format!("the shared directions have no spectrum: {error:?}"))?;
+    Ok(lengths.iter().map(|length| length * length).collect())
 }
 
 #[cfg(test)]
