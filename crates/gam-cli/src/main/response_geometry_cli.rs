@@ -57,6 +57,9 @@ fn summary_text(model: &ResponseGeometryModel) -> String {
         model.sigma2,
         model.reml_score,
     )];
+    lines.extend(
+        model.criterion_error.map(|error| format!("smoothing criterion | numerical error={error:.1e}")),
+    );
     lines.extend(model.penalties.iter().map(|penalty| {
         format!(
             "penalty | term={} | lambda={:.6e} | edf={:.3}",

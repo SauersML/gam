@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A fit with a response on a manifold states the numerical error of its smoothing criterion.** It is
+  `criterion_error` in `model.summary()`, and a line of `gam summary`. Models saved before load as they did, and state
+  none. It is an estimate: where covariates are nearly collinear the true error can be larger
+  ([#4640](https://github.com/SauersML/gam/issues/4640)).
+
 ## gamfit 0.1.280 (2026-12-20)
 
 The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.
