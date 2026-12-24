@@ -56,12 +56,14 @@ use gam_linalg::matrix::SymmetricMatrix;
 
 use gam_linalg::matrix::DesignMatrix;
 
+use gam_solve::gaussian_reml_multi_penalty::{GaussianRemlMultiPenaltyFit, GaussianRemlMultiPenaltyProblem};
+
 use gam_solve::mixture_link::inverse_link_jet_for_inverse_link;
 
 use crate::probability::{normal_logcdf, normal_logsf, standard_normal_quantile};
 
 use crate::fit_orchestration::drivers::{
-    SpatialFitProvenance,
+    SpatialFitProvenance, build_term_collection_designs_and_freeze_joint,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };

@@ -124,7 +124,9 @@ fn the_mean_is_the_average_over_the_posterior_2927() {
         (format!("{response} ~ s(x, k=6)"), config)
     };
     let (formula, noisy) = plain("event", "binomial", Some("probit"));
-    let noisy = (formula, FitConfig { noise_formula: Some("x".to_string()), ..noisy });
+    // A penalized slope of the noise can shrink to zero, and the predictor is linear then.
+    let noise = Some("linear(x, double_penalty=false)".to_string());
+    let noisy = (formula, FitConfig { noise_formula: noise, ..noisy });
     let rows = new_rows(0.0);
     for ((formula, config), linear) in [
         (plain("event", "binomial", None), true),
