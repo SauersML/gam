@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **The summary says where the knots of a smooth are.** `s(x, k=12)` takes knots at the quantiles of `x` or
+  even ones, whichever fit better, and nothing said which. The row of a B-spline smooth in
+  `summary().smooth_terms` now has `knot_placement`: `uniform` or `quantile`, which give the same basis in the
+  formula, or `refined` for even knots with more where there are rows. The printed summary, `gam summary` and
+  the report name it too, and the saved model keeps it. Models saved before load as they did and name none
+  ([#4666](https://github.com/SauersML/gam/issues/4666)).
+
 ## gamfit 0.1.280 (2026-12-20)
 
 The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.

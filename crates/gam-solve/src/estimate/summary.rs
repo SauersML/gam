@@ -53,6 +53,8 @@ pub struct SmoothTermSummary {
     /// published raw, so `edf` may lie outside `[0, dim]` and is not clamped. `None`
     /// when every block of the term is certified, or the fit recorded no bounds.
     pub edf_rank_bound: Option<String>,
+    /// Where the knots of a B-spline are, if `knot_placement=` can choose it (#4666).
+    pub knot_placement: Option<gam_terms::basis::RealizedKnotPlacement>,
     /// The fitted smoothing parameters of the penalty blocks this term owns, in
     /// the fit's flat layout order. Empty for an unpenalized term.
     pub lambdas: Vec<f64>,

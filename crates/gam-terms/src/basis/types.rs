@@ -156,7 +156,13 @@ pub enum BSplineKnotSpec {
         /// many there are.
         adaptive: bool,
     },
+    /// The knots somebody gave.
     Provided(Array1<f64>),
+    /// The knots of a built basis that nobody gave, and where they went.
+    Placed {
+        knots: Array1<f64>,
+        placement: RealizedKnotPlacement,
+    },
     /// A natural cubic regression spline (`bs="cr"`). Its coefficients are the values at these `k`
     /// knots, so it has as many functions as knots.
     NaturalCubicRegression {
@@ -189,6 +195,46 @@ pub enum BSplineKnotPlacement {
     Refined {
         root: Option<usize>,
     },
+}
+
+/// Where the knots of a built basis are, as summaries and saved models name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealizedKnotPlacement {
+    /// `knot_placement=uniform` gives these knots.
+    Uniform,
+    /// `knot_placement=quantile` gives these knots.
+    Quantile,
+    /// Even knots, and more where there are rows ([`BSplineKnotPlacement::Refined`]). No
+    /// `knot_placement=` gives these.
+    Refined,
+}
+
+impl RealizedKnotPlacement {
+    /// The placement in words, as the option that gives it where there is one.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Uniform => "knot_placement=uniform",
+            Self::Quantile => "knot_placement=quantile",
+            Self::Refined => "even knots and more where there are rows, which no knot_placement= gives",
+        }
+    }
+}
+
+impl BSplineKnotSpec {
+    /// Where the knots of a built basis are. `None` where a formula cannot choose it (given knots,
+    /// a periodic or a natural cubic spline), before the basis is built, and in a model saved
+    /// before this was recorded.
+    pub(crate) fn realized_placement(&self) -> Option<RealizedKnotPlacement> {
+        match self {
+            Self::Placed { placement, .. } => Some(*placement),
+            Self::Generate { .. }
+            | Self::PeriodicUniform { .. }
+            | Self::Automatic { .. }
+            | Self::Provided(_)
+            | Self::NaturalCubicRegression { .. } => None,
+        }
+    }
 }
 
 /// A B-spline smooth of one covariate.

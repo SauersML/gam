@@ -7,8 +7,8 @@ use super::*;
 /// the specification that builds them again.
 #[derive(Debug, Clone)]
 pub enum CurveFunctions {
-    /// B-splines on an interval, with all their knots.
-    Open { knots: Array1<f64>, degree: usize },
+    /// B-splines on an interval, with all their knots, and where these went if nobody gave them.
+    Open { knots: Array1<f64>, degree: usize, placement: Option<RealizedKnotPlacement> },
     /// `count` equal B-splines around a circle, which starts and closes at the ends of `range`.
     Periodic { range: (f64, f64), degree: usize, count: usize },
     /// A natural cubic regression spline (`bs="cr"`, #1074). Its coefficients are its values at the
@@ -23,15 +23,21 @@ impl CurveFunctions {
         spec: &BSplineBasisSpec,
     ) -> Result<Self, BasisError> {
         let degree = spec.degree;
-        let open = |knots| Ok(Self::Open { knots, degree });
+        let open = |knots, placement| Ok(Self::Open { knots, degree, placement });
         let (range, count) = match &spec.knotspec {
             BSplineKnotSpec::Generate { data_range, num_internal_knots } => {
-                return open(generate_full_knot_vector(*data_range, *num_internal_knots, degree)?);
+                let knots = generate_full_knot_vector(*data_range, *num_internal_knots, degree)?;
+                return open(knots, Some(RealizedKnotPlacement::Uniform));
             }
             BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } => {
-                return open(automatic_knot_vector(data, *num_internal_knots, *placement, degree)?);
+                let knots = automatic_knot_vector(data, *num_internal_knots, *placement, degree)?;
+                let placement = realized_knot_placement(*placement, &knots, degree)?;
+                return open(knots, Some(placement));
             }
-            BSplineKnotSpec::Provided(knots) => return open(knots.clone()),
+            BSplineKnotSpec::Provided(knots) => return open(knots.clone(), None),
+            BSplineKnotSpec::Placed { knots, placement } => {
+                return open(knots.clone(), Some(*placement));
+            }
             BSplineKnotSpec::NaturalCubicRegression { knots } => {
                 if matches!(spec.identifiability, BSplineIdentifiability::RemoveLinearTrend) {
                     crate::bail_invalid_basis!(
@@ -74,7 +80,10 @@ impl CurveFunctions {
     /// The knots that make these functions on any rows.
     pub(crate) fn knotspec(&self) -> BSplineKnotSpec {
         match self {
-            Self::Open { knots, .. } => BSplineKnotSpec::Provided(knots.clone()),
+            Self::Open { knots, placement: None, .. } => BSplineKnotSpec::Provided(knots.clone()),
+            Self::Open { knots, placement: Some(placement), .. } => {
+                BSplineKnotSpec::Placed { knots: knots.clone(), placement: *placement }
+            }
             Self::Periodic { range, count, .. } => BSplineKnotSpec::PeriodicUniform {
                 data_range: *range,
                 num_basis: *count,
@@ -89,7 +98,7 @@ impl CurveFunctions {
     /// How many functions there are.
     pub(crate) fn count(&self) -> usize {
         match self {
-            Self::Open { knots, degree } => knots.len().saturating_sub(degree + 1),
+            Self::Open { knots, degree, .. } => knots.len().saturating_sub(degree + 1),
             Self::Periodic { count, .. } => *count,
             Self::NaturalCubic { knots } => knots.len(),
         }
@@ -181,7 +190,7 @@ impl CurveFunctions {
         double_penalty: bool,
     ) -> Result<CurvePenalties, BasisError> {
         match self {
-            Self::Open { knots, degree } => {
+            Self::Open { knots, degree, .. } => {
                 CurvePenalties::open(knots, *degree, order, double_penalty, None)
             }
             Self::Periodic { range: (start, end), degree, count } => {
@@ -217,6 +226,7 @@ mod tests {
             CurveFunctions::Open {
                 knots: array![2.0, 2.0, 2.0, 2.0, 2.4, 3.5, 3.9, 5.0, 5.0, 5.0, 5.0],
                 degree: 3,
+                placement: None,
             },
             CurveFunctions::Periodic { range: (start, end), degree: 3, count: 6 },
             CurveFunctions::NaturalCubic { knots: array![2.0, 2.3, 3.1, 4.4, 5.0] },

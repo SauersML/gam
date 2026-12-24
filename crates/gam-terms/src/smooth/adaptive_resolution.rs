@@ -256,7 +256,10 @@ fn knots_nest(coarse: &Array1<f64>, fine: &Array1<f64>) -> bool {
 
 fn knotspec_nests(coarse: &BSplineKnotSpec, fine: &BSplineKnotSpec) -> bool {
     match (coarse, fine) {
-        (BSplineKnotSpec::Provided(a), BSplineKnotSpec::Provided(b)) => knots_nest(a, b),
+        (
+            BSplineKnotSpec::Provided(a) | BSplineKnotSpec::Placed { knots: a, .. },
+            BSplineKnotSpec::Provided(b) | BSplineKnotSpec::Placed { knots: b, .. },
+        ) => knots_nest(a, b),
         // A natural cubic spline on the coarse value-knots is one on the fine
         // knots exactly when the fine set contains them and ends at the same
         // two boundary knots, where both are held linear.
@@ -299,7 +302,7 @@ fn same_penalty(a: &crate::basis::BSplineBasisSpec, b: &crate::basis::BSplineBas
 fn same_range(a: &BSplineKnotSpec, b: &BSplineKnotSpec) -> bool {
     use BSplineKnotSpec as K;
     match (a, b) {
-        (K::Provided(a), K::Provided(b))
+        (K::Provided(a) | K::Placed { knots: a, .. }, K::Provided(b) | K::Placed { knots: b, .. })
         | (K::NaturalCubicRegression { knots: a }, K::NaturalCubicRegression { knots: b }) => {
             a.first() == b.first() && a.last() == b.last()
         }
