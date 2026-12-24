@@ -296,7 +296,8 @@ impl PenalizedRoot {
     }
 
     /// The least `‖Bβ − b‖²` for the columns `b` of `responses` in the triangle's rows, added up with
-    /// what no coefficients reach, and its rounding as [`Self::new`] takes it for one response.
+    /// what no coefficients reach, and its rounding as [`Self::new`] takes it for one response. The
+    /// rows have no negative weights.
     pub(crate) fn least_squares(
         &self,
         responses: ArrayView2<'_, f64>,
@@ -961,6 +962,47 @@ mod tests {
         }
         let (fitted, ..) = factored(&turn, &data);
         assert!(fitted.inverted_span().is_none(), "a least-squares fit has one mode");
+    }
+
+    /// Several responses at once have the least squares that each has in a fit of its own. Their rounding
+    /// is within a factor of two of the sum, also where a direction is left out.
+    #[test]
+    fn responses_share_a_factor() {
+        let turn = turn(DATA.len());
+        let p = DATA.len();
+        let canonical: Vec<CanonicalPenalty> = PENALTIES
+            .iter()
+            .map(|penalty| CanonicalPenalty::from_dense_root(waves(&turn, penalty), p))
+            .collect();
+        let components =
+            PenaltyComponents { canonical: &canonical, projected: None, lambdas: &STRENGTHS };
+        let (unreachable, source_rows) = (0.75, 40);
+        for seen in [p, p - 1] {
+            let rows = || RowTriangle::of_triangle(waves(&turn, &DATA[..seen]), source_rows);
+            let responses =
+                Array2::from_shape_fn((seen, 3), |(i, c)| (1.0 + i as f64 + 2.3 * c as f64).sin());
+            let root = PenalizedRoot::of_curvature(&rows(), &components).expect("the factorization");
+            assert_eq!(root.active_rank(), seen);
+            let (mut least, mut rounding) = (0.0, 0.0);
+            for (column, response) in responses.columns().into_iter().enumerate() {
+                let mut rows = rows();
+                rows.response = response.to_owned();
+                rows.unreachable = unreachable;
+                let (alone, fit) = PenalizedRoot::new(&rows, &components).expect("a fit");
+                let own = fit.weighted_rss + fit.penalty;
+                let one = responses.slice(s![.., column..column + 1]);
+                let (found, stated) = root.least_squares(one, unreachable);
+                assert_close("one response", found, own, 1e-12);
+                assert_close("its rounding", stated, alone.deviance_rounding(), 1e-6);
+                least += own;
+                rounding += alone.deviance_rounding();
+            }
+            let (found, stated) = root.least_squares(responses.view(), 3.0 * unreachable);
+            assert_close("all responses", found, least, 1e-12);
+            // By Cauchy and Schwarz the rounding of all is at least `1/√2` of the sum.
+            assert!(stated >= 0.7 * rounding, "{stated:e} for {rounding:e}");
+            assert!(stated <= 2.0 * rounding, "{stated:e} for {rounding:e}");
+        }
     }
 
     /// A constant beside a column that is `2^26` larger than it varies: the deviance is that of a line

@@ -31,8 +31,8 @@ pub struct TangentFit {
     /// Minus the restricted log-likelihood of the coordinates.
     pub reml_score: f64,
     /// How far numerical error may have moved the smoothing criterion at `lambdas`. The criterion is
-    /// `reml_score` without the constant that the weights and the precision add. The rounding of the
-    /// penalties, and of the triangle that the rows are reduced to, is not in it.
+    /// `reml_score` without the constant that the weights and the precision add. This is an estimate:
+    /// where columns of the design are nearly collinear the true error can be larger.
     pub criterion_error: f64,
 }
 

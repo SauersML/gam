@@ -815,7 +815,9 @@ impl GaussianRemlMultiPenaltyProblem {
     /// multiplies it, while the value stands still. The error here follows each row at its own length.
     ///
     /// Both values start from one triangle of the rows and one root of each penalty. What rounding did to those is not
-    /// in the distance. It is the larger part where columns of the design are nearly collinear.
+    /// in the distance. The error of the second value counts the triangle's, and takes it as an estimate in the
+    /// residual. It counts that of the penalties' roots in their own determinant alone. So where columns of the design
+    /// are nearly collinear the true error can be larger.
     pub fn criterion_error(
         &self,
         at: &GaussianRemlMultiPenaltyEvaluation,
@@ -1284,8 +1286,8 @@ mod tests {
     }
 
     /// The rows in another order are the same problem in other arithmetic. The stated error covers how far apart the
-    /// values are, which is more than the last digit, and it stays far below what the rows resolve, also where a
-    /// response that is a line makes the strength of its bend large (#4640).
+    /// values are. It is more than a digit of the value, and far below what the rows resolve, also where a response
+    /// that is a line makes the strength of its bend large (#4640).
     #[test]
     fn a_fit_states_the_rounding_of_its_criterion() {
         for (n, line) in [(120, false), (120, true), (5000, false), (5000, true)] {
