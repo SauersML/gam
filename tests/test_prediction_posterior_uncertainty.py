@@ -127,6 +127,31 @@ def test_the_columns_name_what_they_estimate(family: str) -> None:
         np.testing.assert_allclose(mean, ends / 2.0, rtol=1e-9)
 
 
+def test_a_conditional_band_holds_its_own_point() -> None:
+    """Under a straight link the point is the mean of the posterior its band is of (#4663).
+
+    The conditional band once lay around ``mean_plugin`` while ``posterior_mean`` was averaged over
+    the smoothing parameters, up to 0.58 of a half-width beside it in this example.
+    """
+    rng = np.random.default_rng(4)
+    x = rng.uniform(0.0, 1.0, 25)
+    data = {"x": x, "y": 0.3 * x + rng.normal(0.0, 0.5, 25)}
+    model = gamfit.fit(data, "y ~ s(x, k=20, double_penalty=false)")
+    grid = {"x": np.linspace(0.0, 1.0, 6)}
+    out = _predict(model, grid, covariance_mode="conditional")
+    assert out["covariance_source"] == "conditional"
+    mean = out["posterior_mean"].astype(float)
+    ends = out["posterior_mean_lower"].astype(float) + out["posterior_mean_upper"].astype(float)
+    np.testing.assert_allclose(mean, ends / 2.0, rtol=1e-9)
+    np.testing.assert_allclose(mean, out["mean_plugin"].astype(float), rtol=1e-12)
+    np.testing.assert_allclose(mean, _center(model, grid, averaged=False), rtol=1e-9)
+    # The point is the same without an interval.
+    np.testing.assert_array_equal(model.predict(grid, covariance_mode="conditional"), mean)
+    # The default is the other posterior, whose mean is beside the plug-in here.
+    averaged = _predict(model, grid)["posterior_mean"].astype(float)
+    assert np.max(np.abs(averaged - mean)) > 0.1
+
+
 def test_the_probabilities_add_up_to_the_events() -> None:
     """An average over the coefficients around their mode is closer to one half than the mode, for
     every row, and the sum was off. The centre of the posterior is where this cancels."""
@@ -234,6 +259,11 @@ def test_posterior_sd_of_mean_is_the_same_integral_as_the_mean(family: str) -> N
     mean, variance = _gauss_hermite_moments(_INVERSE_LINK[family], eta, sd)
     np.testing.assert_allclose(out["posterior_mean"], mean, rtol=1e-7)
     np.testing.assert_allclose(out["posterior_mean_standard_error"], np.sqrt(variance), rtol=1e-6)
+    # The band is of that posterior too: on the scale of η it lies around the same centre (#4663).
+    ends = [out[f"posterior_mean_{end}"].astype(float) for end in ("lower", "upper")]
+    if family == "binomial":
+        ends = [end / (1.0 - end) for end in ends]
+    np.testing.assert_allclose(np.log(ends).mean(axis=0), eta, atol=1e-8)
 
 
 def _logistic_normal_moments(mean: Any, sd: Any) -> tuple[Any, Any]:

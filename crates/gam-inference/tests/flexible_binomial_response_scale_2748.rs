@@ -97,7 +97,7 @@ fn check_saved_response_scale(link: &str) {
             .predictor()
             .expect("construct saved binomial predictor");
         let fit = saved.fit_result.as_ref().expect("saved canonical fit");
-        let found = with_posterior(&*predictor, fit, None, |posterior| {
+        let found = with_posterior(&*predictor, fit, None, None, |posterior| {
             posterior.predict(&input, RowTerms::default())
         })
         .and_then(|prediction| prediction)

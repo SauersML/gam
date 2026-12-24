@@ -99,7 +99,7 @@ fn predict(
     .expect("predict input");
     let predictor = model.predictor().expect("a saved expectile model predicts");
     let fit = model.unified().expect("a saved fit carries its unified fit");
-    let mean = with_posterior(&*predictor, fit, None, |posterior| {
+    let mean = with_posterior(&*predictor, fit, None, None, |posterior| {
         posterior.predict(&input, RowTerms::default())
     })
     .and_then(|prediction| prediction)

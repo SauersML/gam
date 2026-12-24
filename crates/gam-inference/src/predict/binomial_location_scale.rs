@@ -310,7 +310,7 @@ mod tests {
 
     /// The published mean of the only row.
     fn mean(beta: &Array1<f64>, fit: &UnifiedFitResult, input: &PredictInput) -> f64 {
-        with_posterior(&model(beta), fit, None, |posterior| {
+        with_posterior(&model(beta), fit, None, None, |posterior| {
             posterior.predict(input, RowTerms::default())
         })
         .and_then(|prediction| prediction)
@@ -432,7 +432,7 @@ mod tests {
                 observation: false,
             };
             let fit = mean_fit(beta.clone(), covariance);
-            let found = with_posterior(&model(&beta), &fit, Some(&bands), |posterior| {
+            let found = with_posterior(&model(&beta), &fit, None, Some(&bands), |posterior| {
                 posterior.predict(&input, RowTerms::default())
             })
             .and_then(|prediction| prediction)
