@@ -30,6 +30,9 @@ pub struct TangentFit {
     pub edf_by_penalty: Array1<f64>,
     /// Minus the restricted log-likelihood of the coordinates.
     pub reml_score: f64,
+    /// How far numerical error may have moved the smoothing criterion at `lambdas`, by the
+    /// certificate of the search. `None` without a penalty, where nothing is searched.
+    pub criterion_error: Option<f64>,
 }
 
 /// Each penalty is the first column that it acts on and its matrix there. The weights are
@@ -145,6 +148,7 @@ fn fit_by_chunks(
             .collect(),
         lambdas: fit.evaluation.lambdas,
         reml_score: fit.evaluation.reml_score - 0.5 * log_precision,
+        criterion_error: fit.certificate.and_then(|certificate| certificate.value_band),
     })
 }
 

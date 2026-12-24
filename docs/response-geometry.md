@@ -61,6 +61,7 @@ gam predict soil.gam new.csv --out predicted.csv
 | `sigma2` | The variance of the residuals in each direction of the tangent space, in squared distance on the manifold. For compositions that is the Aitchison distance. |
 | `penalties` | For each penalty its `term`, its `lambda`, and `edf`, the effective degrees of freedom it leaves over all directions. |
 | `reml_score` | The minimized negative restricted log-likelihood of the tangent coordinates. |
+| `criterion_error` | How far numerical error may have moved the smoothing criterion at the returned `lambda`s. `None` when the model has no penalty, or was saved before this was recorded. |
 | `notes` | Where the model differs from the request, and the defaults it took. |
 
 A row with a weight in `weights=` has its residual variance divided by it.

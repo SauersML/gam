@@ -63,6 +63,10 @@ pub struct ResponseGeometryModel {
     /// Where the tangent chart sits.
     pub base_point: Array1<f64>,
     pub reml_score: f64,
+    /// How far numerical error may have moved the smoothing criterion at the strengths. `None`
+    /// without a penalty, and in a model saved before this was kept.
+    #[serde(default)]
+    pub criterion_error: Option<f64>,
     /// The variance of the residuals in each direction of the tangent space, in squared
     /// geodesic distance.
     pub sigma2: f64,
@@ -262,6 +266,7 @@ pub fn fit_response_geometry(
         response_columns: request.response_columns.clone(),
         base_point,
         reml_score: fit.reml_score,
+        criterion_error: fit.criterion_error,
         sigma2: fit.sigma2,
         penalties: design
             .penaltyinfo
@@ -334,6 +339,7 @@ impl ResponseGeometryModel {
             "response_columns": self.response_columns,
             "base_point": self.base_point.to_vec(),
             "reml_score": self.reml_score,
+            "criterion_error": self.criterion_error,
             "sigma2": self.sigma2,
             "penalties": self.penalties,
             "notes": notes,
@@ -448,6 +454,31 @@ mod tests {
         assert_eq!(loaded.summary(), model.summary());
     }
 
+    /// The summary of a fit states the error of its smoothing criterion, and one digit in the last
+    /// place of the value is not it (#4640). A model saved before the error was kept loads and
+    /// states none.
+    #[test]
+    fn a_fit_states_the_error_of_its_criterion() {
+        let dataset = directions(80, 0.02);
+        let model = fit_response_geometry(&dataset, "y0 ~ s(x)", &request("sphere", &SPHERE), "{}")
+            .expect("fit");
+        let stated = model.summary()["criterion_error"].as_f64().expect("a stated error");
+        let digit = f64::EPSILON * model.reml_score.abs();
+        assert!(digit < stated && stated < 0.5, "{stated:e} beside a digit of {digit:e}");
+
+        let mut fields = serde_json::to_value(&model).expect("the fields");
+        let kept = fields.as_object_mut().and_then(|fields| fields.remove("criterion_error"));
+        assert_eq!(kept.and_then(|kept| kept.as_f64()), Some(stated));
+        let (kind, version) = (SAVED_RESPONSE_GEOMETRY_KIND, SAVED_RESPONSE_GEOMETRY_VERSION);
+        let older = saved_model_text(kind, version, &fields).expect("an older model");
+        let loaded = ResponseGeometryModel::from_saved_bytes(older.as_bytes()).expect("load");
+        assert!(loaded.summary()["criterion_error"].is_null());
+        assert_eq!(
+            loaded.predict(dataset.clone()).expect("predict after load"),
+            model.predict(dataset).expect("predict")
+        );
+    }
+
     /// The noise of a direction has two dimensions, not the three of its columns, so the
     /// residual variance per direction is the one planted.
     #[test]
@@ -539,6 +570,8 @@ mod tests {
         let model = fit_response_geometry(&dataset, "a ~ 1", &request("spd", &SPD), "{}")
             .expect("fit");
         assert!(model.penalties.is_empty());
+        // No strength was searched, so no criterion has an error.
+        assert!(model.summary()["criterion_error"].is_null());
         let mean = ResponseGeometry::parse("spd", 4)
             .and_then(|spd| spd.base_point(columns.slice(ndarray::s![.., 1..]), None))
             .expect("mean");

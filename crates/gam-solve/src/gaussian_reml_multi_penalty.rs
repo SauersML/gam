@@ -938,14 +938,15 @@ impl GaussianRemlMultiPenaltyProblem {
     }
 }
 
-/// An evaluation for the outer search, which compares two values at the error that they carry.
+/// An evaluation for the outer search, which compares two values at the error that they carry: what
+/// the coefficients leave above the minimum, and the rounding of the value (#4640).
 fn published_evaluation(
     state: &GaussianRemlMultiPenaltyProblem,
     rho: &Array1<f64>,
 ) -> Result<GaussianRemlMultiPenaltyEvaluation, EstimationError> {
     let evaluation = state.evaluate(rho.view())?;
     record_certificate_inner_residual(InnerResidualCharge {
-        energy: evaluation.coefficient_excess,
+        energy: evaluation.coefficient_excess + evaluation.reml_score_roundoff,
         source: InnerResidualSource::NormalEquations,
     });
     Ok(evaluation)
@@ -1224,6 +1225,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The rows in another order are the same problem in other arithmetic. The error that the certificate states covers
+    /// the difference of the two values, which is more than the last digit of the value (#4640).
+    #[test]
+    fn the_certificate_states_the_rounding_of_the_criterion() {
+        let (n, p) = (120, 8);
+        let x = cosine_design(n, p);
+        let y = responses(n, &[0.3, 0.2], &mut StdRng::seed_from_u64(29_460_024));
+        let penalties = [curvature_penalty(p, 2)];
+        let problem = Problem::new(x.view(), y.view(), &penalties, 2).expect("a problem");
+        let fit = problem.fit(None).expect("a fit");
+        let value = fit.evaluation.reml_score;
+        let stated = fit.certificate.and_then(|own| own.value_band).expect("a stated error");
+        let mut apart = 0.0_f64;
+        for stride in [7, 11, 13, 17, 19, 23] {
+            let order: Vec<usize> = (0..n).map(|row| row * stride % n).collect();
+            let (x, y) = (x.select(Axis(0), &order), y.select(Axis(0), &order));
+            let moved = Problem::new(x.view(), y.view(), &penalties, 2)
+                .and_then(|problem| problem.evaluate(fit.evaluation.rho.view()))
+                .expect("the same strengths");
+            apart = apart.max((moved.reml_score - value).abs());
+        }
+        assert!(apart > UNIT_ROUNDOFF * value.abs(), "the orders agree to {apart:e} at {value}");
+        assert!(apart <= stated, "{apart:e} apart, and the stated error is {stated:e}");
+        assert!(stated < 0.5 / (2 * n) as f64, "{stated:e} hides what the rows resolve");
     }
 
     /// Without a penalty the criterion is `½[ν(1 + log 2πq/ν) + m·log|XᵀX|]` at the residual sum of squares `q`.
