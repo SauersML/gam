@@ -326,10 +326,8 @@ impl GaussHermite {
         for (first, edge, inner) in [(0, 0, 1), (g - 3, g - 1, g - 2)] {
             // The points past this edge, and how many node gaps past it they lie.
             let rate = 1.0 / (self.nodes[edge] - self.nodes[inner]);
-            let last = self.nodes[edge];
-            let gaps = |at: usize| (xs[at] - last) * rate;
-            let mut past = Vec::with_capacity(points);
-            past.extend((0..points).filter(|&at| if edge == 0 { xs[at] < last } else { xs[at] > last }));
+            let gaps = |at: usize| (xs[at] - self.nodes[edge]) * rate;
+            let past: Vec<usize> = (0..points).filter(|&at| gaps(at) > 0.0).collect();
             if past.is_empty() {
                 continue;
             }
@@ -1220,9 +1218,11 @@ impl ConcaveBounds {
     #[cold]
     fn bend<'f, S: JetField + 'f>(&self, at: &AxisPoint<'f, S>, f: &impl Fn(usize) -> &'f S, reading: S) -> S {
         let margin = BOUND_MARGIN;
-        let own = at.line(f, self.chord.pair);
-        let beside: Vec<S> =
-            self.beside.iter().filter(|line| line.bend.is_finite()).map(|line| at.line(f, line.pair)).collect();
+        let pair = self.chord.pair;
+        let own = at.line(f, pair);
+        // By index, not by a finite height: a non-finite point has its pairs too.
+        let beside = [pair.checked_sub(1), (pair + 2 < at.nodes.len()).then_some(pair + 1)];
+        let beside: Vec<S> = beside.into_iter().flatten().map(|pair| at.line(f, pair)).collect();
         // The room `1 / Σ 1/(line − chord)`, smooth where the nearer line changes, and
         // none where the nodal values are collinear or short of concave to rounding.
         let gaps: Vec<S> = beside.iter().map(|line| line.sub(&own)).collect();
