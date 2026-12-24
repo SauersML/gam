@@ -428,7 +428,8 @@ pub fn with_posterior<T>(
     let point_law = covariance.or(bands.map(|bands| bands.covariance)).unwrap_or(published);
     // Without a smoothing-corrected covariance the fit publishes the conditional one. A band asked
     // for under the other says why the fit has none.
-    if bands.is_none()
+    if !integrates
+        && bands.is_none()
         && point_law == InferenceCovarianceMode::SmoothingCorrected
         && published == InferenceCovarianceMode::Conditional
     {

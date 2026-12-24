@@ -259,6 +259,11 @@ def test_posterior_sd_of_mean_is_the_same_integral_as_the_mean(family: str) -> N
     mean, variance = _gauss_hermite_moments(_INVERSE_LINK[family], eta, sd)
     np.testing.assert_allclose(out["posterior_mean"], mean, rtol=1e-7)
     np.testing.assert_allclose(out["posterior_mean_standard_error"], np.sqrt(variance), rtol=1e-6)
+    # The band is of that posterior too: on the scale of η it lies around the same centre (#4663).
+    ends = [out[f"posterior_mean_{end}"].astype(float) for end in ("lower", "upper")]
+    if family == "binomial":
+        ends = [end / (1.0 - end) for end in ends]
+    np.testing.assert_allclose(np.log(ends).mean(axis=0), eta, atol=1e-8)
 
 
 def _logistic_normal_moments(mean: Any, sd: Any) -> tuple[Any, Any]:

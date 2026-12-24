@@ -4,9 +4,11 @@
   `posterior_mean` was the curve averaged over the smoothing parameters, while this interval is that of the
   posterior at the best one and lay around `mean_plugin`, up to 0.58 of its half-width away. `posterior_mean` is
   now the mean of the posterior that `covariance_mode` names, with or without an interval, which is `mean_plugin`
-  in a fit without constraints; `point_covariance_source` is then absent. `covariance_mode="smoothing"` without
-  an interval is refused, as with one, when the fit has no smoothing-corrected covariance. The default mode and
-  every curved link are as before ([#4663](https://github.com/SauersML/gam/issues/4663)).
+  in a fit without constraints; `point_covariance_source` is then absent. So the prediction changes for those who ask
+  for this mode, also in a location-scale or expectile fit and in a split-conformal interval. Under a straight link
+  `covariance_mode="smoothing"` without an interval is refused, as with one, when the fit has no
+  smoothing-corrected covariance. The default mode and every curved link are as before
+  ([#4663](https://github.com/SauersML/gam/issues/4663)).
 
 ## gamfit 0.1.280 (2026-12-20)
 
