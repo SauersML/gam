@@ -63,8 +63,8 @@ pub struct ResponseGeometryModel {
     /// Where the tangent chart sits.
     pub base_point: Array1<f64>,
     pub reml_score: f64,
-    /// How far numerical error may have moved the smoothing criterion at the strengths. `None`
-    /// without a penalty, and in a model saved before this was kept.
+    /// How far numerical error may have moved the smoothing criterion at the strengths. `None` in a
+    /// model saved before this was kept.
     #[serde(default)]
     pub criterion_error: Option<f64>,
     /// The variance of the residuals in each direction of the tangent space, in squared
@@ -266,7 +266,7 @@ pub fn fit_response_geometry(
         response_columns: request.response_columns.clone(),
         base_point,
         reml_score: fit.reml_score,
-        criterion_error: fit.criterion_error,
+        criterion_error: Some(fit.criterion_error),
         sigma2: fit.sigma2,
         penalties: design
             .penaltyinfo
@@ -454,8 +454,8 @@ mod tests {
         assert_eq!(loaded.summary(), model.summary());
     }
 
-    /// The summary of a fit states the error of its smoothing criterion, and one digit in the last
-    /// place of the value is not it (#4640). A model saved before the error was kept loads and
+    /// The summary of a fit states the error of its smoothing criterion, which is more than one digit
+    /// in the last place of the value (#4640). A model saved before the error was kept loads and
     /// states none.
     #[test]
     fn a_fit_states_the_error_of_its_criterion() {
@@ -562,6 +562,30 @@ mod tests {
         assert!((ratio - 1.0).abs() < 1.0e-5, "sigma2 changes by a factor {ratio}");
     }
 
+    /// Compositions on a line in many rows: the strength of the bend grows without end, and with it
+    /// every bound that adds up the largest roundings. The search goes on to the line all the same,
+    /// and the stated error stays small (#4640).
+    #[test]
+    fn a_line_in_many_rows_is_found_and_its_error_is_small() {
+        let mut rng = StdRng::seed_from_u64(4640);
+        let mut columns = Array2::zeros((5000, 4));
+        for (row, mut out) in columns.outer_iter_mut().enumerate() {
+            let x = (row as f64 + 0.5) / 5000.0;
+            let parts = [x, -0.5 * x, 0.0].map(|line| (line + 0.05 * normal(&mut rng)).exp());
+            out[0] = x;
+            for (part, out) in parts.iter().zip(out.iter_mut().skip(1)) {
+                *out = part / parts.iter().sum::<f64>();
+            }
+        }
+        let dataset = table(&["x", "a", "b", "c"], &columns);
+        let request = request("simplex", &["a", "b", "c"]);
+        let model = fit_response_geometry(&dataset, "a ~ s(x, k=40)", &request, "{}").expect("fit");
+        let edf: f64 = model.penalties.iter().map(|penalty| penalty.edf).sum();
+        assert!(edf < 10.0, "a line takes {edf} degrees of freedom");
+        let stated = model.criterion_error.expect("a stated error");
+        assert!(stated < 1.0e-6, "{stated:e} is stated");
+    }
+
     /// Without terms the model is one point, and that is the mean of the responses (#2103).
     #[test]
     fn an_intercept_alone_predicts_the_mean() {
@@ -570,8 +594,6 @@ mod tests {
         let model = fit_response_geometry(&dataset, "a ~ 1", &request("spd", &SPD), "{}")
             .expect("fit");
         assert!(model.penalties.is_empty());
-        // No strength was searched, so no criterion has an error.
-        assert!(model.summary()["criterion_error"].is_null());
         let mean = ResponseGeometry::parse("spd", 4)
             .and_then(|spd| spd.base_point(columns.slice(ndarray::s![.., 1..]), None))
             .expect("mean");

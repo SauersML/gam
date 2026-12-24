@@ -73,6 +73,7 @@ use gam_linalg::roundoff::{
 use gam_linalg::utils::validate_finite_symmetric_matrix;
 use gam_linalg::utils::frobenius_norm;
 use gam_math::roundoff::CompensatedSum;
+use gam_terms::construction::CanonicalPenalty;
 use gam_problem::{Derivative, OuterEval, OuterEvalOrder};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
@@ -80,7 +81,9 @@ use crate::estimate::EstimationError;
 use crate::estimate::outer_eval_capture::{
     InnerResidualCharge, InnerResidualSource, record_certificate_inner_residual,
 };
+use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
 use crate::estimate::reml::penalty_logdet::PenaltyPseudologdet;
+use crate::estimate::reml::reml_outer_engine::HessianFactorization;
 use crate::rho_optimizer::{FallbackPolicy, OuterProblem};
 
 /// A validated multi-response, multi-penalty Gaussian REML problem, reduced once to `p`-sized statistics.
@@ -164,6 +167,9 @@ pub struct GaussianRemlMultiPenaltyFit {
     pub coefficients: Array2<f64>,
     /// First-order bound on the Frobenius norm of the coefficients' rounding error.
     pub coefficients_roundoff: f64,
+    /// How far numerical error may have moved the criterion at `ρ̂`
+    /// ([`GaussianRemlMultiPenaltyProblem::criterion_error`]).
+    pub criterion_error: f64,
     pub rho_lower: Array1<f64>,
     pub rho_upper: Array1<f64>,
     pub iterations: usize,
@@ -802,6 +808,59 @@ impl GaussianRemlMultiPenaltyProblem {
         })
     }
 
+    /// How far numerical error may have moved the criterion at `at` (#4640): its distance from the value that the
+    /// factorization of the standard fits gives ([`PenalizedRoot`]), and the error of that value.
+    ///
+    /// `at.reml_score_roundoff` adds up the largest rounding of every step. A strength on its way to infinity
+    /// multiplies it, while the value stands still. The error here follows each row at its own length. The roots of
+    /// the penalties are taken as found in both.
+    pub fn criterion_error(
+        &self,
+        at: &GaussianRemlMultiPenaltyEvaluation,
+    ) -> Result<f64, EstimationError> {
+        let p = self.coefficients;
+        let lambdas = at.lambdas.to_vec();
+        let canonical: Vec<CanonicalPenalty> = self
+            .roots
+            .iter()
+            .map(|root| CanonicalPenalty::from_dense_root(root.clone(), p))
+            .collect();
+        let components =
+            PenaltyComponents { canonical: &canonical, projected: None, lambdas: &lambdas };
+        let columns = self.compressed_head.ncols();
+        let (mut residual, mut residual_error) = (0.0, 0.0);
+        let mut normal = None;
+        for response in self.compressed_head.columns() {
+            let rows = RowTriangle::of_triangle(
+                self.design_upper.clone(),
+                response.to_owned(),
+                self.unpenalized_residual / columns as f64,
+                self.observations,
+            );
+            let (root, fit) = PenalizedRoot::new(&rows, &components)?;
+            residual += fit.weighted_rss + fit.penalty;
+            residual_error += root.deviance_rounding();
+            normal = Some((root.logdet(), root.logdet_forward_error()));
+        }
+        let Some((log_det_normal, Some(log_det_error))) = normal else {
+            return Err(EstimationError::InvalidInput(
+                "the factorization of the penalized normal matrix states no error".to_string(),
+            ));
+        };
+        let pseudo = PenaltyPseudologdet::from_components(&self.penalties, &lambdas)
+            .map_err(EstimationError::InvalidInput)?;
+        let (m, nu) = (self.responses as f64, at.dispersion_dof);
+        let dispersion = 0.5 * nu * (1.0 + (2.0 * PI * residual / nu).ln());
+        let determinants = [0.5 * m * log_det_normal, -0.5 * m * pseudo.value()];
+        let value = dispersion + determinants.iter().sum::<f64>();
+        let size = dispersion.abs() + determinants.iter().map(|part| part.abs()).sum::<f64>();
+        Ok((value - at.reml_score).abs()
+            + 0.5 * nu * residual_error / residual
+            + 0.5 * m * (log_det_error + pseudo.value_error)
+            + accumulation_growth(6) * size
+            + at.coefficient_excess)
+    }
+
     /// `rank(S_k)`.
     pub fn penalty_rank(&self, penalty: usize) -> usize {
         self.roots[penalty].nrows()
@@ -881,8 +940,10 @@ impl GaussianRemlMultiPenaltyProblem {
         );
         if penalty_count == 0 {
             let (coefficients, coefficients_roundoff) = self.coefficients(start_rho.view())?;
+            let evaluation = self.evaluate(start_rho.view())?;
             return Ok(GaussianRemlMultiPenaltyFit {
-                evaluation: self.evaluate(start_rho.view())?,
+                criterion_error: self.criterion_error(&evaluation)?,
+                evaluation,
                 coefficients,
                 coefficients_roundoff,
                 rho_lower: lower,
@@ -926,6 +987,7 @@ impl GaussianRemlMultiPenaltyProblem {
             }
         };
         Ok(GaussianRemlMultiPenaltyFit {
+            criterion_error: self.criterion_error(&evaluation)?,
             evaluation,
             coefficients,
             coefficients_roundoff,
@@ -938,15 +1000,17 @@ impl GaussianRemlMultiPenaltyProblem {
     }
 }
 
-/// An evaluation for the outer search, which compares two values at the error that they carry: what
-/// the coefficients leave above the minimum, and the rounding of the value (#4640).
+/// An evaluation for the outer search, which compares two values at the error that they carry.
+///
+/// That is what the coefficients leave above the minimum. [`GaussianRemlMultiPenaltyEvaluation::reml_score_roundoff`]
+/// is no error to search by: it grows with a strength on its way to infinity, and the search would stop where it starts.
 fn published_evaluation(
     state: &GaussianRemlMultiPenaltyProblem,
     rho: &Array1<f64>,
 ) -> Result<GaussianRemlMultiPenaltyEvaluation, EstimationError> {
     let evaluation = state.evaluate(rho.view())?;
     record_certificate_inner_residual(InnerResidualCharge {
-        energy: evaluation.coefficient_excess + evaluation.reml_score_roundoff,
+        energy: evaluation.coefficient_excess,
         source: InnerResidualSource::NormalEquations,
     });
     Ok(evaluation)
@@ -1227,30 +1291,39 @@ mod tests {
         }
     }
 
-    /// The rows in another order are the same problem in other arithmetic. The error that the certificate states covers
-    /// the difference of the two values, which is more than the last digit of the value (#4640).
+    /// The rows in another order are the same problem in other arithmetic. The stated error covers how far apart the
+    /// values are, which is more than the last digit, and it stays far below what the rows resolve, also where a
+    /// response that is a line makes the strength of its bend large (#4640).
     #[test]
-    fn the_certificate_states_the_rounding_of_the_criterion() {
-        let (n, p) = (120, 8);
-        let x = cosine_design(n, p);
-        let y = responses(n, &[0.3, 0.2], &mut StdRng::seed_from_u64(29_460_024));
-        let penalties = [curvature_penalty(p, 2)];
-        let problem = Problem::new(x.view(), y.view(), &penalties, 2).expect("a problem");
-        let fit = problem.fit(None).expect("a fit");
-        let value = fit.evaluation.reml_score;
-        let stated = fit.certificate.and_then(|own| own.value_band).expect("a stated error");
-        let mut apart = 0.0_f64;
-        for stride in [7, 11, 13, 17, 19, 23] {
-            let order: Vec<usize> = (0..n).map(|row| row * stride % n).collect();
-            let (x, y) = (x.select(Axis(0), &order), y.select(Axis(0), &order));
-            let moved = Problem::new(x.view(), y.view(), &penalties, 2)
-                .and_then(|problem| problem.evaluate(fit.evaluation.rho.view()))
-                .expect("the same strengths");
-            apart = apart.max((moved.reml_score - value).abs());
+    fn a_fit_states_the_rounding_of_its_criterion() {
+        for (n, line) in [(120, false), (120, true), (5000, false), (5000, true)] {
+            let p = 20;
+            let x = cosine_design(n, p);
+            let mut rng = StdRng::seed_from_u64(29_460_024);
+            let y = if line {
+                x.slice(ndarray::s![.., ..2]).dot(&array![[1.0, 0.5], [2.0, -1.0]])
+                    + normal_matrix(n, 2, &mut rng) * 0.05
+            } else {
+                responses(n, &[0.05, 0.05], &mut rng)
+            };
+            let penalties = [curvature_penalty(p, 2)];
+            let problem = Problem::new(x.view(), y.view(), &penalties, 2).expect("a problem");
+            let fit = problem.fit(None).expect("a fit");
+            let (value, stated) = (fit.evaluation.reml_score, fit.criterion_error);
+            let resolved = 0.5 / (2 * n) as f64;
+            assert!(stated < 0.01 * resolved, "n = {n}, line {line}: {stated:e} is stated");
+            let mut apart = 0.0_f64;
+            for stride in [7, 11, 13, 17] {
+                let order: Vec<usize> = (0..n).map(|row| row * stride % n).collect();
+                let (x, y) = (x.select(Axis(0), &order), y.select(Axis(0), &order));
+                let moved = Problem::new(x.view(), y.view(), &penalties, 2)
+                    .and_then(|problem| problem.evaluate(fit.evaluation.rho.view()))
+                    .expect("the same strengths");
+                apart = apart.max((moved.reml_score - value).abs());
+            }
+            assert!(apart > UNIT_ROUNDOFF * value.abs(), "the orders agree to {apart:e} at {value}");
+            assert!(apart <= stated, "n = {n}, line {line}: {apart:e} apart, {stated:e} is stated");
         }
-        assert!(apart > UNIT_ROUNDOFF * value.abs(), "the orders agree to {apart:e} at {value}");
-        assert!(apart <= stated, "{apart:e} apart, and the stated error is {stated:e}");
-        assert!(stated < 0.5 / (2 * n) as f64, "{stated:e} hides what the rows resolve");
     }
 
     /// Without a penalty the criterion is `½[ν(1 + log 2πq/ν) + m·log|XᵀX|]` at the residual sum of squares `q`.

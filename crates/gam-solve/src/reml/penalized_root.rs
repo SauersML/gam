@@ -82,6 +82,17 @@ impl RowTriangle {
         })
     }
 
+    /// A triangle that is there already, of `source_rows` rows.
+    pub(crate) fn of_triangle(
+        root: Array2<f64>,
+        response: Array1<f64>,
+        unreachable: f64,
+        source_rows: usize,
+    ) -> Self {
+        let against = Array2::zeros((0, root.ncols()));
+        Self { root, against, response, unreachable, source_rows }
+    }
+
     /// The rows of `XᵀWX` alone, with weights of either sign.
     pub(crate) fn of_curvature(
         design: &DesignMatrix,
