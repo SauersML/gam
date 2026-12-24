@@ -1,6 +1,6 @@
 ## Unreleased
 
-- **An interval with `covariance_mode="conditional"` is centred on its prediction.** Under a straight link
+- **With `covariance_mode="conditional"` the prediction and its interval are of one posterior.** Under a straight link
   `posterior_mean` was the curve averaged over the smoothing parameters, while this interval is that of the
   posterior at the best one and lay around `mean_plugin`, up to 0.58 of its half-width away in the example of the
   issue. In this mode `posterior_mean` is now the mean of the posterior that the interval is of, with or without

@@ -299,7 +299,7 @@ pub fn full_conformal_prediction(
 
 /// The split-conformal band at coverage `options.level`: `predict_table`'s columns with the
 /// posterior band replaced by `μ̂(x) ± q̂·s(x)`, clamped to the response's support, where `μ̂` is the
-/// published posterior mean, `s` the standard deviation of a fresh response and `q̂` the exact order
+/// posterior mean that `options` ask for, `s` the standard deviation of a fresh response and `q̂` the exact order
 /// statistic of `|y − μ̂|/s` over the held-out labeled `calibration` rows.
 pub fn split_conformal_prediction(
     model: &FittedModel,
