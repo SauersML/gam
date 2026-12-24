@@ -131,7 +131,7 @@ def test_a_conditional_band_holds_its_own_point() -> None:
     """Under a straight link the point is the mean of the posterior its band is of (#4663).
 
     The conditional band once lay around ``mean_plugin`` while ``posterior_mean`` was averaged over
-    the smoothing parameters, up to 0.58 of a half-width beside it.
+    the smoothing parameters, up to 0.58 of a half-width beside it in this example.
     """
     rng = np.random.default_rng(4)
     x = rng.uniform(0.0, 1.0, 25)

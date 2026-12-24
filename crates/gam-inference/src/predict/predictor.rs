@@ -360,7 +360,7 @@ pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
     /// `E[μ]`: under the conditional posterior where the mean is curved, whatever bands are asked
-    /// for; else under the posterior that is asked for, which the bands are of, or the published one. Not
+    /// for; else under the conditional one where that is asked for, and the published one otherwise. Not
     /// a number, like every band of the row, where the variance of the mean is past the range of
     /// `f64`.
     pub mean: Array1<f64>,
@@ -380,8 +380,8 @@ pub struct Posterior<'a> {
     /// The model at the centre of `point_law`, `None` where that is `predictor`. Where the mean is
     /// straight, it gives the point estimate; a curved mean is averaged over the conditional law.
     center: Option<Box<dyn Predictor>>,
-    /// The law of a straight mean's point: the one asked for, which the bands are of too, so that each
-    /// band holds its own point (gam#4663); the published one where none is asked for.
+    /// The law of a straight mean's point: the conditional one where that is asked for, so that its
+    /// band holds its own point (gam#4663), and the published one otherwise.
     point_law: InferenceCovarianceMode,
     /// The law of the point first and that of the bands last, one entry when they are the same.
     laws: Vec<CoefficientNormal<'a>>,
@@ -406,8 +406,9 @@ struct Bands {
 }
 
 /// Prepares the posterior of `fit` for its `predictor` and hands it to `read`. A fit whose
-/// coefficients are a mode for want of a posterior mean is refused. `covariance` names the law of
-/// the point where the mean is straight, `None` for that of the bands, else the published one.
+/// coefficients are a mode for want of a posterior mean is refused. Where the mean is straight, the
+/// point is that of the conditional law if `covariance`, or else the bands, ask for it, and that of
+/// the published law otherwise.
 pub fn with_posterior<T>(
     predictor: &dyn Predictor,
     fit: &UnifiedFitResult,
@@ -424,21 +425,12 @@ pub fn with_posterior<T>(
         let shift = fit.posterior_shift(mode)?;
         Ok((shift.map(|shift| predictor.moved(shift)), fit.posterior_mean(mode)?))
     };
-    let published = fit.published_covariance_mode();
-    let point_law = covariance.or(bands.map(|bands| bands.covariance)).unwrap_or(published);
-    // Without a smoothing-corrected covariance the fit publishes the conditional one. A band asked
-    // for under the other says why the fit has none.
-    if !integrates
-        && bands.is_none()
-        && point_law == InferenceCovarianceMode::SmoothingCorrected
-        && published == InferenceCovarianceMode::Conditional
-    {
-        return Err(EstimationError::InvalidInput(format!(
-            "{label}: fit result does not contain smoothing-corrected covariance"
-        )));
-    }
-    let (center, _) = at_center(point_law)?;
     let conditional = InferenceCovarianceMode::Conditional;
+    let point_law = match covariance.or(bands.map(|bands| bands.covariance)) {
+        Some(mode) if mode == conditional => conditional,
+        _ => fit.published_covariance_mode(),
+    };
+    let (center, _) = at_center(point_law)?;
     let constrained = fit
         .geometry
         .as_ref()
