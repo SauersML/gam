@@ -173,7 +173,7 @@ mod tests {
                 covariance,
                 observation: true,
             };
-            with_posterior(&model(0.0, 1.0), fit, Some(&bands), |posterior| {
+            with_posterior(&model(0.0, 1.0), fit, None, Some(&bands), |posterior| {
                 posterior.predict(&input, RowTerms::default())
             })
             .and_then(|prediction| prediction)

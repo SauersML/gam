@@ -145,6 +145,8 @@ def test_a_conditional_band_holds_its_own_point() -> None:
     np.testing.assert_allclose(mean, ends / 2.0, rtol=1e-9)
     np.testing.assert_allclose(mean, out["mean_plugin"].astype(float), rtol=1e-12)
     np.testing.assert_allclose(mean, _center(model, grid, averaged=False), rtol=1e-9)
+    # The point is the same without an interval.
+    np.testing.assert_array_equal(model.predict(grid, covariance_mode="conditional"), mean)
     # The default is the other posterior, whose mean is beside the plug-in here.
     averaged = _predict(model, grid)["posterior_mean"].astype(float)
     assert np.max(np.abs(averaged - mean)) > 0.1
