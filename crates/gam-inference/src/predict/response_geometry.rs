@@ -63,8 +63,9 @@ pub struct ResponseGeometryModel {
     /// Where the tangent chart sits.
     pub base_point: Array1<f64>,
     pub reml_score: f64,
-    /// How far numerical error may have moved the smoothing criterion at the strengths. `None` in a
-    /// model saved before this was kept.
+    /// How far the arithmetic of the smoothing criterion may have moved it at the strengths
+    /// ([`gam_models::response_geometry::TangentFit::criterion_error`]). `None` in a model saved
+    /// before this was kept.
     #[serde(default)]
     pub criterion_error: Option<f64>,
     /// The variance of the residuals in each direction of the tangent space, in squared

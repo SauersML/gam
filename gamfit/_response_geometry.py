@@ -62,8 +62,9 @@ class ResponseGeometryModel:
         ``sigma2`` is the variance of the residuals per direction of the tangent space, in
         squared distance on the manifold. ``penalties`` lists each penalty's ``term``,
         ``lambda`` and ``edf``, its effective degrees of freedom over all directions.
-        ``criterion_error`` is how far numerical error may have moved the smoothing criterion,
-        which is ``reml_score`` up to a constant.
+        ``criterion_error`` is how far the arithmetic of the smoothing criterion may have moved it.
+        The criterion is ``reml_score`` up to a constant. The rounding of the penalties and of the
+        reduction of the rows is not in it.
         ``notes`` says where the model differs from the request and which defaults it took.
         """
         return dict(self._native.summary())

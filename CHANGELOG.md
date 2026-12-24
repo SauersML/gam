@@ -2,7 +2,8 @@
 
 - **A fit with a response on a manifold states the numerical error of its smoothing criterion.** It is
   `criterion_error` in `model.summary()`, and a line of `gam summary`. Models saved before load as they did, and state
-  none ([#4640](https://github.com/SauersML/gam/issues/4640)).
+  none. The rounding of the penalties and of the reduction of the rows is not in it
+  ([#4640](https://github.com/SauersML/gam/issues/4640)).
 
 ## gamfit 0.1.280 (2026-12-20)
 

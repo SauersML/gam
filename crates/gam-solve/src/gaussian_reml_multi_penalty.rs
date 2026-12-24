@@ -812,8 +812,10 @@ impl GaussianRemlMultiPenaltyProblem {
     /// factorization of the standard fits gives ([`PenalizedRoot`]), and the error of that value.
     ///
     /// `at.reml_score_roundoff` adds up the largest rounding of every step. A strength on its way to infinity
-    /// multiplies it, while the value stands still. The error here follows each row at its own length. The roots of
-    /// the penalties are taken as found in both.
+    /// multiplies it, while the value stands still. The error here follows each row at its own length.
+    ///
+    /// Both values start from one triangle of the rows and one root of each penalty. What rounding did to those is not
+    /// in the distance. It is the larger part where columns of the design are nearly collinear.
     pub fn criterion_error(
         &self,
         at: &GaussianRemlMultiPenaltyEvaluation,
@@ -827,31 +829,20 @@ impl GaussianRemlMultiPenaltyProblem {
             .collect();
         let components =
             PenaltyComponents { canonical: &canonical, projected: None, lambdas: &lambdas };
-        let columns = self.compressed_head.ncols();
-        let (mut residual, mut residual_error) = (0.0, 0.0);
-        let mut normal = None;
-        for response in self.compressed_head.columns() {
-            let rows = RowTriangle::of_triangle(
-                self.design_upper.clone(),
-                response.to_owned(),
-                self.unpenalized_residual / columns as f64,
-                self.observations,
-            );
-            let (root, fit) = PenalizedRoot::new(&rows, &components)?;
-            residual += fit.weighted_rss + fit.penalty;
-            residual_error += root.deviance_rounding();
-            normal = Some((root.logdet(), root.logdet_forward_error()));
-        }
-        let Some((log_det_normal, Some(log_det_error))) = normal else {
-            return Err(EstimationError::InvalidInput(
+        let rows = RowTriangle::of_triangle(self.design_upper.clone(), self.observations);
+        let root = PenalizedRoot::of_curvature(&rows, &components)?;
+        let (residual, residual_error) =
+            root.least_squares(self.compressed_head.view(), self.unpenalized_residual);
+        let log_det_error = root.logdet_forward_error().ok_or_else(|| {
+            EstimationError::InvalidInput(
                 "the factorization of the penalized normal matrix states no error".to_string(),
-            ));
-        };
+            )
+        })?;
         let pseudo = PenaltyPseudologdet::from_components(&self.penalties, &lambdas)
             .map_err(EstimationError::InvalidInput)?;
         let (m, nu) = (self.responses as f64, at.dispersion_dof);
         let dispersion = 0.5 * nu * (1.0 + (2.0 * PI * residual / nu).ln());
-        let determinants = [0.5 * m * log_det_normal, -0.5 * m * pseudo.value()];
+        let determinants = [0.5 * m * root.logdet(), -0.5 * m * pseudo.value()];
         let value = dispersion + determinants.iter().sum::<f64>();
         let size = dispersion.abs() + determinants.iter().map(|part| part.abs()).sum::<f64>();
         Ok((value - at.reml_score).abs()
@@ -1003,7 +994,8 @@ impl GaussianRemlMultiPenaltyProblem {
 /// An evaluation for the outer search, which compares two values at the error that they carry.
 ///
 /// That is what the coefficients leave above the minimum. [`GaussianRemlMultiPenaltyEvaluation::reml_score_roundoff`]
-/// is no error to search by: it grows with a strength on its way to infinity, and the search would stop where it starts.
+/// is no error to search by: it grows with a strength on its way to infinity, and the search would stop far from the
+/// minimum.
 fn published_evaluation(
     state: &GaussianRemlMultiPenaltyProblem,
     rho: &Array1<f64>,
@@ -1311,6 +1303,7 @@ mod tests {
             let fit = problem.fit(None).expect("a fit");
             let (value, stated) = (fit.evaluation.reml_score, fit.criterion_error);
             let resolved = 0.5 / (2 * n) as f64;
+            assert!(stated > UNIT_ROUNDOFF * value.abs(), "{stated:e} is a digit of {value}");
             assert!(stated < 0.01 * resolved, "n = {n}, line {line}: {stated:e} is stated");
             let mut apart = 0.0_f64;
             for stride in [7, 11, 13, 17] {
@@ -1321,7 +1314,6 @@ mod tests {
                     .expect("the same strengths");
                 apart = apart.max((moved.reml_score - value).abs());
             }
-            assert!(apart > UNIT_ROUNDOFF * value.abs(), "the orders agree to {apart:e} at {value}");
             assert!(apart <= stated, "n = {n}, line {line}: {apart:e} apart, {stated:e} is stated");
         }
     }

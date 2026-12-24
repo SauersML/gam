@@ -82,15 +82,15 @@ impl RowTriangle {
         })
     }
 
-    /// A triangle that is there already, of `source_rows` rows.
-    pub(crate) fn of_triangle(
-        root: Array2<f64>,
-        response: Array1<f64>,
-        unreachable: f64,
-        source_rows: usize,
-    ) -> Self {
-        let against = Array2::zeros((0, root.ncols()));
-        Self { root, against, response, unreachable, source_rows }
+    /// The triangle of `source_rows` rows that is there already.
+    pub(crate) fn of_triangle(root: Array2<f64>, source_rows: usize) -> Self {
+        Self {
+            against: Array2::zeros((0, root.ncols())),
+            response: Array1::zeros(root.nrows()),
+            root,
+            unreachable: 0.0,
+            source_rows,
+        }
     }
 
     /// The rows of `XᵀWX` alone, with weights of either sign.
@@ -293,6 +293,35 @@ impl PenalizedRoot {
         components: &PenaltyComponents<'_>,
     ) -> Result<Self, EstimationError> {
         Self::of_rows(CurvatureRows::new(rows, components), components.projected.clone())
+    }
+
+    /// The least `‖Bβ − b‖²` for the columns `b` of `responses` in the triangle's rows, added up with
+    /// what no coefficients reach, and its rounding as [`Self::new`] takes it for one response.
+    pub(crate) fn least_squares(
+        &self,
+        responses: ArrayView2<'_, f64>,
+        unreachable: f64,
+    ) -> (f64, f64) {
+        let size = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let scaled = |matrix: &Array2<f64>, by: &Array1<f64>| {
+            size(&(matrix * &by.view().insert_axis(Axis(1))))
+        };
+        let seen = self.rows.of_design;
+        let mut target = Array2::zeros((self.range.nrows(), responses.ncols()));
+        target.slice_mut(s![..seen, ..]).assign(&responses);
+        let reached = fast_atb(&self.range, &target);
+        let left = fast_ab(&self.range, &reached) - &target;
+        let coefficients = fast_ab(&self.inverse().factor, &reached);
+
+        let of_rows = left.slice(s![..seen, ..]).iter().map(|v| v * v).sum::<f64>() + unreachable;
+        let of_design = (self.dim() as f64 / self.rows.source_rows.max(1) as f64 * of_rows).sqrt();
+        let RowRounding { by_column, by_row } = self.rows.lengths(&self.size);
+        let of_triangle =
+            of_design.hypot(scaled(&left, &by_column)) * scaled(&coefficients, &self.size);
+        let of_penalties = scaled(&left, &by_row) * size(&coefficients);
+        let rounding =
+            2.0 * gam_math::roundoff::UNIT_ROUNDOFF * of_triangle.hypot(of_penalties);
+        (size(&left).powi(2) + unreachable, rounding)
     }
 
     fn of_rows(
