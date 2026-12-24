@@ -157,7 +157,9 @@ class Model:
             Covariance behind the interval: with the smoothing parameters taken as known, or with
             their uncertainty added. The default is the one that ``summary()`` uses, and the
             result names it in ``covariance_source``. ``"smoothing"`` is refused when the fit
-            could not compute it. The predicted mean is the same for both.
+            could not compute it. Under a straight link the interval is centred on
+            ``posterior_mean``, which is the mean of the same posterior: with ``"conditional"`` and without
+            constraints it is ``mean_plugin``. Under a curved link ``posterior_mean`` is the same for both.
         observation_interval : bool, default False
             With a numeric ``interval``, add ``observation_lower`` and ``observation_upper`` for a
             new observation. A weighted model needs its weight column in ``data``.

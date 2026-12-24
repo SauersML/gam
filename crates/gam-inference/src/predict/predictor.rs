@@ -359,9 +359,10 @@ pub struct CredibleBand {
 pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
-    /// `E[μ]`, whatever bands are asked for: under the conditional posterior where the mean is curved,
-    /// else under the published one, averaged over the smoothing parameters. Not a number, like
-    /// every band of the row, where the variance of the mean is past the range of `f64`.
+    /// `E[μ]`: under the conditional posterior where the mean is curved, whatever bands are asked
+    /// for; else under the posterior the bands are of, which is the published one without bands. Not
+    /// a number, like every band of the row, where the variance of the mean is past the range of
+    /// `f64`.
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
     /// The law the point is the mean of, `None` where that is the plug-in.
@@ -376,9 +377,12 @@ pub struct Posterior<'a> {
     predictor: &'a dyn Predictor,
     fit: &'a UnifiedFitResult,
     law: ResolvedFamilyStrategy,
-    /// The model at the centre of the published law, `None` where that is `predictor`. Where the mean
-    /// is straight, it gives the point estimate; a curved mean is averaged over the conditional law.
+    /// The model at the centre of `point_law`, `None` where that is `predictor`. Where the mean is
+    /// straight, it gives the point estimate; a curved mean is averaged over the conditional law.
     center: Option<Box<dyn Predictor>>,
+    /// The law of a straight mean's point: that of the bands, so that each band holds its own point
+    /// (gam#4663), and the published one without bands.
+    point_law: InferenceCovarianceMode,
     /// The law of the point first and that of the bands last, one entry when they are the same.
     laws: Vec<CoefficientNormal<'a>>,
     integrates: bool,
@@ -418,7 +422,8 @@ pub fn with_posterior<T>(
         let shift = fit.posterior_shift(mode)?;
         Ok((shift.map(|shift| predictor.moved(shift)), fit.posterior_mean(mode)?))
     };
-    let (center, _) = at_center(fit.published_covariance_mode())?;
+    let point_law = bands.map_or_else(|| fit.published_covariance_mode(), |bands| bands.covariance);
+    let (center, _) = at_center(point_law)?;
     let conditional = InferenceCovarianceMode::Conditional;
     let constrained = fit
         .geometry
@@ -468,6 +473,7 @@ pub fn with_posterior<T>(
         fit,
         law,
         center,
+        point_law,
         laws,
         integrates,
         bands,
@@ -591,7 +597,7 @@ impl Posterior<'_> {
             point_covariance: if self.integrates {
                 Some(InferenceCovarianceMode::Conditional)
             } else {
-                self.center.as_ref().map(|_| self.fit.published_covariance_mode())
+                self.center.as_ref().map(|_| self.point_law)
             },
             credible,
             observation,

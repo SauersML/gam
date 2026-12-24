@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **An interval with `covariance_mode="conditional"` is centred on its prediction.** Under a straight link
+  `posterior_mean` was the curve averaged over the smoothing parameters, while this interval is that of the
+  posterior at the best one and lay around `mean_plugin`, up to 0.58 of its half-width away. `posterior_mean` is
+  now the mean of the posterior that the interval is of, which is `mean_plugin` in a fit without constraints.
+  The default mode and every curved link are as before ([#4663](https://github.com/SauersML/gam/issues/4663)).
+
 ## gamfit 0.1.280 (2026-12-20)
 
 The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.

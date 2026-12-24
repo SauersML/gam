@@ -129,7 +129,9 @@ variance = np.einsum("ij,jk,ik->i", design.matrix, design.covariance_conditional
 `None` when the fit has none. It belongs to a curve that is averaged over the smoothing
 parameters, whose coefficients are `design.posterior_center_smoothing_corrected`. The
 default intervals of `predict` are centred on this curve, and under a straight link it is
-the estimate too. `design.coefficients` are those at the best smoothing parameters, which
+the estimate too. With `covariance_mode="conditional"` the interval and, under a straight
+link, `posterior_mean` belong to the posterior at the best smoothing parameters instead, so
+in a fit without constraints the prediction there is `mean_plugin`. `design.coefficients` are those at the best smoothing parameters, which
 can flatten a bend that the data still allow; `linear_predictor_plugin` is their curve.
 
 Under a curved link `predict` averages over the normal distribution nearest to the
