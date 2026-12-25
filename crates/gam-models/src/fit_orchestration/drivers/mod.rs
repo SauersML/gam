@@ -1,6 +1,6 @@
 // The fit-orchestration drivers. Each file is `include!`d into this one flat module, so
 // they share the imports below and name each other's items without a path.
-use crate::fit_orchestration::FitFailure;
+use crate::fit_orchestration::{FitFailure, centred_on_rows};
 use gam_terms::basis::{
     BasisError, BasisPsiDerivatives, CenterStrategy, MaternIdentifiability,
     MixedPenaltyDerivatives, PenaltyPsiDerivative,

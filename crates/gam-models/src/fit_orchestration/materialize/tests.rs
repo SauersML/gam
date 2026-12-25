@@ -7,7 +7,7 @@ use crate::fit_orchestration::fit_from_formula;
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam_problem::{BlockRole, FailureCategory};
 use gam_terms::inference::formula_dsl::{LinkMode, parse_formula};
-use ndarray::{Array1, Array2, array};
+use ndarray::{Array1, Array2, Axis, array};
 
 /// Four people with an event code and one more column, `z`.
 fn people_with(codes: [f64; 4], z: [f64; 4]) -> Dataset {
@@ -902,4 +902,48 @@ fn a_criterion_on_a_face_has_the_derivatives_it_reports() {
              {difference}, settled to {settled}"
         );
     }
+}
+
+/// A spline of a count is centred on the observations. Beside a `te()` of its covariate, which is
+/// centred on the rows, it is not: `te(x, z)` less its part in `s(x)` would hold the constant.
+#[test]
+fn a_spline_is_centred_on_the_observations_unless_a_tensor_has_its_covariate_4639() {
+    let mut next = uniform(4639);
+    let rows = (0..200).map(|_| {
+        let (x, z) = (next(), next());
+        let weight = if x > 0.5 { 3.0 } else { 1.0 };
+        [f64::from(next() < 0.3 + 0.4 * x), x, z, next(), weight]
+    });
+    let data = Dataset::from_rows(["y", "x", "z", "v", "w"], rows.collect::<Vec<_>>());
+    let design = |formula: &str, family: &str| {
+        let config = FitConfig {
+            family: Some(family.to_string()),
+            weight_column: Some("w".to_string()),
+            ..FitConfig::default()
+        };
+        let model = materialize(formula, &data, &config).expect("a request");
+        let FitRequest::Standard(request) = model.request else {
+            panic!("`{formula}` is a standard fit");
+        };
+        build_term_collection_design(data.values.view(), &request.spec).expect("a design")
+    };
+    // How far the columns of the first smooth are from a weighted sum of zero.
+    let weights = data.values.column(4);
+    let left = |formula: &str, family: &str| {
+        let columns = design(formula, family).smooth.term_designs[0].to_dense();
+        columns.t().dot(&weights).fold(0.0_f64, |left, sum| left.max(sum.abs()))
+    };
+    for formula in ["y ~ s(x)", "y ~ s(x) + te(z, v, k=4)"] {
+        let left = left(formula, "binomial");
+        assert!(left < 1e-9, "{formula}: {left}");
+    }
+    let shared = "y ~ s(x) + te(x, z, k=4)";
+    // The weight of a normal response is a precision, and its row is one observation.
+    for (formula, family) in [(shared, "binomial"), ("y ~ s(x)", "gaussian")] {
+        let left = left(formula, family);
+        assert!(left > 1e-2, "{formula}: {left}");
+    }
+    let tensor = design(shared, "binomial").smooth.term_designs[1].to_dense();
+    let constant = tensor.sum_axis(Axis(0)).fold(0.0_f64, |most, sum| most.max(sum.abs()));
+    assert!(constant < 1e-9, "the tensor holds {constant} of the constant");
 }

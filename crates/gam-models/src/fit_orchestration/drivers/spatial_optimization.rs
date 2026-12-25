@@ -3193,7 +3193,7 @@ fn start_from_fewer_rows(
         y.select(ndarray::Axis(0), &rows),
         weights.select(ndarray::Axis(0), &rows),
         offset.select(ndarray::Axis(0), &rows),
-        spec,
+        &centred_on_rows(spec, &rows),
         family.clone(),
         options,
         kappa_options,
