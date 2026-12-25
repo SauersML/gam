@@ -23,7 +23,7 @@
 use super::inference::{AcceptedFit, applied_penalties};
 use super::*;
 use crate::estimate::active_face::penalty_root_on_face;
-use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
+use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents};
 use crate::estimate::reml::reml_outer_engine::HessianFactorization;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_ab, fast_abt, fast_atb};
 use gam_linalg::matrix::SymmetricMatrix;
@@ -88,7 +88,7 @@ impl ModeInverse {
                             projected: None,
                             lambdas: &lambdas,
                         };
-                        let data = RowTriangle::of_curvature(state.x(), fit.finalweights.view())?;
+                        let data = state.rows_at_mode(fit)?;
                         Arc::new(PenalizedRoot::of_curvature(&data, &components)?)
                     }
                 };

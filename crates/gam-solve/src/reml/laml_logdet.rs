@@ -16,7 +16,6 @@ use gam_linalg::pairwise_reduce::{
 };
 use gam_runtime::resource::MemoryGovernor;
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, ShapeBuilder, s};
-use std::collections::BTreeSet;
 
 /// The rows of a design with `p` columns that `weighted_row_root` factors at a time.
 fn row_block(p: usize) -> usize {
@@ -48,8 +47,11 @@ pub(crate) fn rows_logdet_error(
     2.0 * growth * column_norms.dot(spread)
 }
 
-fn ascending(columns: impl Iterator<Item = usize>) -> Vec<usize> {
-    columns.collect::<BTreeSet<_>>().into_iter().collect()
+/// The distinct `columns`, all below `count`, in ascending order.
+fn ascending(columns: impl Iterator<Item = usize>, count: usize) -> Vec<usize> {
+    let mut touched = vec![false; count];
+    columns.for_each(|column| touched[column] = true);
+    (0..count).filter(|&column| touched[column]).collect()
 }
 
 /// The rows of a sparse design, those with the same rarest column together: they share most of
@@ -122,7 +124,7 @@ pub(crate) fn weighted_row_root(
             Some((design, order)) => {
                 let rows = order[range].to_vec();
                 let stored = rows.iter().flat_map(|&row| design.stored_row(row).0);
-                let columns = ascending(stored.copied());
+                let columns = ascending(stored.copied(), of_design);
                 let width = columns.len() + p - of_design;
                 let mut block = Array2::zeros((rows.len(), width).f());
                 for (mut out, &row) in block.rows_mut().into_iter().zip(&rows) {
@@ -152,7 +154,7 @@ pub(crate) fn weighted_row_root(
         Ok(RowFactor { columns, upper: householder_r(block) })
     };
     let combine = |first: RowFactor, second: RowFactor| {
-        let columns = ascending(first.columns.iter().chain(&second.columns).copied());
+        let columns = ascending(first.columns.iter().chain(&second.columns).copied(), p);
         let above = first.upper.nrows();
         let mut stacked = Array2::zeros((above + second.upper.nrows(), columns.len()).f());
         first.write_on(&columns, stacked.slice_mut(s![..above, ..]));
