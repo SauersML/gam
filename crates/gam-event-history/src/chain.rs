@@ -567,6 +567,38 @@ pub(crate) fn precision_factor<S: JetField>(precision: &[S], width: usize) -> Ve
     inverse_factor(&root, &(0..width).collect::<Vec<_>>())
 }
 
+/// The lower-triangular `M` with `M Mᵀ = (I + AᵀA)⁻¹`, and `Mᵀ Aᵀ`, for a lower-triangular `A`.
+///
+/// `A` is never squared. Its rows are the atoms over the roots of their innovations, so across a
+/// short gap a slow atom's row can be `10⁵` times a fast one's, and in `AᵀA` the rounding of the
+/// one would be `10⁻⁶` of the other. The rows of `A` are rotated one by one into the root `W` of
+/// `I` until `Wᵀ W = I + AᵀA`, which keeps each to its own rounding, and `M = W⁻¹`. The same
+/// rotations carry `Mᵀ Aᵀ`.
+pub(crate) fn observed_factor<S: JetField>(a: &[S], width: usize) -> (Vec<S>, Vec<S>) {
+    let zero = a[0].constant_like(0.0);
+    let identity = |at: usize| zero.constant_like(if at / width == at % width { 1.0 } else { 0.0 });
+    let mut root: Vec<S> = (0..width * width).map(identity).collect();
+    let mut reach = vec![zero.clone(); width * width];
+    for (i, row) in a.chunks_exact(width).enumerate() {
+        let mut row = row.to_vec();
+        let mut share: Vec<S> = (0..width).map(|k| identity(i * width + k)).collect();
+        for c in (0..=i).rev() {
+            let own = c * width..(c + 1) * width;
+            let (pivot, entry) = (root[own.start + c].clone(), row[c].clone());
+            let inverse_length = recip(&sqrt(&pivot.mul(&pivot).add(&entry.mul(&entry))));
+            let (cosine, sine) = (pivot.mul(&inverse_length), entry.mul(&inverse_length));
+            let rotate = |x: &mut S, y: &mut S| {
+                let turned = cosine.mul(x).add(&sine.mul(y));
+                *y = cosine.mul(y).sub(&sine.mul(x));
+                *x = turned;
+            };
+            root[own.start..=own.start + c].iter_mut().zip(&mut row).for_each(|(x, y)| rotate(x, y));
+            reach[own].iter_mut().zip(&mut share).for_each(|(x, y)| rotate(x, y));
+        }
+    }
+    (inverse_factor(&root, &(0..width).collect::<Vec<_>>()), reach)
+}
+
 /// Product Gauss-Hermite grid in the whitened coordinates of a Gaussian envelope
 /// `N(μ, F Fᵀ)`: `z = μ + √2 F x` over the product of the rule's nodes, axis 0
 /// fastest.
@@ -772,8 +804,8 @@ fn innovation_root<S: JetField>(transition: &AtomTransition<S>) -> S {
 /// whitened coordinates `y` of the earlier state's Gaussian law `z = μ + F y`,
 /// `y ~ N(0, I)`: `y | z' ~ N(gain (z' − Φμ), M Mᵀ)`.
 ///
-/// With `A = Q^{−1/2} Φ F` the precision of `y` given `z'` is `I + AᵀA`, whose inverse is
-/// factored without cancellation however short the gap. An atom that does not move (`q = 0`)
+/// With `A = Q^{−1/2} Φ F` the precision of `y` given `z'` is `I + AᵀA`, whose inverse
+/// [`observed_factor`] factors without cancellation however short the gap. An atom that does not move (`q = 0`)
 /// gives its own state away. Its axes come first ([`axis_order`]), so those coordinates
 /// follow by substitution without spread, and the moving atoms are conditioned on the rest.
 pub(crate) struct SourceGivenTarget<S> {
@@ -806,13 +838,8 @@ impl<S: JetField> SourceGivenTarget<S> {
                 .zip(&steps)
                 .flat_map(|(&k, step)| factor[k * width + still..(k + 1) * width].iter().map(|f| step.mul(f)))
                 .collect();
-            let mut precision = product(&transposed(&scaled, free), &scaled, free);
-            for c in 0..free {
-                precision[c * free + c] = add_real(&precision[c * free + c], 1.0);
-            }
-            let root = precision_factor(&precision, free);
+            let (root, reach) = observed_factor(&scaled, free);
             // `(I + AᵀA)⁻¹ Aᵀ Q^{−1/2}`, from the left.
-            let reach = product(&transposed(&root, free), &transposed(&scaled, free), free);
             let reach = product(&root, &reach, free);
             for c in 0..free {
                 let row = (still + c) * width;
