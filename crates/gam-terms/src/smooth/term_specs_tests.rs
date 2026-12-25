@@ -241,6 +241,42 @@ mod term_specs_tests {
         }
     }
 
+    /// A natural cubic margin is stored as sparse B-splines times a transform, and a B-spline
+    /// margin without one. Their product keeps the nonzeros of both.
+    #[test]
+    fn the_product_of_transformed_margins_keeps_their_nonzeros() {
+        let data = unit_square();
+        let knots =
+            BSplineKnotSpec::NaturalCubicRegression { knots: array![0.0, 0.2, 0.4, 0.6, 1.0] };
+        let margins = [margin(3, 2, knots), margin(3, 2, two_knots())];
+        let columns = [0, 1].map(|dim| {
+            let built = build_bspline_basis_1d(data.column(dim), &margins[dim]);
+            built.expect("a margin").design.to_dense()
+        });
+        let spec = tensor(margins, false, TensorBSplineIdentifiability::SumToZero);
+        let built = build_tensor_bspline_basis(data.view(), &[0, 1], &spec, true).expect("a basis");
+        let TensorBSplineIdentifiability::FrozenTransform { transform } =
+            &built.spec.identifiability
+        else {
+            panic!("a chart for later rows");
+        };
+        let [first, second] = &columns;
+        let wanted =
+            gam_linalg::matrix::dense_rowwise_kronecker(first.view(), second.view()).dot(transform);
+        let gap = &built.design.to_dense() - &wanted;
+        assert!(gap.iter().all(|gap| gap.abs() <= 1e-13), "{gap}");
+        let (sparse, _) = built.design.sparse_and_transform().expect("sparse rows");
+        assert!(sparse.compute_nnz() <= 16 * data.nrows());
+        let sums = built.design.to_dense().sum_axis(Axis(0));
+        assert!(sums.iter().all(|sum| sum.abs() <= 1e-11), "centered on the rows: {sums}");
+
+        // A few later rows take the other path, to the same functions.
+        let some = data.slice(s![..5, ..]);
+        let later = build_tensor_bspline_basis(some, &[0, 1], &built.spec, false).expect("rows");
+        let gap = &later.design.to_dense() - &wanted.slice(s![..5, ..]);
+        assert!(gap.iter().all(|gap| gap.abs() <= 1e-13), "{gap}");
+    }
+
     type NullFunction = (fn(f64, f64) -> f64, f64);
 
     /// The functions that two cubic margins leave free on the unit square, with their mean squares.

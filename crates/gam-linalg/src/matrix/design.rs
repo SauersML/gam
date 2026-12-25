@@ -89,6 +89,19 @@ impl LinearOperator for DesignMatrix {
     }
 }
 
+impl DesignMatrix {
+    /// `S` and `T` of a design that is stored as `S·T` with a sparse `S`, or as `S` alone.
+    pub fn sparse_and_transform(&self) -> Option<(&SparseDesignMatrix, Option<&Array2<f64>>)> {
+        match self {
+            Self::Sparse(sparse) => Some((sparse, None)),
+            Self::Dense(DenseDesignMatrix::Materialized(matrix)) => {
+                matrix.factor.as_ref()?.sparse_and_transform()
+            }
+            Self::Dense(DenseDesignMatrix::Lazy(_)) => None,
+        }
+    }
+}
+
 impl DenseDesignOperator for DesignMatrix {
     fn has_full_rows(&self) -> bool {
         DesignMatrix::has_full_rows(self)
