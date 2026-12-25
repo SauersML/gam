@@ -149,3 +149,52 @@ fn row_consumer_after_sufficient_statistic_eval_receives_fitted_rows() {
     let predictor = fit.x.dot(&with.reparam_result.qs.dot(mode)) + &fit.offset;
     assert_same("the predictor", &with.final_eta.to_owned(), &predictor);
 }
+
+/// A smooth for each of six levels gives a design that is stored sparse, whose Hessian is sparse
+/// enough to solve for the mode and too full for the criterion. The criterion factors the rows, and
+/// that is the same factorization at every strength.
+#[test]
+fn the_rows_behind_a_sparse_solve_are_factored_once() {
+    const LEVELS: usize = 6;
+    let both = two_smooths();
+    let bumps = both.x.ncols() / 2;
+    let x = Array2::from_shape_fn((both.x.nrows(), 1 + LEVELS * bumps), |(row, column)| {
+        match column.checked_sub(1) {
+            None => 1.0,
+            Some(at) if row % LEVELS == at / bumps => both.x[[row, 1 + at % bumps]],
+            Some(_) => 0.0,
+        }
+    });
+    let bend = gam_test_support::coefficient_difference_penalty(bumps, 2);
+    let penalties = (0..LEVELS)
+        .map(|level| 1 + level * bumps..1 + (level + 1) * bumps)
+        .map(|columns| (BlockwisePenalty::new(columns, bend.clone()), 2))
+        .collect();
+    let link = InverseLink::Standard(StandardLink::Identity);
+    let likelihood = LikelihoodSpec::new(ResponseFamily::Gaussian, link);
+    let mut dense = CriterionFixture::new(x, both.y.clone(), penalties, likelihood);
+    (dense.weights, dense.offset) = (both.weights.clone(), both.offset.clone());
+    let fit = CriterionFixture { sparse: true, ..dense.clone() };
+    let state = fit.state();
+    let mut factored = Vec::new();
+    for point in POINTS {
+        let rho = Array1::from_shape_fn(LEVELS, |level| point[level % 2]);
+        let [got, want] = [&state, &dense.state()].map(|state| {
+            let order = OuterEvalOrder::ValueGradientHessian;
+            state.compute_outer_eval_with_order(&rho, order).expect("the criterion")
+        });
+        let bundle = state.obtain_outer_eval_bundle(&rho).expect("a bundle");
+        assert!(matches!(bundle.geometry.geometry, RemlGeometry::DenseSpectral));
+        assert!(bundle.pirls_result.penalized_root.is_none(), "a sparse solve");
+        assert_close("the value", got.cost, want.cost);
+        for (got, want) in got.gradient.iter().zip(&want.gradient) {
+            assert_close("a slope", *got, *want);
+        }
+        let [got, want] = [got, want].map(|read| read.hessian.expect("a Hessian"));
+        for (got, want) in got.iter().zip(&want) {
+            assert_close("a curvature", *got, *want);
+        }
+        factored.push(state.rows_at_mode(&bundle.pirls_result).expect("the rows"));
+    }
+    assert!(factored.iter().all(|rows| Arc::ptr_eq(rows, &factored[0])));
+}

@@ -498,16 +498,32 @@ fn factored_cross_traces(
             }
         })
         .collect();
+    let mut held = Vec::new();
+    let place: Vec<Option<usize>> = roots
+        .iter()
+        .map(|root| {
+            root.map(|root| {
+                held.push(root);
+                held.len() - 1
+            })
+        })
+        .collect();
     let mut cross = vec![0.0; indices.len()];
     let mut open = Vec::with_capacity(indices.len());
+    let (mut slots, mut pairs) = (Vec::new(), Vec::new());
     for (slot, &(i, j)) in indices.iter().enumerate() {
-        if let (Some(left), Some(right)) = (roots[i], roots[j]) {
-            cross[slot] = hop.trace_logdet_hessian_cross_block_roots(left, right);
+        if let (Some(left), Some(right)) = (place[i], place[j]) {
+            slots.push(slot);
+            pairs.push((left, right));
         } else if supports[i].len() < supports[j].len() {
             open.push((slot, j, i));
         } else {
             open.push((slot, i, j));
         }
+    }
+    let traces = hop.trace_logdet_hessian_crosses_block_roots(&held, &pairs);
+    for (slot, trace) in slots.into_iter().zip(traces) {
+        cross[slot] = trace;
     }
     let width = SparseCholeskyOperator::OPERATOR_SOLVE_CHUNK;
     for start in (0..dim).step_by(width) {
