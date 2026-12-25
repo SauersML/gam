@@ -567,14 +567,14 @@ pub(crate) fn precision_factor<S: JetField>(precision: &[S], width: usize) -> Ve
     inverse_factor(&root, &(0..width).collect::<Vec<_>>())
 }
 
-/// The lower-triangular `M` with `M Mᵀ = (I + AᵀA)⁻¹`, and `Mᵀ Aᵀ`, for a square `A`.
+/// The lower-triangular `M` with `M Mᵀ = (I + AᵀA)⁻¹`, and `Mᵀ Aᵀ`, for a lower-triangular `A`.
 ///
 /// `A` is never squared. Its rows are the atoms over the roots of their innovations, so across a
 /// short gap a slow atom's row can be `10⁵` times a fast one's, and in `AᵀA` the rounding of the
 /// one would be `10⁻⁶` of the other. The rows of `A` are rotated one by one into the root `W` of
 /// `I` until `Wᵀ W = I + AᵀA`, which keeps each to its own rounding, and `M = W⁻¹`. The same
 /// rotations carry `Mᵀ Aᵀ`.
-fn observed_factor<S: JetField>(a: &[S], width: usize) -> (Vec<S>, Vec<S>) {
+pub(crate) fn observed_factor<S: JetField>(a: &[S], width: usize) -> (Vec<S>, Vec<S>) {
     let zero = a[0].constant_like(0.0);
     let identity = |at: usize| zero.constant_like(if at / width == at % width { 1.0 } else { 0.0 });
     let mut root: Vec<S> = (0..width * width).map(identity).collect();
@@ -582,11 +582,11 @@ fn observed_factor<S: JetField>(a: &[S], width: usize) -> (Vec<S>, Vec<S>) {
     for (i, row) in a.chunks_exact(width).enumerate() {
         let mut row = row.to_vec();
         let mut share: Vec<S> = (0..width).map(|k| identity(i * width + k)).collect();
-        for c in (0..width).rev() {
+        for c in (0..=i).rev() {
             let own = c * width..(c + 1) * width;
             let (pivot, entry) = (root[own.start + c].clone(), row[c].clone());
-            let length = sqrt(&pivot.mul(&pivot).add(&entry.mul(&entry)));
-            let (cosine, sine) = (div(&pivot, &length), div(&entry, &length));
+            let inverse_length = recip(&sqrt(&pivot.mul(&pivot).add(&entry.mul(&entry))));
+            let (cosine, sine) = (pivot.mul(&inverse_length), entry.mul(&inverse_length));
             let rotate = |x: &mut S, y: &mut S| {
                 let turned = cosine.mul(x).add(&sine.mul(y));
                 *y = cosine.mul(y).sub(&sine.mul(x));

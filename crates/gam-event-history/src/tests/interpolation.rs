@@ -3,7 +3,7 @@
 use super::*;
 use crate::chain::{
     AtomTransition, BackwardKernel, FactorMark, ForwardKernel, Grid, LogFactor, SourceGivenTarget, SplitDensity,
-    axis_order, covariance_factor, product, transposed,
+    axis_order, covariance_factor, observed_factor, product, transposed,
 };
 use crate::family::Directional;
 use crate::scalar::exp;
@@ -170,6 +170,34 @@ fn the_backward_kernel_carries_constants_and_straight_lines_exactly() {
             if (at - to.centre[0]).abs() < hull {
                 assert_near(format_args!("a line at ({i}, {l})"), linear[l], line(at), 1e-9);
             }
+        }
+    }
+}
+
+/// `M` and `R = Mᵀ Aᵀ` for three atoms whose rows differ by a million, in every order: `M` is lower
+/// triangular, `Mᵀ M + R Rᵀ = Mᵀ (I + AᵀA) M = I`, and `R` is what the two make it. All of it holds
+/// along a direction that moves each row by its own amount.
+#[test]
+fn the_factor_of_three_unequal_rows_is_exact_with_its_slope_4636() {
+    let shape = [0.9, 0.0, 0.0, -0.4, 0.7, 0.0, 0.3, 0.5, 0.8];
+    for scales in [[1e6, 30.0, 1.0], [1e6, 1.0, 30.0], [30.0, 1e6, 1.0], [1.0, 1e6, 30.0], [30.0, 1.0, 1e6], [1.0, 30.0, 1e6]] {
+        let a: Vec<OneSeed> = (0..9)
+            .map(|at| shape[at] * scales[at / 3])
+            .enumerate()
+            .map(|(at, entry)| Rows::seed(entry, [entry * [0.6, -1.1, 0.4][at / 3]]))
+            .collect();
+        let (factor, reach) = observed_factor(&a, 3);
+        let (own, seen) = (product(&transposed(&factor, 3), &factor, 3), product(&reach, &transposed(&reach, 3), 3));
+        let formed = product(&transposed(&factor, 3), &transposed(&a, 3), 3);
+        for at in 0..9 {
+            let (row, column) = (at / 3, at % 3);
+            let what = format!("rows of {scales:?}, row {row}, column {column}");
+            assert!(column <= row || factor[at].value() == 0.0, "{what}: {} above the diagonal", factor[at].value());
+            let one = f64::from(row == column);
+            assert_near(format_args!("{what}: value"), own[at].value() + seen[at].value(), one, 1e-14);
+            assert_near(format_args!("{what}: slope"), own[at].rows[0] + seen[at].rows[0], 0.0, 1e-14);
+            assert_near(format_args!("{what}: reach"), reach[at].value(), formed[at].value(), 1e-9);
+            assert_near(format_args!("{what}: its slope"), reach[at].rows[0], formed[at].rows[0], 1e-9);
         }
     }
 }
