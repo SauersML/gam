@@ -29,10 +29,7 @@ use gam_linalg::roundoff::SymmetricAssembly;
 use gam_math::probability::erfcx_nonnegative;
 use gam_solve::exact_jet_objective::certified_newton_minimum;
 use ndarray::{Array1, Array2};
-use opt::{
-    Bfgs, Bounds, DecrementBands, FirstOrderSample, FusedObjective, GradientTolerance,
-    ObjectiveEvalError, SecondOrderSample, accumulation_growth,
-};
+use opt::{Bounds, DecrementBands, ObjectiveEvalError, SecondOrderSample, accumulation_growth};
 
 /// `C(Δ) = Σ_k C_k e^{−r_k |Δ|}` for one covariance share `C_k = E[a_k a_kᵀ]`
 /// per atom and rates in the data's time unit.
@@ -230,8 +227,8 @@ pub(crate) fn covariance_score(
 }
 
 /// The Fisher information `J` of the variance component along the unit
-/// direction `v` at `rate`, and its derivative in the log-rate when the
-/// direction's own derivative `v_slope` is supplied.
+/// direction `v` at `rate`, and its first two derivatives in the log-rate when
+/// those of the direction, `v′` and `v″`, are supplied.
 ///
 /// The score of the variance component `τ` along `v` at `τ = 0` is
 /// `U = ½ vᵀ M v`, and `J` is twice its variance under the fitted null so
@@ -258,39 +255,41 @@ pub(crate) fn direction_information(
     marks: usize,
     rate: f64,
     v: &[f64],
-    v_slope: Option<&[f64]>,
-) -> (f64, f64) {
-    let mut information = 0.0;
-    let mut information_slope = 0.0;
+    v_slopes: Option<[&[f64]; 2]>,
+) -> [f64; 3] {
+    let mut information = [0.0; 3];
     for subject in subjects {
-        let n = subject.times.len();
         let kappa = subject.forms(v, v);
         let sums = kernel_sums(&subject.times, &kappa, 1, 2.0 * rate);
-        for node in 0..n {
-            information += kappa[node] * sums[0][node];
-            for d in 0..marks {
-                let k = subject.fourth_cumulants[node * marks + d];
-                let v2 = v[d] * v[d];
-                information += 0.5 * v2 * v2 * k;
-            }
+        information[0] += dot(&kappa, &sums[0]);
+        for cumulants in subject.fourth_cumulants.chunks_exact(marks) {
+            information[0] += 0.5 * cumulants.iter().zip(v).map(|(k, v)| k * v.powi(4)).sum::<f64>();
         }
-        if let Some(v_slope) = v_slope {
-            let half_slope = subject.forms(v, v_slope);
-            for node in 0..n {
-                // d/dρ of e^{−2r|Δ|} is −2 r |Δ| e^{−2r|Δ|}; the quadratic
-                // form is symmetric, so the κ derivative, 2 vᵀSv′, enters twice. The
-                // diagonal is independent of the rate, so it enters the slope
-                // only through `v`.
-                information_slope += -2.0 * rate * kappa[node] * sums[1][node]
-                    + 4.0 * half_slope[node] * sums[0][node];
-                for d in 0..marks {
-                    let k = subject.fourth_cumulants[node * marks + d];
-                    information_slope += 2.0 * v[d] * v[d] * v[d] * v_slope[d] * k;
-                }
+        let Some([v1, v2]) = v_slopes else { continue };
+        // `κ = vᵀSv` has `κ′ = 2 vᵀSv′` and `κ″ = 2 (v′ᵀSv′ + vᵀSv″)`. The kernel
+        // `e^{−2r|Δ|}` has the derivatives `−2r|Δ|` and `4r²Δ² − 2r|Δ|` times itself. The
+        // diagonal is independent of the rate, so it moves only through `v`.
+        let kappa1: Vec<f64> = subject.forms(v, v1).iter().map(|form| 2.0 * form).collect();
+        let kappa2: Vec<f64> =
+            subject.forms(v1, v1).iter().zip(subject.forms(v, v2)).map(|(a, b)| 2.0 * (a + b)).collect();
+        let steepened = kernel_sums(&subject.times, &kappa1, 1, 2.0 * rate);
+        information[1] += 2.0 * dot(&kappa1, &sums[0]) - 2.0 * rate * dot(&kappa, &sums[1]);
+        information[2] += 2.0 * dot(&kappa2, &sums[0]) + 2.0 * dot(&kappa1, &steepened[0])
+            - 8.0 * rate * dot(&kappa1, &sums[1])
+            - 2.0 * rate * dot(&kappa, &sums[1])
+            + 4.0 * rate * rate * dot(&kappa, &sums[2]);
+        for cumulants in subject.fourth_cumulants.chunks_exact(marks) {
+            for (d, k) in cumulants.iter().enumerate() {
+                information[1] += 2.0 * v[d].powi(3) * v1[d] * k;
+                information[2] += (6.0 * (v[d] * v1[d]).powi(2) + 2.0 * v[d].powi(3) * v2[d]) * k;
             }
         }
     }
-    (information, information_slope)
+    information
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 /// The moments of one direction's penalised integrand and the channels
@@ -941,25 +940,132 @@ pub fn resolvable_rate_band<'a>(
     Some((lower, upper))
 }
 
-/// The standardised evidence gain of the top direction at log-rate `ρ`,
-/// with its exact derivative in `ρ`, and the score's spectrum there.
-struct GainPoint {
+/// The standardised score `z = μ / √J` of the top direction at log-rate `ρ` with its first two
+/// derivatives in `ρ`, and the score's spectrum there.
+pub(crate) struct GainPoint {
     rho: f64,
-    gain: f64,
-    slope: f64,
+    /// `z`, its slope and its curvature.
+    pub score: [f64; 3],
+    /// The rounding of each.
+    bands: [f64; 3],
     top: f64,
     information: f64,
     values: Array1<f64>,
     vectors: Array2<f64>,
 }
 
+impl GainPoint {
+    pub(crate) fn at(
+        subjects: &[SubjectResiduals],
+        marks: usize,
+        rho: f64,
+        time_scale: f64,
+    ) -> Result<Self, EventHistoryError> {
+        let [m0, m1, m2] = covariance_score(subjects, marks, rho, time_scale);
+        // `covariance_score` returns `(M + Mᵀ)/2`.
+        let (values, vectors) = eigenmodes(&m0, SymmetricAssembly::Mirrored)?;
+        let top = values[0];
+        // The part of a vector the eigenvector's perturbation takes: `(μ − M)⁺ x`.
+        let perturbed = |x: &Array1<f64>| {
+            let mut out = Array1::<f64>::zeros(marks);
+            for j in (1..marks).filter(|&j| top > values[j]) {
+                let other = vectors.column(j);
+                out.scaled_add(other.dot(x) / (top - values[j]), &other);
+            }
+            out
+        };
+        // Differentiating `(M − μ) v = 0` and `|v| = 1` twice.
+        let v = vectors.column(0).to_owned();
+        let m1v = m1.dot(&v);
+        let top1 = v.dot(&m1v);
+        let v1 = perturbed(&m1v);
+        let m1v1 = m1.dot(&v1);
+        let top2 = v.dot(&m2.dot(&v)) + 2.0 * v.dot(&m1v1);
+        let v2 = perturbed(&(m2.dot(&v) + 2.0 * (m1v1 - top1 * &v1))) - v1.dot(&v1) * &v;
+        let rate = rho.exp() / time_scale;
+        let [information, information1, information2] =
+            direction_information(subjects, marks, rate, &v.to_vec(), Some([&v1.to_vec(), &v2.to_vec()]));
+        let mut point = Self { rho, score: [0.0; 3], bands: [0.0; 3], top, information, values, vectors };
+        if !(information > 0.0) {
+            return Ok(point);
+        }
+        // The logarithmic derivatives of `J`, and `μ J^{−1/2}` with its own.
+        let (log1, log2) = (information1 / information, information2 / information);
+        let standardised = |top: [f64; 3], [root1, root2]: [f64; 2]| {
+            [top[0], top[1] + top[0] * root1, top[2] + 2.0 * top[1] * root1 + top[0] * root2]
+                .map(|channel| channel / information.sqrt())
+        };
+        point.score = standardised([top, top1, top2], [-0.5 * log1, 0.75 * log1 * log1 - 0.5 * log2]);
+        // Each channel is charged `γ_m` of the magnitudes it is formed from. Those of `M` are far
+        // above its eigenvalue in a large cohort: `M` is what the products of the residuals
+        // leave of their variances. An eigenvalue errs by the norm of the error of `M`, and its
+        // derivatives also through the eigenvector.
+        let (scale, terms) = score_magnitude(subjects, marks, rate);
+        let [turn, bend] = [&v1, &v2].map(|v| v.dot(v).sqrt());
+        let error = [
+            top.abs() + scale[0],
+            top1.abs() + scale[1] + 2.0 * turn * scale[0],
+            top2.abs() + scale[2] + 4.0 * turn * scale[1] + 2.0 * (bend + turn * turn) * scale[0],
+        ];
+        let growth = accumulation_growth(terms);
+        point.bands = standardised(error, [0.5 * log1.abs(), 0.75 * log1 * log1 + 0.5 * log2.abs()])
+            .map(|channel| growth * channel);
+        Ok(point)
+    }
+
+    /// The evidence gain `z|z| / 4 = μ|μ| / (4J)`.
+    pub(crate) fn gain(&self) -> f64 {
+        0.25 * self.score[0] * self.score[0].abs()
+    }
+
+    /// `−z` as `opt` minimises it. The gain rises with `z` and has the same maximum, but its slope
+    /// also vanishes where `μ` changes sign. A shortfall of `t` in `z` costs `(|z| t + t²/2) / 2`
+    /// of the gain, up to second order, so `z` is held to the `t` that costs `resolution`.
+    fn descent(&self, resolution: f64) -> SecondOrderSample {
+        let [objective, gradient, hessian] = self.bands;
+        let [score, slope, curvature] = self.score;
+        let shortfall = 4.0 * resolution / (score.abs() + (score * score + 4.0 * resolution).sqrt());
+        SecondOrderSample {
+            value: -score,
+            gradient: Array1::from_elem(1, -slope),
+            hessian: Some(Array2::from_elem((1, 1), -curvature)),
+            decrement_bands: Some(DecrementBands {
+                objective,
+                tolerance: (shortfall - objective).max(objective),
+                gradient: Array1::from_elem(1, gradient),
+                hessian,
+            }),
+        }
+    }
+}
+
+/// The sum of the magnitudes of all terms of [`covariance_score`] at `rate`, and of its two
+/// derivatives in the log-rate, with the number of operations an entry accumulates over: the
+/// kernel's recursion along the histories and the sums over nodes and marks.
+fn score_magnitude(subjects: &[SubjectResiduals], marks: usize, rate: f64) -> ([f64; 3], usize) {
+    let (mut scale, mut terms) = ([0.0; 3], marks * marks);
+    for subject in subjects {
+        let scores: Vec<f64> =
+            subject.scores.chunks_exact(marks).map(|s| s.iter().map(|s| s.abs()).sum()).collect();
+        let sums = kernel_sums(&subject.times, &scores, 1, rate);
+        let [own, first, second] = [0, 1, 2].map(|k| rate.powi(k as i32) * dot(&scores, &sums[k]));
+        scale[0] += own
+            + subject.curvatures.iter().sum::<f64>()
+            + 2.0 * subject.pairs.iter().map(|(.., covariance)| covariance.abs()).sum::<f64>();
+        scale[1] += first;
+        scale[2] += first + second;
+        terms += 4 * subject.scores.len() + subject.pairs.len();
+    }
+    (scale, terms)
+}
+
 /// Propose the next atom: at every log-rate the top eigenpair `(μ, v)` of
 /// `M(ρ)` is the direction with the largest second-order evidence slope in
 /// its variance, and the standardised gain `μ² / (4 J)` is maximised over
-/// `ρ` by `opt`'s bounded quasi-Newton on its exact derivative (Hellmann–Feynman for
-/// `μ`, first-order eigenvector perturbation for `v`, the kernel recursion
-/// for `J`). At the rate found, the empirical-Bayes prior of the loadings is
-/// computed from the score's whole spectrum and decides the atom. `None`
+/// `ρ` by `opt`'s Newton trust region on the exact derivatives of `μ / √J`
+/// (perturbation of the eigenpair, the kernel recursion for `J`). At the rate found,
+/// the empirical-Bayes prior of the loadings is computed from the score's
+/// whole spectrum and decides the atom. `None`
 /// only when the cohort's mesh admits no rate at all.
 pub(crate) fn best_new_atom(
     subjects: &[SubjectResiduals],
@@ -968,97 +1074,36 @@ pub(crate) fn best_new_atom(
     band: (f64, f64),
     evidence_resolution: f64,
 ) -> Result<Option<NewAtom>, EventHistoryError> {
-    let evaluate = |rho: f64| -> Result<GainPoint, EventHistoryError> {
-        let [m0, m1, _] = covariance_score(subjects, marks, rho, time_scale);
-        // `covariance_score` returns `(M + Mᵀ)/2`.
-        let (values, vectors) = eigenmodes(&m0, SymmetricAssembly::Mirrored)?;
-        let top = values[0];
-        let v: Vec<f64> = vectors.column(0).to_vec();
-        let vv = Array1::from(v.clone());
-        let m1v = m1.dot(&vv);
-        let top_slope = vv.dot(&m1v);
-        let mut v_slope = vec![0.0; marks];
-        for j in 1..marks {
-            let gap = top - values[j];
-            if gap > 0.0 {
-                let coupling = vectors.column(j).dot(&m1v) / gap;
-                for d in 0..marks {
-                    v_slope[d] += coupling * vectors[[d, j]];
-                }
-            }
-        }
-        let rate = rho.exp() / time_scale;
-        let (information, information_slope) =
-            direction_information(subjects, marks, rate, &v, Some(&v_slope));
-        if !(information > 0.0) {
-            return Ok(GainPoint {
-                rho,
-                gain: 0.0,
-                slope: 0.0,
-                top,
-                information,
-                values,
-                vectors,
-            });
-        }
-        // Signed gain μ|μ| / (4J): odd in μ, so the ascent also moves a
-        // negative top eigenvalue toward where it turns positive.
-        let gain = top * top.abs() / (4.0 * information);
-        let slope = (2.0 * top.abs() * top_slope * information
-            - top * top.abs() * information_slope)
-            / (4.0 * information * information);
-        Ok(GainPoint {
-            rho,
-            gain,
-            slope,
-            top,
-            information,
-            values,
-            vectors,
-        })
-    };
+    let evaluate = |rho: f64| GainPoint::at(subjects, marks, rho, time_scale);
     let (lower, upper) = (band.0.ln(), band.1.ln());
     if !(lower.is_finite() && upper.is_finite() && upper > lower) {
         return Ok(None);
     }
     // Maximise the gain on the resolvable band from the cohort's own time
-    // scale (rate = 1 / T̄), with `opt`'s bounded quasi-Newton on the exact
-    // slope. Only a certified projected-stationary rate is read: the slope
-    // under `√ε` relative to the seed's gain.
+    // scale (rate = 1 / T̄). Only a certified rate is read: what the Newton
+    // decrement leaves there is below what the cohort can tell from none.
     let seed = 0.0_f64.clamp(lower, upper);
-    let resolution = f64::EPSILON.sqrt();
     let bounds = Bounds::new(
         Array1::from_elem(1, lower),
         Array1::from_elem(1, upper),
-        resolution,
+        f64::EPSILON.sqrt(),
     )
     .map_err(|error| EventHistoryError::NumericalFailure {
         reason: format!("the resolvable rate band is not a box: {error}"),
     })?;
-    let objective = FusedObjective::new(|point: &Array1<f64>| {
-        evaluate(point[0])
-            .map(|trial| FirstOrderSample {
-                value: -trial.gain,
-                gradient: Array1::from_elem(1, -trial.slope),
-            })
-            .map_err(|error| ObjectiveEvalError::fatal(error.to_string()))
-    });
-    let solution = Bfgs::new(Array1::from_elem(1, seed), objective)
-        .with_bounds(bounds)
-        .with_gradient_tolerance(GradientTolerance::relative_to_cost(resolution))
-        .run()
-        .map_err(|error| EventHistoryError::NumericalFailure {
-            reason: format!("the covariance-score rate search did not converge: {error}"),
-        })?;
-    if !solution.status().is_success() {
-        return Err(EventHistoryError::NumericalFailure {
-            reason: format!(
-                "the covariance-score rate search stopped uncertified ({}) at log-rate {}",
-                solution.termination.label(),
-                solution.final_point[0],
-            ),
-        });
-    }
+    let solution = certified_newton_minimum(
+        Array1::from_elem(1, seed),
+        Some(bounds),
+        None,
+        |point: &Array1<f64>| {
+            evaluate(point[0])
+                .map(|trial| trial.descent(evidence_resolution))
+                .map_err(|error| ObjectiveEvalError::fatal(error.to_string()))
+        },
+    )
+    .map_err(|error| EventHistoryError::NumericalFailure {
+        reason: format!("the covariance-score rate search did not converge: {error}"),
+    })?;
     let point = evaluate(solution.final_point[0])?;
     // The kernel depends on the rate, so the gain's slope in the log-rate dies out
     // towards a static factor and the search stops wherever on that plateau it is
@@ -1066,14 +1111,14 @@ pub(crate) fn best_new_atom(
     // stopped at, the static factor is what it was heading for. A gain that is flat
     // to `resolution` across one halving of the rate is flat to twice that all the
     // way down.
-    let resolution = f64::EPSILON.sqrt() * (1.0 + point.gain.abs());
+    let resolution = f64::EPSILON.sqrt() * (1.0 + point.gain().abs());
     let slowest = evaluate(lower)?;
-    let at_lower_limit = slowest.gain >= point.gain - 2.0 * resolution;
+    let at_lower_limit = slowest.gain() >= point.gain() - 2.0 * resolution;
     let point = if at_lower_limit { slowest } else { point };
     // Too fast to tell apart from a rate twice as fast, or held at the band's end.
     let at_upper_limit = !at_lower_limit
         && (point.rho >= upper - f64::EPSILON.sqrt() * (1.0 + upper.abs())
-            || (evaluate((point.rho + std::f64::consts::LN_2).min(upper))?.gain - point.gain).abs() <= resolution);
+            || (evaluate((point.rho + std::f64::consts::LN_2).min(upper))?.gain() - point.gain()).abs() <= resolution);
     let rate = point.rho.exp() / time_scale;
     // The information along every eigen-direction of the score at the rate
     // found: the quartic model of the evidence is read on the whole spectrum,
@@ -1082,7 +1127,7 @@ pub(crate) fn best_new_atom(
     let other_directions: Vec<(f64, f64)> = (1..marks)
         .map(|i| {
             let v: Vec<f64> = point.vectors.column(i).to_vec();
-            let (information, _) = direction_information(subjects, marks, rate, &v, None);
+            let [information, ..] = direction_information(subjects, marks, rate, &v, None);
             (point.values[i], information)
         })
         .collect();

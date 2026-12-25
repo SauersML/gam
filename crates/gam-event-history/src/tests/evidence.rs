@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::covariance::{
-    DirectionEvidence, DirectionProfile, RidgeProfile, effective_rank, empirical_bayes_ridge, quartic_direction_moments,
-    ridge_profile,
+    DirectionEvidence, DirectionProfile, GainPoint, RidgeProfile, SubjectResiduals, best_new_atom, effective_rank,
+    empirical_bayes_ridge, quartic_direction_moments, ridge_profile,
 };
 
 const GAMMA_QUARTER: f64 = 3.625_609_908_221_908_3;
@@ -174,4 +174,69 @@ fn effective_rank_is_invariant_to_extreme_covariance_units() {
         assert_near(format_args!("scale {scale:e}"), effective_rank(&(&covariance * scale)), 1.6, 1e-14);
     }
     assert_eq!(effective_rank(&Array2::zeros((2, 2))), 0.0);
+}
+
+/// The residuals of `people` over five time units, whose three marks share a risk that swings at a
+/// phase of each person's own.
+fn swinging_risks(seed: u64, people: usize, nodes: usize) -> Vec<SubjectResiduals> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let expected = 4.5 / nodes as f64;
+    (0..people)
+        .map(|_| {
+            let phase = 2.0 * PI * rng.uniform();
+            let times: Vec<f64> = (0..nodes).map(|n| 5.0 * (n as f64 + rng.uniform()) / nodes as f64).collect();
+            let scores = times
+                .iter()
+                .flat_map(|t| [1.2, 0.8, 0.3].map(|loading| 0.8 * expected * (loading * (3.0 * t + phase).sin()).exp()))
+                .map(|chance| f64::from(rng.uniform() < chance) - expected)
+                .collect();
+            let curvatures = vec![expected; 3 * nodes];
+            SubjectResiduals { times, scores, fourth_cumulants: curvatures.clone(), curvatures, pairs: Vec::new() }
+        })
+        .collect()
+}
+
+/// The search for the next atom's rate certifies its maximum on every cohort. Close to it the
+/// score changes by less than its rounding, and a line search that asks for a decrease refused the
+/// maximiser itself (gam#4636). From where the score is zero it goes on, although the slope of the
+/// gain vanishes there too.
+#[test]
+fn the_rate_of_a_new_atom_is_certified_on_every_cohort_4636() {
+    let mut failed = Vec::new();
+    for (people, nodes) in [(20, 30), (100, 50)] {
+        let resolution = 0.5 / (people * nodes) as f64;
+        for seed in 1..=60 {
+            let cohort = swinging_risks(seed, people, nodes);
+            let atom = match best_new_atom(&cohort, 3, 5.0, (1e-8, 100.0), resolution) {
+                Ok(atom) => atom.expect("a band of rates"),
+                Err(error) => {
+                    failed.push(format!("{people} people, seed {seed}: {error}"));
+                    continue;
+                }
+            };
+            let centre = if atom.at_lower_limit { 1e-8_f64.ln() } else { atom.log_rate };
+            for step in [-0.1, -0.01, 0.01, 0.1] {
+                let near = GainPoint::at(&cohort, 3, centre + step, 5.0).expect("the gain near its maximum").gain();
+                if near > atom.standardised_gain + resolution {
+                    failed.push(format!("{people} people, seed {seed}: {near} at {step} from {}", atom.standardised_gain));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} of 120: {failed:#?}", failed.len());
+}
+
+/// The slope and the curvature that search reads are those of its score.
+#[test]
+fn the_standardised_score_has_exact_derivatives_in_the_rate_4636() {
+    let cohort = swinging_risks(5, 40, 30);
+    let at = |rho: f64| GainPoint::at(&cohort, 3, rho, 5.0).expect("the score at a rate").score;
+    let step = 1e-4;
+    for rho in [-3.0, -0.5, 0.4, 1.3, 2.8, 3.5] {
+        let (below, here, above) = (at(rho - step), at(rho), at(rho + step));
+        for order in [1, 2] {
+            let difference = (above[order - 1] - below[order - 1]) / (2.0 * step);
+            assert_near(format_args!("derivative {order} at {rho}"), here[order], difference, 1e-6 * (1.0 + difference.abs()));
+        }
+    }
 }
