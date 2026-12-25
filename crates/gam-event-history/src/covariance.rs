@@ -23,7 +23,6 @@
 //! gain must not be reported as the joint model's evidence.
 
 use super::cohort::EventHistoryError;
-use super::marginal::pairwise_sum;
 use faer::Side;
 use gam_linalg::faer_ndarray::strict_symmetric_eigh;
 use gam_linalg::roundoff::SymmetricAssembly;
@@ -188,10 +187,18 @@ fn kernel_sums(times: &[f64], x: &[f64], width: usize, rate: f64) -> [Vec<f64>; 
 fn over_subjects(
     subjects: &[SubjectResiduals],
     width: usize,
-    own: impl Fn(&SubjectResiduals) -> Vec<f64>,
+    own: &impl Fn(&SubjectResiduals) -> Vec<f64>,
 ) -> Vec<f64> {
-    let each: Vec<Vec<f64>> = subjects.iter().map(own).collect();
-    (0..width).map(|at| pairwise_sum(&each.iter().map(|own| own[at]).collect::<Vec<_>>(), &0.0)).collect()
+    match subjects {
+        [] => vec![0.0; width],
+        [subject] => own(subject),
+        _ => {
+            let (left, right) = subjects.split_at(subjects.len() / 2);
+            let mut sums = over_subjects(left, width, own);
+            sums.iter_mut().zip(over_subjects(right, width, own)).for_each(|(sum, x)| *sum += x);
+            sums
+        }
+    }
 }
 
 /// `M`, `dM/dρ`, `d²M/dρ²` at log-rate `ρ` (`rate = e^ρ / time_scale`).
@@ -203,7 +210,7 @@ pub(crate) fn covariance_score(
 ) -> [Array2<f64>; 3] {
     let rate = log_rate.exp() / time_scale;
     let cells = marks * marks;
-    let sums = over_subjects(subjects, 3 * cells, |subject| {
+    let sums = over_subjects(subjects, 3 * cells, &|subject: &SubjectResiduals| {
         let sums = kernel_sums(&subject.times, &subject.scores, marks, rate);
         let mut own = vec![0.0; 3 * cells];
         for node in 0..subject.times.len() {
@@ -267,7 +274,7 @@ pub(crate) fn direction_information(
     v: &[f64],
     v_slopes: Option<[&[f64]; 2]>,
 ) -> [f64; 3] {
-    let sums = over_subjects(subjects, 3, |subject| {
+    let sums = over_subjects(subjects, 3, &|subject: &SubjectResiduals| {
         let mut information = vec![0.0; 3];
         let kappa = subject.forms(v, v);
         let sums = kernel_sums(&subject.times, &kappa, 1, 2.0 * rate);
@@ -1058,7 +1065,7 @@ impl GainPoint {
 ///
 /// A subject's terms are charged the operations they accumulate over: at most eight a node in the
 /// kernel's recursion, the sums over the subject's nodes and marks, and the halvings of the cohort.
-fn score_rounding(subjects: &[SubjectResiduals], marks: usize, rate: f64) -> ([f64; 3], f64) {
+pub(crate) fn score_rounding(subjects: &[SubjectResiduals], marks: usize, rate: f64) -> ([f64; 3], f64) {
     let halvings = subjects.len().next_power_of_two().ilog2() as usize;
     let (mut rounding, mut most) = ([0.0; 3], 0.0_f64);
     for subject in subjects {
@@ -1086,6 +1093,10 @@ fn score_rounding(subjects: &[SubjectResiduals], marks: usize, rate: f64) -> ([f
 /// the empirical-Bayes prior of the loadings is computed from the score's
 /// whole spectrum and decides the atom. `None`
 /// only when the cohort's mesh admits no rate at all.
+///
+/// Marks that no person shares do not mix in an eigenvector, so the gain can
+/// jump where their eigenvalues cross. A search that climbs to such a jump
+/// finds no stationary point there and is an error.
 pub(crate) fn best_new_atom(
     subjects: &[SubjectResiduals],
     marks: usize,

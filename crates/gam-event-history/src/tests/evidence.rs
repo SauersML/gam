@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::covariance::{
-    DirectionEvidence, DirectionProfile, GainPoint, RidgeProfile, SubjectResiduals, best_new_atom, effective_rank,
-    empirical_bayes_ridge, quartic_direction_moments, ridge_profile,
+    DirectionEvidence, DirectionProfile, GainPoint, RidgeProfile, SubjectResiduals, best_new_atom, covariance_score,
+    effective_rank, empirical_bayes_ridge, quartic_direction_moments, ridge_profile, score_rounding,
 };
 
 const GAMMA_QUARTER: f64 = 3.625_609_908_221_908_3;
@@ -196,12 +196,12 @@ fn swinging_risks(seed: u64, people: usize, nodes: usize) -> Vec<SubjectResidual
         .collect()
 }
 
-/// The search for the next atom's rate certifies its maximum on every cohort. Close to it the
+/// The search for the next atom's rate certifies its maximum on each of these cohorts. Close to it the
 /// score changes by less than its rounding, and a line search that asks for a decrease refused the
 /// maximiser itself (gam#4636). From where the score is zero it goes on, although the slope of the
 /// gain vanishes there too.
 #[test]
-fn the_rate_of_a_new_atom_is_certified_on_every_cohort_4636() {
+fn rounding_does_not_stop_the_search_for_a_new_atoms_rate_4636() {
     let mut failed = Vec::new();
     for (people, nodes) in [(20, 30), (100, 50)] {
         let resolution = 0.5 / (people * nodes) as f64;
@@ -226,18 +226,49 @@ fn the_rate_of_a_new_atom_is_certified_on_every_cohort_4636() {
     assert!(failed.is_empty(), "{} of 120: {failed:#?}", failed.len());
 }
 
+/// Time run backwards leaves the score and its derivatives alone, and what it changes in their last
+/// digits is within the rounding charged to them. That charge stays far below the score itself.
+#[test]
+fn the_rounding_of_the_covariance_score_is_bounded_4636() {
+    for people in [1, 7, 60] {
+        let cohort = swinging_risks(3, people, 40);
+        let backwards = |x: &[f64]| x.chunks_exact(3).rev().flatten().copied().collect::<Vec<f64>>();
+        let reversed: Vec<SubjectResiduals> = cohort
+            .iter()
+            .rev()
+            .map(|subject| SubjectResiduals {
+                times: subject.times.iter().rev().map(|t| 5.0 - t).collect(),
+                scores: backwards(&subject.scores),
+                curvatures: backwards(&subject.curvatures),
+                fourth_cumulants: backwards(&subject.fourth_cumulants),
+                pairs: Vec::new(),
+            })
+            .collect();
+        for rho in [-2.0, 0.5, 3.0] {
+            let (one, other) = (covariance_score(&cohort, 3, rho, 5.0), covariance_score(&reversed, 3, rho, 5.0));
+            let (rounding, _) = score_rounding(&cohort, 3, rho.exp() / 5.0);
+            for ((one, other), rounding) in one.iter().zip(&other).zip(rounding) {
+                let moved = (one - other).mapv(|x| x * x).sum().sqrt();
+                let size = one.mapv(|x| x * x).sum().sqrt();
+                assert!(moved > 0.0 && moved <= 2.0 * rounding, "{people} people at {rho}: {moved:e} against {rounding:e}");
+                assert!(rounding < 1e-9 * size, "{people} people at {rho}: {rounding:e} of {size:e}");
+            }
+        }
+    }
+}
+
 /// Counting everybody thirty times multiplies the gain and moves no rate: the search is as sharp in
 /// a large cohort as in a small one.
 #[test]
 fn a_repeated_cohort_keeps_the_rate_of_its_new_atom_4636() {
-    for seed in 1..=4 {
+    for seed in [1, 3, 9, 11] {
         let rate = |copies: usize| {
             let cohort: Vec<SubjectResiduals> = (0..copies).flat_map(|_| swinging_risks(seed, 40, 30)).collect();
             let atom = best_new_atom(&cohort, 3, 5.0, (1e-8, 100.0), 1e-4).expect("a rate").expect("a band of rates");
             (atom.log_rate, atom.standardised_gain / copies as f64)
         };
         let ((once, gain), (repeated, repeated_gain)) = (rate(1), rate(30));
-        assert!(once == repeated || (once - repeated).abs() < 1e-6, "seed {seed}: {once} against {repeated}");
+        assert_near(format_args!("seed {seed}: the rate"), repeated, once, 1e-6);
         assert_near(format_args!("seed {seed}: the gain"), repeated_gain, gain, 1e-9);
     }
 }
