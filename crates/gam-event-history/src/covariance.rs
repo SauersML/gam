@@ -1019,8 +1019,8 @@ impl GainPoint {
     }
 
     /// `−z` as `opt` minimises it. The gain rises with `z` and has the same maximum, but its slope
-    /// also vanishes where `μ` changes sign. A shortfall of `t` in `z` costs `(|z| t + t²/2) / 2`
-    /// of the gain, up to second order, so `z` is held to the `t` that costs `resolution`.
+    /// also vanishes where `μ` changes sign. A shortfall of `t` in `z` costs at most
+    /// `(|z| t + t²/2) / 2` of the gain, so `z` is held to the `t` that costs `resolution`.
     fn descent(&self, resolution: f64) -> SecondOrderSample {
         let [objective, gradient, hessian] = self.bands;
         let [score, slope, curvature] = self.score;
