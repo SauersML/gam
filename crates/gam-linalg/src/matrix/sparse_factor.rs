@@ -127,6 +127,16 @@ impl SparseFactor {
         )
     }
 
+    /// `S` and `T`, where `S` is one sparse matrix.
+    pub(super) fn sparse_and_transform(
+        &self,
+    ) -> Option<(&SparseDesignMatrix, Option<&Array2<f64>>)> {
+        match self.columns.as_slice() {
+            [FactorColumns::Sparse(sparse)] => Some((sparse, self.transform.as_ref())),
+            _ => None,
+        }
+    }
+
     /// `X·T₂`.
     pub(super) fn then(self, next: &Array2<f64>) -> Self {
         let transform = match self.transform {
