@@ -63,6 +63,10 @@
 //! censored. The predictive mark probabilities at each event complete the
 //! diagnostic for marked processes.
 //!
+//! What was known of a subject at entry is part of the history a forecast filters: the events
+//! before it, and from `history_start` on the time without any. The fit conditions on the same
+//! nodes ([`super::cohort::SubjectNodes::known`]).
+//!
 //! Readings of the measured marks move the latent state a forecast opens with, as the
 //! subject's events do, and enter no survival. A measured mark never fires, so its own
 //! expected count is zero.
@@ -327,6 +331,7 @@ fn covariate_path(start: f64, horizons: &[f64], segments: Vec<CovariateSegment>)
         readings: Vec::new(),
         id: "forecast".to_string(),
         entry: start,
+        history_start: None,
         exit: horizons[horizons.len() - 1],
         events: Vec::new(),
         segments,
@@ -391,6 +396,7 @@ impl EventHistoryPredictor {
                         readings: Vec::new(),
                         id: "reference::entry".to_string(),
                         entry: origin,
+                        history_start: None,
                         exit: start,
                         events: Vec::new(),
                         segments: vec![CovariateSegment { start: origin, row: stratum }],
@@ -445,13 +451,16 @@ impl EventHistoryPredictor {
             &intensities.inputs(self, &self.fitted, &self.gh, observed.subject()),
             self.quadrature_tolerance(),
         )?;
-        let mut mean = Array2::<f64>::zeros((moments.len(), atoms));
-        let mut covariance = Vec::with_capacity(moments.len());
-        for (n, (node_mean, node_covariance)) in moments.iter().enumerate() {
+        // The nodes before entry hold what was known then, and are no part of the follow-up.
+        let times = &observed.subject().times;
+        let before = times.partition_point(|&t| t < history.entry);
+        let mut mean = Array2::<f64>::zeros((moments.len() - before, atoms));
+        let mut covariance = Vec::with_capacity(moments.len() - before);
+        for (n, (node_mean, node_covariance)) in moments[before..].iter().enumerate() {
             mean.row_mut(n).assign(&ndarray::aview1(node_mean));
             covariance.push(Array2::from_shape_fn((atoms, atoms), |(k, j)| node_covariance[k * atoms + j]));
         }
-        Ok(SmoothedLatentState { times: observed.subject().times.clone(), mean, covariance })
+        Ok(SmoothedLatentState { times: times[before..].to_vec(), mean, covariance })
     }
 
     /// Predictive PIT of every spell of a subject's follow-up, in time order:

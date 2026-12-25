@@ -7,7 +7,7 @@
 
 use super::chain::{GaussHermite, product_grid_size};
 use super::cohort::{
-    CohortNodes, EventHistoryCohort, EventHistoryError, MarkKind,
+    CohortNodes, EventHistoryCohort, EventHistoryError, MarkKind, SubjectHistory,
     design_rows, expand_nodes,
 };
 use super::covariance::{
@@ -703,6 +703,9 @@ impl EventHistoryFamily {
     /// are read as `E[(y − η)/σ² | y, past]` and `1/σ² − Var(η | y, past)/σ⁴`, on the
     /// grid the reading placed. For marks read together `S` is a matrix, and the scores
     /// covary by `S⁻¹`.
+    ///
+    /// The scores of what was known at entry come first ([`SubjectResiduals::known`]). A reading
+    /// made at entry beside such an event is of the follow-up, and gets a place of its own.
     pub(crate) fn residuals(
         &self,
         states: &[ParameterBlockState],
@@ -729,6 +732,7 @@ impl EventHistoryFamily {
             .par_iter()
             .map(|subject| {
                 let n = subject.len();
+                let known = subject.known_nodes();
                 let first = subject.first_row;
                 let mut eta0 = Vec::with_capacity(n * marks);
                 for node in 0..n {
@@ -753,6 +757,7 @@ impl EventHistoryFamily {
                 let mut curvatures = Vec::with_capacity(n * marks);
                 let mut fourth_cumulants = Vec::with_capacity(n * marks);
                 let mut pairs = Vec::new();
+                let mut times = Vec::with_capacity(n);
                 let mut node = 0;
                 forward_filter(&inputs, &all_marks, !log_noise.is_empty(), &mut |filtered| {
                     let intensities = expected_intensities(
@@ -764,6 +769,7 @@ impl EventHistoryFamily {
                         marks,
                         atoms,
                     );
+                    times.push(subject.times[node]);
                     for d in 0..marks {
                         let c = subject.exposures[[node, d]] * intensities[d];
                         scores.push(subject.counts[[node, d]] - c);
@@ -771,16 +777,24 @@ impl EventHistoryFamily {
                         fourth_cumulants.push(c);
                     }
                     let (own, together) = filtered.reading_scores();
-                    for (mark, score, information) in own {
-                        scores[node * marks + mark] = score;
-                        curvatures[node * marks + mark] = information;
+                    if node < known && !own.is_empty() {
+                        times.push(subject.times[node]);
+                        for terms in [&mut scores, &mut curvatures, &mut fourth_cumulants] {
+                            terms.resize(times.len() * marks, 0.0);
+                        }
                     }
-                    pairs.extend(together.into_iter().map(|(a, b, covariance)| (node, a, b, covariance)));
+                    let at = times.len() - 1;
+                    for (mark, score, information) in own {
+                        scores[at * marks + mark] = score;
+                        curvatures[at * marks + mark] = information;
+                    }
+                    pairs.extend(together.into_iter().map(|(a, b, covariance)| (at, a, b, covariance)));
                     node += 1;
                 })
                 .map_err(|e| e.to_string())?;
                 Ok(SubjectResiduals {
-                    times: subject.times.clone(),
+                    times,
+                    known,
                     scores,
                     curvatures,
                     fourth_cumulants,
@@ -2103,7 +2117,7 @@ fn reference_tables(
     let entry = cohort
         .subjects
         .iter()
-        .map(|s| s.entry)
+        .map(SubjectHistory::opens)
         .fold(f64::INFINITY, f64::min);
     let exit = cohort
         .subjects
@@ -2149,7 +2163,8 @@ fn reference_tables(
     // Every cohort node's place on the reference grid: its subject's stratum,
     // the reference node below it and the weight of the one above.
     for (subject, &stratum) in nodes.subjects.iter().zip(&strata.subject) {
-        for &time in &subject.times {
+        let rows = s![subject.first_row..subject.first_row + subject.len(), nodes.time_column];
+        for &time in nodes.node_data.slice(rows) {
             let (lower, weight) = tables.grid.locate(time)?;
             tables.node_stratum.push(stratum);
             tables.node_lower.push(lower);
@@ -3190,10 +3205,14 @@ fn fit_event_history_on_grid(
     // growth as unresolved ([`RankOutcome::Unresolved`]).
     let mut rank_spec = spec.clone();
     let mut fit = certified_rank(cohort, &rank_spec, 0, None, None, 0, reference_refinement)?;
-    // Where nobody had an event or a reading, the likelihood rises along every loading towards
-    // its limit, with all of the rate on people nobody saw. The wider the loadings' prior, the
-    // higher its evidence: no finite prior is best, and there is no factor to find.
-    if cohort.subjects.iter().all(|subject| subject.events.is_empty() && subject.readings.is_empty()) {
+    // Where nobody had an event or a reading while followed, the likelihood rises along every
+    // loading towards its limit, with all of the rate on people nobody saw. The wider the
+    // loadings' prior, the higher its evidence: no finite prior is best, and there is no factor
+    // to find.
+    let observed = |subject: &SubjectHistory| {
+        !subject.readings.is_empty() || subject.events.iter().any(|event| event.time > subject.entry)
+    };
+    if !cohort.subjects.iter().any(observed) {
         return Ok(fit);
     }
     let mut rank_path: Vec<RankStep> = Vec::new();

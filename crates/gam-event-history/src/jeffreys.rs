@@ -93,7 +93,7 @@ impl EventHistoryFamily {
                 continue;
             }
             Zip::from(&mut factor)
-                .and(&self.at_nodes(|subject| subject.exposures.column(d).to_vec()))
+                .and(&self.at_nodes(|subject| subject.followed_exposures(d)))
                 .and(&states[d].eta)
                 .for_each(|f, exposure, eta| *f *= exposure * eta.exp());
             visit(block, design, factor);

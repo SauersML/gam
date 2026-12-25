@@ -40,7 +40,7 @@ print(model.forecast_history(entry=0.0, exit=2.0, events=[], covariates={"risk":
 
 | Table | Columns |
 | --- | --- |
-| `subjects` | `id`, `entry`, `exit` |
+| `subjects` | `id`, `entry`, `exit`, and `history_start` where it is known |
 | `events` | `id`, `time`, `mark`, and `value` if a mark is measured |
 | `covariates` | `id`, `start`, and one column per covariate. Add a row when a value changes. |
 
@@ -52,6 +52,33 @@ A mark is `"recurrent"`, `"once"`, `"terminal"` or `"measured"`.
 
 Without covariates, leave out the third table and the formulas: every kind of event
 then has one constant rate.
+
+## People who enter late
+
+Someone who joins a study at 60 with two earlier heart attacks isn't an average
+60-year-old. List what happened before `entry` in `events`, with its time. It isn't
+counted as something the fit has to predict, but it shapes the hidden traits that the
+person enters with, in the fit and in every forecast. A diagnosis moves only the kinds
+of events that share a trait with it.
+
+`history_start` says since when a person's record is complete:
+
+| `history_start` | Earlier events | What the model takes from it |
+| --- | --- | --- |
+| a time | some | These happened, and nothing else did since that time. |
+| a time | none | Nothing happened since that time, which lowers the risks somewhat. |
+| empty | some | These happened. What else did isn't known. |
+| empty | none | Nothing is known. The person enters like anybody. |
+
+Give `history_start` wherever you know it. Without it the model learns that an event
+happened but not over how long a time it could have, so it reads every listed event as
+a sign of high risk. That is right for a rare disease. For events that most people have
+sooner or later it puts the risk too high, and more so with every event listed.
+
+It is one time for all kinds of events, at or before `entry`. A person's covariates have to
+start by then too. If records go back far beyond anybody's follow-up, the rates of those years
+are extrapolated from the years that the fit does see. `forecast_history` takes the same
+`history_start`.
 
 ## Laboratory values and other measurements
 

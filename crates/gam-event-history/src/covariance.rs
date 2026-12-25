@@ -96,12 +96,15 @@ pub fn effective_rank(covariance: &Array2<f64>) -> f64 {
 /// One subject's residual scores at the current fit.
 pub(crate) struct SubjectResiduals {
     pub times: Vec<f64>,
+    /// How many of the first times hold what was known at entry. The law of the follow-up is
+    /// given their scores, which are numbers and not draws.
+    pub known: usize,
     /// `s̄_{nd}`, index `n * marks + d`.
     pub scores: Vec<f64>,
     /// `c̄_{nd}`, index `n * marks + d`: the variance of the score.
     pub curvatures: Vec<f64>,
-    /// The fourth cumulant of the score, same index: `c̄_{nd}` for a count, zero for a
-    /// reading, which is Gaussian.
+    /// The fourth cumulant of the score, same index, which is also its third: `c̄_{nd}` for a
+    /// count, zero for a reading, which is Gaussian.
     pub fourth_cumulants: Vec<f64>,
     /// `(n, d, e, covariance)` of the scores of any two marks read together at node `n`:
     /// a factor of the fit makes them covary. The scores of two counts covary at second
@@ -118,6 +121,35 @@ impl SubjectResiduals {
             forms[node] += covariance * (v[d] * w[e] + v[e] * w[d]);
         }
         forms
+    }
+
+    /// [`kernel_sums`] of `x` over the pairs of times of which one at least is of the follow-up.
+    fn followed_sums(&self, x: &[f64], width: usize, rate: f64) -> [Vec<f64>; 3] {
+        let mut sums = kernel_sums(&self.times, x, width, rate);
+        let known = kernel_sums(&self.times[..self.known], &x[..self.known * width], width, rate);
+        for (sums, known) in sums.iter_mut().zip(&known) {
+            sums.iter_mut().zip(known).for_each(|(sum, known)| *sum -= known);
+        }
+        sums
+    }
+
+    /// At every time `t` of the follow-up, `Σ_i (t − t_i)^j e^{−r(t − t_i)} v · s_i` over the
+    /// scores of what was known at entry, for `j = 0, 1`.
+    fn pulls(&self, v: &[f64], rate: f64) -> Vec<(f64, f64)> {
+        let (before, followed) = self.times.split_at(self.known);
+        let Some(&last) = before.last() else { return vec![(0.0, 0.0); followed.len()] };
+        let scores: Vec<f64> = self
+            .scores
+            .chunks_exact(v.len())
+            .take(self.known)
+            .map(|scores| scores.iter().zip(v).map(|(s, v)| s * v).sum())
+            .collect();
+        let [level, lagged, _] = kernel_sums(before, &scores, 1, rate).map(|sums| sums[self.known - 1]);
+        let onward = |&t: &f64| {
+            let (gap, decay) = (t - last, (-rate * (t - last)).exp());
+            (decay * level, decay * (lagged + gap * level))
+        };
+        followed.iter().map(onward).collect()
     }
 }
 
@@ -198,7 +230,7 @@ pub(crate) fn covariance_score(
     let mut m2 = Array2::<f64>::zeros((marks, marks));
     for subject in subjects {
         let n = subject.times.len();
-        let sums = kernel_sums(&subject.times, &subject.scores, marks, rate);
+        let sums = subject.followed_sums(&subject.scores, marks, rate);
         for node in 0..n {
             for d in 0..marks {
                 let s = subject.scores[node * marks + d];
@@ -212,7 +244,7 @@ pub(crate) fn covariance_score(
                     m2[[d, e]] += s * sums[2][idx];
                 }
             }
-            for d in 0..marks {
+            for d in (0..marks).filter(|_| node >= subject.known) {
                 m0[[d, d]] -= subject.curvatures[node * marks + d];
             }
         }
@@ -246,6 +278,10 @@ pub(crate) fn covariance_score(
 /// The compensated score `s = y − wμ` of a counting mark has the Poisson cumulants
 /// `k = c`; a reading's score is Gaussian, with `k = 0`.
 ///
+/// The sums run over the follow-up. What was known at entry adds the fixed pull
+/// `D_n = Σ_i e^{−r(t_n−t_i)} v · s_i` of its scores to `U = … + Σ_n D_n v · s_n`, and so
+/// `2 Σ_n D_n (κ_n D_n + Σ_d v_d³ k_{nd})` to `J`.
+///
 /// The second term is the process's own diagonal — the variance a count
 /// carries at a single instant — and it is what stops the standardised gain
 /// from running away as the kernel narrows: the smooth part collapses to
@@ -263,11 +299,18 @@ pub(crate) fn direction_information(
     let mut information = 0.0;
     let mut information_slope = 0.0;
     for subject in subjects {
-        let n = subject.times.len();
+        let (known, n) = (subject.known, subject.times.len());
         let kappa = subject.forms(v, v);
-        let sums = kernel_sums(&subject.times, &kappa, 1, 2.0 * rate);
-        for node in 0..n {
-            information += kappa[node] * sums[0][node];
+        let sums = kernel_sums(&subject.times[known..], &kappa[known..], 1, 2.0 * rate);
+        let pulls = subject.pulls(v, rate);
+        // `Σ_d v_d³ k_nd`, the third cumulant of `v · s_n`.
+        let skew = |node: usize, w: &[f64]| -> f64 {
+            let cumulants = &subject.fourth_cumulants[node * marks..(node + 1) * marks];
+            cumulants.iter().zip(v).zip(w).map(|((k, v), w)| v * v * w * k).sum()
+        };
+        for node in known..n {
+            let (pull, _) = pulls[node - known];
+            information += kappa[node] * sums[0][node - known] + 2.0 * pull * (kappa[node] * pull + skew(node, v));
             for d in 0..marks {
                 let k = subject.fourth_cumulants[node * marks + d];
                 let v2 = v[d] * v[d];
@@ -276,13 +319,19 @@ pub(crate) fn direction_information(
         }
         if let Some(v_slope) = v_slope {
             let half_slope = subject.forms(v, v_slope);
-            for node in 0..n {
+            let turned = subject.pulls(v_slope, rate);
+            for node in known..n {
                 // d/dρ of e^{−2r|Δ|} is −2 r |Δ| e^{−2r|Δ|}; the quadratic
                 // form is symmetric, so the κ derivative, 2 vᵀSv′, enters twice. The
                 // diagonal is independent of the rate, so it enters the slope
                 // only through `v`.
-                information_slope += -2.0 * rate * kappa[node] * sums[1][node]
-                    + 4.0 * half_slope[node] * sums[0][node];
+                let at = node - known;
+                information_slope += -2.0 * rate * kappa[node] * sums[1][at] + 4.0 * half_slope[node] * sums[0][at];
+                let (pull, by_rate) = pulls[at];
+                let pull_slope = turned[at].0 - rate * by_rate;
+                information_slope += 4.0 * pull * (half_slope[node] * pull + kappa[node] * pull_slope)
+                    + 2.0 * pull_slope * skew(node, v)
+                    + 6.0 * pull * skew(node, v_slope);
                 for d in 0..marks {
                     let k = subject.fourth_cumulants[node * marks + d];
                     information_slope += 2.0 * v[d] * v[d] * v[d] * v_slope[d] * k;

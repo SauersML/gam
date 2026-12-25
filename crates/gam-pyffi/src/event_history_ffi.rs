@@ -494,13 +494,15 @@ impl PyEventHistoryPredictor {
     /// alone), covariate segments as parallel
     /// start times and `covariates` records (one per segment, in the cohort's
     /// columns, coded here against its levels). With `cutoff`, the history is cut
-    /// to what was known at the cutoff before forecasting.
-    #[pyo3(signature = (entry, exit, event_time, event_marks, event_values, segment_start, covariates, cutoff, horizons, future, stratum))]
+    /// to what was known at the cutoff before forecasting. The record of events is
+    /// complete from `history_start` on, where that is known.
+    #[pyo3(signature = (entry, exit, history_start, event_time, event_marks, event_values, segment_start, covariates, cutoff, horizons, future, stratum))]
     fn forecast_history<'py>(
         &self,
         py: Python<'py>,
         entry: f64,
         exit: f64,
+        history_start: Option<f64>,
         event_time: Vec<f64>,
         event_marks: Vec<String>,
         event_values: Vec<Option<f64>>,
@@ -532,6 +534,7 @@ impl PyEventHistoryPredictor {
         let mut history = SubjectHistory {
             id: "history".to_string(),
             entry,
+            history_start,
             exit,
             events: Vec::new(),
             segments: segment_start
@@ -567,7 +570,7 @@ impl PyEventHistoryPredictor {
 
 /// Fit an event-history model from flat arrays.
 #[pyfunction]
-#[pyo3(signature = (declared_marks, covariates, subject_ids, entry, exit, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
+#[pyo3(signature = (declared_marks, covariates, subject_ids, entry, exit, history_start, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
 fn fit_event_history(
     py: Python<'_>,
     declared_marks: Option<Vec<(String, String)>>,
@@ -575,6 +578,7 @@ fn fit_event_history(
     subject_ids: Vec<String>,
     entry: Vec<f64>,
     exit: Vec<f64>,
+    history_start: Vec<Option<f64>>,
     event_subject: Vec<usize>,
     event_time: Vec<f64>,
     event_marks: Vec<String>,
@@ -587,9 +591,9 @@ fn fit_event_history(
     reference_stratum: Vec<usize>,
 ) -> PyResult<PyEventHistoryModel> {
     let n = subject_ids.len();
-    if entry.len() != n || exit.len() != n {
+    if [entry.len(), exit.len(), history_start.len()] != [n; 3] {
         return Err(py_value_error(format!(
-            "subject_ids, entry and exit must have one entry per subject ({n})"
+            "subject_ids, entry, exit and history_start must have one entry per subject ({n})"
         )));
     }
     if [event_time.len(), event_marks.len(), event_values.len()] != [event_subject.len(); 3] {
@@ -630,10 +634,11 @@ fn fit_event_history(
     };
     let mut subjects: Vec<SubjectHistory> = subject_ids
         .iter()
-        .zip(entry.iter().zip(exit.iter()))
-        .map(|(id, (&entry, &exit))| SubjectHistory {
+        .zip(entry.iter().zip(exit.iter()).zip(&history_start))
+        .map(|(id, ((&entry, &exit), &history_start))| SubjectHistory {
             id: id.clone(),
             entry,
+            history_start,
             exit,
             events: Vec::new(),
             segments: Vec::new(),

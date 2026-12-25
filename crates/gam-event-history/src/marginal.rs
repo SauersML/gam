@@ -58,7 +58,7 @@ use super::placement::whole_history_grids;
 use super::scalar::{Jet, add_real, exp, ln, square};
 use gam_math::jet_scalar::JetField;
 use gam_math::roundoff::accumulation_growth;
-use ndarray::ArrayView2;
+use ndarray::{ArrayView2, s};
 use std::sync::Arc;
 
 /// Everything one subject's marginal needs, in the caller's scalar type.
@@ -948,9 +948,49 @@ fn total_evidence<S: JetField>(evidence: &[S]) -> Result<S, EventHistoryError> {
     }
 }
 
-/// One subject's marginal log-likelihood and, when requested, its node scores and Louis
-/// Hessian in coefficient space.
+/// One subject's marginal log-likelihood given what was known at entry
+/// ([`SubjectNodes::known`]) and, when requested, its node scores and Louis Hessian in
+/// coefficient space.
+///
+/// `ln p(follow-up | known) = ln p(all nodes) − ln p(known nodes)`, and every derivative is the
+/// same difference.
 pub(crate) fn subject_marginal<S: Jet>(
+    inputs: &SubjectInputs<'_, S>,
+    evaluation: Evaluation<'_, S>,
+) -> Result<SubjectOutput<S>, EventHistoryError> {
+    let Some(known) = inputs.nodes.known.as_deref() else {
+        return chain_marginal(inputs, evaluation);
+    };
+    let terms = known.len() * known.counts.ncols();
+    let before = SubjectInputs {
+        nodes: known,
+        eta0: &inputs.eta0[..terms],
+        log_normaliser: inputs.log_normaliser.map(|values| &values[..terms]),
+        ..*inputs
+    };
+    let (evaluation, conditioned_on) = match evaluation {
+        Evaluation::Value => (Evaluation::Value, chain_marginal(&before, Evaluation::Value)?),
+        Evaluation::Derivatives { tolerance, coefficients } => {
+            let designs: Vec<ArrayView2<'_, f64>> =
+                coefficients.designs.iter().map(|design| design.slice(s![..known.len(), ..])).collect();
+            let along = coefficients.normaliser_slopes.zip(inputs.log_normaliser);
+            let normaliser_slopes = along.map(|(slopes, values)| &slopes[..slopes.len() / values.len() * terms]);
+            let coefficients_before = Coefficients { designs: &designs, normaliser_slopes };
+            let before = chain_marginal(&before, Evaluation::Derivatives { tolerance, coefficients: coefficients_before })?;
+            (Evaluation::Derivatives { tolerance, coefficients }, before)
+        }
+    };
+    let mut output = chain_marginal(inputs, evaluation)?;
+    output.loglik = output.loglik.sub(&conditioned_on.loglik);
+    let pairs = output.hessian.iter_mut().zip(&conditioned_on.hessian);
+    for (all, known) in pairs.chain(output.scores.iter_mut().zip(&conditioned_on.scores)) {
+        *all = all.sub(known);
+    }
+    Ok(output)
+}
+
+/// [`subject_marginal`] of all of a chain's nodes, given nothing.
+fn chain_marginal<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     evaluation: Evaluation<'_, S>,
 ) -> Result<SubjectOutput<S>, EventHistoryError> {
@@ -1360,7 +1400,8 @@ pub(crate) struct Spell {
 
 /// The spells of a subject's follow-up in time order: one per event node, and
 /// the open tail when exposure follows the last event. A reading moves the state a
-/// spell conditions on from there, and its own density enters no survival.
+/// spell conditions on from there, and its own density enters no survival. So does what was
+/// known at entry, where the first spell begins.
 ///
 /// Every value conditions on the history before the spell's end alone, so appending later
 /// nodes cannot change it. A dynamic factor's filter places every node's grid from the
@@ -1391,7 +1432,7 @@ pub(crate) fn spells(
     // the shift and the running sum each add `ε` of their magnitudes.
     let (mut log_survival, mut log_survival_roundoff) = (0.0_f64, 0.0_f64);
     let mut open = false;
-    for n in 0..n_nodes {
+    for n in nodes.known_nodes()..n_nodes {
         if nodes.only_reads(n) {
             continue;
         }
@@ -1614,6 +1655,7 @@ mod tests {
                 readings: Vec::new(),
                 id: "one person".to_string(),
                 entry: 0.0,
+                history_start: None,
                 exit: 1.0,
                 events: events.iter().map(|&(time, mark)| Event { time, mark }).collect(),
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }],
@@ -1658,6 +1700,7 @@ mod tests {
             counts: Array2::from_elem((n_nodes, 1), 1.0),
             covariate_rows: vec![0; n_nodes],
             readings: vec![Vec::new(); n_nodes],
+            known: None,
         };
 
         let states: Vec<f64> = (-300..=300).map(|i| f64::from(i) * 0.02).collect();
