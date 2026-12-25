@@ -593,6 +593,11 @@ impl DirectionProfile {
         peak - last
     }
 
+    /// `g` at the last sample.
+    pub(crate) fn end(&self) -> f64 {
+        self.values[self.values.len() - 1]
+    }
+
     /// The maximiser of `g`.
     pub(crate) fn peak(&self) -> f64 {
         self.penalised_samples(0.0).2

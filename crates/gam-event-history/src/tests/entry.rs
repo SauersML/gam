@@ -307,6 +307,33 @@ fn forecasts_for_late_entrants_are_calibrated_with_and_without_earlier_diagnoses
     }
 }
 
+/// Where everybody who has an event after entry had one in their known record, the likelihood rises
+/// with a trait's strength to a finite limit and no prior of it is best. The search says so and ends,
+/// where it used to widen the prior for ever. One first event after entry bounds it.
+#[test]
+fn a_trait_whose_strength_nothing_bounds_ends_the_search_4635() {
+    let somebody = |times: &[f64]| {
+        let events = times.iter().map(|&time| Event { time, mark: 0 }).collect();
+        SubjectHistory { entry: 2.0, history_start: Some(0.0), ..person(0, 0, 4.0, events) }
+    };
+    let often = [0.2, 0.7, 1.2, 1.7, 2.2, 2.7, 3.2, 3.7];
+    let mut subjects: Vec<SubjectHistory> =
+        (0..40).map(|i| somebody(if i % 2 == 0 { &often } else { &[] })).collect();
+    let fit = |subjects: Vec<SubjectHistory>| {
+        let covariates = Array2::zeros((subjects.len(), 1));
+        Fitted::new(cohort_of(&[MarkKind::Recurrent], covariates, subjects), &spec(intercept(), 9)).fit
+    };
+    let unbounded = fit(subjects.clone());
+    assert_eq!(unbounded.rank(), 0);
+    let growth = unbounded.unresolved_growth().expect("the growth that no prior is best for");
+    assert!(growth.reason.contains("no finite prior"), "{}", growth.reason);
+    for subject in subjects.iter_mut().filter(|subject| subject.events.is_empty()).take(4) {
+        *subject = somebody(&[2.5]);
+    }
+    let bounded = fit(subjects);
+    assert_eq!(bounded.rank(), 1, "{:?}", bounded.rank_path);
+}
+
 /// What `history_start` may be, and what a person's nodes are then read at.
 #[test]
 fn a_history_start_is_checked_and_opens_the_record_4635() {

@@ -1844,7 +1844,8 @@ pub enum RankOutcome {
     /// lower the outer criterion.
     Refused,
     /// An integral the decision reads is unresolved at the ladder's top
-    /// certifiable rung. The returned model is the certified incumbent, and its
+    /// certifiable rung, or the evidence rises for ever as the loadings' prior
+    /// widens. The returned model is the certified incumbent, and its
     /// rank is not one the evidence selected over the next.
     Unresolved(UnresolvedGrowth),
 }
@@ -1896,11 +1897,10 @@ impl DecisionIntegral {
 }
 
 /// A rank decision the incumbent's setting could not resolve at the ladder's
-/// top certifiable rung.
+/// top certifiable rung, or that has no best prior to resolve.
 #[derive(Clone, Debug)]
 pub struct UnresolvedGrowth {
-    /// The Gauss-Hermite order the incumbent is certified at, above which no
-    /// rung is certifiable.
+    /// The Gauss-Hermite order the incumbent is certified at.
     pub gauss_hermite_order: usize,
     /// The integral that is unresolved there.
     pub integral: DecisionIntegral,
@@ -2833,6 +2833,9 @@ enum Proposal {
     /// An integral the proposal reads is not resolved at this setting, for
     /// the stated reason; the rung is the ladder that resolves it.
     Unresolved(DecisionIntegral, Rung, String),
+    /// The evidence for the atom rises for ever as its prior widens, for the stated reason. No
+    /// rung changes that.
+    Unbounded(String),
 }
 
 /// The atom `best_new_atom` proposes, completed at the incumbent's setting: its
@@ -2899,6 +2902,9 @@ fn propose_atom(
         let sampled: Vec<_> = profiles.iter().cloned().map(DirectionEvidence::Sampled).collect();
         empirical_bayes_ridge(&sampled, resolution)
     };
+    // Which directions' likelihood was level, to what the cohort can tell, from one resolved tail
+    // to the next.
+    let mut level = vec![false; marks];
     let refined = loop {
         let refined = evidence(&profiles)?;
         let lambda = refined.log_lambda.exp();
@@ -2908,10 +2914,41 @@ fn propose_atom(
         if unresolved.is_empty() {
             break refined;
         }
+        // Given what is known at entry, the likelihood can rise with the loadings to a finite
+        // limit: each person's rate is then read off their own history. Once every direction is
+        // level, a wider prior only moves mass off the smaller loadings, so where the evidence is
+        // still under the limit it rises towards it for ever, and no finite prior is best.
+        let limit: f64 = profiles.iter().map(DirectionProfile::end).sum();
+        if level.iter().all(|&level| level) && refined.gain < limit {
+            let next_order = 2 * order - 1;
+            let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
+            let mut next_limit = 0.0;
+            for (d, profile) in profiles.iter().enumerate() {
+                match next_probe.gain(vectors.column(d), profile.points[profile.points.len() - 1]) {
+                    Ok((value, _)) => next_limit += value,
+                    Err(error) => return unresolved_sample(error),
+                }
+            }
+            if (next_limit - limit).abs() > resolution {
+                return Ok(Proposal::Unresolved(
+                    DecisionIntegral::DirectionalProfile,
+                    Rung::GaussHermite,
+                    format!(
+                        "Gauss-Hermite order {next_order} moves the likelihood's limit in the added factor's loadings by {:.3e} nats",
+                        next_limit - limit
+                    ),
+                ));
+            }
+            return Ok(Proposal::Unbounded(format!(
+                "the likelihood rises with the added factor's loadings to a limit {limit:.3} nats above the current rank, so no finite prior of them is best: the people followed don't bound how much they differ, as where everybody with an event after entry had one in their known history"
+            )));
+        }
         for d in unresolved {
+            let before = profiles[d].end();
             if let Err(error) = probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda) {
                 return unresolved_sample(error);
             }
+            level[d] = (profiles[d].end() - before).abs() <= resolution;
         }
     };
     let lambda = refined.log_lambda.exp();
@@ -3239,6 +3276,15 @@ fn fit_event_history_on_grid(
             reference_refinement,
         )? {
             Proposal::Resolved(atom) => atom,
+            Proposal::Unbounded(reason) => {
+                let outcome = RankOutcome::Unresolved(UnresolvedGrowth {
+                    gauss_hermite_order: fit.quadrature.gauss_hermite_order,
+                    integral: DecisionIntegral::DirectionalProfile,
+                    reason,
+                });
+                rank_path.push(RankStep::new(rank, &proposed, time_scale, outcome));
+                break;
+            }
             Proposal::Unresolved(integral, rung, reason) => {
                 match raise_incumbent(cohort, &mut rank_spec, &fit, rung, &reason, reference_refinement)? {
                     Some(raised) => {

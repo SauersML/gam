@@ -342,8 +342,9 @@ class EventHistoryModel(EventHistoryPredictor):
         log-precision of the loading prior the evidence chose, the evidence
         in nats under the score's model and the realised log-likelihood gain
         of the fitted candidate, whether the rate was held on a plateau,
-        whether the atom was accepted, and the growth the quadrature could
-        not resolve, when the path stopped for that reason."""
+        whether the atom was accepted, and the growth that could not be
+        resolved, when the path stopped for that reason: by the quadrature,
+        or because the evidence rises for ever as the loadings' prior widens."""
         return [dict(step) for step in self._native.rank_path()]
 
     @property
