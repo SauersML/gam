@@ -135,7 +135,7 @@ jobs:
             python -m pytest "$GITHUB_WORKSPACE/tests/" \
             -m "not slow and not static_typing" \
             -p no:cacheprovider \
-            -n auto --timeout=300 --timeout-method=thread \
+            -n auto --dist worksteal --timeout=300 --timeout-method=thread \
             --max-worker-restart=200 \
             -o faulthandler_timeout=240 \
             -o addopts="--import-mode=importlib" \
