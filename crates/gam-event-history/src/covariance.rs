@@ -23,6 +23,7 @@
 //! gain must not be reported as the joint model's evidence.
 
 use super::cohort::EventHistoryError;
+use super::marginal::pairwise_sum;
 use faer::Side;
 use gam_linalg::faer_ndarray::strict_symmetric_eigh;
 use gam_linalg::roundoff::SymmetricAssembly;
@@ -182,6 +183,17 @@ fn kernel_sums(times: &[f64], x: &[f64], width: usize, rate: f64) -> [Vec<f64>; 
     out
 }
 
+/// The sums over the subjects of the `width` numbers `own` returns for each, by halves, so that
+/// their rounding grows with a subject's length and hardly with the size of the cohort.
+fn over_subjects(
+    subjects: &[SubjectResiduals],
+    width: usize,
+    own: impl Fn(&SubjectResiduals) -> Vec<f64>,
+) -> Vec<f64> {
+    let each: Vec<Vec<f64>> = subjects.iter().map(own).collect();
+    (0..width).map(|at| pairwise_sum(&each.iter().map(|own| own[at]).collect::<Vec<_>>(), &0.0)).collect()
+}
+
 /// `M`, `dM/dρ`, `d²M/dρ²` at log-rate `ρ` (`rate = e^ρ / time_scale`).
 pub(crate) fn covariance_score(
     subjects: &[SubjectResiduals],
@@ -190,34 +202,32 @@ pub(crate) fn covariance_score(
     time_scale: f64,
 ) -> [Array2<f64>; 3] {
     let rate = log_rate.exp() / time_scale;
-    let mut m0 = Array2::<f64>::zeros((marks, marks));
-    let mut m1 = Array2::<f64>::zeros((marks, marks));
-    let mut m2 = Array2::<f64>::zeros((marks, marks));
-    for subject in subjects {
-        let n = subject.times.len();
+    let cells = marks * marks;
+    let sums = over_subjects(subjects, 3 * cells, |subject| {
         let sums = kernel_sums(&subject.times, &subject.scores, marks, rate);
-        for node in 0..n {
+        let mut own = vec![0.0; 3 * cells];
+        for node in 0..subject.times.len() {
             for d in 0..marks {
                 let s = subject.scores[node * marks + d];
+                own[d * marks + d] -= subject.curvatures[node * marks + d];
                 if s == 0.0 {
                     continue;
                 }
                 for e in 0..marks {
-                    let idx = node * marks + e;
-                    m0[[d, e]] += s * sums[0][idx];
-                    m1[[d, e]] -= s * sums[1][idx];
-                    m2[[d, e]] += s * sums[2][idx];
+                    let (at, idx) = (d * marks + e, node * marks + e);
+                    own[at] += s * sums[0][idx];
+                    own[cells + at] -= s * sums[1][idx];
+                    own[2 * cells + at] += s * sums[2][idx];
                 }
-            }
-            for d in 0..marks {
-                m0[[d, d]] -= subject.curvatures[node * marks + d];
             }
         }
         for &(_, d, e, covariance) in &subject.pairs {
-            m0[[d, e]] -= covariance;
-            m0[[e, d]] -= covariance;
+            own[d * marks + e] -= covariance;
+            own[e * marks + d] -= covariance;
         }
-    }
+        own
+    });
+    let [m0, m1, m2] = [0, 1, 2].map(|k| Array2::from_shape_fn((marks, marks), |(d, e)| sums[k * cells + d * marks + e]));
     // Symmetrise the double sums, then chain to the log-rate.
     let symmetric = |m: &Array2<f64>| 0.5 * (m + &m.t());
     let m0 = symmetric(&m0);
@@ -257,15 +267,15 @@ pub(crate) fn direction_information(
     v: &[f64],
     v_slopes: Option<[&[f64]; 2]>,
 ) -> [f64; 3] {
-    let mut information = [0.0; 3];
-    for subject in subjects {
+    let sums = over_subjects(subjects, 3, |subject| {
+        let mut information = vec![0.0; 3];
         let kappa = subject.forms(v, v);
         let sums = kernel_sums(&subject.times, &kappa, 1, 2.0 * rate);
         information[0] += dot(&kappa, &sums[0]);
         for cumulants in subject.fourth_cumulants.chunks_exact(marks) {
             information[0] += 0.5 * cumulants.iter().zip(v).map(|(k, v)| k * v.powi(4)).sum::<f64>();
         }
-        let Some([v1, v2]) = v_slopes else { continue };
+        let Some([v1, v2]) = v_slopes else { return information };
         // `κ = vᵀSv` has `κ′ = 2 vᵀSv′` and `κ″ = 2 (v′ᵀSv′ + vᵀSv″)`. The kernel
         // `e^{−2r|Δ|}` has the derivatives `−2r|Δ|` and `4r²Δ² − 2r|Δ|` times itself. The
         // diagonal is independent of the rate, so it moves only through `v`.
@@ -284,8 +294,9 @@ pub(crate) fn direction_information(
                 information[2] += (6.0 * (v[d] * v1[d]).powi(2) + 2.0 * v[d].powi(3) * v2[d]) * k;
             }
         }
-    }
-    information
+        information
+    });
+    [sums[0], sums[1], sums[2]]
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -996,20 +1007,17 @@ impl GainPoint {
                 .map(|channel| channel / information.sqrt())
         };
         point.score = standardised([top, top1, top2], [-0.5 * log1, 0.75 * log1 * log1 - 0.5 * log2]);
-        // Each channel is charged `γ_m` of the magnitudes it is formed from. Those of `M` are far
-        // above its eigenvalue in a large cohort: `M` is what the products of the residuals
-        // leave of their variances. An eigenvalue errs by the norm of the error of `M`, and its
-        // derivatives also through the eigenvector.
-        let (scale, terms) = score_magnitude(subjects, marks, rate);
+        // The rounding of `M` moves an eigenvalue by at most its norm, and the derivatives of one
+        // also through the eigenvector. It is far above that of the eigenvalue itself: `M` is
+        // what the products of the residuals leave of their variances.
+        let (rounding, growth) = score_rounding(subjects, marks, rate);
         let [turn, bend] = [&v1, &v2].map(|v| v.dot(v).sqrt());
         let error = [
-            top.abs() + scale[0],
-            top1.abs() + scale[1] + 2.0 * turn * scale[0],
-            top2.abs() + scale[2] + 4.0 * turn * scale[1] + 2.0 * (bend + turn * turn) * scale[0],
+            growth * top.abs() + rounding[0],
+            growth * top1.abs() + rounding[1] + 2.0 * turn * rounding[0],
+            growth * top2.abs() + rounding[2] + 4.0 * turn * rounding[1] + 2.0 * (bend + turn * turn) * rounding[0],
         ];
-        let growth = accumulation_growth(terms);
-        point.bands = standardised(error, [0.5 * log1.abs(), 0.75 * log1 * log1 + 0.5 * log2.abs()])
-            .map(|channel| growth * channel);
+        point.bands = standardised(error, [0.5 * log1.abs(), 0.75 * log1 * log1 + 0.5 * log2.abs()]);
         Ok(point)
     }
 
@@ -1018,12 +1026,18 @@ impl GainPoint {
         0.25 * self.score[0] * self.score[0].abs()
     }
 
+    /// Two gains this close are the same one, for the search and for its plateaus.
+    fn resolution(&self) -> f64 {
+        f64::EPSILON.sqrt() * (1.0 + self.gain().abs())
+    }
+
     /// `−z` as `opt` minimises it. The gain rises with `z` and has the same maximum, but its slope
     /// also vanishes where `μ` changes sign. A shortfall of `t` in `z` costs at most
-    /// `(|z| t + t²/2) / 2` of the gain, so `z` is held to the `t` that costs `resolution`.
-    fn descent(&self, resolution: f64) -> SecondOrderSample {
+    /// `(|z| t + t²/2) / 2` of the gain, so `z` is held to the `t` that costs the resolution.
+    fn descent(&self) -> SecondOrderSample {
         let [objective, gradient, hessian] = self.bands;
         let [score, slope, curvature] = self.score;
+        let resolution = self.resolution();
         let shortfall = 4.0 * resolution / (score.abs() + (score * score + 4.0 * resolution).sqrt());
         SecondOrderSample {
             value: -score,
@@ -1031,7 +1045,7 @@ impl GainPoint {
             hessian: Some(Array2::from_elem((1, 1), -curvature)),
             decrement_bands: Some(DecrementBands {
                 objective,
-                tolerance: (shortfall - objective).max(objective),
+                tolerance: shortfall.max(objective),
                 gradient: Array1::from_elem(1, gradient),
                 hessian,
             }),
@@ -1039,24 +1053,29 @@ impl GainPoint {
     }
 }
 
-/// The sum of the magnitudes of all terms of [`covariance_score`] at `rate`, and of its two
-/// derivatives in the log-rate, with the number of operations an entry accumulates over: the
-/// kernel's recursion along the histories and the sums over nodes and marks.
-fn score_magnitude(subjects: &[SubjectResiduals], marks: usize, rate: f64) -> ([f64; 3], usize) {
-    let (mut scale, mut terms) = ([0.0; 3], marks * marks);
+/// The rounding of [`covariance_score`] at `rate` and of its two derivatives in the log-rate, and
+/// the relative one of a sum over the subjects whose terms are of one sign.
+///
+/// A subject's terms are charged the operations they accumulate over: at most eight a node in the
+/// kernel's recursion, the sums over the subject's nodes and marks, and the halvings of the cohort.
+fn score_rounding(subjects: &[SubjectResiduals], marks: usize, rate: f64) -> ([f64; 3], f64) {
+    let halvings = subjects.len().next_power_of_two().ilog2() as usize;
+    let (mut rounding, mut most) = ([0.0; 3], 0.0_f64);
     for subject in subjects {
         let scores: Vec<f64> =
             subject.scores.chunks_exact(marks).map(|s| s.iter().map(|s| s.abs()).sum()).collect();
         let sums = kernel_sums(&subject.times, &scores, 1, rate);
         let [own, first, second] = [0, 1, 2].map(|k| rate.powi(k as i32) * dot(&scores, &sums[k]));
-        scale[0] += own
-            + subject.curvatures.iter().sum::<f64>()
+        let variances = subject.curvatures.iter().sum::<f64>()
             + 2.0 * subject.pairs.iter().map(|(.., covariance)| covariance.abs()).sum::<f64>();
-        scale[1] += first;
-        scale[2] += first + second;
-        terms += 4 * subject.scores.len() + subject.pairs.len();
+        let growth =
+            accumulation_growth(8 * subject.times.len() + subject.scores.len() + subject.pairs.len() + halvings);
+        for (sum, term) in rounding.iter_mut().zip([own + variances, first, first + second]) {
+            *sum += growth * term;
+        }
+        most = most.max(growth);
     }
-    (scale, terms)
+    (rounding, most)
 }
 
 /// Propose the next atom: at every log-rate the top eigenpair `(μ, v)` of
@@ -1081,7 +1100,8 @@ pub(crate) fn best_new_atom(
     }
     // Maximise the gain on the resolvable band from the cohort's own time
     // scale (rate = 1 / T̄). Only a certified rate is read: what the Newton
-    // decrement leaves there is below what the cohort can tell from none.
+    // decrement leaves there is below the resolution of the gain, or inside
+    // the rounding band of the score where that is wider.
     let seed = 0.0_f64.clamp(lower, upper);
     let bounds = Bounds::new(
         Array1::from_elem(1, lower),
@@ -1097,7 +1117,7 @@ pub(crate) fn best_new_atom(
         None,
         |point: &Array1<f64>| {
             evaluate(point[0])
-                .map(|trial| trial.descent(evidence_resolution))
+                .map(|trial| trial.descent())
                 .map_err(|error| ObjectiveEvalError::fatal(error.to_string()))
         },
     )
@@ -1111,7 +1131,7 @@ pub(crate) fn best_new_atom(
     // stopped at, the static factor is what it was heading for. A gain that is flat
     // to `resolution` across one halving of the rate is flat to twice that all the
     // way down.
-    let resolution = f64::EPSILON.sqrt() * (1.0 + point.gain().abs());
+    let resolution = point.resolution();
     let slowest = evaluate(lower)?;
     let at_lower_limit = slowest.gain() >= point.gain() - 2.0 * resolution;
     let point = if at_lower_limit { slowest } else { point };

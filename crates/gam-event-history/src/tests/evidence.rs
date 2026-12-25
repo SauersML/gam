@@ -226,10 +226,35 @@ fn the_rate_of_a_new_atom_is_certified_on_every_cohort_4636() {
     assert!(failed.is_empty(), "{} of 120: {failed:#?}", failed.len());
 }
 
-/// The slope and the curvature that search reads are those of its score.
+/// Counting everybody thirty times multiplies the gain and moves no rate: the search is as sharp in
+/// a large cohort as in a small one.
+#[test]
+fn a_repeated_cohort_keeps_the_rate_of_its_new_atom_4636() {
+    for seed in 1..=4 {
+        let rate = |copies: usize| {
+            let cohort: Vec<SubjectResiduals> = (0..copies).flat_map(|_| swinging_risks(seed, 40, 30)).collect();
+            let atom = best_new_atom(&cohort, 3, 5.0, (1e-8, 100.0), 1e-4).expect("a rate").expect("a band of rates");
+            (atom.log_rate, atom.standardised_gain / copies as f64)
+        };
+        let ((once, gain), (repeated, repeated_gain)) = (rate(1), rate(30));
+        assert!(once == repeated || (once - repeated).abs() < 1e-6, "seed {seed}: {once} against {repeated}");
+        assert_near(format_args!("seed {seed}: the gain"), repeated_gain, gain, 1e-9);
+    }
+}
+
+/// The slope and the curvature that search reads are those of its score, for marks whose variances
+/// differ from node to node, whose fourth cumulants are their own and which are read together.
 #[test]
 fn the_standardised_score_has_exact_derivatives_in_the_rate_4636() {
-    let cohort = swinging_risks(5, 40, 30);
+    let mut rng = Rng(11);
+    let mut cohort = swinging_risks(5, 40, 30);
+    for subject in &mut cohort {
+        for (variance, cumulant) in subject.curvatures.iter_mut().zip(&mut subject.fourth_cumulants) {
+            *variance *= 0.2 + 3.0 * rng.uniform().powi(2);
+            *cumulant *= 0.5 + rng.uniform();
+        }
+        subject.pairs = (0..30).step_by(7).map(|node| (node, 0, 2, 0.1 * (rng.uniform() - 0.5))).collect();
+    }
     let at = |rho: f64| GainPoint::at(&cohort, 3, rho, 5.0).expect("the score at a rate").score;
     let step = 1e-4;
     for rho in [-3.0, -0.5, 0.4, 1.3, 2.8, 3.5] {
