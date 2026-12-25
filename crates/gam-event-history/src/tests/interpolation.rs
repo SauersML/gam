@@ -97,6 +97,22 @@ fn the_forward_kernel_is_exact_on_a_gaussian() {
     }
 }
 
+/// A target without a finite place has no finite density, and says so by its value: the filter
+/// refuses such a step by name, and the rank decision then asks a finer rule.
+#[test]
+fn the_forward_kernel_reads_no_finite_density_at_a_non_finite_target_4636() {
+    for (order, centre) in [3, 9].into_iter().flat_map(|g| [f64::NAN, f64::INFINITY].map(|centre| (g, centre))) {
+        let gh = GaussHermite::new(order).expect("rule");
+        let from = Arc::new(Grid::standard(&gh, vec![0], &0.0));
+        let to = Grid::new(&gh, vec![centre], vec![0.5], vec![0], &0.0);
+        let log_alpha: Vec<f64> = (0..order).map(|i| gaussian(*from.coordinate(i, 0), 0.3, 0.49).ln()).collect();
+        let transition = AtomTransition::new(&0.35_f64);
+        let density = SplitDensity::whole(&from, &log_alpha);
+        let predicted = ForwardKernel::new(&gh, &density, &to, std::slice::from_ref(&transition)).log_predicted();
+        assert!(predicted.iter().all(|p| !p.is_finite()), "order {order}, targets around {centre}: {predicted:?}");
+    }
+}
+
 /// The same for two correlated atoms, one of which does not move.
 #[test]
 fn the_forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
@@ -243,6 +259,19 @@ fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
                 assert!(gap < 1e-8, "order {order} at {x}: {gap:e} from the quadratic");
             }
         }
+    }
+}
+
+/// Where the end quadratic has taken over, the basis is that quadratic's alone, also so far out
+/// that the polynomial through all nodes overflows.
+#[test]
+fn the_forward_basis_is_finite_where_the_full_polynomial_overflows_4636() {
+    let gh = GaussHermite::new(65).expect("rule");
+    let quadratic = |x: f64| 1.0 - 2.0 * x + 0.5 * x * x;
+    for x in [-1e5, 1e5] {
+        assert!(gh.lagrange_basis(&[x], 0).iter().any(|b| !b.is_finite()), "no overflow at {x}");
+        let carried = read(&gh, &gh.forward_basis(&[x], 0), quadratic);
+        assert_near(format_args!("the quadratic at {x}"), carried, quadratic(x), 1e-9 * quadratic(x));
     }
 }
 
