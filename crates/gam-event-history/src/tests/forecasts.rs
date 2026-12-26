@@ -16,7 +16,7 @@ fn at_constant_rates(rates: [f64; 3], h: f64) -> [f64; 4] {
 }
 
 /// The same four of a forecast at horizon `i`, and their checked errors.
-fn quantities(f: &Forecast, i: usize) -> ([f64; 4], [f64; 4]) {
+pub(super) fn quantities(f: &Forecast, i: usize) -> ([f64; 4], [f64; 4]) {
     let [survival, first, second, third] = [f.survival[i], f.expected_counts[[i, 0]], f.expected_counts[[i, 1]], f.expected_counts[[i, 2]]];
     let errors = std::array::from_fn(|q| if q == 0 { f.survival_error[i] } else { f.expected_count_errors[[i, q - 1]] });
     ([survival, first, second, third], errors)
@@ -25,7 +25,7 @@ fn quantities(f: &Forecast, i: usize) -> ([f64; 4], [f64; 4]) {
 /// A forecast is within its checked error of an independent `exact`, known to `known`. The
 /// quantities lie further from what they would be `otherwise` than that, so agreement is not
 /// agreement with a simpler model, and an error inflated past the effect fails here.
-fn assert_covered(what: &str, f: &Forecast, i: usize, exact: [f64; 4], known: [f64; 4], otherwise: [f64; 4]) {
+pub(super) fn assert_covered(what: &str, f: &Forecast, i: usize, exact: [f64; 4], known: [f64; 4], otherwise: [f64; 4]) {
     let (forecast, errors) = quantities(f, i);
     for q in 0..4 {
         let bar = errors[q] + known[q];
@@ -35,7 +35,7 @@ fn assert_covered(what: &str, f: &Forecast, i: usize, exact: [f64; 4], known: [f
 }
 
 /// Everything a forecast says, bit for bit.
-fn bits(f: &Forecast) -> Vec<u64> {
+pub(super) fn bits(f: &Forecast) -> Vec<u64> {
     let survival = f.survival.iter().chain(&f.survival_sd).chain(&f.survival_error);
     let counts = f.expected_counts.iter().chain(&f.expected_count_sds).chain(&f.expected_count_errors);
     survival.chain(counts).map(|value| value.to_bits()).collect()
@@ -422,7 +422,7 @@ fn a_prefix_forecast_sees_only_what_was_known_at_the_cutoff() {
 }
 
 /// `λ_d(z) = r_d exp(a_d z − a_d²/2)`: the intensities of a fit with one atom at state `z`.
-fn at_state(rates: [f64; 3], loadings: [f64; 3], z: f64) -> [f64; 3] {
+pub(super) fn at_state(rates: [f64; 3], loadings: [f64; 3], z: f64) -> [f64; 3] {
     std::array::from_fn(|d| rates[d] * (loadings[d] * z - 0.5 * loadings[d] * loadings[d]).exp())
 }
 
@@ -448,45 +448,87 @@ fn static_reference(rates: [f64; 3], loadings: [f64; 3], events: &[usize], follo
     (value, std::array::from_fn(|q| (coarse[q] - value[q]).abs() + rounding * value[q]))
 }
 
-/// The forecast from the stationary law of a moving atom, by a route independent of the filter.
-/// The density relative to the standard normal is held on the orthonormal Hermite basis of degree
-/// below `order`, where the Ornstein-Uhlenbeck transition is diagonal (`e^{−nκ}`). The killing
-/// acts at the Gauss-Hermite nodes by Strang splitting over equal steps, and the sub-densities
-/// are summed by the trapezoid rule on those steps. Both are second order, so one Richardson step
-/// between `steps` and `2 · steps` leaves a fourth-order value.
-fn spectral(rates: [f64; 3], loadings: [f64; 3], kappa: f64, h: f64, order: usize, steps: usize) -> [f64; 4] {
-    let rule = gam_math::quadrature::standard_normal_gauss_hermite_rule(order).expect("Gauss-Hermite rule");
-    let (z, v): (Vec<f64>, Vec<f64>) = rule.into_iter().unzip();
-    // `√v ψ_n` at the nodes, orthonormal rows, with `ψ_{n+1} = (z ψ_n − √n ψ_{n−1}) / √(n+1)`.
-    let mut basis = Array2::<f64>::zeros((order, order));
-    for i in 0..order {
-        basis[[0, i]] = v[i].sqrt();
-        basis[[1, i]] = z[i] * basis[[0, i]];
-        for n in 1..order - 1 {
-            let next = z[i] * basis[[n, i]] - (n as f64).sqrt() * basis[[n - 1, i]];
-            basis[[n + 1, i]] = next / ((n + 1) as f64).sqrt();
+/// A latent state's density through time, by a route independent of the filter. The density
+/// relative to the standard normal is held on the orthonormal Hermite basis of degree below
+/// `order`, where the Ornstein-Uhlenbeck transition is diagonal (`e^{−nκ}`). The killing acts at
+/// the Gauss-Hermite nodes by Strang splitting over equal steps, and the sub-densities are summed
+/// by the trapezoid rule on those steps. Both are second order.
+pub(super) struct Spectral {
+    kappa: f64,
+    /// The nodes and the roots of their weights.
+    z: Vec<f64>,
+    root: Vec<f64>,
+    /// `√v ψ_n` at the nodes, orthonormal rows, with `ψ_{n+1} = (z ψ_n − √n ψ_{n−1}) / √(n+1)`.
+    basis: Array2<f64>,
+    intensities: Vec<[f64; 3]>,
+    /// The density at the nodes, times `√v`: the stationary law to begin with.
+    p: Array1<f64>,
+}
+
+impl Spectral {
+    pub fn new(rates: [f64; 3], loadings: [f64; 3], kappa: f64, order: usize) -> Self {
+        let rule = gam_math::quadrature::standard_normal_gauss_hermite_rule(order).expect("Gauss-Hermite rule");
+        let (z, v): (Vec<f64>, Vec<f64>) = rule.into_iter().unzip();
+        let root: Vec<f64> = v.iter().map(|v| v.sqrt()).collect();
+        let mut basis = Array2::<f64>::zeros((order, order));
+        for i in 0..order {
+            basis[[0, i]] = root[i];
+            basis[[1, i]] = z[i] * basis[[0, i]];
+            for n in 1..order - 1 {
+                let next = z[i] * basis[[n, i]] - (n as f64).sqrt() * basis[[n - 1, i]];
+                basis[[n + 1, i]] = next / ((n + 1) as f64).sqrt();
+            }
         }
+        let intensities = z.iter().map(|&z| at_state(rates, loadings, z)).collect();
+        Self { kappa, p: Array1::from(root.clone()), z, root, basis, intensities }
     }
-    let intensities: Vec<[f64; 3]> = z.iter().map(|&z| at_state(rates, loadings, z)).collect();
-    let run = |steps: usize| -> [f64; 4] {
+
+    /// `E[f(z)]` under the density, times its mass.
+    pub fn sum(&self, f: impl Fn(f64) -> f64) -> f64 {
+        (0..self.z.len()).map(|i| self.root[i] * self.p[i] * f(self.z[i])).sum()
+    }
+
+    /// An event of mark `d`.
+    pub fn event(&mut self, d: usize) {
+        self.p.iter_mut().zip(&self.intensities).for_each(|(p, rates)| *p *= rates[d]);
+    }
+
+    /// `h` units of time in `steps` steps, killed by the `exposed` marks. Returns
+    /// `∫ E[λ_d; alive] dt` of every mark.
+    pub fn run(&mut self, h: f64, exposed: [bool; 3], steps: usize) -> [f64; 3] {
+        let order = self.z.len();
         let dt = h / steps as f64;
-        let decay = Array1::from_shape_fn(order, |n| (-(n as f64) * kappa * dt).exp());
-        let kill = Array1::from_shape_fn(order, |i| (-(intensities[i][0] + intensities[i][1]) * 0.5 * dt).exp());
+        let decay = Array1::from_shape_fn(order, |n| (-(n as f64) * self.kappa * dt).exp());
+        let hazard = |i: usize| (0..3).filter(|&d| exposed[d]).map(|d| self.intensities[i][d]).sum::<f64>();
+        let half = Array2::from_diag(&Array1::from_shape_fn(order, |i| (-hazard(i) * 0.5 * dt).exp()));
         // One step on the density times `√v`.
-        let half = Array2::from_diag(&kill);
-        let step = half.dot(&basis.t()).dot(&Array2::from_diag(&decay)).dot(&basis).dot(&half);
-        let mut p = Array1::from_shape_fn(order, |i| v[i].sqrt());
+        let step = half.dot(&self.basis.t()).dot(&Array2::from_diag(&decay)).dot(&self.basis).dot(&half);
         let mut counts = [0.0; 3];
         for at in 0..=steps {
             let weight = if at == 0 || at == steps { 0.5 * dt } else { dt };
             for (d, count) in counts.iter_mut().enumerate() {
-                *count += weight * (0..order).map(|i| v[i].sqrt() * p[i] * intensities[i][d]).sum::<f64>();
+                *count += weight * (0..order).map(|i| self.root[i] * self.p[i] * self.intensities[i][d]).sum::<f64>();
             }
             if at < steps {
-                p = step.dot(&p);
+                self.p = step.dot(&self.p);
             }
         }
-        [(0..order).map(|i| v[i].sqrt() * p[i]).sum(), counts[0], counts[1], counts[2]]
+        counts
+    }
+}
+
+/// The forecast `h` ahead under a moving atom that `opened` leaves where it is from the stationary
+/// law, in steps of which it is told how many. One Richardson step between `steps` and
+/// `2 · steps` leaves a fourth-order value.
+fn spectral(
+    rates: [f64; 3], loadings: [f64; 3], kappa: f64, opened: &dyn Fn(&mut Spectral, usize), h: f64, order: usize, steps: usize,
+) -> [f64; 4] {
+    let run = |steps: usize| -> [f64; 4] {
+        let mut state = Spectral::new(rates, loadings, kappa, order);
+        opened(&mut state, steps);
+        let alive = state.sum(|_| 1.0);
+        let counts = state.run(h, [true, true, false], steps);
+        [state.sum(|_| 1.0), counts[0], counts[1], counts[2]].map(|value| value / alive)
     };
     let (coarse, fine) = (run(steps), run(2 * steps));
     std::array::from_fn(|q| (4.0 * fine[q] - coarse[q]) / 3.0)
@@ -495,18 +537,20 @@ fn spectral(rates: [f64; 3], loadings: [f64; 3], kappa: f64, h: f64, order: usiz
 /// [`spectral`] at 56 basis functions and 800 steps, and the change across three resolutions,
 /// both consecutive changes summed: they sit at the rounding floor, so the finer one being the
 /// closer is not assumed.
-fn moving_reference(rates: [f64; 3], loadings: [f64; 3], kappa: f64, h: f64) -> ([f64; 4], [f64; 4]) {
-    let [coarse, value, fine] =
-        [(40, 400), (56, 800), (72, 1600)].map(|(order, steps)| spectral(rates, loadings, kappa, h, order, steps));
+pub(super) fn moving_reference(
+    rates: [f64; 3], loadings: [f64; 3], kappa: f64, opened: &dyn Fn(&mut Spectral, usize), h: f64,
+) -> ([f64; 4], [f64; 4]) {
+    let [coarse, value, fine] = [(40, 400), (56, 800), (72, 1600)]
+        .map(|(order, steps)| spectral(rates, loadings, kappa, opened, h, order, steps));
     (value, std::array::from_fn(|q| (coarse[q] - value[q]).abs() + (value[q] - fine[q]).abs()))
 }
 
 /// The loadings the atom tests give the constant hazards.
-const LOADINGS: [f64; 3] = [0.8, -0.5, 0.6];
+pub(super) const LOADINGS: [f64; 3] = [0.8, -0.5, 0.6];
 
 /// The predictor at the fitted rates with one atom of [`LOADINGS`] and dimensionless rate `nu`
 /// put into it. Every parameter it reads is then known exactly.
-fn with_one_atom(fitted: &Fitted, nu: f64) -> EventHistoryPredictor {
+pub(super) fn with_one_atom(fitted: &Fitted, nu: f64) -> EventHistoryPredictor {
     let mut predictor = fitted.predictor_at_the_fit();
     predictor.fitted.loadings = LOADINGS.to_vec();
     predictor.fitted.rates = vec![nu];
@@ -516,7 +560,7 @@ fn with_one_atom(fitted: &Fitted, nu: f64) -> EventHistoryPredictor {
 
 /// [`assert_covered`] for an atom's forecast, which must differ from the one without the atom,
 /// with an error that the mesh and the rule each resolved to `√ε` of the value.
-fn assert_atom_covered(what: &str, f: &Forecast, i: usize, h: f64, rates: [f64; 3], (exact, known): ([f64; 4], [f64; 4])) {
+pub(super) fn assert_atom_covered(what: &str, f: &Forecast, i: usize, h: f64, rates: [f64; 3], (exact, known): ([f64; 4], [f64; 4])) {
     let (forecast, errors) = quantities(f, i);
     let resolved = |q: usize| errors[q] <= 2.0 * f64::EPSILON.sqrt() * forecast[q].abs();
     assert!((0..4).all(resolved), "{what} at {h}: {forecast:?} with unresolved errors {errors:?}");
@@ -555,7 +599,7 @@ fn a_dynamic_factor_forecast_is_covered_by_its_reported_error() {
         let kappa = 3.0 / horizons[1];
         let f = population(&with_one_atom(fitted, kappa * fitted.fit.time_scale), 0.0, 0.0, &horizons);
         for (i, &h) in horizons.iter().enumerate() {
-            let reference = moving_reference(rates, LOADINGS, kappa, h);
+            let reference = moving_reference(rates, LOADINGS, kappa, &|_, _| {}, h);
             assert_atom_covered(&format!("moving, from order {order}"), &f, i, h, rates, reference);
         }
     }

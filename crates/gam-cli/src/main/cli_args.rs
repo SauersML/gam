@@ -68,13 +68,13 @@ pub(crate) struct EventTablesArgs {
     #[arg(
         long,
         value_name = "CSV",
-        help = "Subjects table: columns id, entry, exit"
+        help = "Subjects table: columns id, entry, exit, and optionally history_start, the time at or before entry since when the subject's events are all in the events table (empty where that is not known: then only once-only marks count of what happened before entry)"
     )]
     pub(crate) subjects: PathBuf,
     #[arg(
         long,
         value_name = "CSV",
-        help = "Events table: columns id, time, mark, with rows in any order; an event at or before its subject's entry is prior history"
+        help = "Events table: columns id, time, mark, with rows in any order; an event at or before its subject's entry is prior history, which shapes the latent state the subject enters with"
     )]
     pub(crate) events: PathBuf,
     #[arg(

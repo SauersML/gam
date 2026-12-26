@@ -50,7 +50,7 @@ pub(crate) const EVENT_HISTORY_MODEL_VERSION: u64 = 3;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PredictorDocument {
     mark_names: Vec<String>,
-    mark_kinds: Vec<MarkKind>,
+    pub(crate) mark_kinds: Vec<MarkKind>,
     /// The unit of every measured mark, in mark order.
     pub(crate) units: Vec<MeasuredUnit>,
     covariate_names: Vec<String>,

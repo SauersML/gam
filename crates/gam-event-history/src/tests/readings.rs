@@ -151,6 +151,7 @@ fn marks_read_together_leave_no_covariance_score_2961() {
         let (own, pairs) = read.expect("one node");
         SubjectResiduals {
             times: vec![0.0],
+            known: 0,
             scores: own.iter().map(|&(_, score, _)| score).collect(),
             curvatures: own.iter().map(|&(_, _, variance)| variance).collect(),
             fourth_cumulants: vec![0.0; 2],

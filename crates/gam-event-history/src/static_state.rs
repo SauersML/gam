@@ -85,6 +85,8 @@ pub(crate) fn spells(inputs: &SubjectInputs<'_, f64>, compensated: &[bool]) -> R
     let marks = nodes.counts.ncols();
     let atoms = inputs.rates.len();
     let mut statistics = Statistics::empty(inputs);
+    let known = nodes.known_nodes();
+    (0..known).for_each(|n| statistics.push(inputs, compensated, n));
     let mut opened = statistics.log_integral(inputs)?;
     let mut spells = Vec::new();
     let mut open = false;
@@ -99,7 +101,7 @@ pub(crate) fn spells(inputs: &SubjectInputs<'_, f64>, compensated: &[bool]) -> R
     // A reading's own density enters no survival: the spell's integrals close before
     // it and open again after it.
     let mut read = (0.0, 0.0);
-    for n in 0..nodes.len() {
+    for n in known..nodes.len() {
         if nodes.only_reads(n) {
             let before = statistics.log_integral(inputs)?;
             statistics.push(inputs, compensated, n);
@@ -555,6 +557,7 @@ mod tests {
             readings: Vec::new(),
             id: "2962".to_string(),
             entry: 0.0,
+            history_start: None,
             exit,
             events: (0..events).map(|k| Event { time: event_time(k), mark: 0 }).collect(),
             segments: vec![CovariateSegment { start: 0.0, row: 0 }],
@@ -723,6 +726,7 @@ mod tests {
             counts: Array2::from_shape_fn((n_nodes, 1), |(n, _)| events[n]),
             covariate_rows: vec![0; n_nodes],
             readings: vec![Vec::new(); n_nodes],
+            known: None,
         };
         let gh = GaussHermite::new(9).unwrap();
         let eta0: Vec<Jet> = times.iter().map(|t| seed(-0.3 + 0.2 * t, 2)).collect();

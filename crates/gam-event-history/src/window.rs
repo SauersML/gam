@@ -275,7 +275,7 @@ impl WindowSpec<'_> {
         refinement: usize,
     ) -> Result<Window<'a>, EventHistoryError> {
         // The reference population's law must cover everything the window reads.
-        let opens = self.opening.as_ref().map_or(self.path.entry, |opening| opening.history.entry);
+        let opens = self.opening.as_ref().map_or(self.path.entry, |opening| opening.history.opens());
         for t in [opens, self.path.exit] {
             model.fitted.risk_set_normaliser_at(self.stratum, t)?;
         }
@@ -424,6 +424,7 @@ impl Window<'_> {
                 counts: Array2::zeros((count, marks)),
                 covariate_rows: vec![0; count],
                 readings: vec![Vec::new(); count],
+                known: None,
                 times,
                 weights,
             };

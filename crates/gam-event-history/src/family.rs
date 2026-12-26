@@ -7,7 +7,7 @@
 
 use super::chain::{GaussHermite, product_grid_size};
 use super::cohort::{
-    CohortNodes, EventHistoryCohort, EventHistoryError, MarkKind,
+    CohortNodes, EventHistoryCohort, EventHistoryError, MarkKind, SubjectHistory,
     design_rows, expand_nodes,
 };
 use super::covariance::{
@@ -703,6 +703,9 @@ impl EventHistoryFamily {
     /// are read as `E[(y − η)/σ² | y, past]` and `1/σ² − Var(η | y, past)/σ⁴`, on the
     /// grid the reading placed. For marks read together `S` is a matrix, and the scores
     /// covary by `S⁻¹`.
+    ///
+    /// The scores of what was known at entry come first ([`SubjectResiduals::known`]). A reading
+    /// made at entry beside such an event is of the follow-up, and gets a place of its own.
     pub(crate) fn residuals(
         &self,
         states: &[ParameterBlockState],
@@ -729,6 +732,7 @@ impl EventHistoryFamily {
             .par_iter()
             .map(|subject| {
                 let n = subject.len();
+                let known = subject.known_nodes();
                 let first = subject.first_row;
                 let mut eta0 = Vec::with_capacity(n * marks);
                 for node in 0..n {
@@ -753,6 +757,7 @@ impl EventHistoryFamily {
                 let mut curvatures = Vec::with_capacity(n * marks);
                 let mut fourth_cumulants = Vec::with_capacity(n * marks);
                 let mut pairs = Vec::new();
+                let mut times = Vec::with_capacity(n);
                 let mut node = 0;
                 forward_filter(&inputs, &all_marks, !log_noise.is_empty(), &mut |filtered| {
                     let intensities = expected_intensities(
@@ -764,6 +769,7 @@ impl EventHistoryFamily {
                         marks,
                         atoms,
                     );
+                    times.push(subject.times[node]);
                     for d in 0..marks {
                         let c = subject.exposures[[node, d]] * intensities[d];
                         scores.push(subject.counts[[node, d]] - c);
@@ -771,16 +777,24 @@ impl EventHistoryFamily {
                         fourth_cumulants.push(c);
                     }
                     let (own, together) = filtered.reading_scores();
-                    for (mark, score, information) in own {
-                        scores[node * marks + mark] = score;
-                        curvatures[node * marks + mark] = information;
+                    if node < known && !own.is_empty() {
+                        times.push(subject.times[node]);
+                        for terms in [&mut scores, &mut curvatures, &mut fourth_cumulants] {
+                            terms.resize(times.len() * marks, 0.0);
+                        }
                     }
-                    pairs.extend(together.into_iter().map(|(a, b, covariance)| (node, a, b, covariance)));
+                    let at = times.len() - 1;
+                    for (mark, score, information) in own {
+                        scores[at * marks + mark] = score;
+                        curvatures[at * marks + mark] = information;
+                    }
+                    pairs.extend(together.into_iter().map(|(a, b, covariance)| (at, a, b, covariance)));
                     node += 1;
                 })
                 .map_err(|e| e.to_string())?;
                 Ok(SubjectResiduals {
-                    times: subject.times.clone(),
+                    times,
+                    known,
                     scores,
                     curvatures,
                     fourth_cumulants,
@@ -1830,7 +1844,8 @@ pub enum RankOutcome {
     /// lower the outer criterion.
     Refused,
     /// An integral the decision reads is unresolved at the ladder's top
-    /// certifiable rung. The returned model is the certified incumbent, and its
+    /// certifiable rung, or the evidence rises for ever as the loadings' prior
+    /// widens. The returned model is the certified incumbent, and its
     /// rank is not one the evidence selected over the next.
     Unresolved(UnresolvedGrowth),
 }
@@ -1882,11 +1897,10 @@ impl DecisionIntegral {
 }
 
 /// A rank decision the incumbent's setting could not resolve at the ladder's
-/// top certifiable rung.
+/// top certifiable rung, or that has no best prior to resolve.
 #[derive(Clone, Debug)]
 pub struct UnresolvedGrowth {
-    /// The Gauss-Hermite order the incumbent is certified at, above which no
-    /// rung is certifiable.
+    /// The Gauss-Hermite order the incumbent is certified at.
     pub gauss_hermite_order: usize,
     /// The integral that is unresolved there.
     pub integral: DecisionIntegral,
@@ -2103,7 +2117,7 @@ fn reference_tables(
     let entry = cohort
         .subjects
         .iter()
-        .map(|s| s.entry)
+        .map(SubjectHistory::opens)
         .fold(f64::INFINITY, f64::min);
     let exit = cohort
         .subjects
@@ -2149,7 +2163,8 @@ fn reference_tables(
     // Every cohort node's place on the reference grid: its subject's stratum,
     // the reference node below it and the weight of the one above.
     for (subject, &stratum) in nodes.subjects.iter().zip(&strata.subject) {
-        for &time in &subject.times {
+        let rows = s![subject.first_row..subject.first_row + subject.len(), nodes.time_column];
+        for &time in nodes.node_data.slice(rows) {
             let (lower, weight) = tables.grid.locate(time)?;
             tables.node_stratum.push(stratum);
             tables.node_lower.push(lower);
@@ -2336,6 +2351,7 @@ pub(crate) fn fit_at_rank(
             start.map_or_else(Vec::new, RankStart::held_rates),
             spec.quadrature_tolerance,
         )?;
+        family.check_followed(&specs)?;
         let family = family.with_reference(reference).with_prior(&specs)
             .map_err(|reason| EventHistoryError::NumericalFailure { reason })?;
         preflight(order, EvaluationSize::of(&family))?;
@@ -2812,12 +2828,15 @@ fn proposal_start_shift(
 }
 
 /// What the incumbent's setting makes of a proposed atom.
-enum Proposal {
+pub(crate) enum Proposal {
     /// The atom with its direction, prior and start loading.
     Resolved(NewAtom),
     /// An integral the proposal reads is not resolved at this setting, for
     /// the stated reason; the rung is the ladder that resolves it.
     Unresolved(DecisionIntegral, Rung, String),
+    /// The evidence for the atom rises for ever as its prior widens, for the stated reason. No
+    /// rung changes that.
+    Unbounded(String),
 }
 
 /// The atom `best_new_atom` proposes, completed at the incumbent's setting: its
@@ -2833,7 +2852,7 @@ enum Proposal {
 /// a mesh rung of curvature error ([`proposal_start_shift`]) may move the start by
 /// more than `tolerance` posterior sd: on a mesh too coarse for the atom's rate
 /// the joint fit has no interior mode to find (#2627).
-fn propose_atom(
+pub(crate) fn propose_atom(
     fit: &EventHistoryFit,
     cohort: &EventHistoryCohort,
     spec: &EventHistorySpec,
@@ -2884,6 +2903,9 @@ fn propose_atom(
         let sampled: Vec<_> = profiles.iter().cloned().map(DirectionEvidence::Sampled).collect();
         empirical_bayes_ridge(&sampled, resolution)
     };
+    // Which directions' likelihood was level, to what the cohort can tell, from one resolved tail
+    // to the next.
+    let mut level = vec![false; marks];
     let refined = loop {
         let refined = evidence(&profiles)?;
         let lambda = refined.log_lambda.exp();
@@ -2893,10 +2915,41 @@ fn propose_atom(
         if unresolved.is_empty() {
             break refined;
         }
+        // Given what is known at entry, the likelihood can rise with the loadings to a finite
+        // limit: each person's rate is then read off their own history. Once every direction is
+        // level, a wider prior only moves mass off the smaller loadings, so where the evidence is
+        // still under the limit it rises towards it for ever, and no finite prior is best.
+        let limit: f64 = profiles.iter().map(DirectionProfile::end).sum();
+        if level.iter().all(|&level| level) && refined.gain < limit {
+            let next_order = 2 * order - 1;
+            let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
+            let mut next_limit = 0.0;
+            for (d, profile) in profiles.iter().enumerate() {
+                match next_probe.gain(vectors.column(d), profile.points[profile.points.len() - 1]) {
+                    Ok((value, _)) => next_limit += value,
+                    Err(error) => return unresolved_sample(error),
+                }
+            }
+            if (next_limit - limit).abs() > resolution {
+                return Ok(Proposal::Unresolved(
+                    DecisionIntegral::DirectionalProfile,
+                    Rung::GaussHermite,
+                    format!(
+                        "Gauss-Hermite order {next_order} moves the likelihood's limit in the added factor's loadings by {:.3e} nats",
+                        next_limit - limit
+                    ),
+                ));
+            }
+            return Ok(Proposal::Unbounded(format!(
+                "the likelihood rises with the added factor's loadings to a limit {limit:.3} nats above the current rank, so no finite prior of them is best: the people followed don't bound how much they differ, as where everybody with an event after entry had one in their known history"
+            )));
+        }
         for d in unresolved {
+            let before = profiles[d].end();
             if let Err(error) = probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda) {
                 return unresolved_sample(error);
             }
+            level[d] = (profiles[d].end() - before).abs() <= resolution;
         }
     };
     let lambda = refined.log_lambda.exp();
@@ -3190,10 +3243,14 @@ fn fit_event_history_on_grid(
     // growth as unresolved ([`RankOutcome::Unresolved`]).
     let mut rank_spec = spec.clone();
     let mut fit = certified_rank(cohort, &rank_spec, 0, None, None, 0, reference_refinement)?;
-    // Where nobody had an event or a reading, the likelihood rises along every loading towards
-    // its limit, with all of the rate on people nobody saw. The wider the loadings' prior, the
-    // higher its evidence: no finite prior is best, and there is no factor to find.
-    if cohort.subjects.iter().all(|subject| subject.events.is_empty() && subject.readings.is_empty()) {
+    // Where nobody had an event or a reading while followed, the likelihood rises along every
+    // loading towards its limit, with all of the rate on people nobody saw. The wider the
+    // loadings' prior, the higher its evidence: no finite prior is best, and there is no factor
+    // to find.
+    let observed = |subject: &SubjectHistory| {
+        !subject.readings.is_empty() || subject.events.iter().any(|event| event.time > subject.entry)
+    };
+    if !cohort.subjects.iter().any(observed) {
         return Ok(fit);
     }
     let mut rank_path: Vec<RankStep> = Vec::new();
@@ -3220,6 +3277,15 @@ fn fit_event_history_on_grid(
             reference_refinement,
         )? {
             Proposal::Resolved(atom) => atom,
+            Proposal::Unbounded(reason) => {
+                let outcome = RankOutcome::Unresolved(UnresolvedGrowth {
+                    gauss_hermite_order: fit.quadrature.gauss_hermite_order,
+                    integral: DecisionIntegral::DirectionalProfile,
+                    reason,
+                });
+                rank_path.push(RankStep::new(rank, &proposed, time_scale, outcome));
+                break;
+            }
             Proposal::Unresolved(integral, rung, reason) => {
                 match raise_incumbent(cohort, &mut rank_spec, &fit, rung, &reason, reference_refinement)? {
                     Some(raised) => {
@@ -3359,7 +3425,7 @@ fn typed_failure(family: &EventHistoryFamily, reason: String) -> EventHistoryErr
 /// ladder from mesh refinement `from_refinement` up, with the certified setting
 /// and the ladder's wall time logged. `admitted` is as [`fit_at_rank`] reads
 /// it.
-fn certified_rank(
+pub(crate) fn certified_rank(
     cohort: &EventHistoryCohort,
     spec: &EventHistorySpec,
     atoms: usize,
@@ -3407,7 +3473,7 @@ fn rung_cost(
 
 /// The ladder a rank decision the incumbent's setting cannot resolve climbs.
 #[derive(Clone, Copy, Debug)]
-enum Rung {
+pub(crate) enum Rung {
     /// The Gauss-Hermite order, `2·order − 1`.
     GaussHermite,
     /// The time mesh, one refinement.
