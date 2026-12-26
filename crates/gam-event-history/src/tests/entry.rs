@@ -447,6 +447,40 @@ fn a_trait_whose_strength_nothing_bounds_ends_the_search_4635() {
     assert_eq!(bounded.rank(), 1, "{:?}", bounded.rank_path);
 }
 
+/// A lasting trait behind two marks is proposed as one to people who come in late, though the
+/// scores in their known record are far larger than chance makes them.
+#[test]
+fn a_lasting_trait_is_found_as_one_among_late_entrants_4635() {
+    let marks: &[(f64, &[f64], MarkKind)] = &[(-0.7, &[1.0], MarkKind::Recurrent), (-1.0, &[0.8], MarkKind::Recurrent)];
+    let (mut cohort, _) = Simulation { people: 200, follow_up: 4.0, marks, slope: 0.0, rates: &[0.0], seed: 4635 }.run();
+    for subject in &mut cohort.subjects {
+        (subject.entry, subject.history_start) = (2.0, Some(0.0));
+    }
+    let fit = Fitted::new(cohort, &spec(intercept(), 9)).fit;
+    assert_eq!((fit.rank(), fit.rank_path[0].proposed_rate), (1, 0.0), "{:?}", fit.rank_path);
+}
+
+/// A coefficient that only the time before entry could tell is refused: that time is given and
+/// not fitted, and a fit left it wherever it began.
+#[test]
+fn a_term_that_differs_only_before_entry_is_refused_4635() {
+    let switched = |i: usize, at: f64| {
+        let segments = vec![CovariateSegment { start: 0.0, row: 0 }, CovariateSegment { start: at, row: 1 }];
+        let events = [0.4, 1.3, 2.6, 3.1].map(|t| Event { time: t + 0.01 * i as f64, mark: 0 }).to_vec();
+        SubjectHistory { entry: 2.0, history_start: Some(0.0), segments, ..person(i, 0, 4.0, events) }
+    };
+    let cohort = |at: f64| {
+        let subjects = (0..12).map(|i| switched(i, if i % 2 == 0 { at } else { 2.0 })).collect();
+        cohort_of(&[MarkKind::Recurrent], array![[0.0], [1.0]], subjects)
+    };
+    let fit = |mut cohort: EventHistoryCohort| {
+        fit_event_history_formulas(&mut cohort, &["linear(x, double_penalty=false)"], BlockwiseFitOptions::default(), None)
+    };
+    let error = fit(cohort(1.0)).err().expect("a refusal").to_string();
+    assert!(error.contains("nothing after entry tells"), "{error}");
+    assert!(fit(cohort(3.0)).is_ok(), "a covariate that changes after entry was refused");
+}
+
 /// What `history_start` may be, and what a person's nodes are then read at.
 #[test]
 fn a_history_start_is_checked_and_opens_the_record_4635() {
@@ -460,6 +494,11 @@ fn a_history_start_is_checked_and_opens_the_record_4635() {
     assert_eq!(before.times[before.len() - 1], 3.0, "the event at entry is known");
     assert!(before.times[0] > 1.0, "an event before the record has no time to be read against");
     assert_eq!(before.counts.column(2).sum(), 2.0);
+    // The record begins after `history_start`.
+    let at_the_start = late(&[1.0, 1.5, 3.0], Some(1.0));
+    let at_the_start = SubjectHistory { segments: known.segments.clone(), ..at_the_start };
+    let other = cohort_of(&CONSTANT.cohort.mark_kinds, array![[10.0], [20.0]], vec![at_the_start]);
+    assert_eq!(expand_nodes(&other, 5, 0).expect("nodes").subjects[0].times, own.times);
     assert_near("the exposure before entry", before.exposures.column(2).sum(), 2.0, 1e-12);
     assert_near("the exposure of the follow-up", own.followed_exposures(2).iter().sum(), 0.5, 1e-12);
     for (n, &t) in own.times.iter().enumerate() {

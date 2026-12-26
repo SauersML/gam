@@ -1811,7 +1811,8 @@ pub struct RankStep {
     /// proposed rate, after its quadrature-resolution check.
     pub score_eigenvalue: f64,
     /// `μ² / (4J)` of the top direction: its second-order evidence gain in
-    /// nats, the matched-filter statistic the rate maximises.
+    /// nats, the matched-filter statistic the rate maximises. It is read over people's whole
+    /// complete records.
     pub standardised_gain: f64,
     /// Proposed rate in the data's time unit; zero denotes a static factor.
     pub proposed_rate: f64,
@@ -3256,10 +3257,18 @@ fn fit_event_history_on_grid(
     loop {
         let rank = fit.rank();
         let pin = Some((fit.quadrature.gauss_hermite_order, fit.quadrature.mesh_refinement));
-        let residuals = fit
+        let mut residuals = fit
             .family
             .residuals(&fit.fit.block_states)
             .map_err(|reason| EventHistoryError::Fit { reason })?;
+        // They propose the rate alone, and a complete record tells it as the follow-up does. Given
+        // the record, the statistic's information grows with the square of each person's own
+        // scores in it, which a lasting factor makes the largest: it would pass over that factor
+        // for a fast one.
+        for (residuals, subject) in residuals.iter_mut().zip(&cohort.subjects) {
+            let before_the_record = residuals.times.partition_point(|&time| time <= subject.opens());
+            residuals.known = residuals.known.min(before_the_record);
+        }
         let resolution = fit.family.criterion_resolution();
         let Some(proposal) =
             best_new_atom(&residuals, marks, time_scale, fit.family.rate_band(), resolution)?

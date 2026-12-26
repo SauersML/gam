@@ -248,9 +248,9 @@ pub struct SubjectHistory {
     /// Start of observation (delayed entry allowed).
     pub entry: f64,
     /// The time, at or before `entry`, from which this subject's record of events is complete:
-    /// between it and `entry` nothing happened but the events listed. `None` where that is not
+    /// after it and up to `entry` nothing happened but the events listed. `None` where that is not
     /// known. A once-only diagnosis listed before entry counts either way, and an event of a
-    /// recurrent mark only where this says over how long it was the only one.
+    /// recurrent mark only after this time, which says over how long it was the only one.
     pub history_start: Option<f64>,
     /// End of observation. A subject with a terminal event exits at that
     /// event's time.

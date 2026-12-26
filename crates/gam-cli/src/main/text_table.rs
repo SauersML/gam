@@ -48,14 +48,14 @@ impl<'a> TextTable<'a> {
         self.column(name)?.into_iter().map(number).collect()
     }
 
-    /// A column of numbers that the table may leave out, or leave empty in any row.
+    /// A column of numbers that the table may leave out, or leave empty or `nan` in any row.
     pub(crate) fn optional_numbers(&self, name: &str) -> CliResult<Vec<Option<f64>>> {
         if !self.headers.iter().any(|header| header == name) {
             return Ok(vec![None; self.rows.len()]);
         }
         let number = |cell: &str| match cell {
             "" => Ok(None),
-            cell => cell.parse::<f64>().map(Some).map_err(|_| {
+            cell => cell.parse::<f64>().map(|value| Some(value).filter(|value| !value.is_nan())).map_err(|_| {
                 let file = self.path.display();
                 CliError::data(format!("{file}: {name} {cell:?} is not a number"))
             }),

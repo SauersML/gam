@@ -534,8 +534,8 @@ def fit_event_history(
 
     What happened to a subject at or before its ``entry`` shapes the latent state it
     enters with, in the fit and in every forecast. ``history_start`` is the time, at or
-    before ``entry``, since when all of the subject's events are in ``events``: from then
-    on every event counts and so does a time without any, and the covariates start by it.
+    before ``entry``, since when all of the subject's events are in ``events``: every event
+    after it counts and so does a time without any, and the covariates start by it.
     Where it is empty (``None`` or NaN), or there is no such column, what else happened is
     not known. A once-only diagnosis then counts as a rare one would, a recurrent event
     does not, and a subject without earlier diagnoses enters like anybody.

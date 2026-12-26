@@ -76,8 +76,11 @@ count. An earlier diagnosis counts, but the model can't tell over how long a tim
 have been made, so it reads it as it would a rare one. For a diagnosis that most people get
 sooner or later that puts the risk too high.
 
-It is one time for all kinds of events, at or before `entry`. A person's covariates have to
-start by then too. If records go back far beyond anybody's follow-up, the rates of those years
+It is one time for all kinds of events, at or before `entry`. A repeated event counts if it
+came after that time and not at it, so don't set it to the date of somebody's first event.
+A person's covariates have to start by then too. A term without a penalty
+needs a covariate that still differs after entry: where only the time before it does, the fit
+refuses the term. If records go back far beyond anybody's follow-up, the rates of those years
 are extrapolated from the years that the fit does see. `forecast_history` takes the same
 `history_start`.
 
@@ -107,7 +110,8 @@ readings as given, so it cannot use the fact that ill people are measured more o
   one, and `population_forecast` the reference population. They return
   probabilities for once-only and terminal marks and expected counts for recurrent
   ones. With `reference_profiles`, horizons must lie within the follow-up of the
-  cohort. For a measured mark, pass a person's readings as `(time, mark, value)`
+  cohort, and a new person's `history_start` can't lie before the earliest `history_start`
+  or `entry` in it. For a measured mark, pass a person's readings as `(time, mark, value)`
   among the `events`.
 - **Uncertainty.** Forecasts and baseline rates are averaged over the uncertainty in
   the estimated parameters. `survival_sd` and `expected_count_sd` are the standard

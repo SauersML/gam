@@ -21,7 +21,8 @@
 use super::EventHistoryFamily;
 use crate::cohort::{CohortNodes, SubjectNodes};
 use gam_custom_family::unpenalized_directions;
-use gam_linalg::faer_ndarray::fast_xt_diag_x;
+use faer::Side;
+use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x};
 use gam_problem::custom_family::Information;
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, ArrayView2, Axis, Zip, s};
@@ -38,7 +39,9 @@ impl EventHistoryFamily {
         let measured: Vec<usize> = self.measured_marks().collect();
         let mut columns: Vec<Array1<f64>> = Vec::new();
         for d in (0..self.marks()).filter(|d| !measured.contains(d)) {
-            for direction in unpenalized_directions(&specs[d..=d])?.columns() {
+            let directions = unpenalized_directions(&specs[d..=d])?;
+            self.check_followed(d, &specs[d].name, &directions)?;
+            for direction in directions.columns() {
                 let mut column = Array1::zeros(self.total_width());
                 column.slice_mut(s![offsets[d]..offsets[d + 1]]).assign(&direction);
                 columns.push(column);
@@ -47,6 +50,30 @@ impl EventHistoryFamily {
         let span = Array2::from_shape_fn((self.total_width(), columns.len()), |(row, column)| columns[column][row]);
         self.prior_span = (!columns.is_empty()).then(|| Arc::new(span));
         Ok(self)
+    }
+
+    /// Refuse a mark whose `directions`, which no penalty reaches, hold one that moves its
+    /// intensity only before people enter. That time is given and not fitted, so nothing says
+    /// what the coefficient is. The audit of the design sees all of its rows and lets it pass.
+    fn check_followed(&self, d: usize, name: &str, directions: &Array2<f64>) -> Result<(), String> {
+        if directions.is_empty() || self.nodes.subjects.iter().all(|subject| subject.known.is_none()) {
+            return Ok(());
+        }
+        let mut followed = self.designs[d].dot(directions);
+        for (mut row, exposure) in followed.rows_mut().into_iter().zip(self.at_nodes(|subject| subject.followed_exposures(d))) {
+            if exposure == 0.0 {
+                row.fill(0.0);
+            }
+        }
+        let (values, _) = followed.t().dot(&followed).eigh(Side::Lower).map_err(|error| error.to_string())?;
+        let largest = values.iter().copied().fold(0.0, f64::max);
+        // The rule by which the design's own rank is read.
+        if values.iter().any(|&value| value <= 100.0 * values.len() as f64 * f64::EPSILON * largest) {
+            return Err(format!(
+                "mark {name:?}: nothing after entry tells the unpenalized terms of its formula apart, so their coefficients cannot be fitted; a covariate that changes only before or at entry does this: remove its term or give it a penalty"
+            ));
+        }
+        Ok(())
     }
 
     /// Refuse states that are not this family's, or not those of `blocks` specs.
