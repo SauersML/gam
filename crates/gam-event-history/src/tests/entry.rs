@@ -6,7 +6,7 @@ use super::forecasts::{LOADINGS, Spectral, assert_atom_covered, moving_reference
 use super::*;
 use crate::Reading;
 use crate::covariance::{SubjectResiduals, best_new_atom, covariance_score, direction_information};
-use crate::family::{Proposal, Rung, certified_rank, propose_atom};
+use crate::family::{Proposal, RankStart, Rung, certified_rank, propose_atom};
 
 /// The times of the recurrent mark's events before [`late`]'s entry at 3.
 const EARLIER: [f64; 3] = [1.0, 2.2, 2.9];
@@ -449,8 +449,8 @@ fn a_trait_whose_strength_nothing_bounds_ends_the_search_4635() {
     assert_eq!(bounded.rank(), 1, "{:?}", bounded.rank_path);
 }
 
-/// The log-rate of the first trait proposed to `cohort`, where the evidence takes one.
-fn proposed_log_rate(cohort: &EventHistoryCohort) -> Option<f64> {
+/// The rate of the first trait of `cohort`, fitted from where the search proposes it.
+fn first_rate(cohort: &EventHistoryCohort) -> f64 {
     let spec = spec(intercept(), 9);
     let mut refinement = 0;
     loop {
@@ -460,20 +460,25 @@ fn proposed_log_rate(cohort: &EventHistoryCohort) -> Option<f64> {
         let atom = best_new_atom(&residuals, fit.marks(), cohort.time_scale(), fit.family.rate_band(), resolution);
         let atom = atom.expect("a rate").expect("a proposal");
         match propose_atom(&fit, cohort, &spec, atom, spec.quadrature_tolerance, 0).expect("a proposal") {
-            Proposal::Resolved(atom) => return atom.ridge.accepted.then_some(atom.log_rate),
+            Proposal::Resolved(atom) => {
+                assert!(atom.ridge.accepted, "no trait");
+                let start = RankStart::of(&fit, Some(atom));
+                let grown = certified_rank(cohort, &spec, 1, Some(&start), None, refinement, 0).expect("a fit with a trait");
+                return grown.log_rates[0].exp() / cohort.time_scale();
+            }
             Proposal::Unresolved(_, Rung::Mesh, _) => refinement += 1,
             Proposal::Unresolved(_, Rung::GaussHermite, reason) | Proposal::Unbounded(reason) => panic!("{reason}"),
         }
     }
 }
 
-/// Late entrants get a lasting trait where there is one, though the scores in their known record
-/// are far larger than chance makes them, and one that moves where theirs does, if only slowly.
-/// That holds where events were rarer before entry than the rates of the follow-up say, and where
-/// death is a mark that nobody in the cohort can have met before entry. Both leave the scores of
-/// the known record with a level of their own, which is not a lasting trait.
+/// Late entrants get a trait that lasts or changes as theirs does. The scores in the known record
+/// of somebody with a lasting trait are far larger than chance makes them, so the search can
+/// propose too fast a rate, and the fit from there has to find the slow one. The time before entry
+/// must not pass for a lasting trait either: events were rarer in it than the rates of the
+/// follow-up say, or death is a mark that nobody in the cohort can have met before entry.
 #[test]
-fn late_entrants_get_a_lasting_or_a_moving_trait_as_theirs_is_4635() {
+fn late_entrants_get_a_trait_that_lasts_or_changes_as_theirs_does_4635() {
     let late = |cohort: EventHistoryCohort, entry: f64, kept: f64| {
         let mut rng = Rng(4635);
         let mut subjects: Vec<SubjectHistory> = cohort.subjects.into_iter().filter(|subject| subject.exit > entry).collect();
@@ -486,18 +491,18 @@ fn late_entrants_get_a_lasting_or_a_moving_trait_as_theirs_is_4635() {
     let made = |people: usize, follow_up: f64, marks: &[(f64, &[f64], MarkKind)], rate: f64, seed: u64| {
         Simulation { people, follow_up, marks, slope: 0.0, rates: &[rate], seed }.run().0
     };
-    let two: &[(f64, &[f64], MarkKind)] = &[(-0.7, &[1.0], MarkKind::Recurrent), (-1.0, &[0.8], MarkKind::Recurrent)];
-    let lasting = late(made(100, 4.0, two, 0.0, 2), 2.0, 1.0);
-    let log_rate = proposed_log_rate(&lasting).expect("a lasting trait");
-    // The trait at the end of the record is then nearly the one at its start.
-    assert!((-log_rate.exp() * 4.0 / lasting.time_scale()).exp() > 0.8, "a lasting trait at log-rate {log_rate}");
-    let slow = late(made(80, 6.0, &[(0.0, &[1.0], MarkKind::Recurrent)], 0.15, 2), 4.0, 1.0);
-    let rarer = late(made(80, 6.0, &[(-0.4, &[0.9], MarkKind::Recurrent)], 1.0, 2), 4.0, 0.4);
+    let one: &[(f64, &[f64], MarkKind)] = &[(0.0, &[1.0], MarkKind::Recurrent)];
     let mortal: &[(f64, &[f64], MarkKind)] = &[(-0.4, &[0.9], MarkKind::Recurrent), (-0.5, &[0.0], MarkKind::Terminal)];
-    let mortal = late(made(500, 5.0, mortal, 1.0, 2), 3.0, 1.0);
-    for (what, cohort) in [("a slow trait", &slow), ("rarer events before entry", &rarer), ("deaths", &mortal)] {
-        let log_rate = proposed_log_rate(cohort);
-        assert!(log_rate.is_some_and(f64::is_finite), "{what}: {log_rate:?}");
+    let rarer: &[(f64, &[f64], MarkKind)] = &[(-0.4, &[0.9], MarkKind::Recurrent)];
+    let lasting = first_rate(&late(made(30, 6.0, one, 0.0, 5), 4.0, 1.0));
+    assert!(lasting < 0.01, "a lasting trait changes at rate {lasting}");
+    for (what, truth, cohort) in [
+        ("a slow trait", 0.15, late(made(40, 6.0, one, 0.15, 5), 4.0, 1.0)),
+        ("rarer events before entry", 1.0, late(made(50, 6.0, rarer, 1.0, 3), 4.0, 0.4)),
+        ("deaths", 1.0, late(made(300, 5.0, mortal, 1.0, 5), 3.0, 1.0)),
+    ] {
+        let rate = first_rate(&cohort);
+        assert!((rate / truth).ln().abs() < 3.0_f64.ln(), "{what}: rate {rate} where {truth} is true");
     }
 }
 
