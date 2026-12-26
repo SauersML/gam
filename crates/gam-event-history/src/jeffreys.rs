@@ -19,7 +19,7 @@
 //! factor per node.
 
 use super::EventHistoryFamily;
-use crate::cohort::{CohortNodes, SubjectNodes};
+use crate::cohort::{CohortNodes, EventHistoryError, SubjectNodes};
 use faer::Side;
 use gam_custom_family::unpenalized_directions;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x};
@@ -39,9 +39,7 @@ impl EventHistoryFamily {
         let measured: Vec<usize> = self.measured_marks().collect();
         let mut columns: Vec<Array1<f64>> = Vec::new();
         for d in (0..self.marks()).filter(|d| !measured.contains(d)) {
-            let directions = unpenalized_directions(&specs[d..=d])?;
-            self.check_followed(d, &specs[d].name, &directions)?;
-            for direction in directions.columns() {
+            for direction in unpenalized_directions(&specs[d..=d])?.columns() {
                 let mut column = Array1::zeros(self.total_width());
                 column.slice_mut(s![offsets[d]..offsets[d + 1]]).assign(&direction);
                 columns.push(column);
@@ -52,29 +50,57 @@ impl EventHistoryFamily {
         Ok(self)
     }
 
-    /// Refuse a mark whose `directions`, which no penalty reaches, hold one that moves its
-    /// intensity only before people enter. That time is given and not fitted, so nothing says
+    /// Refuse a formula with a direction that no penalty reaches and that moves its mark only
+    /// where nothing is fitted: before people enter, or for an event once they are not at risk
+    /// and for a measurement where it is not read. The time before entry is given, so nothing says
     /// what the coefficient is. The audit of the design sees all of its rows and lets it pass.
-    fn check_followed(&self, d: usize, name: &str, directions: &Array2<f64>) -> Result<(), String> {
-        if directions.is_empty() || self.nodes.subjects.iter().all(|subject| subject.known.is_none()) {
+    pub(super) fn check_followed(&self, specs: &[ParameterBlockSpec]) -> Result<(), EventHistoryError> {
+        if self.nodes.subjects.iter().all(|subject| subject.known.is_none()) {
             return Ok(());
         }
-        let mut followed = self.designs[d].dot(directions);
-        for (mut row, exposure) in followed.rows_mut().into_iter().zip(self.at_nodes(|subject| subject.followed_exposures(d))) {
-            if exposure == 0.0 {
-                row.fill(0.0);
+        let failed = |reason: String| EventHistoryError::NumericalFailure { reason };
+        let measured: Vec<usize> = self.measured_marks().collect();
+        for (d, spec) in specs[..self.marks()].iter().enumerate() {
+            let directions = unpenalized_directions(&specs[d..=d]).map_err(failed)?;
+            if directions.is_empty() {
+                continue;
             }
-        }
-        let (values, _) = followed.t().dot(&followed).eigh(Side::Lower).map_err(|error| error.to_string())?;
-        let largest = values.iter().copied().fold(0.0, f64::max);
-        if largest == 0.0 {
-            return Err(format!("mark {name:?}: nobody is at risk of it after entry, so its rate cannot be fitted"));
-        }
-        // The rule by which the design's own rank is read.
-        if values.iter().any(|&value| value <= 100.0 * values.len() as f64 * f64::EPSILON * largest) {
-            return Err(format!(
-                "mark {name:?}: nothing after entry tells the unpenalized terms of its formula apart, so their coefficients cannot be fitted; a covariate that changes only before or at entry does this: remove its term or give it a penalty"
-            ));
+            let is_measured = measured.contains(&d);
+            let fitted = self.at_nodes(|subject| {
+                if is_measured {
+                    let read = |readings: &Vec<(usize, f64)>| f64::from(readings.iter().any(|&(mark, _)| mark == d));
+                    subject.readings.iter().map(read).collect()
+                } else {
+                    subject.followed_exposures(d)
+                }
+            });
+            let mut moved = self.designs[d].dot(&directions);
+            for (mut row, &fitted) in moved.rows_mut().into_iter().zip(&fitted) {
+                if fitted == 0.0 {
+                    row.fill(0.0);
+                }
+            }
+            let (values, _) = moved.t().dot(&moved).eigh(Side::Lower).map_err(|error| failed(error.to_string()))?;
+            let largest = values.iter().copied().fold(0.0, f64::max);
+            let name = &spec.name;
+            if largest == 0.0 && !is_measured {
+                return Err(EventHistoryError::InvalidData {
+                    reason: format!("mark {name:?}: nobody is at risk of it after entry, so its rate cannot be fitted"),
+                });
+            }
+            // The rule by which the design's own rank is read.
+            if values.iter().any(|&value| value <= 100.0 * values.len() as f64 * f64::EPSILON * largest) {
+                let (when, others) = if is_measured {
+                    ("where it is read", "")
+                } else {
+                    ("while people are followed and at risk", ", or if everybody with one of its values had the event before")
+                };
+                return Err(EventHistoryError::InvalidInput {
+                    reason: format!(
+                        "mark {name:?}: nothing {when} tells the unpenalized terms of its formula apart, so their coefficients cannot be fitted; that happens if a covariate differs only before entry{others}: remove its term or give it a penalty"
+                    ),
+                });
+            }
         }
         Ok(())
     }

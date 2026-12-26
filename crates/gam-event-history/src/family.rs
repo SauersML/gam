@@ -11,7 +11,7 @@ use super::cohort::{
     design_rows, expand_nodes,
 };
 use super::covariance::{
-    DirectionEvidence, DirectionProfile, NewAtom, SubjectResiduals, best_new_atom,
+    DirectionEvidence, DirectionProfile, NewAtom, RidgeProfile, SubjectResiduals, best_new_atom,
     empirical_bayes_ridge,
 };
 use super::marginal::{
@@ -1811,8 +1811,8 @@ pub struct RankStep {
     /// proposed rate, after its quadrature-resolution check.
     pub score_eigenvalue: f64,
     /// `μ² / (4J)` of the top direction: its second-order evidence gain in
-    /// nats, the matched-filter statistic the rate maximises. It is read over people's whole
-    /// complete records.
+    /// nats, the matched-filter statistic the rate maximises. Where the likelihood then
+    /// took a static factor over that rate, it is still the statistic's maximum.
     pub standardised_gain: f64,
     /// Proposed rate in the data's time unit; zero denotes a static factor.
     pub proposed_rate: f64,
@@ -2352,6 +2352,7 @@ pub(crate) fn fit_at_rank(
             start.map_or_else(Vec::new, RankStart::held_rates),
             spec.quadrature_tolerance,
         )?;
+        family.check_followed(&specs)?;
         let family = family.with_reference(reference).with_prior(&specs)
             .map_err(|reason| EventHistoryError::NumericalFailure { reason })?;
         preflight(order, EvaluationSize::of(&family))?;
@@ -2828,7 +2829,7 @@ fn proposal_start_shift(
 }
 
 /// What the incumbent's setting makes of a proposed atom.
-enum Proposal {
+pub(crate) enum Proposal {
     /// The atom with its direction, prior and start loading.
     Resolved(NewAtom),
     /// An integral the proposal reads is not resolved at this setting, for
@@ -2839,42 +2840,51 @@ enum Proposal {
     Unbounded(String),
 }
 
-/// The atom `best_new_atom` proposes, completed at the incumbent's setting: its
-/// direction from the added-factor curvature, its prior from the directional
-/// profiles, and its start loading.
-///
-/// The start seeds the joint fit, whose own certificate resolves its
-/// coefficients, so what this has to resolve is whether the evidence takes the
-/// atom. It is unresolved when no Gauss-Hermite rung remains to check that, or
-/// when the next rung's log-likelihood at the loading the decision turns on would
-/// change it. Two orders can also agree on the verdict while the likelihood of one
-/// of them means nothing, so where the atom is accepted neither the next order nor
-/// a mesh rung of curvature error ([`proposal_start_shift`]) may move the start by
-/// more than `tolerance` posterior sd: on a mesh too coarse for the atom's rate
-/// the joint fit has no interior mode to find (#2627).
-fn propose_atom(
-    fit: &EventHistoryFit,
-    cohort: &EventHistoryCohort,
-    spec: &EventHistorySpec,
-    mut atom: NewAtom,
-    tolerance: f64,
-    reference_refinement: usize,
-) -> Result<Proposal, EventHistoryError> {
+/// An atom at one rate with the profiles of its loadings.
+struct ProfiledAtom {
+    /// Its eigenvalue and direction are those of the added-factor curvature.
+    atom: NewAtom,
+    probe: ProfileSampler,
+    values: Array1<f64>,
+    vectors: Array2<f64>,
+    profiles: Vec<DirectionProfile>,
+    refined: RidgeProfile,
+    /// The limit the evidence rises to for ever as the prior widens, where it does.
+    limit: Option<f64>,
+}
+
+impl ProfiledAtom {
+    /// The most evidence a prior of the loadings buys this atom, in nats.
+    fn evidence(&self) -> f64 {
+        self.limit.unwrap_or(self.refined.gain)
+    }
+}
+
+/// The eigenvalues and eigenvectors of the [`loading_curvature`].
+fn curvature_modes(
+    family: &EventHistoryFamily,
+    states: &[ParameterBlockState],
+) -> Result<(Array1<f64>, Array2<f64>), EventHistoryError> {
+    // The Louis sweep writes each mirrored pair from one number.
+    let mirrored = gam_linalg::roundoff::SymmetricAssembly::Mirrored;
+    super::covariance::eigenmodes(&loading_curvature(family, states)?, mirrored)
+}
+
+/// The prior of the loadings that the product of `profiles` selects, and its evidence.
+fn profile_evidence(profiles: &[DirectionProfile], resolution: f64) -> Result<RidgeProfile, EventHistoryError> {
+    let sampled: Vec<_> = profiles.iter().cloned().map(DirectionEvidence::Sampled).collect();
+    empirical_bayes_ridge(&sampled, resolution)
+}
+
+/// Sample `atom`'s loadings along the eigenvectors of the added-factor curvature, and find the
+/// prior that its likelihood there selects. A sample that this setting can't integrate leaves the
+/// proposal unresolved.
+fn profile_atom(fit: &EventHistoryFit, mut atom: NewAtom) -> Result<Result<ProfiledAtom, Proposal>, EventHistoryError> {
     let marks = fit.marks();
     let rank = fit.rank();
     let order = fit.family.gh.order;
-    if !certifiable(order, EvaluationSize::grown(&fit.family)) {
-        return Ok(Proposal::Unresolved(
-            DecisionIntegral::DirectionalProfile,
-            Rung::GaussHermite,
-            format!("no Gauss-Hermite rung above order {order} checks the added factor's likelihood"),
-        ));
-    }
     let probe = ProfileSampler::new(fit, atom.log_rate, order)?;
-    // The Louis sweep writes each mirrored pair from one number.
-    let mirrored = gam_linalg::roundoff::SymmetricAssembly::Mirrored;
-    let (values, vectors) =
-        super::covariance::eigenmodes(&loading_curvature(&probe.family, &probe.states)?, mirrored)?;
+    let (values, vectors) = curvature_modes(&probe.family, &probe.states)?;
     log::debug!(
         "[event-history] rank {rank} → {}: added-factor curvature {values:.4e} at Gauss-Hermite order {order}",
         rank + 1
@@ -2894,26 +2904,22 @@ fn propose_atom(
         let scale = (atom.ridge.mode_scale.powi(2) + 1.0 / (1.0 + values[d].abs())).sqrt();
         let mut profile = DirectionProfile::at_origin();
         if let Err(error) = probe.extend(&mut profile, vectors.column(d), scale / 4.0, 1.0 / (scale * scale)) {
-            return unresolved_sample(error);
+            return unresolved_sample(error).map(Err);
         }
         profiles.push(profile);
     }
     let resolution = fit.family.criterion_resolution();
-    let evidence = |profiles: &[DirectionProfile]| {
-        let sampled: Vec<_> = profiles.iter().cloned().map(DirectionEvidence::Sampled).collect();
-        empirical_bayes_ridge(&sampled, resolution)
-    };
     // Which directions' likelihood was level, to what the cohort can tell, from one resolved tail
     // to the next.
     let mut level = vec![false; marks];
-    let refined = loop {
-        let refined = evidence(&profiles)?;
+    let (refined, limit) = loop {
+        let refined = profile_evidence(&profiles, resolution)?;
         let lambda = refined.log_lambda.exp();
         let unresolved: Vec<usize> = (0..marks)
             .filter(|&d| lambda.is_finite() && profiles[d].tail_depth(lambda) < resolved_profile_depth())
             .collect();
         if unresolved.is_empty() {
-            break refined;
+            break (refined, None);
         }
         // Given what is known at entry, the likelihood can rise with the loadings to a finite
         // limit: each person's rate is then read off their own history. Once every direction is
@@ -2921,37 +2927,108 @@ fn propose_atom(
         // still under the limit it rises towards it for ever, and no finite prior is best.
         let limit: f64 = profiles.iter().map(DirectionProfile::end).sum();
         if level.iter().all(|&level| level) && refined.gain < limit {
-            let next_order = 2 * order - 1;
-            let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
-            let mut next_limit = 0.0;
-            for (d, profile) in profiles.iter().enumerate() {
-                match next_probe.gain(vectors.column(d), profile.points[profile.points.len() - 1]) {
-                    Ok((value, _)) => next_limit += value,
-                    Err(error) => return unresolved_sample(error),
-                }
-            }
-            if (next_limit - limit).abs() > resolution {
-                return Ok(Proposal::Unresolved(
-                    DecisionIntegral::DirectionalProfile,
-                    Rung::GaussHermite,
-                    format!(
-                        "Gauss-Hermite order {next_order} moves the likelihood's limit in the added factor's loadings by {:.3e} nats",
-                        next_limit - limit
-                    ),
-                ));
-            }
-            return Ok(Proposal::Unbounded(format!(
-                "the likelihood rises with the added factor's loadings to a limit {limit:.3} nats above the current rank, so no finite prior of them is best: the people followed don't bound how much they differ, as where everybody with an event after entry had one in their known history"
-            )));
+            break (refined, Some(limit));
         }
         for d in unresolved {
             let before = profiles[d].end();
             if let Err(error) = probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda) {
-                return unresolved_sample(error);
+                return unresolved_sample(error).map(Err);
             }
             level[d] = (profiles[d].end() - before).abs() <= resolution;
         }
     };
+    Ok(Ok(ProfiledAtom { atom, probe, values, vectors, profiles, refined, limit }))
+}
+
+/// The atom `best_new_atom` proposes, completed at the incumbent's setting: its
+/// direction from the added-factor curvature, its prior from the directional
+/// profiles, and its start loading.
+///
+/// Given a known history, the information of the statistic behind the proposal holds the square
+/// of what each person's own scores pull. A lasting factor makes those far larger than chance
+/// does, so the statistic can pass over that very factor for a faster one. Where it proposes a
+/// rate that moves and something is known, a static atom is therefore profiled too, and the one
+/// with more evidence at its own best prior is completed.
+///
+/// The start seeds the joint fit, whose own certificate resolves its
+/// coefficients, so what this has to resolve is whether the evidence takes the
+/// atom. It is unresolved when no Gauss-Hermite rung remains to check that, or
+/// when the next rung's log-likelihood at the loading the decision turns on would
+/// change it. Two orders can also agree on the verdict while the likelihood of one
+/// of them means nothing, so where the atom is accepted neither the next order nor
+/// a mesh rung of curvature error ([`proposal_start_shift`]) may move the start by
+/// more than `tolerance` posterior sd: on a mesh too coarse for the atom's rate
+/// the joint fit has no interior mode to find (#2627).
+pub(crate) fn propose_atom(
+    fit: &EventHistoryFit,
+    cohort: &EventHistoryCohort,
+    spec: &EventHistorySpec,
+    proposal: NewAtom,
+    tolerance: f64,
+    reference_refinement: usize,
+) -> Result<Proposal, EventHistoryError> {
+    let rank = fit.rank();
+    let order = fit.family.gh.order;
+    if !certifiable(order, EvaluationSize::grown(&fit.family)) {
+        return Ok(Proposal::Unresolved(
+            DecisionIntegral::DirectionalProfile,
+            Rung::GaussHermite,
+            format!("no Gauss-Hermite rung above order {order} checks the added factor's likelihood"),
+        ));
+    }
+    let known = fit.nodes.subjects.iter().any(|subject| subject.known.is_some());
+    let lasting = (known && !proposal.at_lower_limit).then(|| NewAtom {
+        log_rate: f64::NEG_INFINITY,
+        at_lower_limit: true,
+        at_upper_limit: false,
+        ..proposal.clone()
+    });
+    let mut chosen = match profile_atom(fit, proposal)? {
+        Ok(profiled) => profiled,
+        Err(unresolved) => return Ok(unresolved),
+    };
+    if let Some(lasting) = lasting {
+        let lasting = match profile_atom(fit, lasting)? {
+            Ok(profiled) => profiled,
+            Err(unresolved) => return Ok(unresolved),
+        };
+        log::debug!(
+            "[event-history] rank {rank} → {}: evidence {:.3} nats at log-rate {:.3} against {:.3} for a static factor",
+            rank + 1,
+            chosen.evidence(),
+            chosen.atom.log_rate,
+            lasting.evidence()
+        );
+        if lasting.evidence() >= chosen.evidence() {
+            chosen = lasting;
+        }
+    }
+    let ProfiledAtom { mut atom, probe, values, vectors, profiles, refined, limit } = chosen;
+    let resolution = fit.family.criterion_resolution();
+    if let Some(limit) = limit {
+        let next_order = 2 * order - 1;
+        let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
+        let mut next_limit = 0.0;
+        for (d, profile) in profiles.iter().enumerate() {
+            match next_probe.gain(vectors.column(d), profile.points[profile.points.len() - 1]) {
+                Ok((value, _)) => next_limit += value,
+                Err(error) => return unresolved_sample(error),
+            }
+        }
+        if (next_limit - limit).abs() > resolution {
+            return Ok(Proposal::Unresolved(
+                DecisionIntegral::DirectionalProfile,
+                Rung::GaussHermite,
+                format!(
+                    "Gauss-Hermite order {next_order} moves the likelihood's limit in the added factor's loadings by {:.3e} nats",
+                    next_limit - limit
+                ),
+            ));
+        }
+        return Ok(Proposal::Unbounded(format!(
+            "the likelihood rises with the added factor's loadings to a limit {limit:.3} nats above the current rank, so no finite prior of them is best: the people followed don't bound how much they differ, as where everybody with an event after entry had one in their known history"
+        )));
+    }
     let lambda = refined.log_lambda.exp();
     // A profile is a likelihood integral, and far from zero loading it reads
     // posteriors the curvature at zero never saw. The next rung is read at the
@@ -2976,7 +3053,7 @@ fn propose_atom(
             };
         let mut corrected = profiles.clone();
         corrected[0] = profiles[0].corrected(turning, next_value - value, next_slope - slope);
-        let next = evidence(&corrected)?;
+        let next = profile_evidence(&corrected, resolution)?;
         log::debug!(
             "[event-history] rank {rank} → {}: {} samples along the directions; Gauss-Hermite order {next_order} moves the log-likelihood by {:.3e} nats at loading {turning:.4}, the evidence from {:.3} to {:.3} nats and the start from {:.4} to {:.4}",
             rank + 1,
@@ -3039,7 +3116,7 @@ fn propose_atom(
             reference_refinement,
         )?;
         let (mesh_values, mesh_vectors) =
-            super::covariance::eigenmodes(&loading_curvature(&mesh_probe, &states)?, mirrored)?;
+            curvature_modes(&mesh_probe, &states)?;
         let mesh_shift = proposal_start_shift(
             (&values, &vectors),
             (&mesh_values, &mesh_vectors),
@@ -3257,18 +3334,10 @@ fn fit_event_history_on_grid(
     loop {
         let rank = fit.rank();
         let pin = Some((fit.quadrature.gauss_hermite_order, fit.quadrature.mesh_refinement));
-        let mut residuals = fit
+        let residuals = fit
             .family
             .residuals(&fit.fit.block_states)
             .map_err(|reason| EventHistoryError::Fit { reason })?;
-        // They propose the rate alone, and a complete record tells it as the follow-up does. Given
-        // the record, the statistic's information grows with the square of each person's own
-        // scores in it, which a lasting factor makes the largest: it would pass over that factor
-        // for a fast one.
-        for (residuals, subject) in residuals.iter_mut().zip(&cohort.subjects) {
-            let before_the_record = residuals.times.partition_point(|&time| time <= subject.opens());
-            residuals.known = residuals.known.min(before_the_record);
-        }
         let resolution = fit.family.criterion_resolution();
         let Some(proposal) =
             best_new_atom(&residuals, marks, time_scale, fit.family.rate_band(), resolution)?
@@ -3433,7 +3502,7 @@ fn typed_failure(family: &EventHistoryFamily, reason: String) -> EventHistoryErr
 /// ladder from mesh refinement `from_refinement` up, with the certified setting
 /// and the ladder's wall time logged. `admitted` is as [`fit_at_rank`] reads
 /// it.
-fn certified_rank(
+pub(crate) fn certified_rank(
     cohort: &EventHistoryCohort,
     spec: &EventHistorySpec,
     atoms: usize,
@@ -3481,7 +3550,7 @@ fn rung_cost(
 
 /// The ladder a rank decision the incumbent's setting cannot resolve climbs.
 #[derive(Clone, Copy, Debug)]
-enum Rung {
+pub(crate) enum Rung {
     /// The Gauss-Hermite order, `2·order − 1`.
     GaussHermite,
     /// The time mesh, one refinement.

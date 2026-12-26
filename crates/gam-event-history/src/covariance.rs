@@ -96,8 +96,7 @@ pub fn effective_rank(covariance: &Array2<f64>) -> f64 {
 /// One subject's residual scores at the current fit.
 pub(crate) struct SubjectResiduals {
     pub times: Vec<f64>,
-    /// How many of the first times hold what the statistics are given: what was known at entry,
-    /// or, for a rate's proposal, only what precedes a complete record. The law of the others is
+    /// How many of the first times hold what was known at entry. The law of the follow-up is
     /// given their scores, which are numbers and not draws.
     pub known: usize,
     /// `s̄_{nd}`, index `n * marks + d`.

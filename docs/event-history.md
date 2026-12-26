@@ -79,8 +79,8 @@ sooner or later that puts the risk too high.
 It is one time for all kinds of events, at or before `entry`. A repeated event counts if it
 came after that time and not at it, so don't set it to the date of somebody's first event.
 A person's covariates have to start by then too. A term without a penalty
-needs a covariate that still differs after entry: where only the time before it does, the fit
-refuses the term. If records go back far beyond anybody's follow-up, the rates of those years
+needs a covariate that still differs where its kind of event is fitted, after entry: where it
+differs only before, the fit refuses the term. If records go back far beyond anybody's follow-up, the rates of those years
 are extrapolated from the years that the fit does see. `forecast_history` takes the same
 `history_start`.
 

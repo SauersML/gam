@@ -4,7 +4,9 @@
 use super::derivatives::TwoMarks;
 use super::forecasts::{LOADINGS, Spectral, assert_atom_covered, moving_reference, with_one_atom};
 use super::*;
-use crate::covariance::{SubjectResiduals, covariance_score, direction_information};
+use crate::Reading;
+use crate::covariance::{SubjectResiduals, best_new_atom, covariance_score, direction_information};
+use crate::family::{Proposal, Rung, certified_rank, propose_atom};
 
 /// The times of the recurrent mark's events before [`late`]'s entry at 3.
 const EARLIER: [f64; 3] = [1.0, 2.2, 2.9];
@@ -447,17 +449,53 @@ fn a_trait_whose_strength_nothing_bounds_ends_the_search_4635() {
     assert_eq!(bounded.rank(), 1, "{:?}", bounded.rank_path);
 }
 
-/// A lasting trait behind two marks is proposed as one to people who come in late, though the
-/// scores in their known record are far larger than chance makes them.
-#[test]
-fn a_lasting_trait_is_found_as_one_among_late_entrants_4635() {
-    let marks: &[(f64, &[f64], MarkKind)] = &[(-0.7, &[1.0], MarkKind::Recurrent), (-1.0, &[0.8], MarkKind::Recurrent)];
-    let (mut cohort, _) = Simulation { people: 200, follow_up: 4.0, marks, slope: 0.0, rates: &[0.0], seed: 4635 }.run();
-    for subject in &mut cohort.subjects {
-        (subject.entry, subject.history_start) = (2.0, Some(0.0));
+/// The log-rate of the first trait proposed to `cohort`, where the evidence takes one.
+fn proposed_log_rate(cohort: &EventHistoryCohort) -> Option<f64> {
+    let spec = spec(intercept(), 9);
+    let mut refinement = 0;
+    loop {
+        let fit = certified_rank(cohort, &spec, 0, None, None, refinement, 0).expect("a fit without traits");
+        let residuals = fit.family.residuals(&fit.fit.block_states).expect("residuals");
+        let resolution = fit.family.criterion_resolution();
+        let atom = best_new_atom(&residuals, fit.marks(), cohort.time_scale(), fit.family.rate_band(), resolution);
+        let atom = atom.expect("a rate").expect("a proposal");
+        match propose_atom(&fit, cohort, &spec, atom, spec.quadrature_tolerance, 0).expect("a proposal") {
+            Proposal::Resolved(atom) => return atom.ridge.accepted.then_some(atom.log_rate),
+            Proposal::Unresolved(_, Rung::Mesh, _) => refinement += 1,
+            Proposal::Unresolved(_, Rung::GaussHermite, reason) | Proposal::Unbounded(reason) => panic!("{reason}"),
+        }
     }
-    let fit = Fitted::new(cohort, &spec(intercept(), 9)).fit;
-    assert_eq!((fit.rank(), fit.rank_path[0].proposed_rate), (1, 0.0), "{:?}", fit.rank_path);
+}
+
+/// Late entrants get a lasting trait where there is one, though the scores in their known record
+/// are far larger than chance makes them, and one that moves where theirs does. That holds where
+/// events were rarer before entry than the rates of the follow-up say, and where death is a mark
+/// that nobody in the cohort can have met before entry. Both leave the scores of the known record
+/// with a level of their own, which is not a lasting trait.
+#[test]
+fn late_entrants_get_a_lasting_or_a_moving_trait_as_theirs_is_4635() {
+    let late = |cohort: EventHistoryCohort, entry: f64, kept: f64| {
+        let mut rng = Rng(4635);
+        let mut subjects: Vec<SubjectHistory> = cohort.subjects.into_iter().filter(|subject| subject.exit > entry).collect();
+        for subject in &mut subjects {
+            (subject.entry, subject.history_start) = (entry, Some(0.0));
+            subject.events.retain(|event| event.time > entry || rng.uniform() < kept);
+        }
+        EventHistoryCohort { subjects, ..cohort }
+    };
+    let made = |people: usize, follow_up: f64, marks: &[(f64, &[f64], MarkKind)], rate: f64, seed: u64| {
+        Simulation { people, follow_up, marks, slope: 0.0, rates: &[rate], seed }.run().0
+    };
+    let two: &[(f64, &[f64], MarkKind)] = &[(-0.7, &[1.0], MarkKind::Recurrent), (-1.0, &[0.8], MarkKind::Recurrent)];
+    let lasting = late(made(200, 4.0, two, 0.0, 2), 2.0, 1.0);
+    assert_eq!(proposed_log_rate(&lasting), Some(f64::NEG_INFINITY));
+    let rarer = late(made(80, 6.0, &[(-0.4, &[0.9], MarkKind::Recurrent)], 1.0, 2), 4.0, 0.4);
+    let mortal: &[(f64, &[f64], MarkKind)] = &[(-0.4, &[0.9], MarkKind::Recurrent), (-0.5, &[0.0], MarkKind::Terminal)];
+    let mortal = late(made(500, 5.0, mortal, 1.0, 2), 3.0, 1.0);
+    for (what, cohort) in [("rarer events before entry", &rarer), ("deaths", &mortal)] {
+        let log_rate = proposed_log_rate(cohort);
+        assert!(log_rate.is_some_and(f64::is_finite), "{what}: {log_rate:?}");
+    }
 }
 
 /// A coefficient that only the time before entry could tell is refused: that time is given and
@@ -476,14 +514,29 @@ fn a_term_that_differs_only_before_entry_is_refused_4635() {
     let fit = |mut cohort: EventHistoryCohort| {
         fit_event_history_formulas(&mut cohort, &["linear(x, double_penalty=false)"], BlockwiseFitOptions::default(), None)
     };
-    let error = fit(cohort(1.0)).err().expect("a refusal").to_string();
-    assert!(error.contains("nothing after entry tells"), "{error}");
+    let untold = "tells the unpenalized terms of its formula apart";
+    let refusal = |cohort: EventHistoryCohort| fit(cohort).err().expect("a refusal");
+    let refused = refusal(cohort(1.0));
+    assert!(matches!(&refused, EventHistoryError::InvalidInput { reason } if reason.contains(untold)), "{refused}");
+    // A measurement is fitted where it is read, and its terms are told apart by nothing else.
+    let mut measured = cohort(1.0);
+    measured.mark_kinds[0] = MarkKind::Measured;
+    for (i, subject) in measured.subjects.iter_mut().enumerate() {
+        subject.events.clear();
+        subject.readings = [2.5, 3.5].map(|time| Reading { time, mark: 0, value: time + (i % 5) as f64 }).to_vec();
+    }
+    measured.mark_names.push("m1".to_string());
+    measured.mark_kinds.push(MarkKind::Once);
+    measured.subjects.iter_mut().step_by(3).for_each(|subject| subject.events = vec![Event { time: 1.5, mark: 1 }]);
+    measured.subjects[1].events = vec![Event { time: 3.0, mark: 1 }];
+    let refused = refusal(measured);
+    assert!(matches!(&refused, EventHistoryError::InvalidInput { reason } if reason.contains(untold) && reason.contains("read")), "{refused}");
     assert!(fit(cohort(3.0)).is_ok(), "a covariate that changes after entry was refused");
     let mut nobody = cohort(3.0);
     nobody.mark_kinds[0] = MarkKind::Once;
     nobody.subjects.iter_mut().for_each(|subject| subject.events.truncate(1));
-    let error = fit(nobody).err().expect("a refusal").to_string();
-    assert!(error.contains("nobody is at risk"), "{error}");
+    let refused = refusal(nobody);
+    assert!(matches!(&refused, EventHistoryError::InvalidData { reason } if reason.contains("nobody is at risk")), "{refused}");
 }
 
 /// What `history_start` may be, and what a person's nodes are then read at.
