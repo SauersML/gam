@@ -257,6 +257,54 @@ fn the_rounding_of_the_covariance_score_is_bounded_4636() {
     }
 }
 
+/// Two marks read together whose scores nearly cancel along `(3, 4)`, where all that is left over
+/// lies: `S = [[16 + δ, −12], [−12, 9 + δ]]` leaves `κ = δ` of terms of size ten, and the rounding of
+/// `J` is relative to those. The score and its derivatives stay within the rounding charged to them, which
+/// grows as `1/δ` and no faster (gam#4636).
+#[test]
+fn the_rounding_of_a_cancelling_information_is_charged_4636() {
+    let times = [0.0, 0.4, 1.1, 1.5, 2.6];
+    let left = [0.5, 0.75, -0.25, 1.0, 0.5];
+    for exponent in 2..=40 {
+        // Both variances hold it exactly.
+        let delta = (16.0 + 1.3 * 0.5_f64.powi(exponent)) - 16.0;
+        let cohort = [SubjectResiduals {
+            times: times.to_vec(),
+            scores: left.iter().flat_map(|s| [3.0 * s, 4.0 * s]).collect(),
+            curvatures: [16.0 + delta, 9.0 + delta].repeat(5),
+            fourth_cumulants: vec![0.0; 10],
+            pairs: (0..5).map(|node| (node, 0, 1, -12.0)).collect(),
+        }];
+        for rho in [-1.0_f64, 0.0, 1.0] {
+            // `Σ_{n,m} x_n x_m e^{−r|Δ|}` and its two derivatives in `ln r`.
+            let sums = |x: &[f64; 5], rate: f64| {
+                let mut sums = [0.0; 3];
+                for (t, x_n) in times.iter().zip(x) {
+                    for (u, x_m) in times.iter().zip(x) {
+                        let far = rate * (t - u).abs();
+                        let kernel = x_n * x_m * (-far).exp();
+                        sums = [sums[0] + kernel, sums[1] - far * kernel, sums[2] + (far * far - far) * kernel];
+                    }
+                }
+                sums
+            };
+            let [own, own1, own2] = sums(&left, rho.exp()).map(|sum| 25.0 * sum);
+            let top = own - 5.0 * delta;
+            let [j, j1, j2] = sums(&[1.0; 5], 2.0 * rho.exp());
+            let score = top / (delta * j.sqrt());
+            let slope = own1 / top - 0.5 * j1 / j;
+            let bend = own2 / top - (own1 / top).powi(2) - 0.5 * (j2 / j - (j1 / j).powi(2));
+            let exact = [score, score * slope, score * (slope * slope + bend)];
+            let point = GainPoint::at(&cohort, 2, rho, 1.0).expect("the score at a rate");
+            for ((found, exact), band) in point.score.iter().zip(exact).zip(point.bands) {
+                let moved = (found - exact).abs();
+                assert!(moved <= band, "2^-{exponent} at {rho}: {moved:e} against {band:e} of {exact:e}");
+                assert!(band <= 1e-12 / delta * score, "2^-{exponent} at {rho}: {band:e} of {score:e}");
+            }
+        }
+    }
+}
+
 /// Counting everybody thirty times multiplies the gain and moves no rate: the search is as sharp in
 /// a large cohort as in a small one.
 #[test]

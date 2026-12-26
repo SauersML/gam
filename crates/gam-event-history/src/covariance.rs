@@ -107,14 +107,42 @@ pub(crate) struct SubjectResiduals {
 }
 
 impl SubjectResiduals {
-    /// `vᵀ S_n w` at every node, for the covariance `S_n` of its scores.
-    fn forms(&self, v: &[f64], w: &[f64]) -> Vec<f64> {
-        let own = |c: &[f64]| c.iter().zip(v).zip(w).map(|((c, v), w)| v * w * c).sum::<f64>();
+    /// `vᵀ S_n w` at every node, for the covariance `S_n` of its scores, as the sum of the `part` of
+    /// each of its terms.
+    fn forms(&self, v: &[f64], w: &[f64], part: fn(f64) -> f64) -> Vec<f64> {
+        let own = |c: &[f64]| c.iter().zip(v).zip(w).map(|((c, v), w)| part(v * w * c)).sum::<f64>();
         let mut forms: Vec<f64> = self.curvatures.chunks_exact(v.len()).map(own).collect();
         for &(node, d, e, covariance) in &self.pairs {
-            forms[node] += covariance * (v[d] * w[e] + v[e] * w[d]);
+            forms[node] += part(covariance * v[d] * w[e]) + part(covariance * v[e] * w[d]);
         }
         forms
+    }
+
+    /// `κ = vᵀSv`, `κ′ = 2 vᵀSv′` and `κ″ = 2 (v′ᵀSv′ + vᵀSv″)` at every node.
+    fn direction_forms(&self, v: &[f64], [v1, v2]: [&[f64]; 2], part: fn(f64) -> f64) -> [Vec<f64>; 3] {
+        let twice = |forms: Vec<f64>| forms.iter().map(|form| 2.0 * form).collect::<Vec<f64>>();
+        let bent = self.forms(v1, v1, part).iter().zip(self.forms(v, v2, part)).map(|(a, b)| a + b).collect();
+        [self.forms(v, v, part), twice(self.forms(v, v1, part)), twice(bent)]
+    }
+
+    /// The terms of the diagonal of `J` and of its two derivatives, each as the sum of its `part`s.
+    fn direction_diagonal(&self, v: &[f64], [v1, v2]: [&[f64]; 2], part: fn(f64) -> f64) -> [f64; 3] {
+        let mut diagonal = [0.0; 3];
+        for cumulants in self.fourth_cumulants.chunks_exact(v.len()) {
+            for (d, k) in cumulants.iter().enumerate() {
+                diagonal[0] += part(0.5 * k * v[d].powi(4));
+                diagonal[1] += part(2.0 * v[d].powi(3) * v1[d] * k);
+                diagonal[2] += part(6.0 * (v[d] * v1[d]).powi(2) * k) + part(2.0 * v[d].powi(3) * v2[d] * k);
+            }
+        }
+        diagonal
+    }
+
+    /// The relative rounding of a sum over the subject's nodes and marks, in a cohort added up in
+    /// `halvings` steps, whose terms are of one sign: at most eight operations a node in the kernel's
+    /// recursion, those over the nodes and marks, and the halvings.
+    fn growth(&self, halvings: usize) -> f64 {
+        accumulation_growth(8 * self.times.len() + self.scores.len() + self.pairs.len() + halvings)
     }
 }
 
@@ -275,35 +303,71 @@ pub(crate) fn direction_information(
     v_slopes: Option<[&[f64]; 2]>,
 ) -> [f64; 3] {
     let sums = over_subjects(subjects, 3, &|subject: &SubjectResiduals| {
-        let mut information = vec![0.0; 3];
-        let kappa = subject.forms(v, v);
-        let sums = kernel_sums(&subject.times, &kappa, 1, 2.0 * rate);
-        information[0] += dot(&kappa, &sums[0]);
-        for cumulants in subject.fourth_cumulants.chunks_exact(marks) {
-            information[0] += 0.5 * cumulants.iter().zip(v).map(|(k, v)| k * v.powi(4)).sum::<f64>();
-        }
-        let Some([v1, v2]) = v_slopes else { return information };
-        // `κ = vᵀSv` has `κ′ = 2 vᵀSv′` and `κ″ = 2 (v′ᵀSv′ + vᵀSv″)`. The kernel
-        // `e^{−2r|Δ|}` has the derivatives `−2r|Δ|` and `4r²Δ² − 2r|Δ|` times itself. The
-        // diagonal is independent of the rate, so it moves only through `v`.
-        let kappa1: Vec<f64> = subject.forms(v, v1).iter().map(|form| 2.0 * form).collect();
-        let kappa2: Vec<f64> =
-            subject.forms(v1, v1).iter().zip(subject.forms(v, v2)).map(|(a, b)| 2.0 * (a + b)).collect();
-        let steepened = kernel_sums(&subject.times, &kappa1, 1, 2.0 * rate);
-        information[1] += 2.0 * dot(&kappa1, &sums[0]) - 2.0 * rate * dot(&kappa, &sums[1]);
-        information[2] += 2.0 * dot(&kappa2, &sums[0]) + 2.0 * dot(&kappa1, &steepened[0])
-            - 8.0 * rate * dot(&kappa1, &sums[1])
-            - 2.0 * rate * dot(&kappa, &sums[1])
-            + 4.0 * rate * rate * dot(&kappa, &sums[2]);
-        for cumulants in subject.fourth_cumulants.chunks_exact(marks) {
-            for (d, k) in cumulants.iter().enumerate() {
-                information[1] += 2.0 * v[d].powi(3) * v1[d] * k;
-                information[2] += (6.0 * (v[d] * v1[d]).powi(2) + 2.0 * v[d].powi(3) * v2[d]) * k;
+        let still = vec![0.0; marks];
+        let slopes = v_slopes.unwrap_or([&still, &still]);
+        // The diagonal is independent of the rate, so it moves only through `v`.
+        let diagonal = subject.direction_diagonal(v, slopes, |term| term);
+        let smooth = match v_slopes {
+            None => {
+                let kappa = subject.forms(v, v, |term| term);
+                [dot(&kappa, &kernel_sums(&subject.times, &kappa, 1, 2.0 * rate)[0]), 0.0, 0.0]
             }
-        }
-        information
+            Some(slopes) => {
+                smooth_information(&subject.times, &subject.direction_forms(v, slopes, |term| term), rate, -2.0 * rate)
+            }
+        };
+        smooth.iter().zip(diagonal).map(|(smooth, own)| smooth + own).collect()
     });
     [sums[0], sums[1], sums[2]]
+}
+
+/// `Σ_{n,m} e^{−2r|t_n−t_m|} κ_n κ_m` and its two derivatives in the log-rate, for `κ` and its own. The
+/// kernel has the derivatives `−2r|Δ|` and `4r²Δ² − 2r|Δ|` times itself, and `turn` is `−2r`: with
+/// `2r` in its place, and forms that are not negative, no term cancels another.
+fn smooth_information(times: &[f64], [kappa, kappa1, kappa2]: &[Vec<f64>; 3], rate: f64, turn: f64) -> [f64; 3] {
+    let sums = kernel_sums(times, kappa, 1, 2.0 * rate);
+    let steepened = kernel_sums(times, kappa1, 1, 2.0 * rate);
+    [
+        dot(kappa, &sums[0]),
+        2.0 * dot(kappa1, &sums[0]) + turn * dot(kappa, &sums[1]),
+        2.0 * dot(kappa2, &sums[0])
+            + 2.0 * dot(kappa1, &steepened[0])
+            + 4.0 * turn * dot(kappa1, &sums[1])
+            + turn * dot(kappa, &sums[1])
+            + turn * turn * dot(kappa, &sums[2]),
+    ]
+}
+
+/// The rounding of [`direction_information`] and of its two derivatives, for the direction as given.
+///
+/// Along a direction in which the scores of marks read together nearly cancel, `κ` is a small
+/// remainder of large terms, and its rounding is relative to those. `J` is quadratic in `κ`, so that
+/// rounding enters once and not squared: as the difference of `J` for the sizes of the forms with and
+/// without it.
+fn information_rounding(
+    subjects: &[SubjectResiduals],
+    rate: f64,
+    v: &[f64],
+    slopes: [&[f64]; 2],
+) -> [f64; 3] {
+    let halvings = subjects.len().next_power_of_two().ilog2() as usize;
+    let mut rounding = [0.0; 3];
+    for subject in subjects {
+        let growth = subject.growth(halvings);
+        let sizes: [Vec<f64>; 3] =
+            subject.direction_forms(v, slopes, |term| term).map(|forms| forms.iter().map(|form| form.abs()).collect());
+        let mut widened = sizes.clone();
+        for (widened, terms) in widened.iter_mut().zip(subject.direction_forms(v, slopes, f64::abs)) {
+            widened.iter_mut().zip(terms).for_each(|(form, terms)| *form += growth * terms);
+        }
+        let exact = smooth_information(&subject.times, &sizes, rate, 2.0 * rate);
+        let moved = smooth_information(&subject.times, &widened, rate, 2.0 * rate);
+        let diagonal = subject.direction_diagonal(v, slopes, f64::abs);
+        for (k, sum) in rounding.iter_mut().enumerate() {
+            *sum += moved[k] - exact[k] + growth * (moved[k] + diagonal[k]);
+        }
+    }
+    rounding
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -964,8 +1028,9 @@ pub(crate) struct GainPoint {
     rho: f64,
     /// `z`, its slope and its curvature.
     pub score: [f64; 3],
-    /// The rounding of each.
-    bands: [f64; 3],
+    /// The rounding of each. What the eigenvector's own rounding does to `J` is left out: it can
+    /// exceed these where the two largest eigenvalues agree to about three digits or more.
+    pub bands: [f64; 3],
     top: f64,
     information: f64,
     values: Array1<f64>,
@@ -1025,6 +1090,15 @@ impl GainPoint {
             growth * top2.abs() + rounding[2] + 4.0 * turn * rounding[1] + 2.0 * (bend + turn * turn) * rounding[0],
         ];
         point.bands = standardised(error, [0.5 * log1.abs(), 0.75 * log1 * log1 + 0.5 * log2.abs()]);
+        // The rounding of `J`, relative to it, through its root and its logarithmic derivatives.
+        let [size, first, second] =
+            information_rounding(subjects, rate, &v.to_vec(), [&v1.to_vec(), &v2.to_vec()]).map(|x| x / information);
+        let (log1_error, log2_error) = (first + log1.abs() * size, second + log2.abs() * size);
+        let (root1, root2) = (0.5 * log1_error, 1.5 * log1.abs() * log1_error + 0.5 * log2_error);
+        let turned = [0.0, top.abs() * root1, 2.0 * top1.abs() * root1 + top.abs() * root2];
+        for ((band, score), turned) in point.bands.iter_mut().zip(point.score).zip(turned) {
+            *band += 0.5 * size * score.abs() + turned / information.sqrt();
+        }
         Ok(point)
     }
 
@@ -1061,10 +1135,8 @@ impl GainPoint {
 }
 
 /// The rounding of [`covariance_score`] at `rate` and of its two derivatives in the log-rate, and
-/// the relative one of a sum over the subjects whose terms are of one sign.
-///
-/// A subject's terms are charged the operations they accumulate over: at most eight a node in the
-/// kernel's recursion, the sums over the subject's nodes and marks, and the halvings of the cohort.
+/// the relative one of a sum over the subjects whose terms are of one sign. A subject's terms are
+/// charged the operations they accumulate over ([`SubjectResiduals::growth`]).
 pub(crate) fn score_rounding(subjects: &[SubjectResiduals], marks: usize, rate: f64) -> ([f64; 3], f64) {
     let halvings = subjects.len().next_power_of_two().ilog2() as usize;
     let (mut rounding, mut most) = ([0.0; 3], 0.0_f64);
@@ -1075,8 +1147,7 @@ pub(crate) fn score_rounding(subjects: &[SubjectResiduals], marks: usize, rate: 
         let [own, first, second] = [0, 1, 2].map(|k| rate.powi(k as i32) * dot(&scores, &sums[k]));
         let variances = subject.curvatures.iter().sum::<f64>()
             + 2.0 * subject.pairs.iter().map(|(.., covariance)| covariance.abs()).sum::<f64>();
-        let growth =
-            accumulation_growth(8 * subject.times.len() + subject.scores.len() + subject.pairs.len() + halvings);
+        let growth = subject.growth(halvings);
         for (sum, term) in rounding.iter_mut().zip([own + variances, first, first + second]) {
             *sum += growth * term;
         }
