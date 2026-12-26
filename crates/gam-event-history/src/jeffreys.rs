@@ -20,8 +20,8 @@
 
 use super::EventHistoryFamily;
 use crate::cohort::{CohortNodes, SubjectNodes};
-use gam_custom_family::unpenalized_directions;
 use faer::Side;
+use gam_custom_family::unpenalized_directions;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x};
 use gam_problem::custom_family::Information;
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
@@ -67,6 +67,9 @@ impl EventHistoryFamily {
         }
         let (values, _) = followed.t().dot(&followed).eigh(Side::Lower).map_err(|error| error.to_string())?;
         let largest = values.iter().copied().fold(0.0, f64::max);
+        if largest == 0.0 {
+            return Err(format!("mark {name:?}: nobody is at risk of it after entry, so its rate cannot be fitted"));
+        }
         // The rule by which the design's own rank is read.
         if values.iter().any(|&value| value <= 100.0 * values.len() as f64 * f64::EPSILON * largest) {
             return Err(format!(

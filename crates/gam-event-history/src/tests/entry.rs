@@ -479,6 +479,11 @@ fn a_term_that_differs_only_before_entry_is_refused_4635() {
     let error = fit(cohort(1.0)).err().expect("a refusal").to_string();
     assert!(error.contains("nothing after entry tells"), "{error}");
     assert!(fit(cohort(3.0)).is_ok(), "a covariate that changes after entry was refused");
+    let mut nobody = cohort(3.0);
+    nobody.mark_kinds[0] = MarkKind::Once;
+    nobody.subjects.iter_mut().for_each(|subject| subject.events.truncate(1));
+    let error = fit(nobody).err().expect("a refusal").to_string();
+    assert!(error.contains("nobody is at risk"), "{error}");
 }
 
 /// What `history_start` may be, and what a person's nodes are then read at.
