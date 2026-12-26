@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::covariance::{
-    DirectionEvidence, DirectionProfile, RidgeProfile, effective_rank, empirical_bayes_ridge, quartic_direction_moments,
-    ridge_profile,
+    DirectionEvidence, DirectionProfile, GainPoint, RidgeProfile, SubjectResiduals, best_new_atom, covariance_score,
+    effective_rank, empirical_bayes_ridge, quartic_direction_moments, ridge_profile, score_rounding,
 };
 
 const GAMMA_QUARTER: f64 = 3.625_609_908_221_908_3;
@@ -174,4 +174,173 @@ fn effective_rank_is_invariant_to_extreme_covariance_units() {
         assert_near(format_args!("scale {scale:e}"), effective_rank(&(&covariance * scale)), 1.6, 1e-14);
     }
     assert_eq!(effective_rank(&Array2::zeros((2, 2))), 0.0);
+}
+
+/// The residuals of `people` over five time units, whose three marks share a risk that swings at a
+/// phase of each person's own.
+fn swinging_risks(seed: u64, people: usize, nodes: usize) -> Vec<SubjectResiduals> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let expected = 4.5 / nodes as f64;
+    (0..people)
+        .map(|_| {
+            let phase = 2.0 * PI * rng.uniform();
+            let times: Vec<f64> = (0..nodes).map(|n| 5.0 * (n as f64 + rng.uniform()) / nodes as f64).collect();
+            let scores = times
+                .iter()
+                .flat_map(|t| [1.2, 0.8, 0.3].map(|loading| 0.8 * expected * (loading * (3.0 * t + phase).sin()).exp()))
+                .map(|chance| f64::from(rng.uniform() < chance) - expected)
+                .collect();
+            let curvatures = vec![expected; 3 * nodes];
+            SubjectResiduals { times, scores, fourth_cumulants: curvatures.clone(), curvatures, pairs: Vec::new() }
+        })
+        .collect()
+}
+
+/// The search for the next atom's rate certifies its maximum on each of these cohorts. Close to it the
+/// score changes by less than its rounding, and a line search that asks for a decrease refused the
+/// maximiser itself (gam#4636). From where the score is zero it goes on, although the slope of the
+/// gain vanishes there too.
+#[test]
+fn rounding_does_not_stop_the_search_for_a_new_atoms_rate_4636() {
+    let mut failed = Vec::new();
+    for (people, nodes) in [(20, 30), (100, 50)] {
+        let resolution = 0.5 / (people * nodes) as f64;
+        for seed in 1..=60 {
+            let cohort = swinging_risks(seed, people, nodes);
+            let atom = match best_new_atom(&cohort, 3, 5.0, (1e-8, 100.0), resolution) {
+                Ok(atom) => atom.expect("a band of rates"),
+                Err(error) => {
+                    failed.push(format!("{people} people, seed {seed}: {error}"));
+                    continue;
+                }
+            };
+            let centre = if atom.at_lower_limit { 1e-8_f64.ln() } else { atom.log_rate };
+            for step in [-0.1, -0.01, 0.01, 0.1] {
+                let near = GainPoint::at(&cohort, 3, centre + step, 5.0).expect("the gain near its maximum").gain();
+                if near > atom.standardised_gain + resolution {
+                    failed.push(format!("{people} people, seed {seed}: {near} at {step} from {}", atom.standardised_gain));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} of 120: {failed:#?}", failed.len());
+}
+
+/// Time run backwards leaves the score and its derivatives alone, and what it changes in their last
+/// digits is within the rounding charged to them. That charge stays far below the score itself.
+#[test]
+fn the_rounding_of_the_covariance_score_is_bounded_4636() {
+    for people in [1, 7, 60] {
+        let cohort = swinging_risks(3, people, 40);
+        let backwards = |x: &[f64]| x.chunks_exact(3).rev().flatten().copied().collect::<Vec<f64>>();
+        let reversed: Vec<SubjectResiduals> = cohort
+            .iter()
+            .rev()
+            .map(|subject| SubjectResiduals {
+                times: subject.times.iter().rev().map(|t| 5.0 - t).collect(),
+                scores: backwards(&subject.scores),
+                curvatures: backwards(&subject.curvatures),
+                fourth_cumulants: backwards(&subject.fourth_cumulants),
+                pairs: Vec::new(),
+            })
+            .collect();
+        for rho in [-2.0, 0.5, 3.0] {
+            let (one, other) = (covariance_score(&cohort, 3, rho, 5.0), covariance_score(&reversed, 3, rho, 5.0));
+            let (rounding, _) = score_rounding(&cohort, 3, rho.exp() / 5.0);
+            for ((one, other), rounding) in one.iter().zip(&other).zip(rounding) {
+                let moved = (one - other).mapv(|x| x * x).sum().sqrt();
+                let size = one.mapv(|x| x * x).sum().sqrt();
+                assert!(moved > 0.0 && moved <= 2.0 * rounding, "{people} people at {rho}: {moved:e} against {rounding:e}");
+                assert!(rounding < 1e-9 * size, "{people} people at {rho}: {rounding:e} of {size:e}");
+            }
+        }
+    }
+}
+
+/// Two marks read together whose scores nearly cancel along `(3, 4)`, where all that is left over
+/// lies: `S = [[16 + δ, −12], [−12, 9 + δ]]` leaves `κ = δ` of terms of size ten, and the rounding of
+/// `J` is relative to those. The score and its derivatives stay within the rounding charged to them, which
+/// grows as `1/δ` and no faster (gam#4636).
+#[test]
+fn the_rounding_of_a_cancelling_information_is_charged_4636() {
+    let times = [0.0, 0.4, 1.1, 1.5, 2.6];
+    let left = [0.5, 0.75, -0.25, 1.0, 0.5];
+    for exponent in 2..=40 {
+        // Both variances hold it exactly.
+        let delta = (16.0 + 1.3 * 0.5_f64.powi(exponent)) - 16.0;
+        let cohort = [SubjectResiduals {
+            times: times.to_vec(),
+            scores: left.iter().flat_map(|s| [3.0 * s, 4.0 * s]).collect(),
+            curvatures: [16.0 + delta, 9.0 + delta].repeat(5),
+            fourth_cumulants: vec![0.0; 10],
+            pairs: (0..5).map(|node| (node, 0, 1, -12.0)).collect(),
+        }];
+        for rho in [-1.0_f64, 0.0, 1.0] {
+            // `Σ_{n,m} x_n x_m e^{−r|Δ|}` and its two derivatives in `ln r`.
+            let sums = |x: &[f64; 5], rate: f64| {
+                let mut sums = [0.0; 3];
+                for (t, x_n) in times.iter().zip(x) {
+                    for (u, x_m) in times.iter().zip(x) {
+                        let far = rate * (t - u).abs();
+                        let kernel = x_n * x_m * (-far).exp();
+                        sums = [sums[0] + kernel, sums[1] - far * kernel, sums[2] + (far * far - far) * kernel];
+                    }
+                }
+                sums
+            };
+            let [own, own1, own2] = sums(&left, rho.exp()).map(|sum| 25.0 * sum);
+            let top = own - 5.0 * delta;
+            let [j, j1, j2] = sums(&[1.0; 5], 2.0 * rho.exp());
+            let score = top / (delta * j.sqrt());
+            let slope = own1 / top - 0.5 * j1 / j;
+            let bend = own2 / top - (own1 / top).powi(2) - 0.5 * (j2 / j - (j1 / j).powi(2));
+            let exact = [score, score * slope, score * (slope * slope + bend)];
+            let point = GainPoint::at(&cohort, 2, rho, 1.0).expect("the score at a rate");
+            for ((found, exact), band) in point.score.iter().zip(exact).zip(point.bands) {
+                let moved = (found - exact).abs();
+                assert!(moved <= band, "2^-{exponent} at {rho}: {moved:e} against {band:e} of {exact:e}");
+                assert!(band <= 1e-12 / delta * score, "2^-{exponent} at {rho}: {band:e} of {score:e}");
+            }
+        }
+    }
+}
+
+/// Counting everybody thirty times multiplies the gain and moves no rate: the search is as sharp in
+/// a large cohort as in a small one.
+#[test]
+fn a_repeated_cohort_keeps_the_rate_of_its_new_atom_4636() {
+    for seed in [1, 3, 9, 11] {
+        let rate = |copies: usize| {
+            let cohort: Vec<SubjectResiduals> = (0..copies).flat_map(|_| swinging_risks(seed, 40, 30)).collect();
+            let atom = best_new_atom(&cohort, 3, 5.0, (1e-8, 100.0), 1e-4).expect("a rate").expect("a band of rates");
+            (atom.log_rate, atom.standardised_gain / copies as f64)
+        };
+        let ((once, gain), (repeated, repeated_gain)) = (rate(1), rate(30));
+        assert_near(format_args!("seed {seed}: the rate"), repeated, once, 1e-6);
+        assert_near(format_args!("seed {seed}: the gain"), repeated_gain, gain, 1e-9);
+    }
+}
+
+/// The slope and the curvature that search reads are those of its score, for marks whose variances
+/// differ from node to node, whose fourth cumulants are their own and which are read together.
+#[test]
+fn the_standardised_score_has_exact_derivatives_in_the_rate_4636() {
+    let mut rng = Rng(11);
+    let mut cohort = swinging_risks(5, 40, 30);
+    for subject in &mut cohort {
+        for (variance, cumulant) in subject.curvatures.iter_mut().zip(&mut subject.fourth_cumulants) {
+            *variance *= 0.2 + 3.0 * rng.uniform().powi(2);
+            *cumulant *= 0.5 + rng.uniform();
+        }
+        subject.pairs = (0..30).step_by(7).map(|node| (node, 0, 2, 0.1 * (rng.uniform() - 0.5))).collect();
+    }
+    let at = |rho: f64| GainPoint::at(&cohort, 3, rho, 5.0).expect("the score at a rate").score;
+    let step = 1e-4;
+    for rho in [-3.0, -0.5, 0.4, 1.3, 2.8, 3.5] {
+        let (below, here, above) = (at(rho - step), at(rho), at(rho + step));
+        for order in [1, 2] {
+            let difference = (above[order - 1] - below[order - 1]) / (2.0 * step);
+            assert_near(format_args!("derivative {order} at {rho}"), here[order], difference, 1e-6 * (1.0 + difference.abs()));
+        }
+    }
 }
