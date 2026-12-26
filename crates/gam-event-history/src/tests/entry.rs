@@ -507,7 +507,7 @@ fn late_entrants_get_a_trait_that_lasts_or_changes_as_theirs_does_4635() {
 }
 
 /// A coefficient that only the time before entry could tell is refused: that time is given and
-/// not fitted, and a fit left it wherever it began.
+/// not fitted. How large the covariate was in it does not matter.
 #[test]
 fn a_term_that_differs_only_before_entry_is_refused_4635() {
     let switched = |i: usize, at: f64| {
@@ -540,6 +540,15 @@ fn a_term_that_differs_only_before_entry_is_refused_4635() {
     let refused = refusal(measured);
     assert!(matches!(&refused, EventHistoryError::InvalidInput { reason } if reason.contains(untold) && reason.contains("read")), "{refused}");
     assert!(fit(cohort(3.0)).is_ok(), "a covariate that changes after entry was refused");
+    let mut far = cohort(3.0);
+    far.covariates = array![[0.0], [1.0], [5e7]];
+    for subject in &mut far.subjects {
+        subject.segments[0].row = 2;
+        subject.segments.insert(1, CovariateSegment { start: 1.5, row: 0 });
+    }
+    // Rates over a covariate like that can overflow in the fit, which is another matter.
+    let refused = matches!(fit(far), Err(EventHistoryError::InvalidInput { .. }));
+    assert!(!refused, "a covariate that was far larger before entry was refused");
     let mut nobody = cohort(3.0);
     nobody.mark_kinds[0] = MarkKind::Once;
     nobody.subjects.iter_mut().for_each(|subject| subject.events.truncate(1));

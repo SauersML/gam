@@ -20,9 +20,9 @@
 
 use super::EventHistoryFamily;
 use crate::cohort::{CohortNodes, EventHistoryError, SubjectNodes};
-use faer::Side;
 use gam_custom_family::unpenalized_directions;
-use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x};
+use gam_linalg::faer_ndarray::fast_xt_diag_x;
+use gam_linalg::matrix::DesignMatrix;
 use gam_problem::custom_family::Information;
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, ArrayView2, Axis, Zip, s};
@@ -61,8 +61,11 @@ impl EventHistoryFamily {
         let failed = |reason: String| EventHistoryError::NumericalFailure { reason };
         let measured: Vec<usize> = self.measured_marks().collect();
         for (d, spec) in specs[..self.marks()].iter().enumerate() {
-            let directions = unpenalized_directions(&specs[d..=d]).map_err(failed)?;
-            if directions.is_empty() {
+            let told = |spec: &ParameterBlockSpec| {
+                unpenalized_directions(std::slice::from_ref(spec)).map(|directions| directions.ncols()).map_err(failed)
+            };
+            let terms = told(spec)?;
+            if terms == 0 {
                 continue;
             }
             let is_measured = measured.contains(&d);
@@ -74,22 +77,19 @@ impl EventHistoryFamily {
                     subject.followed_exposures(d)
                 }
             });
-            let mut moved = self.designs[d].dot(&directions);
-            for (mut row, &fitted) in moved.rows_mut().into_iter().zip(&fitted) {
-                if fitted == 0.0 {
-                    row.fill(0.0);
-                }
-            }
-            let (values, _) = moved.t().dot(&moved).eigh(Side::Lower).map_err(|error| failed(error.to_string()))?;
-            let largest = values.iter().copied().fold(0.0, f64::max);
             let name = &spec.name;
             if !is_measured && fitted.iter().all(|&fitted| fitted == 0.0) {
                 return Err(EventHistoryError::InvalidData {
                     reason: format!("mark {name:?}: nobody is at risk of it after entry, so its rate cannot be fitted"),
                 });
             }
-            // The rule by which the design's own rank is read.
-            if values.iter().any(|&value| value <= 100.0 * values.len() as f64 * f64::EPSILON * largest) {
+            let mut design = self.designs[d].as_ref().clone();
+            for (mut row, &fitted) in design.rows_mut().into_iter().zip(&fitted) {
+                if fitted == 0.0 {
+                    row.fill(0.0);
+                }
+            }
+            if told(&ParameterBlockSpec { design: DesignMatrix::from(design), ..spec.clone() })? < terms {
                 let (when, others) = if is_measured {
                     ("where it is read", " or only where nobody is read")
                 } else {
