@@ -12,7 +12,7 @@ use crate::custom_family::{
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::{
-    FitConfig, build_termspec_with_geometry_and_overrides,
+    FitConfig, build_termspec_with_geometry_and_overrides, center_on_observations,
 };
 use crate::inference::model::{random_effect_group_columns, unseen_numeric_factor_levels};
 use crate::model_types::EstimationError;
@@ -911,7 +911,7 @@ fn build_formula_design_for_multinomial(
         .map_err(|err| EstimationError::InvalidInput(format!("multinomial fit: {err}")))?;
     let y_kind = crate::fit_orchestration::response_column_kind(data, y_col);
     let mut inference_notes = crate::fit_orchestration::FitNotes::default();
-    let spec = build_termspec_with_geometry_and_overrides(
+    let mut spec = build_termspec_with_geometry_and_overrides(
         &parsed.terms,
         data,
         &col_map,
@@ -922,6 +922,7 @@ fn build_formula_design_for_multinomial(
     .map_err(|err| {
         EstimationError::InvalidInput(format!("multinomial fit: build termspec: {err}"))
     })?;
+    center_on_observations(&mut spec, resolve_multinomial_row_weights(data, config)?.view());
     TermCollectionSpec::refuse_constrained_terms("a multinomial fit", [&spec])
         .map_err(EstimationError::InvalidInput)?;
     let design = build_term_collection_design(data.values.view(), &spec).map_err(|err| {

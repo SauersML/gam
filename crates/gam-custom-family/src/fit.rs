@@ -209,6 +209,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         label_layout.strengths(),
         options.rho_lower_bound,
         parameters.as_ref(),
+        family.row_counts(),
     )?;
     // The upper bound is the most smoothed point of the domain: every penalized term sits on
     // its penalty null space there, so the mode the continuation starts from is unique. The

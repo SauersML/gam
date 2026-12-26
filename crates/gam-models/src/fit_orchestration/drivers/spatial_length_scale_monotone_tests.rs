@@ -352,6 +352,46 @@ mod spatial_length_scale_monotone_tests {
         assert!(difference < 1e-3, "criterion {difference} worse from the learned length");
     }
 
+    /// A spline beside the surface is centred on what the rows weigh, and the drawn rows are fewer
+    /// than those weights (gam#4639).
+    #[test]
+    fn a_length_is_learned_on_fewer_rows_beside_a_spline_and_weights() {
+        let n = 800;
+        let rows = (0..n).map(|i| {
+            let at = |step: f64| ((i as f64 + 0.5) * step).fract();
+            let (x, z) = (at(0.618_033_988_749_895), at(0.414_213_562_373_095));
+            let rate = (1.0 + (6.0 * x).sin() + (9.0 * z).cos()).exp();
+            [(rate + at(0.732_050_807_568_877_2)).floor(), x, z, (i % 3 + 1) as f64]
+        });
+        let data = gam_data::EncodedDataset::from_rows(["y", "x", "z", "w"], rows);
+        let config = crate::fit_orchestration::FitConfig {
+            family: Some("poisson".to_string()),
+            weight_column: Some("w".to_string()),
+            ..Default::default()
+        };
+        let formula = "y ~ s(x, k=8) + matern(z, k=12)";
+        let model =
+            crate::fit_orchestration::materialize(formula, &data, &config).expect("a request");
+        let crate::fit_orchestration::FitRequest::Standard(request) = model.request else {
+            panic!("a Poisson fit is a standard request");
+        };
+        let terms = spatial_length_scale_term_indices(&request.spec);
+        let learned = start_from_fewer_rows(
+            request.data,
+            request.y.view(),
+            request.weights.view(),
+            request.offset.view(),
+            &request.spec,
+            &request.family,
+            &request.options,
+            &request.kappa_options,
+            &terms,
+            300,
+        )
+        .expect("a start or none");
+        assert!(learned.is_some(), "300 of {n} rows have a fit");
+    }
+
     #[test]
     fn spatial_length_scale_optimization_monotone_improves_or_keeps_score_for_matern() {
         let n = 60usize;

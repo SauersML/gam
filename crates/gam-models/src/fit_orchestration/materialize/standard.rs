@@ -38,7 +38,7 @@ pub(crate) fn materialize_standard<'a>(
     } else {
         weights.mapv(|w| if w > 0.0 { 1.0 } else { 0.0 })
     };
-    let spec = build_termspec_with_geometry_and_overrides(
+    let mut spec = build_termspec_with_geometry_and_overrides(
         &parsed.terms,
         data,
         col_map,
@@ -53,6 +53,7 @@ pub(crate) fn materialize_standard<'a>(
                 lengths: &config.start_lengths,
             }),
     )?;
+    center_on_observations(&mut spec, observations.view());
 
     let offset = resolve_offset_column(data, col_map, config.offset_column.as_deref())?;
     let latent_cloglog = if family.is_latent_cloglog() {
