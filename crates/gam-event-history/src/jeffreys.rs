@@ -83,7 +83,7 @@ impl EventHistoryFamily {
             let (values, _) = moved.t().dot(&moved).eigh(Side::Lower).map_err(|error| failed(error.to_string()))?;
             let largest = values.iter().copied().fold(0.0, f64::max);
             let name = &spec.name;
-            if largest == 0.0 && !is_measured {
+            if !is_measured && fitted.iter().all(|&fitted| fitted == 0.0) {
                 return Err(EventHistoryError::InvalidData {
                     reason: format!("mark {name:?}: nobody is at risk of it after entry, so its rate cannot be fitted"),
                 });
@@ -91,7 +91,7 @@ impl EventHistoryFamily {
             // The rule by which the design's own rank is read.
             if values.iter().any(|&value| value <= 100.0 * values.len() as f64 * f64::EPSILON * largest) {
                 let (when, others) = if is_measured {
-                    ("where it is read", "")
+                    ("where it is read", " or only where nobody is read")
                 } else {
                     ("while people are followed and at risk", ", or if everybody with one of its values had the event before")
                 };

@@ -1812,7 +1812,7 @@ pub struct RankStep {
     pub score_eigenvalue: f64,
     /// `μ² / (4J)` of the top direction: its second-order evidence gain in
     /// nats, the matched-filter statistic the rate maximises. Where the likelihood then
-    /// took a static factor over that rate, it is still the statistic's maximum.
+    /// took a slower or a static factor, it is still the statistic's maximum.
     pub standardised_gain: f64,
     /// Proposed rate in the data's time unit; zero denotes a static factor.
     pub proposed_rate: f64,
@@ -2858,6 +2858,12 @@ impl ProfiledAtom {
     fn evidence(&self) -> f64 {
         self.limit.unwrap_or(self.refined.gain)
     }
+
+    /// Whether the evidence takes this atom over `other`. One that it accepts goes before one that
+    /// it refuses.
+    fn outdoes(&self, other: &Self) -> bool {
+        (self.refined.accepted, self.evidence()) > (other.refined.accepted, other.evidence())
+    }
 }
 
 /// The eigenvalues and eigenvectors of the [`loading_curvature`].
@@ -2940,15 +2946,84 @@ fn profile_atom(fit: &EventHistoryFit, mut atom: NewAtom) -> Result<Result<Profi
     Ok(Ok(ProfiledAtom { atom, probe, values, vectors, profiles, refined, limit }))
 }
 
+/// The atom with the most evidence among `proposed`, slower ones and a static one.
+///
+/// Given a known history, the information of the statistic behind a proposal holds the square of
+/// what each person's own scores pull. A factor that lasts makes those far larger than chance
+/// does, so the statistic passes over it for a faster one: the rate it proposes can be too fast,
+/// not too slow. The rate is therefore halved for as long as that raises the evidence.
+///
+/// The evidence has one peak along that path, which can end in a static factor. Where it does, each
+/// halving gains about half of what the one before did, for ever. A static factor is cheap to
+/// profile, so it is read first: the path also ends once the static factor's evidence is not
+/// under the line through the last two rates, for two halvings running. One can mislead while the
+/// rate is still so fast that the evidence has levelled off.
+///
+/// Where the evidence refuses the proposed atom and a static one, no other is looked for. An atom
+/// that can't be profiled at this setting ends the path: the proposed one was, so it stands.
+fn slower_atom(
+    fit: &EventHistoryFit,
+    proposal: &NewAtom,
+    proposed: ProfiledAtom,
+) -> Result<ProfiledAtom, EventHistoryError> {
+    let rank = fit.rank();
+    let profile = |log_rate: f64| -> Result<Option<ProfiledAtom>, EventHistoryError> {
+        let atom = NewAtom {
+            log_rate,
+            at_lower_limit: log_rate == f64::NEG_INFINITY,
+            at_upper_limit: false,
+            ..proposal.clone()
+        };
+        let profiled = match profile_atom(fit, atom) {
+            Ok(Ok(profiled)) => Some(profiled),
+            Ok(Err(_)) | Err(EventHistoryError::NumericalFailure { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        log::debug!(
+            "[event-history] rank {rank} → {}: evidence {:?} nats at log-rate {log_rate:.3}",
+            rank + 1,
+            profiled.as_ref().map(ProfiledAtom::evidence)
+        );
+        Ok(profiled)
+    };
+    let lasting = profile(f64::NEG_INFINITY)?;
+    let slowest = fit.family.rate_band().0.ln();
+    let mut best = proposed;
+    if !best.refined.accepted && !lasting.as_ref().is_some_and(|lasting| lasting.refined.accepted) {
+        return Ok(best);
+    }
+    let mut over_the_line = false;
+    loop {
+        let halved = best.atom.log_rate - std::f64::consts::LN_2;
+        if !(halved > slowest) {
+            break;
+        }
+        let Some(slower) = profile(halved)? else { break };
+        if !slower.outdoes(&best) {
+            break;
+        }
+        // The line through two rates, one half the other, rises from the slower to a rate of zero
+        // by as much as it rose from the faster to the slower.
+        let rise = slower.evidence() - best.evidence();
+        let over = lasting.as_ref().is_some_and(|lasting| lasting.evidence() - slower.evidence() >= rise);
+        best = slower;
+        if over && over_the_line {
+            break;
+        }
+        over_the_line = over;
+    }
+    Ok(match lasting {
+        Some(lasting) if !best.outdoes(&lasting) => lasting,
+        _ => best,
+    })
+}
+
 /// The atom `best_new_atom` proposes, completed at the incumbent's setting: its
 /// direction from the added-factor curvature, its prior from the directional
 /// profiles, and its start loading.
 ///
-/// Given a known history, the information of the statistic behind the proposal holds the square
-/// of what each person's own scores pull. A lasting factor makes those far larger than chance
-/// does, so the statistic can pass over that very factor for a faster one. Where it proposes a
-/// rate that moves and something is known, a static atom is therefore profiled too, and the one
-/// with more evidence at its own best prior is completed.
+/// Where something is known of anybody at entry, a slower atom with more evidence takes its place
+/// ([`slower_atom`]).
 ///
 /// The start seeds the joint fit, whose own certificate resolves its
 /// coefficients, so what this has to resolve is whether the evidence takes the
@@ -2977,31 +3052,13 @@ pub(crate) fn propose_atom(
         ));
     }
     let known = fit.nodes.subjects.iter().any(|subject| subject.known.is_some());
-    let lasting = (known && !proposal.at_lower_limit).then(|| NewAtom {
-        log_rate: f64::NEG_INFINITY,
-        at_lower_limit: true,
-        at_upper_limit: false,
-        ..proposal.clone()
-    });
+    let slower = (known && !proposal.at_lower_limit).then(|| proposal.clone());
     let mut chosen = match profile_atom(fit, proposal)? {
         Ok(profiled) => profiled,
         Err(unresolved) => return Ok(unresolved),
     };
-    if let Some(lasting) = lasting {
-        let lasting = match profile_atom(fit, lasting)? {
-            Ok(profiled) => profiled,
-            Err(unresolved) => return Ok(unresolved),
-        };
-        log::debug!(
-            "[event-history] rank {rank} → {}: evidence {:.3} nats at log-rate {:.3} against {:.3} for a static factor",
-            rank + 1,
-            chosen.evidence(),
-            chosen.atom.log_rate,
-            lasting.evidence()
-        );
-        if lasting.evidence() >= chosen.evidence() {
-            chosen = lasting;
-        }
+    if let Some(proposal) = slower {
+        chosen = slower_atom(fit, &proposal, chosen)?;
     }
     let ProfiledAtom { mut atom, probe, values, vectors, profiles, refined, limit } = chosen;
     let resolution = fit.family.criterion_resolution();
@@ -3115,8 +3172,7 @@ pub(crate) fn propose_atom(
             atom.log_rate,
             reference_refinement,
         )?;
-        let (mesh_values, mesh_vectors) =
-            curvature_modes(&mesh_probe, &states)?;
+        let (mesh_values, mesh_vectors) = curvature_modes(&mesh_probe, &states)?;
         let mesh_shift = proposal_start_shift(
             (&values, &vectors),
             (&mesh_values, &mesh_vectors),

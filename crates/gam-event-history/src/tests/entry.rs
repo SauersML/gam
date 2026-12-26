@@ -468,10 +468,10 @@ fn proposed_log_rate(cohort: &EventHistoryCohort) -> Option<f64> {
 }
 
 /// Late entrants get a lasting trait where there is one, though the scores in their known record
-/// are far larger than chance makes them, and one that moves where theirs does. That holds where
-/// events were rarer before entry than the rates of the follow-up say, and where death is a mark
-/// that nobody in the cohort can have met before entry. Both leave the scores of the known record
-/// with a level of their own, which is not a lasting trait.
+/// are far larger than chance makes them, and one that moves where theirs does, if only slowly.
+/// That holds where events were rarer before entry than the rates of the follow-up say, and where
+/// death is a mark that nobody in the cohort can have met before entry. Both leave the scores of
+/// the known record with a level of their own, which is not a lasting trait.
 #[test]
 fn late_entrants_get_a_lasting_or_a_moving_trait_as_theirs_is_4635() {
     let late = |cohort: EventHistoryCohort, entry: f64, kept: f64| {
@@ -487,12 +487,15 @@ fn late_entrants_get_a_lasting_or_a_moving_trait_as_theirs_is_4635() {
         Simulation { people, follow_up, marks, slope: 0.0, rates: &[rate], seed }.run().0
     };
     let two: &[(f64, &[f64], MarkKind)] = &[(-0.7, &[1.0], MarkKind::Recurrent), (-1.0, &[0.8], MarkKind::Recurrent)];
-    let lasting = late(made(200, 4.0, two, 0.0, 2), 2.0, 1.0);
-    assert_eq!(proposed_log_rate(&lasting), Some(f64::NEG_INFINITY));
+    let lasting = late(made(100, 4.0, two, 0.0, 2), 2.0, 1.0);
+    let log_rate = proposed_log_rate(&lasting).expect("a lasting trait");
+    // The trait at the end of the record is then nearly the one at its start.
+    assert!((-log_rate.exp() * 4.0 / lasting.time_scale()).exp() > 0.8, "a lasting trait at log-rate {log_rate}");
+    let slow = late(made(80, 6.0, &[(0.0, &[1.0], MarkKind::Recurrent)], 0.15, 2), 4.0, 1.0);
     let rarer = late(made(80, 6.0, &[(-0.4, &[0.9], MarkKind::Recurrent)], 1.0, 2), 4.0, 0.4);
     let mortal: &[(f64, &[f64], MarkKind)] = &[(-0.4, &[0.9], MarkKind::Recurrent), (-0.5, &[0.0], MarkKind::Terminal)];
     let mortal = late(made(500, 5.0, mortal, 1.0, 2), 3.0, 1.0);
-    for (what, cohort) in [("rarer events before entry", &rarer), ("deaths", &mortal)] {
+    for (what, cohort) in [("a slow trait", &slow), ("rarer events before entry", &rarer), ("deaths", &mortal)] {
         let log_rate = proposed_log_rate(cohort);
         assert!(log_rate.is_some_and(f64::is_finite), "{what}: {log_rate:?}");
     }
