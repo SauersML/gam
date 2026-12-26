@@ -278,7 +278,7 @@ def test_what_is_known_at_entry_moves_the_fit_and_every_forecast_4635(tmp_path) 
     start = [None if i % 3 == 2 else 0.0 for i in range(n)]
     subjects = pd.DataFrame({"id": ids, "entry": 2.0, "exit": 4.0, "history_start": start})
     diagnosed = rng.exponential(1.0 / (0.2 * rate))
-    records = [[(float(t), "illness") for t in times[i]] + [(float(diagnosed[i]), "diagnosis")] * (diagnosed[i] < 4.0) for i in range(n)]
+    records = [[(float(t), "illness") for t in times[i]] + [(float(diagnosed[i]), "diagnosis")] * int(diagnosed[i] < 4.0) for i in range(n)]
     events = pd.DataFrame([(sid, *event) for sid, own in zip(ids, records) for event in own], columns=["id", "time", "mark"])
     model = gamfit.fit_event_history(subjects, events, marks={"illness": "recurrent", "diagnosis": "once"})
     assert model.rank > 0, model.rank_path
