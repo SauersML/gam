@@ -249,7 +249,8 @@ pub struct SubjectHistory {
     pub entry: f64,
     /// The time, at or before `entry`, from which this subject's record of events is complete:
     /// between it and `entry` nothing happened but the events listed. `None` where that is not
-    /// known. An event listed before entry counts either way.
+    /// known. A once-only diagnosis listed before entry counts either way, and an event of a
+    /// recurrent mark only where this says over how long it was the only one.
     pub history_start: Option<f64>,
     /// End of observation. A subject with a terminal event exits at that
     /// event's time.
@@ -734,8 +735,10 @@ pub struct SubjectNodes {
     ///
     /// The follow-up is modelled given it. The likelihood is `p(all nodes) / p(known nodes)`, so
     /// nobody is counted as at risk before entry, and a forecast's filter goes through these nodes
-    /// first. An event before the complete record begins has a count and no exposure: that it
-    /// happened says who this is, and how long they went without it is not known. Its
+    /// first. A once-only diagnosis before the complete record begins has a count and no exposure:
+    /// that it happened says who this is, and how long they went without it is not known. A
+    /// recurrent event there has no node, because how often it happens is read against a time
+    /// and there is none. The diagnosis's own
     /// log-intensity cancels from the ratio but for the latent part, so the node's data are those
     /// at the start of the record, which the bases and a reference population cover.
     pub known: Option<Box<SubjectNodes>>,
@@ -937,7 +940,9 @@ pub(crate) fn expand_nodes_in(
                 raw.push((t, w, None));
             }
         }
-        raw.extend(subject.events.iter().map(|event| (event.time, 0.0, Some(event.mark))));
+        let opens = subject.opens();
+        let counts_at = |event: &&Event| event.time > opens || cohort.mark_kinds[event.mark] == MarkKind::Once;
+        raw.extend(subject.events.iter().filter(counts_at).map(|event| (event.time, 0.0, Some(event.mark))));
         raw.extend(subject.readings.iter().map(|reading| (reading.time, 0.0, None)));
         raw.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut times: Vec<f64> = Vec::new();

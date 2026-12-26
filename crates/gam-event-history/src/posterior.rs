@@ -136,7 +136,8 @@ pub(crate) struct CoefficientPosterior {
 /// event and to a hundredth at half an event. Marks are treated one by one, so what
 /// a mark gets does not depend on how many others are rare.
 ///
-/// `T` is the log-likelihood's at the population intensity. The smoothing priors have
+/// `T` is the log-likelihood's at the population intensity, and exact for people of whom
+/// something was known at entry ([`EventHistoryFamily::rate_skew`]). The smoothing priors have
 /// none, and neither has Jeffreys' prior along a single log-rate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MarkSkew {

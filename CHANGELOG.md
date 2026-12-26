@@ -4,7 +4,7 @@
   diagnosis only to say who can still have it, and everybody entered with the same hidden traits. Earlier events now
   shape the traits a person enters with, in the fit and in every forecast. The new optional column `history_start`
   of the `subjects` table, and argument of `forecast_history`, says since when a person's record is complete, so that
-  having had nothing counts too. A cohort in which nobody has an event at or before `entry` gives the fit it gave.
+  having had nothing counts too. Without it, once-only diagnoses count and repeated events don't. A cohort in which nobody has an event at or before `entry` gives the fit it gave.
   Saved models still load ([#4635](https://github.com/SauersML/gam/issues/4635)).
 
 ## gamfit 0.1.280 (2026-12-20)

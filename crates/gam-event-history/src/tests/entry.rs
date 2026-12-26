@@ -6,12 +6,11 @@ use super::forecasts::{LOADINGS, Spectral, assert_atom_covered, moving_reference
 use super::*;
 use crate::covariance::{SubjectResiduals, covariance_score, direction_information};
 
-/// The kinds of the constant hazards: two causes of death and a recurrent mark, all of which count
-/// while somebody is followed.
-const ALL: [bool; 3] = [true; 3];
-
 /// The times of the recurrent mark's events before [`late`]'s entry at 3.
 const EARLIER: [f64; 3] = [1.0, 2.2, 2.9];
+
+/// The time of the one diagnosis before the same entry of somebody whose record is not known.
+const DIAGNOSED: f64 = 1.0;
 
 /// Somebody followed from 3 to 3.5 with these events of the recurrent mark, whose record is
 /// complete from `history_start` on.
@@ -20,17 +19,31 @@ fn late(events: &[f64], history_start: Option<f64>) -> SubjectHistory {
     SubjectHistory { entry: 3.0, history_start, ..person(0, 0, 3.5, events) }
 }
 
-/// [`EARLIER`]'s person brought to entry: each event at its time and, where the record is
-/// complete from time zero, everything that did not happen in between.
+/// Somebody brought to entry: with a complete record from time zero [`EARLIER`]'s events and
+/// everything that did not happen in between, and otherwise with [`DIAGNOSED`] alone.
 fn brought_in(complete: bool) -> impl Fn(&mut Spectral, usize) {
     move |state, steps| {
-        for (gap, event) in [(1.0, true), (1.2, true), (0.7, true), (0.1, false)] {
-            state.run(gap, [complete; 3], steps);
-            if event {
+        let gaps: &[f64] = if complete { &[1.0, 1.2, 0.7, 0.1] } else { &[DIAGNOSED, 3.0 - DIAGNOSED] };
+        for (i, &gap) in gaps.iter().enumerate() {
+            if i > 0 {
                 state.event(2);
             }
+            state.run(gap, [complete; 3], steps);
         }
     }
+}
+
+/// The history [`brought_in`] stands for.
+fn known_as(complete: bool) -> SubjectHistory {
+    if complete { late(&EARLIER, Some(0.0)) } else { late(&[DIAGNOSED], None) }
+}
+
+/// `predictor` with its third mark a diagnosis that is made once, unless the record is `complete`.
+fn with_a_diagnosis(mut predictor: EventHistoryPredictor, complete: bool) -> EventHistoryPredictor {
+    if !complete {
+        predictor.document.mark_kinds[2] = MarkKind::Once;
+    }
+    predictor
 }
 
 /// The constant hazards with one atom of [`LOADINGS`] and rate `kappa`, read by a rule and on a
@@ -57,18 +70,18 @@ fn state_at_entry(predictor: &EventHistoryPredictor, history: &SubjectHistory) -
 fn earlier_diagnoses_open_the_state_and_the_forecast_a_dense_integral_gives_4635() {
     let rates = CONSTANT.rates();
     for (kappa, hazards) in [(0.0, &[2.0, 10.0][..]), (0.4, &[1.0])] {
-        let predictor = trait_of_rate(kappa);
         for complete in [false, true] {
+            let predictor = with_a_diagnosis(trait_of_rate(kappa), complete);
             let what = format!("rate {kappa}, complete {complete}");
-            let history = late(&EARLIER, complete.then_some(0.0));
+            let history = known_as(complete);
             let mut entry = Spectral::new(rates, LOADINGS, kappa, 56);
             brought_in(complete)(&mut entry, 1600);
             let mass = entry.sum(|_| 1.0);
             let mean = entry.sum(|z| z) / mass;
             let variance = entry.sum(|z| (z - mean).powi(2)) / mass;
             if !complete {
-                // Each event moves the mean by its loading, which the trait then forgets.
-                let shift: f64 = EARLIER.iter().map(|t| LOADINGS[2] * (-kappa * (3.0 - t)).exp()).sum();
+                // The diagnosis moves the mean by its loading, which the trait then forgets.
+                let shift = LOADINGS[2] * (-kappa * (3.0 - DIAGNOSED)).exp();
                 assert_near(format_args!("the oracle's mean, {what}"), mean, shift, 1e-9);
                 assert_near(format_args!("the oracle's variance, {what}"), variance, 1.0, 1e-9);
             }
@@ -77,14 +90,18 @@ fn earlier_diagnoses_open_the_state_and_the_forecast_a_dense_integral_gives_4635
             assert_near(format_args!("the variance at entry, {what}"), own_variance, variance, 1e-6);
             let followed = |state: &mut Spectral, steps: usize| {
                 brought_in(complete)(state, steps);
-                state.run(0.5, ALL, steps);
+                state.run(0.5, [true, true, complete], steps);
             };
             let offsets: Vec<f64> = hazards.iter().map(|hazard| hazard / (rates[0] + rates[1])).collect();
             let horizons: Vec<f64> = offsets.iter().map(|offset| 3.5 + offset).collect();
-            let own = with_one_atom(&CONSTANT, kappa * CONSTANT.fit.time_scale);
+            let own = with_a_diagnosis(with_one_atom(&CONSTANT, kappa * CONSTANT.fit.time_scale), complete);
             let forecast = CONSTANT.forecast(&own, &history, &horizons);
             for (i, &h) in offsets.iter().enumerate() {
-                let reference = moving_reference(rates, LOADINGS, kappa, &followed, h);
+                let mut reference = moving_reference(rates, LOADINGS, kappa, &followed, h);
+                if !complete {
+                    // Nobody is diagnosed twice.
+                    (reference.0[3], reference.1[3]) = (0.0, 0.0);
+                }
                 assert_atom_covered(&what, &forecast, i, h, rates, reference);
             }
         }
@@ -101,6 +118,7 @@ fn no_earlier_diagnosis_is_not_an_unknown_history_4635() {
         expand_nodes(&cohort, 5, 0).expect("nodes").subjects.remove(0)
     };
     assert!(nodes(late(&[], None)).known.is_none(), "an unknown history adds nothing");
+    assert!(nodes(late(&EARLIER, None)).known.is_none(), "three events in an unknown time say nothing of their rate");
     let [mean, variance] = state_at_entry(&predictor, &late(&[], None));
     assert_near("the mean of an unknown history", mean, 0.0, 1e-6);
     assert_near("its variance", variance, 1.0, 1e-6);
@@ -123,7 +141,7 @@ fn an_unrelated_diagnosis_leaves_a_rate_and_moves_a_forecast_through_death_alone
     // The deaths `0` and the event of interest `1`, which ends follow-up as well, beside the
     // diagnosis `2`.
     let expected = |loadings: [f64; 6], earlier: &[f64], after: f64| -> (f64, f64) {
-        let mut predictor = CONSTANT.predictor_at_the_fit();
+        let mut predictor = with_a_diagnosis(CONSTANT.predictor_at_the_fit(), false);
         predictor.fitted.loadings = loadings.to_vec();
         predictor.fitted.rates = vec![0.0; 2];
         let forecast = CONSTANT.forecast(&predictor, &late(earlier, None), &[3.5 + after]);
@@ -131,13 +149,13 @@ fn an_unrelated_diagnosis_leaves_a_rate_and_moves_a_forecast_through_death_alone
     };
     let (soon, later) = (1e-5, 4.0);
     let moves = |loadings: [f64; 6], after: f64| {
-        let ((with, _), (without, _)) = (expected(loadings, &EARLIER, after), expected(loadings, &[], after));
+        let ((with, _), (without, _)) = (expected(loadings, &[DIAGNOSED], after), expected(loadings, &[], after));
         with / without - 1.0
     };
     let (alone, through_death, shared) =
         ([0.0, 0.0, 0.0, 0.7, 0.9, 0.0], [0.8, 0.0, 0.0, 0.7, 0.9, 0.0], [0.0, 0.0, 0.8, 0.7, 0.9, 0.0]);
     for after in [soon, later] {
-        let ((with, error), (without, other)) = (expected(alone, &EARLIER, after), expected(alone, &[], after));
+        let ((with, error), (without, other)) = (expected(alone, &[DIAGNOSED], after), expected(alone, &[], after));
         assert_near(format_args!("an unrelated event {after} on"), with, without, error + other);
     }
     assert!(moves(through_death, soon).abs() < 1e-4, "the rate itself moved by {}", moves(through_death, soon));
@@ -174,23 +192,30 @@ fn the_likelihood_is_given_what_was_known_at_entry_4635() {
 #[test]
 fn the_first_spell_begins_at_entry_given_the_history_4635() {
     let rates = CONSTANT.rates();
-    let events = [&EARLIER[..], &[3.4]].concat();
     for kappa in [0.0, 0.4] {
-        let predictor = trait_of_rate(kappa);
         for complete in [false, true] {
-            let history = late(&events, complete.then_some(0.0));
+            let predictor = with_a_diagnosis(trait_of_rate(kappa), complete);
+            // Somebody with the diagnosis dies at 3.4, and the others have one more event then.
+            let (mut history, fired) = (known_as(complete), if complete { 2 } else { 0 });
+            history.events.push(Event { time: 3.4, mark: fired });
+            if !complete {
+                history.exit = 3.4;
+            }
+            let at_risk = [true, true, complete];
             let spells = predictor.predictive_pit(CONSTANT.cohort.covariates.view(), &history, 0).expect("spells");
-            assert_eq!(spells.len(), 2, "the event at 3.4 and the censored tail");
+            assert_eq!(spells.len(), if complete { 2 } else { 1 }, "the event at 3.4 and the censored tail");
             let mut state = Spectral::new(rates, LOADINGS, kappa, 56);
             brought_in(complete)(&mut state, 1600);
             let opened = state.sum(|_| 1.0);
-            state.run(0.4, ALL, 1600);
+            state.run(0.4, at_risk, 1600);
             let survived = state.sum(|_| 1.0);
             assert_near(format_args!("the PIT at 3.4, rate {kappa}"), spells[0].pit, 1.0 - survived / opened, 1e-6);
-            state.event(2);
-            let reopened = state.sum(|_| 1.0);
-            state.run(0.1, ALL, 1600);
-            assert_near("the PIT of the tail", spells[1].pit, 1.0 - state.sum(|_| 1.0) / reopened, 1e-6);
+            if let Some(tail) = spells.get(1) {
+                state.event(2);
+                let reopened = state.sum(|_| 1.0);
+                state.run(0.1, at_risk, 1600);
+                assert_near("the PIT of the tail", tail.pit, 1.0 - state.sum(|_| 1.0) / reopened, 1e-6);
+            }
         }
     }
 }
@@ -235,6 +260,94 @@ fn a_new_factor_is_scored_given_what_was_known_at_entry_4635() {
     let h = 1e-5;
     let difference = (information(log_rate + h, 0.7 + h).0 - information(log_rate - h, 0.7 - h).0) / (2.0 * h);
     assert_near("its slope", slope, difference, 1e-8);
+}
+
+/// A mark's log-rate is skewed by the third derivative of the likelihood given what was known at
+/// entry, and at the population intensity for people of whom nothing was.
+#[test]
+fn the_skew_of_a_rate_is_that_of_the_conditional_likelihood_4635() {
+    let rates = [-1.0, -1.4, -0.3];
+    let family = |starts: &[Option<f64>]| {
+        let histories: [&[f64]; 3] = [&[1.2, 2.5, 3.2], &[], &[3.1, 3.3]];
+        let people = starts.iter().flat_map(|&start| {
+            histories.iter().filter(move |events| start.is_some() || events.iter().all(|&t| t > 3.0)).map(move |events| late(events, start))
+        });
+        let people = people.enumerate().map(|(i, one)| SubjectHistory { id: i.to_string(), ..one }).collect();
+        let nodes = expand_nodes(&cohort_of(&CONSTANT.cohort.mark_kinds, Array2::zeros((1, 1)), people), 9, 1);
+        let nodes = Arc::new(nodes.expect("nodes"));
+        let designs = vec![Arc::new(Array2::ones((nodes.total_nodes, 1))); 3];
+        let tolerance = spec(intercept(), 9).quadrature_tolerance;
+        EventHistoryFamily::new(nodes, designs, 1, 17, 1.0, vec![Some(0.0)], tolerance).expect("a family")
+    };
+    let states = |family: &EventHistoryFamily, rates: [f64; 3]| -> Vec<ParameterBlockState> {
+        let blocks = rates.map(|rate| (array![rate], rate)).into_iter().chain([(Array1::from(LOADINGS.to_vec()), 0.0)]);
+        blocks.map(|(beta, eta)| ParameterBlockState { beta, eta: Array1::from_elem(family.nodes().total_nodes, eta) }).collect()
+    };
+    let skew = |family: &EventHistoryFamily| family.rate_skew(&states(family, rates), 0).expect("a skew");
+    let (known, unknown, both) = (family(&[Some(1.0)]), family(&[None]), family(&[Some(1.0), None]));
+    let h = 1e-4;
+    for d in 0..3 {
+        let hessian = |by: f64| {
+            let mut moved = rates;
+            moved[d] += by;
+            known.joint_evaluation(&states(&known, moved)).expect("an evaluation").hessian[[d, d]]
+        };
+        let exact = (hessian(-h) - hessian(h)) / (2.0 * h);
+        assert_near("the third derivative", skew(&known)[[d, d]], exact, 1e-6);
+        let exposure: f64 = unknown.nodes().subjects.iter().flat_map(|subject| subject.exposures.column(d).to_vec()).sum();
+        assert_near("the population's", skew(&unknown)[[d, d]], -exposure * rates[d].exp(), 1e-12);
+        assert_near("the sum", skew(&both)[[d, d]], skew(&known)[[d, d]] + skew(&unknown)[[d, d]], 1e-12);
+    }
+}
+
+/// A forecast for somebody with a complete record is the posterior mean over the coefficients of
+/// the likelihood given such records, by an integral over a lasting trait, its loading and the rate.
+#[test]
+fn a_forecast_averages_over_the_posterior_given_the_history_4635() {
+    let marks: &[(f64, &[f64], MarkKind)] = &[(-0.7, &[1.0], MarkKind::Recurrent)];
+    let (cohort, _) = Simulation { people: 800, follow_up: 4.0, marks, slope: 0.0, rates: &[0.0], seed: 4635 }.run();
+    let people = cohort.subjects.into_iter().map(|subject| SubjectHistory { entry: 2.0, history_start: Some(0.0), ..subject });
+    let fitted = Fitted::new(cohort_of(&[MarkKind::Recurrent], Array2::zeros((800, 1)), people.collect()), &spec(intercept(), 9));
+    assert_eq!((fitted.fit.rank(), &fitted.predictor().fitted.rates[..]), (1, &[0.0][..]));
+    let mut counts = std::collections::BTreeMap::new();
+    for subject in &fitted.cohort.subjects {
+        let before = subject.events.iter().filter(|event| event.time <= 2.0).count();
+        *counts.entry((before, subject.events.len())).or_insert(0.0) += 1.0;
+    }
+    let trait_grid: Vec<f64> = (-160..=160).map(|i| 0.05 * f64::from(i)).collect();
+    // `Σ_z e^{k ln λ(z) − E λ(z) − z²/2}` for `k` events over the time `E`.
+    let weigh = |events: usize, time: f64, rate: f64, loading: f64| -> f64 {
+        let weight = |z: &f64| {
+            let log_rate = rate - 0.5 * loading * loading + loading * z;
+            (events as f64 * log_rate - time * log_rate.exp() - 0.5 * z * z).exp()
+        };
+        trait_grid.iter().map(weight).sum()
+    };
+    let prior = fitted.fit.atom_log_lambdas[0].exp();
+    let mut posterior = Vec::new();
+    for rate in (0..60).map(|i| -2.0 + 0.05 * f64::from(i)) {
+        for loading in (0..50).map(|i| 0.04 * (f64::from(i) + 0.5)) {
+            let term = |(&(before, all), people): (&(usize, usize), &f64)| {
+                people * (weigh(all, 4.0, rate, loading) / weigh(before, 2.0, rate, loading)).ln()
+            };
+            posterior.push((counts.iter().map(term).sum::<f64>() - 0.5 * prior * loading * loading, rate, loading));
+        }
+    }
+    let top = posterior.iter().map(|point| point.0).fold(f64::NEG_INFINITY, f64::max);
+    let predictor = fitted.predictor();
+    for events in 0..5 {
+        let (mut mass, mut mean) = (0.0, 0.0);
+        for &(value, rate, loading) in posterior.iter().filter(|point| point.0 > top - 20.0) {
+            let weight = (value - top).exp();
+            mass += weight;
+            mean += weight * weigh(events + 1, 2.0, rate, loading) / weigh(events, 2.0, rate, loading);
+        }
+        let earlier = (0..events).map(|i| Event { time: 0.5 + 0.1 * i as f64, mark: 0 }).collect();
+        let just_in = SubjectHistory { entry: 2.0, history_start: Some(0.0), ..person(0, 0, 2.0 + 1e-7, earlier) };
+        let forecast = fitted.forecast(&predictor, &just_in, &[3.0]).expected_counts[[0, 0]];
+        let what = format!("the expected count after {events} events, relative");
+        assert_near(what, forecast * mass / mean, 1.0, 0.02);
+    }
 }
 
 /// People who come in at 2 out of a population followed from birth to 5, with one lasting trait
@@ -309,16 +422,16 @@ fn forecasts_for_late_entrants_are_calibrated_with_and_without_earlier_diagnoses
 
 /// Where everybody who has an event after entry had one in their known record, the likelihood rises
 /// with a trait's strength to a finite limit and no prior of it is best. The search says so and ends,
-/// where it used to widen the prior for ever. One first event after entry bounds it.
+/// where it used to widen the prior for ever. A few first events after entry bound it.
 #[test]
 fn a_trait_whose_strength_nothing_bounds_ends_the_search_4635() {
-    let somebody = |times: &[f64]| {
+    let somebody = |i: usize, times: &[f64]| {
         let events = times.iter().map(|&time| Event { time, mark: 0 }).collect();
-        SubjectHistory { entry: 2.0, history_start: Some(0.0), ..person(0, 0, 4.0, events) }
+        SubjectHistory { entry: 2.0, history_start: Some(0.0), ..person(i, 0, 4.0, events) }
     };
     let often = [0.2, 0.7, 1.2, 1.7, 2.2, 2.7, 3.2, 3.7];
     let mut subjects: Vec<SubjectHistory> =
-        (0..40).map(|i| somebody(if i % 2 == 0 { &often } else { &[] })).collect();
+        (0..40).map(|i| somebody(i, if i % 2 == 0 { &often } else { &[] })).collect();
     let fit = |subjects: Vec<SubjectHistory>| {
         let covariates = Array2::zeros((subjects.len(), 1));
         Fitted::new(cohort_of(&[MarkKind::Recurrent], covariates, subjects), &spec(intercept(), 9)).fit
@@ -327,8 +440,8 @@ fn a_trait_whose_strength_nothing_bounds_ends_the_search_4635() {
     assert_eq!(unbounded.rank(), 0);
     let growth = unbounded.unresolved_growth().expect("the growth that no prior is best for");
     assert!(growth.reason.contains("no finite prior"), "{}", growth.reason);
-    for subject in subjects.iter_mut().filter(|subject| subject.events.is_empty()).take(4) {
-        *subject = somebody(&[2.5]);
+    for i in (1..16).step_by(2) {
+        subjects[i] = somebody(i, &[2.5]);
     }
     let bounded = fit(subjects);
     assert_eq!(bounded.rank(), 1, "{:?}", bounded.rank_path);
@@ -344,16 +457,21 @@ fn a_history_start_is_checked_and_opens_the_record_4635() {
     let own = &nodes.subjects[0];
     let before = own.known.as_ref().expect("a known history");
     assert_eq!(before.len(), own.known_nodes());
-    assert_eq!((before.times[0], before.times[before.len() - 1]), (0.5, 3.0), "the event at entry is known");
-    assert_eq!(before.counts.column(2).sum(), 3.0);
+    assert_eq!(before.times[before.len() - 1], 3.0, "the event at entry is known");
+    assert!(before.times[0] > 1.0, "an event before the record has no time to be read against");
+    assert_eq!(before.counts.column(2).sum(), 2.0);
     assert_near("the exposure before entry", before.exposures.column(2).sum(), 2.0, 1e-12);
     assert_near("the exposure of the follow-up", own.followed_exposures(2).iter().sum(), 0.5, 1e-12);
-    // The event before the record is read where the record begins.
-    assert_eq!(nodes.node_data.row(0).to_vec(), [10.0, 1.0]);
-    for (n, &t) in own.times.iter().enumerate().skip(1) {
+    for (n, &t) in own.times.iter().enumerate() {
         let row = usize::from((2.0..3.2).contains(&t));
         assert_eq!(nodes.node_data.row(n).to_vec(), [cohort.covariates[[row, 0]], t]);
     }
+    // A diagnosis counts from before the record too, and is read where the record begins.
+    let mut diagnosed = cohort.clone();
+    diagnosed.mark_kinds[2] = MarkKind::Once;
+    diagnosed.subjects[0].events.truncate(1);
+    let nodes = expand_nodes(&diagnosed, 5, 0).expect("nodes");
+    assert_eq!((nodes.subjects[0].times[0], nodes.node_data.row(0).to_vec()), (0.5, vec![10.0, 1.0]));
     assert_eq!(known.prefix(3.1, &cohort.mark_kinds).expect("a prefix").history_start, Some(1.0));
     for (start, reason) in [(3.1, "history_start"), (f64::NAN, "history_start"), (0.9, "at or before history_start")] {
         let mut wrong = cohort.clone();

@@ -67,18 +67,24 @@ of events that share a trait with it.
 | --- | --- | --- |
 | a time | some | These happened, and nothing else did since that time. |
 | a time | none | Nothing happened since that time, which lowers the risks somewhat. |
-| empty | some | These happened. What else did isn't known. |
+| empty | a `"once"` diagnosis | It was made. What else happened isn't known. |
+| empty | `"recurrent"` events alone | Nothing. Three attacks in one year and three in thirty say different things. |
 | empty | none | Nothing is known. The person enters like anybody. |
 
-Give `history_start` wherever you know it. Without it the model learns that an event
-happened but not over how long a time it could have, so it reads every listed event as
-a sign of high risk. That is right for a rare disease. For events that most people have
-sooner or later it puts the risk too high, and more so with every event listed.
+Give `history_start` wherever you know it: without it repeated events before entry don't
+count. An earlier diagnosis counts, but the model can't tell over how long a time it could
+have been made, so it reads it as it would a rare one. For a diagnosis that most people get
+sooner or later that puts the risk too high.
 
 It is one time for all kinds of events, at or before `entry`. A person's covariates have to
 start by then too. If records go back far beyond anybody's follow-up, the rates of those years
 are extrapolated from the years that the fit does see. `forecast_history` takes the same
 `history_start`.
+
+The fit learns how much people differ from how well the time before entry tells the time
+after it. In a small study that took in only people who had already had an event, that can
+leave the strength of a trait without an upper limit. The search for traits then stops, and
+the last step of `model.rank_path` says so in `growth_unresolved`.
 
 ## Laboratory values and other measurements
 

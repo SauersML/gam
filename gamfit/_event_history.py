@@ -200,8 +200,8 @@ class EventHistoryPredictor:
         record)`` pairs whose first start is at or before the entry.
         ``history_start`` is the time at or before the entry since when
         ``events`` holds everything that happened, so that a time without
-        events counts too; the covariates then start by it. Without it,
-        what else happened before the entry is not known. With
+        events counts too; the covariates then start by it. Without it, of
+        what happened before the entry only once-only marks count. With
         ``cutoff``, the history is cut to what was known then — events at or
         before it, covariate segments begun before it, follow-up ending
         there — so the forecast is the one that could have been made at the
@@ -532,14 +532,13 @@ def fit_event_history(
     is the right-hand side of a gam formula over the covariate columns and
     ``time``, e.g. ``"x + s(time)"``, or ``"1"`` for an intercept alone.
 
-    What happened to a subject before its ``entry`` shapes the latent state it enters
-    with, in the fit and in every forecast. An event at or before ``entry`` counts as
-    such. ``history_start`` is the time, at or before ``entry``, since when all of the
-    subject's events are in ``events``: from then on a time without events counts too,
-    and the covariates start by it. Where it is empty (``None`` or NaN), or there is no
-    such column, what else happened is not known, and a subject without earlier events
-    enters like anybody. Listed events alone say too much of a mark that is common over
-    the time they were gathered in, so give ``history_start`` where it is known.
+    What happened to a subject at or before its ``entry`` shapes the latent state it
+    enters with, in the fit and in every forecast. ``history_start`` is the time, at or
+    before ``entry``, since when all of the subject's events are in ``events``: from then
+    on every event counts and so does a time without any, and the covariates start by it.
+    Where it is empty (``None`` or NaN), or there is no such column, what else happened is
+    not known. A once-only diagnosis then counts as a rare one would, a recurrent event
+    does not, and a subject without earlier diagnoses enters like anybody.
 
     ``marks`` declares the mark vocabulary and each mark's kind — a mapping
     ``{"relapse": "recurrent", "death": "terminal"}``, or a sequence of names

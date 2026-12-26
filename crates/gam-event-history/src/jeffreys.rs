@@ -19,7 +19,7 @@
 //! factor per node.
 
 use super::EventHistoryFamily;
-use crate::cohort::SubjectNodes;
+use crate::cohort::{CohortNodes, SubjectNodes};
 use gam_custom_family::unpenalized_directions;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
 use gam_problem::custom_family::Information;
@@ -118,14 +118,45 @@ impl EventHistoryFamily {
         Ok(information)
     }
 
-    /// The third derivative of the marks' log-likelihood at the population intensity
-    /// along coefficient `j` of every mark's block at once.
+    /// The third derivative of the marks' log-likelihood along coefficient `j` of every mark's
+    /// block at once: at the population intensity for the people of whom nothing was known at
+    /// entry, and exact for the others. What was known has told a person's own level already, so
+    /// their follow-up says much less of the population's than its events would on their own.
     pub(crate) fn rate_skew(&self, states: &[ParameterBlockState], j: usize) -> Result<Array2<f64>, String> {
+        let offsets = self.block_offsets();
+        let blocks = || offsets[..=self.marks()].windows(2).map(|block| block[0]..block[1]).filter(|block| j < block.len());
         let mut along = Array1::zeros(self.total_width());
-        for block in self.block_offsets()[..=self.marks()].windows(2).filter(|block| block[0] + j < block[1]) {
-            along[block[0] + j] = 1.0;
+        blocks().for_each(|block| along[block.start + j] = 1.0);
+        let (known, unknown) = self.by_known_history();
+        let mut skew = -unknown.mark_information(states, states.len(), None, &[&along])?;
+        if let Some(known) = known {
+            for block in blocks() {
+                along.fill(0.0);
+                along[block.start + j] = 1.0;
+                let own = s![block.clone(), block];
+                let turned = known.directional_hessian(states, &along)?;
+                skew.slice_mut(own).scaled_add(-1.0, &turned.slice(own));
+            }
         }
-        Ok(-self.mark_information(states, states.len(), None, &[&along])?)
+        Ok(skew)
+    }
+
+    /// The family of the people of whom something was known at entry, where there are any, and
+    /// this family without their exposure.
+    fn by_known_history(&self) -> (Option<Self>, Self) {
+        let with = |subjects: Vec<SubjectNodes>| {
+            let nodes = CohortNodes { subjects, ..(*self.nodes).clone() };
+            Self { nodes: Arc::new(nodes), ..self.clone() }
+        };
+        let known: Vec<_> = self.nodes.subjects.iter().filter(|subject| subject.known.is_some()).cloned().collect();
+        if known.is_empty() {
+            return (None, self.clone());
+        }
+        let mut others = self.nodes.subjects.clone();
+        for subject in others.iter_mut().filter(|subject| subject.known.is_some()) {
+            subject.exposures.fill(0.0);
+        }
+        (Some(with(known)), with(others))
     }
 }
 

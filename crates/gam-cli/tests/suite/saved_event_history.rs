@@ -67,13 +67,19 @@ fn what_is_known_at_entry_moves_a_forecast_from_the_tables_4635() {
     let path = |name: &str| scratch.path().join(name).to_str().expect("UTF-8 path").to_string();
     // Everybody enters at 2 and is followed to 4. Every other person is ill once in a while,
     // before entry and after, and the rest hardly ever. A third have no known record start.
+    // One in four of the ill had a diagnosis before entry.
     let mut events = String::from("id,time,mark\n");
     let (mut known, mut blank, mut plain) = (String::from("id,entry,exit,history_start\n"), String::new(), String::from("id,entry,exit\n"));
     blank += &known;
     for i in 0..60 {
-        let often = i % 2 == 0;
-        for j in 0..if often { 8 } else { usize::from(i % 10 == 1) } {
-            events += &format!("p{i},{},illness\n", 0.2 + 0.47 * j as f64 + 0.003 * f64::from(i));
+        let ill: &[f64] = if i % 2 == 0 { &[0.3, 1.4, 2.5, 3.6] } else if i % 10 == 1 { &[2.6] } else { &[] };
+        for time in ill {
+            events += &format!("p{i},{},illness\n", time + 0.003 * f64::from(i));
+        }
+        if i % 8 == 4 {
+            events += &format!("p{i},1.7,diagnosis\n");
+        } else if i % 8 == 2 {
+            events += &format!("p{i},2.9,diagnosis\n");
         }
         known += &format!("p{i},2,4,{}\n", if i % 3 == 2 { "" } else { "0" });
         blank += &format!("p{i},2,4,\n");
@@ -90,7 +96,7 @@ fn what_is_known_at_entry_moves_a_forecast_from_the_tables_4635() {
         let text = std::fs::read_to_string(path(out)).expect("read the document");
         serde_json::from_str::<Value>(&text).expect("parse the document")["forecasts"].take()
     };
-    let fitted = forecasts(&["fit-events", "--marks", "illness:recurrent", "--formula", "1", "--save-model", &model], "known.csv", "fit.json");
+    let fitted = forecasts(&["fit-events", "--marks", "illness:recurrent,diagnosis:once", "--formula", "1", "--save-model", &model], "known.csv", "fit.json");
     let forecast = ["forecast-events", "--model", &model];
     assert_eq!(forecasts(&forecast, "known.csv", "known.json"), fitted);
     // Forecast from the entry itself, where nothing but the time before it tells people apart.
@@ -98,10 +104,11 @@ fn what_is_known_at_entry_moves_a_forecast_from_the_tables_4635() {
     let [known, blank, plain] = ["known", "blank", "plain"].map(|name| forecasts(&at_entry, &format!("{name}.csv"), &format!("{name}.json")));
     assert_eq!(blank, plain, "an empty cell and no column both say that it is not known");
     let expected = |forecasts: &Value, person: usize| forecasts[person]["expected_counts"][0][0].as_f64().expect("a number");
-    // p0 was ill four times before entry, p3 never.
-    assert!(expected(&known, 0) > 2.0 * expected(&known, 3), "{known}");
-    assert!(expected(&known, 3) < 0.8 * expected(&plain, 3), "a record without events says something");
-    assert!(expected(&plain, 0) > expected(&plain, 3), "a listed event says something without a record's start");
+    // p0 was ill twice before entry, p3 never, and p4 was ill twice and has the diagnosis.
+    assert!(expected(&known, 0) > expected(&plain, 0), "being ill twice in two years says something");
+    assert!(expected(&known, 3) < expected(&plain, 3), "a record without events says something");
+    assert_eq!(expected(&plain, 0), expected(&plain, 3), "being ill twice in an unknown time does not");
+    assert!(expected(&plain, 4) > expected(&plain, 3), "a diagnosis does");
 
     std::fs::write(path("late.csv"), "id,entry,exit,history_start\np0,2,4,3\n").expect("write a table");
     let refused = gam(&[&forecast[..], &["--subjects", &path("late.csv"), "--events", &events, "--horizons-after-exit", "1"]].concat());

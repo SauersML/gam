@@ -63,8 +63,8 @@
 //! censored. The predictive mark probabilities at each event complete the
 //! diagnostic for marked processes.
 //!
-//! What was known of a subject at entry is part of the history a forecast filters: the events
-//! before it, and from `history_start` on the time without any. The fit conditions on the same
+//! What was known of a subject at entry is part of the history a forecast filters: the once-only
+//! diagnoses before it, and from `history_start` on every event and the time without any. The fit conditions on the same
 //! nodes ([`super::cohort::SubjectNodes::known`]).
 //!
 //! Readings of the measured marks move the latent state a forecast opens with, as the
