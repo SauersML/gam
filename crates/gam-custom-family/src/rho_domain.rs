@@ -2,6 +2,7 @@
 //! against its own design curvature (#2812).
 
 use super::*;
+use ndarray::Axis;
 
 pub(crate) use gam_solve::estimate::rho_domain::penalty_range_gammas_from_gram;
 use gam_solve::estimate::rho_domain::resolvability_interval;
@@ -82,7 +83,7 @@ pub(crate) fn resolvability_rho_domain(
     n_rho: usize,
     family_floor: Option<f64>,
 ) -> Result<(Array1<f64>, Array1<f64>), CustomFamilyError> {
-    resolvability_rho_domain_and_limit_faces(specs, layout, n_rho, family_floor, None)
+    resolvability_rho_domain_and_limit_faces(specs, layout, n_rho, family_floor, None, None)
         .map(|domain| (domain.lower, domain.upper))
 }
 
@@ -98,13 +99,15 @@ pub(crate) struct ResolvabilityRhoDomain {
 }
 
 /// `parameters` are the family's own that the search moves too. They measure the strengths against
-/// the likelihood's curvature, and their intervals follow those of the strengths.
+/// the likelihood's curvature, and their intervals follow those of the strengths. A row counts as
+/// often as `row_counts` says ([`CustomFamily::row_counts`]).
 pub(crate) fn resolvability_rho_domain_and_limit_faces(
     specs: &[ParameterBlockSpec],
     layout: &PenaltyLabelLayout,
     n_rho: usize,
     family_floor: Option<f64>,
     parameters: Option<&OuterParameterDomain>,
+    row_counts: Option<&Array1<f64>>,
 ) -> Result<ResolvabilityRhoDomain, CustomFamilyError> {
     use gam_solve::estimate::rho_domain::{coordinate_domain, term_resolvability};
     let mut spans: Vec<Option<TermSpan>> = vec![None; n_rho];
@@ -123,7 +126,10 @@ pub(crate) fn resolvability_rho_domain_and_limit_faces(
             continue;
         }
         let x = spec.design.to_dense();
-        let gram = x.t().dot(&x);
+        let gram = match row_counts {
+            Some(counts) => x.t().dot(&(&x * &counts.view().insert_axis(Axis(1)))),
+            None => x.t().dot(&x),
+        };
         let penalties: Vec<Array2<f64>> =
             spec.penalties.iter().map(|penalty| penalty.to_dense()).collect();
         for (k, penalty) in penalties.iter().enumerate() {

@@ -345,6 +345,13 @@ pub trait CustomFamily {
         specs.first().map_or(0.0, |spec| spec.design.nrows() as f64)
     }
 
+    /// The observations that each row of the designs stands for. The strengths are searched on an
+    /// interval that the designs give, and counted in rows it is another one than for the same table
+    /// with its rows repeated (gam#4639). `None` counts each row once, whatever its weight.
+    fn row_counts(&self) -> Option<&Array1<f64>> {
+        None
+    }
+
     /// Build family-owned current-state scalars for a post-fit
     /// identifiability audit.
     ///

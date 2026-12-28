@@ -1,4 +1,6 @@
 use super::*;
+use gam_terms::basis::BSplineIdentifiability;
+use gam_terms::smooth::{SmoothBasisSpec, TensorBSplineIdentifiability};
 
 /// The standard workflow's per-term adaptive resolution plan, the observations
 /// each row carries, which size the pilot a missing entry starts at
@@ -97,6 +99,70 @@ fn apply_adaptive_resolution_plan(
         }
     }
     Ok(())
+}
+
+/// Centre the default splines of one variable on the `observations` that each row carries, so that a
+/// row of weight `w` has the coefficients that `w` rows have.
+///
+/// The constant that a centring takes from a smooth goes to the intercept, and the curves stay
+/// what they are. But the search for the strengths starts where penalty and data are as large as
+/// each other in these coefficients, and it stops within what the data can tell apart, so it ended
+/// at another place than with the rows repeated (gam#4639).
+///
+/// A `te()` is centred on the rows, and beside it so is a spline of one of its covariates: with two
+/// centrings the constant would be a sum of the two smooths.
+pub(crate) fn center_on_observations(
+    spec: &mut TermCollectionSpec,
+    observations: ArrayView1<'_, f64>,
+) {
+    if observations.iter().all(|count| *count == observations[0]) {
+        return;
+    }
+    let smooths = spec.smooth_terms.iter();
+    let in_tensors: Vec<usize> =
+        smooths.flat_map(|term| centred_tensor_columns(&term.basis)).copied().collect();
+    for term in &mut spec.smooth_terms {
+        if let Some((column, weights @ None)) = spline_centring(&mut term.basis)
+            && !in_tensors.contains(&column)
+        {
+            *weights = Some(observations.to_owned());
+        }
+    }
+}
+
+/// `spec` for a fit to the given `rows` of its data.
+pub(crate) fn centred_on_rows(spec: &TermCollectionSpec, rows: &[usize]) -> TermCollectionSpec {
+    let mut spec = spec.clone();
+    for term in &mut spec.smooth_terms {
+        if let Some((_, Some(weights))) = spline_centring(&mut term.basis) {
+            *weights = weights.select(Axis(0), rows);
+        }
+    }
+    spec
+}
+
+/// The covariate of a spline that is centred on the rows of the fit, and what the rows weigh there.
+fn spline_centring(basis: &mut SmoothBasisSpec) -> Option<(usize, &mut Option<Array1<f64>>)> {
+    match basis {
+        SmoothBasisSpec::BSpline1D { feature_col, spec } => match &mut spec.identifiability {
+            BSplineIdentifiability::WeightedSumToZero { weights } => Some((*feature_col, weights)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The covariates of a tensor product that is centred on the rows of the fit.
+fn centred_tensor_columns(basis: &SmoothBasisSpec) -> &[usize] {
+    match basis {
+        SmoothBasisSpec::TensorBSpline { feature_cols, spec }
+            if matches!(spec.identifiability, TensorBSplineIdentifiability::SumToZero) =>
+        {
+            feature_cols
+        }
+        SmoothBasisSpec::ByVariable { inner, .. } => centred_tensor_columns(inner),
+        _ => &[],
+    }
 }
 
 fn linear_term_training_column(

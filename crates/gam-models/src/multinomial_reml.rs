@@ -1216,6 +1216,10 @@ impl CustomFamily for MultinomialFamily {
         self.weights.sum()
     }
 
+    fn row_counts(&self) -> Option<&Array1<f64>> {
+        Some(&self.weights)
+    }
+
     fn joint_jeffreys_term_required(&self) -> bool {
         self.joint_jeffreys_term_strength > 0.0
     }

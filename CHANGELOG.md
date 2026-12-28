@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A fit with integer weights is the fit with repeated rows in more cases.** A multinomial fit with `s()` terms
+  gave probabilities up to 0.014 apart, and a separated binomial fit up to 0.001. The smooths, and the range that the
+  search for the smoothing covers, went by the rows of the table and not by the observations. The average over a
+  separated fit's prior used points that the units of its penalties turned. Beyond `s()` of one covariate the two
+  can still differ: with `te()`, `tps()` and `s(x, by=z)`
+  ([#4639](https://github.com/SauersML/gam/issues/4639)).
+
 ## gamfit 0.1.280 (2026-12-20)
 
 The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.

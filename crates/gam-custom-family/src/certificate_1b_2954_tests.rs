@@ -26,7 +26,7 @@ fn diagonal_term(gammas: [f64; 2]) -> (Vec<ParameterBlockSpec>, PenaltyLabelLayo
 #[test]
 fn an_edge_is_a_limit_face_where_the_term_s_own_curvature_sets_it_2954() {
     let domain_of = |(specs, layout): (Vec<ParameterBlockSpec>, PenaltyLabelLayout), floor| {
-        resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, floor, None)
+        resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, floor, None, None)
             .expect("domain construction")
     };
     let domain = |gammas, floor| domain_of(diagonal_term(gammas), floor);
@@ -71,7 +71,7 @@ fn a_strength_s_range_covers_every_curvature_the_family_can_end_at() {
     let (specs, layout) = diagonal_term([1.0, 4.0]);
     let (lower, upper) = resolvability_rho_domain(&specs, &layout, 1, None).expect("domain");
     let moved =
-        resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, Some(&parameters))
+        resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, Some(&parameters), None)
             .expect("domain");
     assert_eq!(moved.lower, array![lower[0] - 3.0, -4.0]);
     assert_eq!(moved.upper, array![upper[0] + 4.0, 3.0]);
@@ -80,8 +80,24 @@ fn a_strength_s_range_covers_every_curvature_the_family_can_end_at() {
 
     let (specs, layout) = diagonal_term([0.0, 0.0]);
     let kept =
-        resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, Some(&parameters))
+        resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, Some(&parameters), None)
             .expect("domain");
     let (floor, ceiling) = gam_solve::estimate::rho_domain::precision_box();
     assert_eq!((kept.lower[0], kept.upper[0]), (floor, ceiling));
+}
+
+/// A row that counts twice gives the range that the row given twice gives.
+#[test]
+fn a_strength_s_range_counts_a_row_as_often_as_it_was_observed_4639() {
+    let domain = |design, counts: Option<&Array1<f64>>| {
+        let (specs, layout) = ridge(design);
+        let domain = resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, None, counts)
+            .expect("domain construction");
+        [domain.lower[0], domain.upper[0]]
+    };
+    let once = array![[1.0, 0.5], [0.0, 2.0], [7.0, 7.0]];
+    let often = array![[1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [0.0, 2.0]];
+    let counted = domain(once.clone(), Some(&array![3.0, 1.0, 0.0]));
+    assert_eq!(counted, domain(often, None));
+    assert_ne!(counted, domain(once, None));
 }
