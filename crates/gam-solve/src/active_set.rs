@@ -6,6 +6,7 @@ use gam_linalg::faer_ndarray::{
 use gam_linalg::gram_schmidt::ReorthogonalizedRowBasis;
 use gam_linalg::roundoff::{factor_singular_band, resolved_singular_count};
 use gam_linalg::utils::array_is_finite;
+use gam_math::double_double::DoubleDouble;
 use gam_math::roundoff::CompensatedSum;
 use gam_problem::{ConstraintSet, LinearInequalityConstraints};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
@@ -545,7 +546,22 @@ where
             }
             design.column_mut(col).assign(&(&rows.row(col) / norm));
         }
-        least_squares(&design, target)
+        // The solve errs by its own multiple of the rounding, which `residual_band` does not count.
+        // Inside the cone the residual is nothing but rounding, so a row could still correlate with
+        // it, enter and leave again, and a projection that was found went uncertified. One
+        // correction on the residual in doubled digits leaves the rounding of the coefficients.
+        let solved = least_squares(&design, target)?;
+        let left = Array1::from_shape_fn(p, |axis| {
+            design
+                .row(axis)
+                .iter()
+                .zip(&solved)
+                .fold(DoubleDouble::from_f64(target[axis]), |left, (&entry, &coefficient)| {
+                    left - DoubleDouble::product(entry, coefficient)
+                })
+                .to_f64()
+        });
+        Some(solved + least_squares(&design, &left)?)
     };
 
     // Termination is structural, with no step count (#2469):
@@ -3286,6 +3302,42 @@ mod tests {
         for (bound, free) in [(1, 0), (2, 3)] {
             assert!(slack(bound) < ACTIVE_SET_INTERIOR_SEED_MARGIN + 1e-7, "row {bound}");
             assert!(slack(free) > slack(2) + 1e-9, "row {free}");
+        }
+    }
+
+    /// Rows on both sides of every direction span the plane, so nothing is left of any target. The
+    /// solve for the multipliers alone left up to more than the residual's rounding, and about one of
+    /// a thousand such tables was refused.
+    #[test]
+    fn a_target_inside_the_cone_leaves_nothing_in_every_table() {
+        let mut state = 7_u64;
+        let mut unit = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((mixed ^ (mixed >> 31)) >> 11) as f64 / 2_f64.powi(53)
+        };
+        let n = 40;
+        for table in 0..4000 {
+            let slope = 3.0 * unit();
+            // A level and a slope for outcomes of two classes, each row turned round for the second.
+            let mut rows = Array2::<f64>::zeros((n, 2));
+            for (at, mut row) in rows.rows_mut().into_iter().enumerate() {
+                let x = at as f64 / (n - 1) as f64 - 0.5;
+                let side = if unit() < 1.0 / (1.0 + (-slope * x).exp()) { 1.0 } else { -1.0 };
+                row.assign(&array![side, side * x]);
+            }
+            let norms = row_norms(&rows);
+            let target = -(&rows / &Array1::from(norms.clone()).insert_axis(Axis(1))).sum_axis(Axis(0));
+            let projection = nonnegative_cone_projection_by_rows(
+                &norms,
+                &target,
+                |along| Some(rows.dot(along)),
+                |ids| Some(rows.select(Axis(0), ids)),
+            )
+            .unwrap_or_else(|| panic!("table {table} is refused"));
+            let left = projection.residual.dot(&projection.residual).sqrt();
+            assert!(left <= projection.rounding, "table {table}: {left:e} is left");
         }
     }
 }
