@@ -11,6 +11,11 @@ pub struct BlockRootDrift<'a> {
 }
 
 impl BlockRootDrift<'_> {
+    /// The drift for a shorter time: the type is invariant in its lifetime.
+    pub(crate) fn reborrow(&self) -> BlockRootDrift<'_> {
+        BlockRootDrift { root: self.root.view(), ..*self }
+    }
+
     /// The embedded `p × p` drift, squared exactly as
     /// `PenaltyCoordinate::scaled_dense_matrix` squares it.
     pub fn to_dense(&self, p: usize) -> Array2<f64> {
@@ -417,6 +422,18 @@ pub trait HessianFactorization: Send + Sync {
             return self.trace_logdet_hessian_cross(&dense_a, &dense_a);
         }
         self.trace_logdet_hessian_cross(&dense_a, &b.to_dense(self.dim()))
+    }
+
+    /// [`Self::trace_logdet_hessian_cross_block_roots`] for the `pairs` of `roots`.
+    fn trace_logdet_hessian_crosses_block_roots(
+        &self,
+        roots: &[BlockRootDrift<'_>],
+        pairs: &[(usize, usize)],
+    ) -> Vec<f64> {
+        pairs
+            .iter()
+            .map(|&(a, b)| self.trace_logdet_hessian_cross_block_roots(roots[a], roots[b]))
+            .collect()
     }
 
     /// Number of active dimensions (rank of pseudo-inverse).

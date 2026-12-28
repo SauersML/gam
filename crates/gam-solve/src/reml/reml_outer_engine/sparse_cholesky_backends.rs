@@ -370,32 +370,23 @@ impl SparseCholeskyOperator {
         w
     }
 
-    /// `tr(H⁻¹ RaᵀRa H⁻¹ RbᵀRb) = ‖Ra (H⁻¹)_{Ia,Ib} Rbᵀ‖_F²`: one solve per row
-    /// of the root with fewer rows, each contracted against the other root on
-    /// its support.
-    pub(crate) fn trace_hinv_block_root_cross_by_rows(
-        &self,
-        a: &BlockRootDrift<'_>,
-        b: &BlockRootDrift<'_>,
-    ) -> f64 {
-        if a.root.nrows() <= b.root.nrows() {
-            self.trace_hinv_block_root_cross_solving(a, b)
-        } else {
-            self.trace_hinv_block_root_cross_solving(b, a)
-        }
-    }
-
-    /// [`Self::trace_hinv_block_root_cross_by_rows`] solving on `solved`'s rows.
-    fn trace_hinv_block_root_cross_solving(
+    /// `tr(H⁻¹ RaᵀRa H⁻¹ RbᵀRb) = ‖Ra (H⁻¹)_{Ia,Ib} Rbᵀ‖_F²` of `solved` with each of `others`: one
+    /// solve per row of `solved`'s root for all of them, contracted against each other root on its
+    /// support.
+    pub(crate) fn trace_hinv_block_root_crosses_solving(
         &self,
         solved: &BlockRootDrift<'_>,
-        other: &BlockRootDrift<'_>,
-    ) -> f64 {
+        others: &[BlockRootDrift<'_>],
+    ) -> Vec<f64> {
+        if others.is_empty() {
+            return Vec::new();
+        }
         let solved_rows = RootRows::new(solved.root);
-        let other_rows = RootRows::new(other.root);
+        let other_rows: Vec<RootRows> =
+            others.iter().map(|other| RootRows::new(other.root)).collect();
         let chunk = Self::OPERATOR_SOLVE_CHUNK;
         let rows = solved_rows.rows();
-        let chunk_sums: Vec<f64> = (0..rows.div_ceil(chunk))
+        let chunk_sums: Vec<Vec<f64>> = (0..rows.div_ceil(chunk))
             .into_par_iter()
             .map(|block| {
                 let first = block * chunk;
@@ -406,54 +397,122 @@ impl SparseCholeskyOperator {
                         rhs[[solved.start + col, c]] = value;
                     }
                 }
-                // (H⁻¹)_{Ib,Ia} Raᵀ for this chunk of Ra's rows.
+                // (H⁻¹)_{·,Ia} Raᵀ for this chunk of Ra's rows.
                 let solved_columns = self.solve_columns(rhs.view());
-                let z = solved_columns.slice(ndarray::s![other.start..other.end, ..]);
-                let mut sum = 0.0;
-                for other_row in 0..other_rows.rows() {
-                    let support = other_rows.row(other_row);
-                    for c in 0..z.ncols() {
-                        let entry: f64 = support
-                            .iter()
-                            .map(|&(col, value)| value * z[[col, c]])
-                            .sum();
-                        sum += entry * entry;
-                    }
-                }
-                sum
+                others
+                    .iter()
+                    .zip(&other_rows)
+                    .map(|(other, other_rows)| {
+                        let z = solved_columns.slice(ndarray::s![other.start..other.end, ..]);
+                        let mut sum = 0.0;
+                        for other_row in 0..other_rows.rows() {
+                            let support = other_rows.row(other_row);
+                            for c in 0..z.ncols() {
+                                let entry: f64 =
+                                    support.iter().map(|&(col, value)| value * z[[col, c]]).sum();
+                                sum += entry * entry;
+                            }
+                        }
+                        sum
+                    })
+                    .collect()
             })
             .collect();
-        chunk_sums.iter().sum()
+        (0..others.len()).map(|other| chunk_sums.iter().map(|sums| sums[other]).sum()).collect()
     }
 
-    /// `tr(H⁻¹ RaᵀRa H⁻¹ RbᵀRb)`, by whichever exact route costs fewer flops.
-    pub(crate) fn trace_hinv_block_root_cross(
+    /// `tr(H⁻¹ RaᵀRa H⁻¹ RbᵀRb)` for the `pairs` of `roots`, by the exact routes that cost the
+    /// fewest flops. The pairs that solve on the rows of the same root share the solves.
+    pub(crate) fn trace_hinv_block_root_crosses(
         &self,
-        a: &BlockRootDrift<'_>,
-        b: &BlockRootDrift<'_>,
-    ) -> f64 {
-        assert_eq!(a.root.ncols(), a.end - a.start);
-        assert_eq!(b.root.ncols(), b.end - b.start);
-        let solve_flops = self.solve_flops();
-        let nnz = |root: ArrayView2<'_, f64>| root.iter().filter(|&&value| value != 0.0).count();
-        let (solved_rows, other_nnz) = if a.root.nrows() <= b.root.nrows() {
-            (a.root.nrows(), nnz(b.root))
-        } else {
-            (b.root.nrows(), nnz(a.root))
-        };
-        let by_rows_flops = solved_rows * (solve_flops + 2 * other_nnz);
-        if let Some(hessian) = self.hessian.as_deref() {
-            // The plan's own scan reads all of `H`; skip it when the row route
-            // is already cheaper than that scan.
-            let scan_flops = hessian.compute_nnz() + a.root.len() + b.root.len();
-            if scan_flops < by_rows_flops
-                && let Some(schur) = DiagonalBlockSchur::plan(hessian, a, b)
-                && scan_flops + schur.flops(solve_flops) < by_rows_flops
-            {
-                return schur.trace(self);
+        roots: &[BlockRootDrift<'_>],
+        pairs: &[(usize, usize)],
+    ) -> Vec<f64> {
+        for root in roots {
+            assert_eq!(root.root.ncols(), root.end - root.start);
+        }
+        let nonzeros: Vec<usize> = roots
+            .iter()
+            .map(|root| root.root.iter().filter(|&&value| value != 0.0).count())
+            .collect();
+        let mut partners = vec![Vec::new(); roots.len()];
+        for (slot, &(a, b)) in pairs.iter().enumerate() {
+            let (solved, other) =
+                if roots[a].root.nrows() <= roots[b].root.nrows() { (a, b) } else { (b, a) };
+            partners[solved].push((slot, other));
+        }
+        let mut traces = vec![0.0; pairs.len()];
+        for (solved, partners) in partners.iter_mut().enumerate() {
+            let others: Vec<usize> = partners.iter().map(|&(_, other)| other).collect();
+            let mut plans = self.schur_plans(roots, &nonzeros, solved, &others).into_iter();
+            partners.retain(|&(slot, _)| match plans.next().flatten() {
+                Some(schur) => {
+                    traces[slot] = schur.trace(self);
+                    false
+                }
+                None => true,
+            });
+        }
+        let shared: Vec<Vec<f64>> = partners
+            .par_iter()
+            .zip(roots)
+            .map(|(partners, solved)| {
+                let others: Vec<_> = partners.iter().map(|&(_, other)| roots[other]).collect();
+                self.trace_hinv_block_root_crosses_solving(solved, &others)
+            })
+            .collect();
+        for (partners, values) in partners.iter().zip(shared) {
+            for (&(slot, _), value) in partners.iter().zip(values) {
+                traces[slot] = value;
             }
         }
-        self.trace_hinv_block_root_cross_by_rows(a, b)
+        traces
+    }
+
+    /// The Schur route of root `solved` with each of `others`, or `None` where the rows of `solved`
+    /// are solved for. One such row route pays for the solves of all, so either every pair takes
+    /// the Schur route, or those for which it costs less than their own contraction.
+    pub(crate) fn schur_plans(
+        &self,
+        roots: &[BlockRootDrift<'_>],
+        nonzeros: &[usize],
+        solved: usize,
+        others: &[usize],
+    ) -> Vec<Option<DiagonalBlockSchur>> {
+        let Some(hessian) = self.hessian.as_deref() else {
+            return others.iter().map(|_| None).collect();
+        };
+        let solve_flops = self.solve_flops();
+        let rows = roots[solved].root.nrows();
+        let contraction = |other: usize| 2 * rows * nonzeros[other];
+        // A plan reads all of `H`.
+        let scan = |other: usize| {
+            hessian.compute_nnz() + roots[solved].root.len() + roots[other].root.len()
+        };
+        let by_rows =
+            rows * solve_flops + others.iter().map(|&other| contraction(other)).sum::<usize>();
+        let all_may_pay = others.iter().map(|&other| scan(other)).sum::<usize>() < by_rows;
+        let plans: Vec<Option<(DiagonalBlockSchur, usize)>> = others
+            .iter()
+            .map(|&other| {
+                if !all_may_pay && scan(other) >= contraction(other) {
+                    return None;
+                }
+                let schur = DiagonalBlockSchur::plan(hessian, &roots[solved], &roots[other])?;
+                let flops = scan(other) + schur.flops(solve_flops);
+                Some((schur, flops))
+            })
+            .collect();
+        let by_schur: Option<usize> =
+            plans.iter().map(|plan| plan.as_ref().map(|&(_, flops)| flops)).sum();
+        let all = by_schur.is_some_and(|flops| flops < by_rows);
+        plans
+            .into_iter()
+            .zip(others)
+            .map(|(plan, &other)| {
+                plan.filter(|&(_, flops)| all || flops < contraction(other)).map(|(schur, _)| schur)
+            })
+            .collect()
     }
 }
 
@@ -564,7 +623,19 @@ impl HessianFactorization for SparseCholeskyOperator {
         a: BlockRootDrift<'_>,
         b: BlockRootDrift<'_>,
     ) -> f64 {
-        -(a.scale * b.scale) * self.trace_hinv_block_root_cross(&a, &b)
+        self.trace_logdet_hessian_crosses_block_roots(&[a.reborrow(), b.reborrow()], &[(0, 1)])[0]
+    }
+
+    fn trace_logdet_hessian_crosses_block_roots(
+        &self,
+        roots: &[BlockRootDrift<'_>],
+        pairs: &[(usize, usize)],
+    ) -> Vec<f64> {
+        self.trace_hinv_block_root_crosses(roots, pairs)
+            .into_iter()
+            .zip(pairs)
+            .map(|(trace, &(a, b))| -(roots[a].scale * roots[b].scale) * trace)
+            .collect()
     }
 
     fn active_rank(&self) -> usize {

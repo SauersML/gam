@@ -1267,7 +1267,7 @@ fn the_cross_trace_of_block_roots_is_the_dense_one() {
         if let Some(schur) = schur {
             assert_close(schur.trace(&sparse), expected);
         }
-        assert_close(sparse.trace_hinv_block_root_cross_by_rows(&a, &b), expected);
+        assert_close(sparse.trace_hinv_block_root_crosses_solving(&a, &[b])[0], expected);
 
         // The operators' own entry carries both scales and the sign.
         let (a, b) = (drift(root_a, start_a, 1.7), drift(root_b, start_b, 0.3));
@@ -1279,6 +1279,65 @@ fn the_cross_trace_of_block_roots_is_the_dense_one() {
         let cross = written_out.trace_logdet_hessian_cross_block_roots(a, b);
         assert_close(cross, -1.7 * 0.3 * expected);
     }
+}
+
+/// The pairs of many roots share their solves, and each has the trace it has alone.
+#[test]
+fn the_cross_traces_of_many_block_roots_are_those_of_each_pair() {
+    let [levels, fixed] = level_and_fixed_roots();
+    let some_levels = array![[0.0, 1.9], [0.4, 0.0], [0.0, 0.5]];
+    let last_level = array![[1.4]];
+    let held = [(levels, 0, 1.7), (some_levels, 1, 0.3), (fixed, 4, 2.1), (last_level, 3, 0.9)];
+    let roots: Vec<BlockRootDrift<'_>> = held
+        .iter()
+        .map(|(root, start, scale)| BlockRootDrift {
+            root: root.view(),
+            start: *start,
+            end: start + root.ncols(),
+            scale: *scale,
+        })
+        .collect();
+    let pairs: Vec<(usize, usize)> =
+        (0..roots.len()).flat_map(|a| (0..roots.len()).map(move |b| (a, b))).collect();
+    let h = random_effect_hessian();
+    let dense = DenseCholeskyOperator::from_positive_definite(&h).unwrap();
+    for op in [sparse_operator(&h, true), sparse_operator(&h, false)] {
+        let together = op.trace_logdet_hessian_crosses_block_roots(&roots, &pairs);
+        assert_eq!(together.len(), pairs.len());
+        for (&(a, b), together) in pairs.iter().zip(together) {
+            assert_close(together, op.trace_logdet_hessian_cross_block_roots(roots[a], roots[b]));
+            let alone = dense.trace_logdet_hessian_cross_block_roots(roots[a], roots[b]);
+            assert_close(together, alone);
+        }
+    }
+}
+
+/// Two blocks of levels, one coupled to the intercept alone and one to nine more columns. The rows of
+/// the first are solved for only if a pair needs them, so no pair counts on another to share them.
+#[test]
+fn block_roots_share_solves_only_where_one_of_them_solves() {
+    let mut h = Array2::<f64>::eye(50) * 100.0;
+    let couplings = (0..40)
+        .map(|level| (level, 40))
+        .chain((0..18).map(|level| (20 + level, 41 + level % 9)))
+        .chain((41..50).map(|column| (40, column)));
+    for (i, j) in couplings {
+        h[[i, j]] = 1.0;
+        h[[j, i]] = 1.0;
+    }
+    let (levels, across) = (Array2::<f64>::eye(20), Array2::<f64>::ones((20, 2)));
+    let at = |root: &'static str, start: usize| {
+        let root = if root == "levels" { levels.view() } else { across.view() };
+        BlockRootDrift { root, start, end: start + root.ncols(), scale: 1.0 }
+    };
+    let roots = [at("levels", 0), at("levels", 20), at("across", 40)];
+    let nonzeros = [20, 20, 40];
+    let op = sparse_operator(&h, true);
+    let by_schur = |others: &[usize]| -> Vec<bool> {
+        op.schur_plans(&roots, &nonzeros, 0, others).iter().map(Option::is_some).collect()
+    };
+    assert_eq!(by_schur(&[0, 1]), [true, true], "neither pays for the rows");
+    assert_eq!(by_schur(&[0, 1, 2]), [false, false, false], "the third pays for them");
 }
 
 /// #2612: a Cholesky factor in place of the full eigendecomposition changes no value, solve or

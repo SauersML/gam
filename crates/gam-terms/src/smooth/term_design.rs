@@ -1386,8 +1386,9 @@ fn assert_orthogonal_to_constraint_block(
     Ok(())
 }
 
-/// `X − C·R`: a matrix where `X` is held as one. Elsewhere it is one coefficient transform of a
-/// [`gam_linalg::matrix::BlockDesignOperator`] of both, so that a lazy design stays lazy.
+/// `X − C·R`: a matrix where `X` is held as one, and a sparse one where few rows hold both.
+/// Elsewhere it is one coefficient transform of a [`gam_linalg::matrix::BlockDesignOperator`] of
+/// both, so that a lazy design stays lazy.
 fn subtract_row_space_correction(
     design: DesignMatrix,
     constraint: ArrayView2<'_, f64>,
@@ -1398,7 +1399,7 @@ fn subtract_row_space_correction(
     let p = design.ncols();
     let q = constraint.ncols();
     let k = correction.ncols();
-    if correction.nrows() != q || p != k {
+    if constraint.nrows() != design.nrows() || correction.nrows() != q || p != k {
         return Err(BasisError::InvalidInput(format!(
             "row-space correction shape mismatch for term '{termname}': design is {}x{p}, \
              constraint is {}x{q}, correction is {}x{k}",
@@ -1414,6 +1415,12 @@ fn subtract_row_space_correction(
         && let Some(difference) = held.minus_product(constraint, correction)
     {
         return Ok(DesignMatrix::Dense(difference));
+    }
+    if let Some(difference) = design
+        .as_sparse()
+        .and_then(|sparse| row_sparse_difference(sparse, constraint, correction))
+    {
+        return Ok(difference);
     }
     let design_block = match design {
         DesignMatrix::Dense(inner) => DesignBlock::Dense(inner),
@@ -1701,35 +1708,78 @@ fn row_sparse_product(
     x: &SparseColMat<usize, f64>,
     transform: &Array2<f64>,
 ) -> Option<DesignMatrix> {
-    let (symbolic, entries) = x.parts();
-    let mut place = vec![usize::MAX; x.nrows()];
-    for &row in symbolic.row_idx() {
-        place[row] = 0;
-    }
-    let mut rows = Vec::new();
-    for (row, place) in place.iter_mut().enumerate() {
-        if *place == 0 {
-            *place = rows.len();
-            rows.push(row);
+    let rows = OccupiedRows::of(x, None)?;
+    Some(rows.scattered(&fast_ab(&rows.gathered(x), transform)))
+}
+
+/// `X − C·R` like [`row_sparse_product`], where `C` too is zero outside of a few rows. The curve of
+/// one level is centered on the rows of that level, so its `C` is.
+fn row_sparse_difference(
+    x: &SparseColMat<usize, f64>,
+    constraint: ArrayView2<'_, f64>,
+    correction: ArrayView2<'_, f64>,
+) -> Option<DesignMatrix> {
+    let rows = OccupiedRows::of(x, Some(constraint))?;
+    let taken = fast_ab(&constraint.select(Axis(0), &rows.rows), &correction);
+    Some(rows.scattered(&(rows.gathered(x) - taken)))
+}
+
+/// The rows of a sparse matrix that hold an entry.
+struct OccupiedRows {
+    rows: Vec<usize>,
+    /// The place in `rows` of each row, `usize::MAX` for the others.
+    place: Vec<usize>,
+}
+
+impl OccupiedRows {
+    /// The rows with an entry of `x` or a nonzero of `beside`, or `None` where they are more than
+    /// [`BLOCK_SPARSE_MAX_DENSITY`] of all.
+    fn of(x: &SparseColMat<usize, f64>, beside: Option<ArrayView2<'_, f64>>) -> Option<Self> {
+        let mut place = vec![usize::MAX; x.nrows()];
+        for &row in x.parts().0.row_idx() {
+            place[row] = 0;
         }
-    }
-    if rows.len() as f64 > BLOCK_SPARSE_MAX_DENSITY * x.nrows() as f64 {
-        return None;
-    }
-    let mut occupied = Array2::<f64>::zeros((rows.len(), x.ncols()));
-    for (column, mut values) in occupied.columns_mut().into_iter().enumerate() {
-        for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
-            values[place[symbolic.row_idx()[entry]]] = entries[entry];
+        if let Some(beside) = beside {
+            for (place, values) in place.iter_mut().zip(beside.rows()) {
+                if values.iter().any(|&value| value != 0.0) {
+                    *place = 0;
+                }
+            }
         }
+        let mut rows = Vec::new();
+        for (row, place) in place.iter_mut().enumerate() {
+            if *place == 0 {
+                *place = rows.len();
+                rows.push(row);
+            }
+        }
+        (rows.len() as f64 <= BLOCK_SPARSE_MAX_DENSITY * x.nrows() as f64)
+            .then_some(Self { rows, place })
     }
-    let product = fast_ab(&occupied, transform);
-    Some(sparse_columns(
-        x.nrows(),
-        product.ncols(),
-        (0..=product.ncols()).map(|column| column * rows.len()).collect(),
-        rows.repeat(product.ncols()),
-        product.t().iter().copied().collect(),
-    ))
+
+    /// These rows of `x`.
+    fn gathered(&self, x: &SparseColMat<usize, f64>) -> Array2<f64> {
+        let (symbolic, entries) = x.parts();
+        let mut occupied = Array2::<f64>::zeros((self.rows.len(), x.ncols()));
+        for (column, mut values) in occupied.columns_mut().into_iter().enumerate() {
+            for entry in symbolic.col_ptr()[column]..symbolic.col_ptr()[column + 1] {
+                values[self.place[symbolic.row_idx()[entry]]] = entries[entry];
+            }
+        }
+        occupied
+    }
+
+    /// The design with `values` in these rows and zeros in the others.
+    fn scattered(&self, values: &Array2<f64>) -> DesignMatrix {
+        let columns = values.ncols();
+        sparse_columns(
+            self.place.len(),
+            columns,
+            (0..=columns).map(|column| column * self.rows.len()).collect(),
+            self.rows.repeat(columns),
+            values.t().iter().copied().collect(),
+        )
+    }
 }
 
 /// `X·T` for a term's design. It stays an operator over `X`, whose cross-product
@@ -1955,6 +2005,34 @@ mod sparse_transform_tests {
         }
         let sparse = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("sparse design");
         (sparse, dense)
+    }
+
+    /// The constraint of one level's curve is zero in the rows of the others, and so is what is left
+    /// of the curve. Beside a constraint on all rows nothing of it is.
+    #[test]
+    fn a_curve_centered_on_the_rows_of_its_level_stays_sparse() {
+        let (n, levels) = (40, 8);
+        let of_level = |i: usize| f64::from(u8::from(i % levels == 3));
+        let curve = Array2::from_shape_fn((n, 3), |(i, j)| of_level(i) * (i as f64 + 1.0).powi(j as i32));
+        let sparse = || {
+            let entries: Vec<_> = curve
+                .indexed_iter()
+                .filter(|(_, value)| **value != 0.0)
+                .map(|((i, j), &value)| Triplet::new(i, j, value))
+                .collect();
+            let x = SparseColMat::try_new_from_triplets(n, 3, &entries).expect("sparse curve");
+            DesignMatrix::Sparse(SparseDesignMatrix::new(x))
+        };
+        let on_level = Array2::from_shape_fn((n, 1), |(i, _)| of_level(i));
+        for (constraint, stays) in [(on_level, true), (Array2::ones((n, 1)), false)] {
+            let (rest, correction) =
+                orthogonal_rest(sparse(), constraint.view(), "s(x, by=g)").expect("a centered curve");
+            assert_eq!(rest.as_sparse().is_some(), stays);
+            let want = &curve - &constraint.dot(&correction);
+            for (got, want) in rest.to_dense().iter().zip(&want) {
+                assert!((got - want).abs() <= 1e-13 * (1.0 + want.abs()), "{got}, not {want}");
+            }
+        }
     }
 
     /// The collection's chart on a sparse design must stay an operator over the

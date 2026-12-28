@@ -1,3 +1,4 @@
+use super::penalized_root::RowTriangle;
 use super::*;
 
 use crate::rho_optimizer::OuterEvalOrder;
@@ -536,7 +537,10 @@ impl<'a> RemlState<'a> {
             match (&bundle.expected_curvature, &solved.penalized_root) {
                 (Some(expected), _) => self.factored_rows(rho, bundle, expected.weight.view()),
                 (None, Some(root)) => Ok(Arc::clone(root)),
-                (None, None) => self.factored_rows(rho, bundle, solved.finalweights.view()),
+                (None, None) => {
+                    let rows = self.rows_at_mode(solved)?;
+                    self.with_penalties(rho, bundle, &rows)
+                }
             }
         })
     }
@@ -548,11 +552,36 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
         weights: ArrayView1<'_, f64>,
     ) -> Result<Arc<super::penalized_root::PenalizedRoot>, EstimationError> {
-        use super::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
+        self.with_penalties(rho, bundle, &RowTriangle::of_curvature(self.x(), weights)?)
+    }
+
+    /// The rows of the `XᵀWX` at the mode `solved`. Those of a Gaussian fit are the same at every
+    /// strength, so they are factored once.
+    pub(crate) fn rows_at_mode(
+        &self,
+        solved: &PirlsResult,
+    ) -> Result<Arc<RowTriangle>, EstimationError> {
+        match self.gaussian_fixed_cache_if_eligible() {
+            Some(products) => {
+                products.row_root(self.x(), self.weights, || self.y.to_owned() - &self.offset)
+            }
+            None => {
+                RowTriangle::of_curvature(self.x(), solved.finalweights.view()).map(Arc::new)
+            }
+        }
+    }
+
+    fn with_penalties(
+        &self,
+        rho: &Array1<f64>,
+        bundle: &EvalShared,
+        rows: &RowTriangle,
+    ) -> Result<Arc<super::penalized_root::PenalizedRoot>, EstimationError> {
+        use super::penalized_root::{PenalizedRoot, PenaltyComponents};
         let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
         let applied = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
         PenalizedRoot::of_curvature(
-            &RowTriangle::of_curvature(self.x(), weights)?,
+            rows,
             &PenaltyComponents { canonical: &applied, projected: None, lambdas: &lambdas },
         )
         .map(Arc::new)

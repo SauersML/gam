@@ -14,6 +14,7 @@ use super::{
 };
 use super::computeworkingweight_derivatives_from_eta;
 use crate::estimate::EstimationError;
+use crate::estimate::reml::kept_or_made;
 use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
 use faer::sparse::SparseColMat;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
@@ -84,8 +85,8 @@ pub struct GaussianFixedCache {
     /// The upper triangle of `XᵀWX` for the sparse path, or `None` when the design
     /// is not stored sparse.
     pub xtwx_sparse_orig: Option<Arc<SparseColMat<usize, f64>>>,
-    /// The root of the rows, formed by the first dense solve.
-    row_root: OnceLock<RowTriangle>,
+    /// The root of the rows, formed where it is first read.
+    row_root: OnceLock<Arc<RowTriangle>>,
 }
 
 /// A coefficient vector near every penalized fit, with its residual `r = y − offset − Xβ`.
@@ -107,6 +108,18 @@ impl GaussianFixedCache {
         xtwx_sparse_orig: Option<Arc<SparseColMat<usize, f64>>>,
     ) -> Self {
         Self { xtwx_orig, xtwy_orig, reference, xtwx_sparse_orig, row_root: OnceLock::new() }
+    }
+
+    /// The root of the rows of this cache's `design`, `weights` and `response`, `y − offset`.
+    pub(crate) fn row_root(
+        &self,
+        design: &DesignMatrix,
+        weights: ArrayView1<'_, f64>,
+        response: impl FnOnce() -> Array1<f64>,
+    ) -> Result<Arc<RowTriangle>, EstimationError> {
+        kept_or_made(&self.row_root, || {
+            RowTriangle::new(design, weights, response().view()).map(Arc::new)
+        })
     }
 
     /// `XᵀWXβ − XᵀW(y − offset)` and the weighted residual sum of squares at `beta`, in the
@@ -233,22 +246,11 @@ pub(super) fn solve_penalized_least_squares_implicit(
     //    scale beyond the data's range leaves the design directions whose curvature is below that
     //    rounding, and the fit then keeps or loses them by chance. They come from the rows and the
     //    penalties' roots instead, in one factorization that the criterion reads as well.
-    let from_the_rows = || RowTriangle::new(x_original, weights, response().view());
-    let fresh;
     let rows = match gaussian_fixed_cache {
-        Some(cache) => match cache.row_root.get() {
-            Some(rows) => rows,
-            None => {
-                let rows = from_the_rows()?;
-                cache.row_root.get_or_init(|| rows)
-            }
-        },
-        None => {
-            fresh = from_the_rows()?;
-            &fresh
-        }
+        Some(cache) => cache.row_root(x_original, weights, response)?,
+        None => Arc::new(RowTriangle::new(x_original, weights, response().view())?),
     };
-    let (root, fit) = PenalizedRoot::new(rows, components)?;
+    let (root, fit) = PenalizedRoot::new(&rows, components)?;
     Ok(StablePLSResult {
         beta: Coefficients::new(fit.beta.clone()),
         penalized_hessian: SymmetricMatrix::Dense(penalized_hessian),

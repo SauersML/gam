@@ -1023,24 +1023,14 @@ impl HessianFactorization for DenseSpectralOperator {
         a: BlockRootDrift<'_>,
         b: BlockRootDrift<'_>,
     ) -> f64 {
-        // `BlockRootDrift` is invariant in its lifetime; reborrow both roots
-        // at the common shorter one.
-        fn reborrow<'s>(d: &'s BlockRootDrift<'_>) -> BlockRootDrift<'s> {
-            BlockRootDrift {
-                root: d.root.view(),
-                start: d.start,
-                end: d.end,
-                scale: d.scale,
-            }
-        }
         self.trace_logdet_hessian_crosses(vec![
             EigenbasisDrift::Root {
                 penalty: None,
-                root: reborrow(&a),
+                root: a.reborrow(),
             },
             EigenbasisDrift::Root {
                 penalty: None,
-                root: reborrow(&b),
+                root: b.reborrow(),
             },
         ])[[0, 1]]
     }
