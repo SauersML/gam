@@ -3,6 +3,7 @@
 
 mod cohorts;
 mod derivatives;
+mod entry;
 mod evidence;
 mod fits;
 mod forecasts;
@@ -66,6 +67,7 @@ fn subject(marks: usize, times: &[f64], exposures: &[f64], counts: &[f64]) -> Su
         counts: Array2::from_shape_vec((times.len(), marks), counts.to_vec()).expect("a count per node and mark"),
         covariate_rows: vec![0; times.len()],
         readings: vec![Vec::new(); times.len()],
+        known: None,
     }
 }
 
@@ -165,6 +167,7 @@ fn person(s: usize, row: usize, exit: f64, events: Vec<Event>) -> SubjectHistory
     SubjectHistory {
         id: format!("s{s}"),
         entry: 0.0,
+        history_start: None,
         exit,
         events,
         segments: vec![CovariateSegment { start: 0.0, row }],

@@ -31,7 +31,7 @@
 //! an event never explains the event that changed it.
 
 use gam_problem::ErrorCategory;
-use ndarray::Array2;
+use ndarray::{Array2, s};
 use thiserror::Error;
 
 /// Errors raised by the event-history family.
@@ -247,17 +247,22 @@ pub struct SubjectHistory {
     pub id: String,
     /// Start of observation (delayed entry allowed).
     pub entry: f64,
+    /// The time, at or before `entry`, from which this subject's record of events is complete:
+    /// after it and up to `entry` nothing happened but the events listed. `None` where that is not
+    /// known. A once-only diagnosis listed before entry counts either way, and an event of a
+    /// recurrent mark only after this time, which says over how long it was the only one.
+    pub history_start: Option<f64>,
     /// End of observation. A subject with a terminal event exits at that
     /// event's time.
     pub exit: f64,
     /// Events, in any order (sorted during validation). An event at or
-    /// before `entry` is prior history: it is not compensated, but it opens
-    /// the window with the risk sets it leaves behind, so a first-occurrence
-    /// mark that has already fired stays out of the likelihood and out of
-    /// every forecast. An event after `exit` is rejected.
+    /// before `entry` is prior history: the likelihood and every forecast are
+    /// given it ([`SubjectNodes::known`]). It shapes the latent state the window
+    /// opens with, and the risk sets, so a first-occurrence mark that has
+    /// already fired stays out of both. An event after `exit` is rejected.
     pub events: Vec<Event>,
-    /// Covariate segments; the first must start at or before `entry`, every
-    /// later one strictly inside `(entry, exit)`, with distinct starts.
+    /// Covariate segments; the first must start at or before the record
+    /// ([`Self::opens`]), every later one strictly inside it, with distinct starts.
     pub segments: Vec<CovariateSegment>,
     /// Readings of the measured marks from entry to exit, in any order (sorted
     /// during validation).
@@ -265,6 +270,11 @@ pub struct SubjectHistory {
 }
 
 impl SubjectHistory {
+    /// When this subject's complete record begins: at `history_start`, or else at entry.
+    pub fn opens(&self) -> f64 {
+        self.history_start.unwrap_or(self.entry)
+    }
+
     /// Add one row of an events table: an event of a mark that fires, or the reading
     /// `value` of a measured one.
     pub fn record(
@@ -363,6 +373,7 @@ impl SubjectHistory {
         Ok(SubjectHistory {
             id: self.id.clone(),
             entry: self.entry,
+            history_start: self.history_start,
             exit: cutoff,
             events: self
                 .events
@@ -494,6 +505,16 @@ impl EventHistoryCohort {
                     subject.id, subject.entry, subject.exit
                 )));
             }
+            if let Some(start) = subject.history_start
+                && !(start.is_finite() && start <= subject.entry)
+            {
+                return Err(invalid_data(format!(
+                    "subject {:?} has history_start {start}; it must be finite and at or before the entry {}",
+                    subject.id, subject.entry
+                )));
+            }
+            let opens = subject.opens();
+            let opening = if subject.history_start.is_some() { "history_start" } else { "entry" };
             if subject.segments.is_empty() {
                 return Err(invalid_data(format!(
                     "subject {:?} needs at least one covariate segment",
@@ -515,9 +536,9 @@ impl EventHistoryCohort {
                 }
             }
             subject.segments.sort_by(|a, b| a.start.total_cmp(&b.start));
-            if subject.segments[0].start > subject.entry {
+            if subject.segments[0].start > opens {
                 return Err(invalid_data(format!(
-                    "subject {:?}: the first covariate segment must start at or before entry",
+                    "subject {:?}: the first covariate segment must start at or before {opening}",
                     subject.id
                 )));
             }
@@ -533,20 +554,18 @@ impl EventHistoryCohort {
             }
             if let Some(late) = subject.segments[1..]
                 .iter()
-                .find(|s| s.start <= subject.entry || s.start >= subject.exit)
+                .find(|s| s.start <= opens || s.start >= subject.exit)
             {
                 return Err(invalid_data(format!(
-                    "subject {:?}: covariate segment starting at {} is outside (entry, exit) = ({}, {})",
-                    subject.id, late.start, subject.entry, subject.exit
+                    "subject {:?}: covariate segment starting at {} is outside ({opening}, exit) = ({opens}, {})",
+                    subject.id, late.start, subject.exit
                 )));
             }
             subject.events.sort_by(|a, b| a.time.total_cmp(&b.time));
             for event in &subject.events {
-                // An event at or before entry is prior history: it is not
-                // compensated (its own period is not being modelled) but it
-                // shapes the risk sets the window opens with, which is what
-                // lets a first-occurrence mark know it has already fired.
-                // Only an event after exit is outside the record.
+                // An event at or before entry is prior history, which the
+                // window is conditioned on. Only one after exit is outside
+                // the record.
                 if !event.time.is_finite() || event.time > subject.exit {
                     return Err(invalid_data(format!(
                         "subject {:?} has an event at {}, after its exit {}",
@@ -711,6 +730,18 @@ pub struct SubjectNodes {
     pub covariate_rows: Vec<usize>,
     /// Per node, the measured marks read there and their values in the model's units.
     pub readings: Vec<Vec<(usize, f64)>>,
+    /// What was known at entry, where anything was: the first nodes over again, up to entry,
+    /// without a reading made at that instant.
+    ///
+    /// The follow-up is modelled given it. The likelihood is `p(all nodes) / p(known nodes)`, so
+    /// nobody is counted as at risk before entry, and a forecast's filter goes through these nodes
+    /// first. A once-only diagnosis before the complete record begins has a count and no exposure:
+    /// that it happened says who this is, and how long they went without it is not known. A
+    /// recurrent event there has no node, because how often it happens is read against a time
+    /// and there is none. The diagnosis's own
+    /// log-intensity cancels from the ratio but for the latent part, so the node's data are those
+    /// at the start of the record, which the bases and a reference population cover.
+    pub known: Option<Box<SubjectNodes>>,
 }
 
 impl SubjectNodes {
@@ -730,6 +761,32 @@ impl SubjectNodes {
     /// Whether node `n` is there for its readings alone.
     pub(crate) fn only_reads(&self, n: usize) -> bool {
         !self.readings[n].is_empty() && self.weights[n] == 0.0 && !self.is_event(n)
+    }
+
+    /// The first `count` nodes without their readings, none of which is made before entry.
+    pub(crate) fn before_entry(&self, count: usize) -> SubjectNodes {
+        SubjectNodes {
+            first_row: self.first_row,
+            times: self.times[..count].to_vec(),
+            gaps: self.gaps[..count - 1].to_vec(),
+            weights: self.weights[..count].to_vec(),
+            exposures: self.exposures.slice(s![..count, ..]).to_owned(),
+            counts: self.counts.slice(s![..count, ..]).to_owned(),
+            covariate_rows: self.covariate_rows[..count].to_vec(),
+            readings: vec![Vec::new(); count],
+            known: None,
+        }
+    }
+
+    /// How many of the first nodes hold what was known at entry.
+    pub(crate) fn known_nodes(&self) -> usize {
+        self.known.as_ref().map_or(0, |known| known.len())
+    }
+
+    /// The exposure of every node to mark `d` during the follow-up.
+    pub(crate) fn followed_exposures(&self, d: usize) -> Vec<f64> {
+        let known = self.known_nodes();
+        self.exposures.column(d).iter().enumerate().map(|(n, &w)| if n < known { 0.0 } else { w }).collect()
     }
 
     /// The exposures of node `n` to every mark.
@@ -779,21 +836,22 @@ pub(crate) fn quadrature_order_for_degree(degree: usize) -> usize {
     2 * degree + 3
 }
 
-/// Mesh cells of one subject: the breakpoints (entry, exit, covariate
-/// changes and, when `with_events`, event and reading times), each interval between
+/// Mesh cells of one subject's record: the breakpoints (the record's start, entry, exit,
+/// covariate changes and, when `with_events`, event and reading times), each interval between
 /// consecutive breakpoints split into `2^refinement` equal cells.
 pub(crate) fn mesh_cells(
     subject: &SubjectHistory,
     with_events: bool,
     refinement: usize,
 ) -> Vec<(f64, f64)> {
-    let mut breakpoints = vec![subject.entry, subject.exit];
+    let opens = subject.opens();
+    let mut breakpoints = vec![opens, subject.entry, subject.exit];
     breakpoints.extend(
         subject
             .segments
             .iter()
             .map(|s| s.start)
-            .filter(|&t| t > subject.entry && t < subject.exit),
+            .filter(|&t| t > opens && t < subject.exit),
     );
     if with_events {
         breakpoints.extend(
@@ -802,7 +860,7 @@ pub(crate) fn mesh_cells(
                 .iter()
                 .map(|e| e.time)
                 .chain(subject.readings.iter().map(|r| r.time))
-                .filter(|&t| t > subject.entry && t < subject.exit),
+                .filter(|&t| t > opens && t < subject.exit),
         );
     }
     breakpoints.sort_by(|a, b| a.total_cmp(b));
@@ -882,12 +940,9 @@ pub(crate) fn expand_nodes_in(
                 raw.push((t, w, None));
             }
         }
-        // Prior events carry no count node: they are history, not
-        // observations of this window, and `at_risk` has already read them
-        // into the risk sets.
-        for event in subject.events.iter().filter(|e| e.time > subject.entry) {
-            raw.push((event.time, 0.0, Some(event.mark)));
-        }
+        let opens = subject.opens();
+        let counts_at = |event: &&Event| event.time > opens || cohort.mark_kinds[event.mark] == MarkKind::Once;
+        raw.extend(subject.events.iter().filter(counts_at).map(|event| (event.time, 0.0, Some(event.mark))));
         raw.extend(subject.readings.iter().map(|reading| (reading.time, 0.0, None)));
         raw.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut times: Vec<f64> = Vec::new();
@@ -935,11 +990,12 @@ pub(crate) fn expand_nodes_in(
         let mut count_matrix = Array2::<f64>::zeros((n, marks));
         for (i, &t) in times.iter().enumerate() {
             let is_event = counts[i].iter().any(|&c| c > 0.0);
-            let row = subject.covariate_row_at(t, is_event);
+            let read_at = t.max(subject.opens());
+            let row = subject.covariate_row_at(read_at, is_event);
             covariate_rows.push(row);
             let mut data = Vec::with_capacity(n_cov + 1);
             data.extend(cohort.covariates.row(row).iter().copied());
-            data.push(t);
+            data.push(read_at);
             data_rows.push(data);
             for d in 0..marks {
                 count_matrix[[i, d]] = counts[i][d];
@@ -948,7 +1004,7 @@ pub(crate) fn expand_nodes_in(
                 }
             }
         }
-        subjects.push(SubjectNodes {
+        let mut nodes = SubjectNodes {
             first_row,
             times,
             gaps,
@@ -957,7 +1013,12 @@ pub(crate) fn expand_nodes_in(
             counts: count_matrix,
             covariate_rows,
             readings,
-        });
+            known: None,
+        };
+        // A node at entry is known if an event put it there, and not if a reading did.
+        let known = (0..n).take_while(|&i| nodes.times[i] < subject.entry || (nodes.times[i] == subject.entry && nodes.is_event(i)));
+        nodes.known = Some(known.count()).filter(|&count| count > 0).map(|count| Box::new(nodes.before_entry(count)));
+        subjects.push(nodes);
         first_row += n;
     }
     let total_nodes = first_row;
@@ -994,11 +1055,11 @@ pub(crate) fn expand_nodes_in(
     })
 }
 
-/// The rows the covariate/time bases are built on: for every subject its
-/// entry, exit and covariate-change times plus the Gauss-Legendre nodes of
+/// The rows the covariate/time bases are built on: for every subject the
+/// start of its record, its exit and covariate-change times plus the Gauss-Legendre nodes of
 /// the event-free mesh. No event time enters, so a data-adaptive basis
 /// (quantile knots, a data-driven range) is a function of the design alone
-/// and the time basis spans every follow-up window to its ends.
+/// and the time basis spans every record to its ends.
 pub(crate) fn design_rows(
     cohort: &EventHistoryCohort,
     quadrature_order: usize,
@@ -1016,10 +1077,7 @@ pub(crate) fn design_rows(
         rows.push(data);
     };
     for subject in &cohort.subjects {
-        push(
-            subject.covariate_row_at(subject.entry, false),
-            subject.entry,
-        );
+        push(subject.covariate_row_at(subject.opens(), false), subject.opens());
         push(subject.covariate_row_at(subject.exit, false), subject.exit);
         for segment in &subject.segments[1..] {
             push(segment.row, segment.start);

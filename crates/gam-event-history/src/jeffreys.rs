@@ -19,9 +19,10 @@
 //! factor per node.
 
 use super::EventHistoryFamily;
-use crate::cohort::SubjectNodes;
+use crate::cohort::{CohortNodes, EventHistoryError, SubjectNodes};
 use gam_custom_family::unpenalized_directions;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
+use gam_linalg::matrix::DesignMatrix;
 use gam_problem::custom_family::Information;
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, ArrayView2, Axis, Zip, s};
@@ -47,6 +48,61 @@ impl EventHistoryFamily {
         let span = Array2::from_shape_fn((self.total_width(), columns.len()), |(row, column)| columns[column][row]);
         self.prior_span = (!columns.is_empty()).then(|| Arc::new(span));
         Ok(self)
+    }
+
+    /// Refuse a formula with a direction that no penalty reaches and that moves its mark only
+    /// where nothing is fitted: before people enter, or for an event once they are not at risk
+    /// and for a measurement where it is not read. The time before entry is given, so nothing says
+    /// what the coefficient is. The audit of the design sees all of its rows and lets it pass.
+    pub(super) fn check_followed(&self, specs: &[ParameterBlockSpec]) -> Result<(), EventHistoryError> {
+        if self.nodes.subjects.iter().all(|subject| subject.known.is_none()) {
+            return Ok(());
+        }
+        let failed = |reason: String| EventHistoryError::NumericalFailure { reason };
+        let measured: Vec<usize> = self.measured_marks().collect();
+        for (d, spec) in specs[..self.marks()].iter().enumerate() {
+            let told = |spec: &ParameterBlockSpec| {
+                unpenalized_directions(std::slice::from_ref(spec)).map(|directions| directions.ncols()).map_err(failed)
+            };
+            let terms = told(spec)?;
+            if terms == 0 {
+                continue;
+            }
+            let is_measured = measured.contains(&d);
+            let fitted = self.at_nodes(|subject| {
+                if is_measured {
+                    let read = |readings: &Vec<(usize, f64)>| f64::from(readings.iter().any(|&(mark, _)| mark == d));
+                    subject.readings.iter().map(read).collect()
+                } else {
+                    subject.followed_exposures(d)
+                }
+            });
+            let name = &spec.name;
+            if !is_measured && fitted.iter().all(|&fitted| fitted == 0.0) {
+                return Err(EventHistoryError::InvalidData {
+                    reason: format!("mark {name:?}: nobody is at risk of it after entry, so its rate cannot be fitted"),
+                });
+            }
+            let mut design = self.designs[d].as_ref().clone();
+            for (mut row, &fitted) in design.rows_mut().into_iter().zip(&fitted) {
+                if fitted == 0.0 {
+                    row.fill(0.0);
+                }
+            }
+            if told(&ParameterBlockSpec { design: DesignMatrix::from(design), ..spec.clone() })? < terms {
+                let (when, others) = if is_measured {
+                    ("where it is read", " or only where nobody is read")
+                } else {
+                    ("while people are followed and at risk", ", or if everybody with one of its values had the event before")
+                };
+                return Err(EventHistoryError::InvalidInput {
+                    reason: format!(
+                        "mark {name:?}: nothing {when} tells the unpenalized terms of its formula apart, so their coefficients cannot be fitted; that happens if a covariate differs only before entry{others}: remove its term or give it a penalty"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Refuse states that are not this family's, or not those of `blocks` specs.
@@ -93,7 +149,7 @@ impl EventHistoryFamily {
                 continue;
             }
             Zip::from(&mut factor)
-                .and(&self.at_nodes(|subject| subject.exposures.column(d).to_vec()))
+                .and(&self.at_nodes(|subject| subject.followed_exposures(d)))
                 .and(&states[d].eta)
                 .for_each(|f, exposure, eta| *f *= exposure * eta.exp());
             visit(block, design, factor);
@@ -118,14 +174,45 @@ impl EventHistoryFamily {
         Ok(information)
     }
 
-    /// The third derivative of the marks' log-likelihood at the population intensity
-    /// along coefficient `j` of every mark's block at once.
+    /// The third derivative of the marks' log-likelihood along coefficient `j` of every mark's
+    /// block at once: at the population intensity for the people of whom nothing was known at
+    /// entry, and exact for the others. What was known has told a person's own level already, so
+    /// their follow-up says much less of the population's than its events would on their own.
     pub(crate) fn rate_skew(&self, states: &[ParameterBlockState], j: usize) -> Result<Array2<f64>, String> {
+        let offsets = self.block_offsets();
+        let blocks = || offsets[..=self.marks()].windows(2).map(|block| block[0]..block[1]).filter(|block| j < block.len());
         let mut along = Array1::zeros(self.total_width());
-        for block in self.block_offsets()[..=self.marks()].windows(2).filter(|block| block[0] + j < block[1]) {
-            along[block[0] + j] = 1.0;
+        blocks().for_each(|block| along[block.start + j] = 1.0);
+        let (known, unknown) = self.by_known_history();
+        let mut skew = -unknown.mark_information(states, states.len(), None, &[&along])?;
+        if let Some(known) = known {
+            for block in blocks() {
+                along.fill(0.0);
+                along[block.start + j] = 1.0;
+                let own = s![block.clone(), block];
+                let turned = known.directional_hessian(states, &along)?;
+                skew.slice_mut(own).scaled_add(-1.0, &turned.slice(own));
+            }
         }
-        Ok(-self.mark_information(states, states.len(), None, &[&along])?)
+        Ok(skew)
+    }
+
+    /// The family of the people of whom something was known at entry, where there are any, and
+    /// this family without their exposure.
+    fn by_known_history(&self) -> (Option<Self>, Self) {
+        let with = |subjects: Vec<SubjectNodes>| {
+            let nodes = CohortNodes { subjects, ..(*self.nodes).clone() };
+            Self { nodes: Arc::new(nodes), ..self.clone() }
+        };
+        let known: Vec<_> = self.nodes.subjects.iter().filter(|subject| subject.known.is_some()).cloned().collect();
+        if known.is_empty() {
+            return (None, self.clone());
+        }
+        let mut others = self.nodes.subjects.clone();
+        for subject in others.iter_mut().filter(|subject| subject.known.is_some()) {
+            subject.exposures.fill(0.0);
+        }
+        (Some(with(known)), with(others))
     }
 }
 

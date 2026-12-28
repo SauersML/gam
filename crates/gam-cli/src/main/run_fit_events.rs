@@ -33,7 +33,8 @@ impl<'a> EventTables<'a> {
         })
     }
 
-    /// Every subject's history. `marks` holds the mark index of each event row and `kinds`
+    /// Every subject's history. The subjects table may say in `history_start` since when a
+    /// subject's record is complete. `marks` holds the mark index of each event row and `kinds`
     /// the kind of each mark; a measured mark's row has its value in the optional column
     /// `value`, which is empty elsewhere. A segment's row is its row in the covariates
     /// table; without that table everybody has row zero throughout.
@@ -55,9 +56,11 @@ impl<'a> EventTables<'a> {
             .iter()
             .zip(self.subjects.numbers("entry")?)
             .zip(self.subjects.numbers("exit")?)
-            .map(|((id, entry), exit)| SubjectHistory {
+            .zip(self.subjects.optional_numbers("history_start")?)
+            .map(|(((id, entry), exit), history_start)| SubjectHistory {
                 id: id.to_string(),
                 entry,
+                history_start,
                 exit,
                 events: Vec::new(),
                 segments: Vec::new(),
@@ -86,7 +89,7 @@ impl<'a> EventTables<'a> {
             }
         } else {
             for history in &mut histories {
-                history.segments.push(CovariateSegment { start: history.entry, row: 0 });
+                history.segments.push(CovariateSegment { start: history.opens(), row: 0 });
             }
         }
         Ok(histories)

@@ -88,9 +88,9 @@ def _same_value(a: Any, b: Any) -> bool:
         return False
 
 
-def _reading(value: Any) -> float | None:
-    """A measured mark's value; ``None`` where a table leaves the cell empty: ``None``,
-    NaN or ``pandas.NA``, of which the last two aren't equal to themselves."""
+def _optional_number(value: Any) -> float | None:
+    """A number, or ``None`` where a table leaves the cell empty: ``None``, NaN or
+    ``pandas.NA``, of which the last two aren't equal to themselves."""
     return float(value) if value is not None and _same_value(value, value) else None
 
 
@@ -187,6 +187,7 @@ class EventHistoryPredictor:
         covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
         horizons: Sequence[float],
         *,
+        history_start: float | None = None,
         cutoff: float | None = None,
         future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None = None,
         stratum: int = 0,
@@ -195,8 +196,12 @@ class EventHistoryPredictor:
         records: ``entry`` and ``exit``, ``events`` as ``(time, mark)`` pairs
         (mark names; an event at or before the entry is prior history) and
         ``(time, mark, value)`` for a reading of a measured mark, and
-        ``covariates`` as one record holding from the entry or ``(start,
-        record)`` pairs whose first start is at or before the entry. With
+        ``covariates`` as one record holding throughout or ``(start,
+        record)`` pairs whose first start is at or before the entry.
+        ``history_start`` is the time at or before the entry since when
+        ``events`` holds everything that happened, so that a time without
+        events counts too; the covariates then start by it. Without it, of
+        what happened before the entry only once-only marks count. With
         ``cutoff``, the history is cut to what was known then — events at or
         before it, covariate segments begun before it, follow-up ending
         there — so the forecast is the one that could have been made at the
@@ -205,8 +210,9 @@ class EventHistoryPredictor:
         path over the window as in :meth:`EventHistoryModel.forecast`."""
         event_time = [float(event[0]) for event in events]
         event_marks = [str(event[1]) for event in events]
-        event_values = [_reading(*event[2:]) if len(event) > 2 else None for event in events]
-        segments = self._future(covariates, float(entry))
+        event_values = [_optional_number(*event[2:]) if len(event) > 2 else None for event in events]
+        record_start = float(entry) if history_start is None else float(history_start)
+        segments = self._future(covariates, record_start)
         if not segments:
             raise FormulaError("forecast_history needs the history's covariate values")
         records = [values for _, values in segments]
@@ -216,6 +222,7 @@ class EventHistoryPredictor:
         out = self._predictor.forecast_history(
             float(entry),
             float(exit),
+            None if history_start is None else float(history_start),
             event_time,
             event_marks,
             event_values,
@@ -335,8 +342,9 @@ class EventHistoryModel(EventHistoryPredictor):
         log-precision of the loading prior the evidence chose, the evidence
         in nats under the score's model and the realised log-likelihood gain
         of the fitted candidate, whether the rate was held on a plateau,
-        whether the atom was accepted, and the growth the quadrature could
-        not resolve, when the path stopped for that reason."""
+        whether the atom was accepted, and the growth that could not be
+        resolved, when the path stopped for that reason: by the quadrature,
+        or because the evidence rises for ever as the loadings' prior widens."""
         return [dict(step) for step in self._native.rank_path()]
 
     @property
@@ -513,7 +521,8 @@ def fit_event_history(
     """Fit an event-history model.
 
     Each table may be of any kind that :func:`gamfit.fit` takes, with times as numbers.
-    ``subjects`` has columns ``id, entry, exit``; ``events`` has ``id, time,
+    ``subjects`` has columns ``id, entry, exit`` and may have ``history_start``
+    (below); ``events`` has ``id, time,
     mark``, and ``value`` when a mark is measured; ``covariates`` has ``id, start``
     and the covariate columns, one row per covariate segment (a subject's
     covariates are constant from ``start`` until its next segment), or is absent
@@ -522,6 +531,14 @@ def fit_event_history(
     one is refused. ``events`` may be ``[]`` when ``marks`` is given. ``formula``
     is the right-hand side of a gam formula over the covariate columns and
     ``time``, e.g. ``"x + s(time)"``, or ``"1"`` for an intercept alone.
+
+    What happened to a subject at or before its ``entry`` shapes the latent state it
+    enters with, in the fit and in every forecast. ``history_start`` is the time, at or
+    before ``entry``, since when all of the subject's events are in ``events``: every event
+    after it counts and so does a time without any, and the covariates start by it.
+    Where it is empty (``None`` or NaN), or there is no such column, what else happened is
+    not known. A once-only diagnosis then counts as a rare one would, a recurrent event
+    does not, and a subject without earlier diagnoses enters like anybody.
 
     ``marks`` declares the mark vocabulary and each mark's kind — a mapping
     ``{"relapse": "recurrent", "death": "terminal"}``, or a sequence of names
@@ -566,6 +583,10 @@ def fit_event_history(
     index = {sid: i for i, sid in enumerate(subject_ids)}
     entry = _numbers(subject_table, "entry", "subjects")
     exit_ = _numbers(subject_table, "exit", "subjects")
+    history_start = (
+        _numbers(subject_table, "history_start", "subjects", _optional_number)
+        if "history_start" in subject_table else [None] * len(subject_ids)
+    )
     mark_values = _labels(_column(event_table, "mark", "events"), "mark names")
     # The native cohort resolver owns the default vocabulary (the observed marks,
     # all recurrent) and refuses events whose mark is outside the vocabulary.
@@ -587,11 +608,11 @@ def fit_event_history(
         event_subject.append(index[label])
     event_time = _numbers(event_table, "time", "events")
     event_values = (
-        _numbers(event_table, "value", "events", _reading)
+        _numbers(event_table, "value", "events", _optional_number)
         if "value" in event_table else [None] * len(event_time)
     )
     covariate_views = (
-        {id_column: subject_values, "start": subject_table["entry"]}
+        {id_column: subject_values, "start": [e if h is None else h for e, h in zip(entry, history_start)]}
         if covariates is None else _table_column_views(covariates)[0]
     )
     columns = [
@@ -647,6 +668,7 @@ def fit_event_history(
         subject_ids,
         entry,
         exit_,
+        history_start,
         event_subject,
         event_time,
         mark_values,

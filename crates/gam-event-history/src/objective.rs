@@ -313,13 +313,21 @@ mod tests {
     fn single_event_on(
         intervals: usize, order: usize, rate: f64, coefficients: [f64; 2],
     ) -> (EventHistoryFamily, Vec<ParameterBlockState>) {
+        single_event_after(0.0, intervals, order, rate, coefficients)
+    }
+
+    /// [`single_event_on`] for somebody who came in at `entry`, known to have been free of the
+    /// event from time zero.
+    fn single_event_after(
+        entry: f64, intervals: usize, order: usize, rate: f64, coefficients: [f64; 2],
+    ) -> (EventHistoryFamily, Vec<ParameterBlockState>) {
         let mut cohort = EventHistoryCohort {
             mark_names: vec!["disease".to_string()], mark_kinds: vec![MarkKind::Once],
             covariate_names: Vec::new(), covariate_levels: Vec::new(),
             covariates: Array2::zeros((1, 0)),
             subjects: vec![SubjectHistory {
                 readings: Vec::new(),
-                id: "one".to_string(), entry: 0.0, exit: 6.0,
+                id: "one".to_string(), entry, history_start: Some(0.0), exit: 6.0,
                 events: vec![Event { time: 6.0, mark: 0 }],
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }],
             }],
@@ -354,17 +362,17 @@ mod tests {
         out
     }
 
-    #[test]
-    fn normalised_objective_differentiates_the_reference_law() {
-        let (family, states) = single_event();
-        let joint = family.joint_evaluation(&states).unwrap();
-        let exact = -1.2 - 6.0 * (-1.2_f64).exp();
+    /// The likelihood of one event after `followed` at log rate −1.2, and its derivatives against
+    /// differences.
+    fn check_against_the_constant_hazard(family: &EventHistoryFamily, states: &[ParameterBlockState], followed: f64) {
+        let joint = family.joint_evaluation(states).unwrap();
+        let exact = -1.2 - followed * (-1.2_f64).exp();
         assert!((joint.log_likelihood - exact).abs() < 2e-4, "{} vs {exact}", joint.log_likelihood);
         assert!(joint.gradient[1].abs() < 5e-4, "unidentified frailty score: {}", joint.gradient[1]);
         for slot in 0..2 {
             let h = 1e-4;
-            let plus = moved(&states, slot, h);
-            let minus = moved(&states, slot, -h);
+            let plus = moved(states, slot, h);
+            let minus = moved(states, slot, -h);
             let fd = (family.log_likelihood(&plus).unwrap() - family.log_likelihood(&minus).unwrap()) / (2.0 * h);
             assert!((fd - joint.gradient[slot]).abs() < 1e-6, "gradient {slot}: {fd} vs {}", joint.gradient[slot]);
             let gp = family.exact_gradient(&plus).unwrap();
@@ -375,6 +383,21 @@ mod tests {
                     "Hessian {j},{slot}: {fd} vs {}", joint.hessian[[j, slot]]);
             }
         }
+    }
+
+    /// The baseline is the rate of those still free of the event, so a likelihood given that
+    /// somebody came in free of it is that of a constant hazard, whatever the loading.
+    #[test]
+    fn a_likelihood_given_an_event_free_history_differentiates_the_reference_law_4635() {
+        let (family, states) = single_event_after(2.5, 144, 21, 1e-8, [-1.2, 0.9]);
+        assert!(family.nodes.subjects[0].known.is_some());
+        check_against_the_constant_hazard(&family, &states, 3.5);
+    }
+
+    #[test]
+    fn normalised_objective_differentiates_the_reference_law() {
+        let (family, states) = single_event();
+        check_against_the_constant_hazard(&family, &states, 6.0);
         let reference = family.refresh_normaliser(&states).unwrap();
         let encoded = serde_json::to_string(&reference).unwrap();
         let restored: RiskSetCentring = serde_json::from_str(&encoded).unwrap();
@@ -468,7 +491,7 @@ mod tests {
         let mut cohort = EventHistoryCohort {
             mark_names: vec!["event".to_string()], mark_kinds: vec![MarkKind::Recurrent],
             covariate_names: Vec::new(), covariate_levels: Vec::new(), covariates: Array2::zeros((1, 0)),
-            subjects: vec![SubjectHistory { readings: Vec::new(), id: "one".to_string(), entry: 0.0, exit: 1.0,
+            subjects: vec![SubjectHistory { readings: Vec::new(), id: "one".to_string(), entry: 0.0, history_start: None, exit: 1.0,
                 events: vec![Event { time: event_time, mark: 0 }],
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }] }],
         };
@@ -620,7 +643,7 @@ mod tests {
             let exit = 6.0 - 0.75 * i as f64;
             SubjectHistory {
                 readings: Vec::new(),
-                id: format!("s{i}"), entry: 0.0, exit,
+                id: format!("s{i}"), entry: 0.0, history_start: None, exit,
                 events: if i % 2 == 0 { vec![Event { time: exit, mark: 0 }] } else { Vec::new() },
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }],
             }

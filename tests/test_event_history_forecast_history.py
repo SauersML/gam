@@ -264,3 +264,51 @@ def test_a_measured_mark_moves_the_risk_of_the_diagnosis_it_goes_together_with(t
             assert "value" in str(error)
         else:
             raise AssertionError(f"{row} must be refused")
+
+
+def test_what_is_known_at_entry_moves_the_fit_and_every_forecast_4635(tmp_path) -> None:
+    # A lasting frailty behind an illness that comes back. Everybody enters at 2 and leaves at 4;
+    # the record of two in three is complete from birth, and of the rest only events are known.
+    # The frail also get a diagnosis sooner. In some other draws chance hints at a second trait,
+    # whose fit takes many minutes.
+    rng = np.random.default_rng(7)
+    n = 120
+    rate = 0.8 * np.exp(rng.standard_normal(n) - 0.5)
+    times = [np.sort(rng.uniform(0.0, 4.0, rng.poisson(4.0 * r))) for r in rate]
+    ids = [f"s{i}" for i in range(n)]
+    start = [None if i % 3 == 2 else 0.0 for i in range(n)]
+    subjects = pd.DataFrame({"id": ids, "entry": 2.0, "exit": 4.0, "history_start": start})
+    diagnosed = rng.exponential(1.0 / (0.2 * rate))
+    records = [[(float(t), "illness") for t in times[i]] + [(float(diagnosed[i]), "diagnosis")] * int(diagnosed[i] < 4.0) for i in range(n)]
+    events = pd.DataFrame([(sid, *event) for sid, own in zip(ids, records) for event in own], columns=["id", "time", "mark"])
+    model = gamfit.fit_event_history(subjects, events, marks={"illness": "recurrent", "diagnosis": "once"})
+    assert model.rank > 0, model.rank_path
+    path = tmp_path / "predictor.json"
+    model.save(path)
+    loaded = gamfit.load(path)
+
+    # A training subject's own forecast is the one its records give, here and reloaded.
+    for i in range(6):
+        training = model.forecast(f"s{i}", [5.0])
+        for predictor in (model, loaded):
+            own = predictor.forecast_history(2.0, 4.0, records[i], {}, [5.0], history_start=start[i])
+            for name in training:
+                np.testing.assert_allclose(own[name], training[name], rtol=1e-10)
+
+    def expected(events: list[float], history_start: float | None, mark: str = "illness") -> float:
+        marks = [(time, mark) for time in events]
+        out = loaded.forecast_history(2.0, 2.001, marks, {}, [4.0], history_start=history_start)
+        return float(out["expected_counts"][0, 0])
+
+    nothing_known = expected([], None)
+    assert expected([], 0.0) < 0.9 * nothing_known < nothing_known < expected([0.4, 0.9, 1.5, 1.7], 0.0)
+    # Without a start of the record a diagnosis counts, and how often somebody was ill does not.
+    assert expected([0.4], None, "diagnosis") > nothing_known
+    assert expected([0.4, 0.9, 1.5, 1.7], None) == nothing_known
+    # Later than the entry, it is no history.
+    try:
+        expected([], 3.0)
+    except Exception as error:  # noqa: BLE001 - the binding's error type is not part of the contract
+        assert "history_start" in str(error)
+    else:
+        raise AssertionError("a record that starts after the entry must be refused")
