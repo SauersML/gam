@@ -421,7 +421,9 @@ fn record_working_model(
     fit: &mut UnifiedFitResult,
     design: &TermCollectionDesign,
     offset: ArrayView1<'_, f64>,
+    prior_weights: ArrayView1<'_, f64>,
 ) {
+    use gam_linalg::matrix::LinearOperator;
     fit.artifacts.working_model = fit.artifacts.pirls.as_ref().and_then(|pirls| {
         let n = design.design.nrows();
         if [pirls.final_eta.len(), pirls.solveweights.len(), pirls.solveworking_response.len()] != [n; 3] {
@@ -429,16 +431,54 @@ fn record_working_model(
         }
         let scores = pirls.likelihood_score();
         let eta = &pirls.final_eta - &offset - &design.affine_offset;
+        // A fit too large to keep its own Gram keeps no expected one, and its terms get no test.
+        let keeps_gram = fit.inference.as_ref().is_some_and(|inference| inference.weighted_gram.is_some());
+        let expected = match fit.likelihood_family.as_ref().map(|family| &family.response) {
+            Some(&ResponseFamily::StudentT { sigma, nu }) if keeps_gram => {
+                let row = gam_solve::pirls::student_t_expected_information(sigma, nu);
+                Some(&prior_weights * row)
+            }
+            _ => None,
+        };
+        let (curvature, weights) = match &expected {
+            Some(expected) => (expected.view(), expected.view()),
+            None => (pirls.finalweights.view(), pirls.solveweights.view()),
+        };
         let mut working = WorkingModel::new(
             &design.design,
             eta.view(),
-            pirls.finalweights.view(),
-            pirls.solveweights.view(),
+            curvature,
+            weights,
             scores.view(),
         )?;
+        if let Some(weights) = &expected {
+            let gram = design.design.diag_xtw_x(weights).ok()?;
+            let mut penalized = gram.clone();
+            add_penalties(&mut penalized, 0, design, &fit.lambdas, 1.0)?;
+            let mean = gram.nrows();
+            working.expected = Some(ExpectedInformation { gram, penalized, mean });
+        }
         working.prior_uncertainty = prior_uncertainty(fit, design, working.weighted_norm);
         Some(working)
     });
+}
+
+/// Add the penalties of `design`, whose columns start at `start`, at the strengths `unit · lambdas`.
+fn add_penalties(
+    form: &mut Array2<f64>,
+    start: usize,
+    design: &TermCollectionDesign,
+    lambdas: &Array1<f64>,
+    unit: f64,
+) -> Option<()> {
+    if lambdas.len() != design.penalties.len() {
+        return None;
+    }
+    for (penalty, lambda) in design.penalties.iter().zip(lambdas) {
+        let charged = start + penalty.col_range.start..start + penalty.col_range.end;
+        form.slice_mut(s![charged.clone(), charged]).scaled_add(lambda * unit, &penalty.local);
+    }
+    Some(())
 }
 
 /// How precisely the fit knows the priors of its random effects, which the score tests of the
@@ -523,7 +563,8 @@ pub(crate) fn fit_standard_model(
     record_binomial_trial_counts(&mut fitted.fit, &request.family, request.y.view());
     // The search over the sizes of a basis reads the evidence only.
     if !request.options.evidence_only {
-        record_working_model(&mut fitted.fit, &fitted.design, request.offset.view());
+        let (offset, weights) = (request.offset.view(), request.weights.view());
+        record_working_model(&mut fitted.fit, &fitted.design, offset, weights);
         // A weight that counts rows gives the tests of those rows.
         if request.family.prior_weights_are_frequencies()
             && let Some(working) = fitted.fit.artifacts.working_model.as_mut()
@@ -1186,9 +1227,6 @@ fn location_scale_working_model(
     for (((design, (block, weights, scores)), unit), start) in
         designs.into_iter().zip(predictors).zip(units).zip([0, mean])
     {
-        if block.lambdas.len() != design.penalties.len() {
-            return None;
-        }
         models.push(WorkingModel::new(
             &design.design,
             design.design.dot(&block.beta).view(),
@@ -1198,12 +1236,7 @@ fn location_scale_working_model(
         )?);
         let own = start..start + design.design.ncols();
         gram.slice_mut(s![own.clone(), own]).assign(&design.design.diag_xtw_x(weights).ok()?);
-        for (penalty, lambda) in design.penalties.iter().zip(&block.lambdas) {
-            let charged = start + penalty.col_range.start..start + penalty.col_range.end;
-            penalized
-                .slice_mut(s![charged.clone(), charged])
-                .scaled_add(lambda * unit, &penalty.local);
-        }
+        add_penalties(&mut penalized, start, design, &block.lambdas, unit)?;
     }
     penalized += &gram;
     let log_sigma = models.pop()?;

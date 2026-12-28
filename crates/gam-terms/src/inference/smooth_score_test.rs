@@ -83,8 +83,12 @@
 //! for every link. With the observed one of `G` it isn't: for a Gamma response with a log link
 //! `W_H = y/μ`, and `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)`.
 //!
-//! Two kinds of fits need another variance:
+//! Three kinds of fits need another variance:
 //!
+//! * **A Student-t fit.** The log-likelihood of a row with a residual above `σ√ν` curves upwards,
+//!   and with a few of them `G` is no covariance. The expected information is `(ν+1)/((ν+3)σ²)` for
+//!   each row. `σ` and `ν` come from the same rows as the curve, so `φ` counts as estimated: taken as
+//!   known, it rejects too often in small samples.
 //! * **A Gaussian location-scale fit.** Its observed curvature couples the mean and log σ: the
 //!   block of a row with the residual `r` has the determinant `−2r²w²/σ⁴`, so without the penalties
 //!   `G` is no covariance. The expected information has no such entry ([`ExpectedInformation`]),
@@ -394,20 +398,21 @@ pub struct WorkingModel {
     /// `None` without a random effect, or where the fit has no covariance of its strengths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_uncertainty: Option<PriorUncertainty>,
-    /// Set for a location-scale fit, whose tests read it in place of the fit's own curvature.
+    /// Set for a Student-t and for a location-scale fit, whose tests read it in place of the fit's
+    /// own curvature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<ExpectedInformation>,
 }
 
-/// The expected information of a location-scale fit, which is zero between its two predictors.
+/// The expected information of a fit. It is zero between the two predictors of a location-scale fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpectedInformation {
     /// `G = XᵀW_F X`.
     pub gram: Array2<f64>,
     /// `G` and the penalties.
     pub penalized: Array2<f64>,
-    /// The number of coefficients of the mean, which come first. `weighted_norm` and `rows` are
-    /// those of the mean alone.
+    /// The number of coefficients of the mean, which come first: all of them in a fit with one
+    /// predictor. `weighted_norm` and `rows` are those of the mean alone.
     pub mean: usize,
 }
 

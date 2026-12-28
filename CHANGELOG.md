@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Smooths and groups of a Student-t fit have a p-value in small samples with outliers.** A row far from the curve has a
+  log-likelihood that curves upwards, and with a few of them the test had no variance: of 20 data sets with 32 rows,
+  14 had no p-value (`indefinite_curvature`, [#4667](https://github.com/SauersML/gam/issues/4667)). Student-t fits are now
+  tested with the expected information, which is always positive, and with an estimated scale. The p-values of smooths,
+  groups and penalized linear terms change in every Student-t fit. Without an effect they were too small in small
+  samples, and are now less so. The curves, their standard errors and their bands stay as they were. A saved model keeps
+  its old p-values until it is fitted again.
+
 ## gamfit 0.1.280 (2026-12-20)
 
 The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.
