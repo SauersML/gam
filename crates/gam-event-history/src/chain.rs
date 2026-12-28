@@ -338,18 +338,24 @@ impl GaussHermite {
             let end = product_basis(ends, &weights, &past.iter().map(|&at| xs[at]).collect::<Vec<_>>(), order);
             for (p, &at) in past.iter().enumerate() {
                 let u = gaps(at);
+                if u >= 1.0 {
+                    // The quadratic alone.
+                    for (k, i) in (0..=order).flat_map(|k| (0..g).map(move |i| (k, i))) {
+                        basis[(k * g + i) * points + at] = match i.checked_sub(first) {
+                            Some(i @ 0..3) => end[(k * 3 + i) * past.len() + p],
+                            _ => 0.0,
+                        };
+                    }
+                    continue;
+                }
                 // The quadratic's share `u³(10 − 15u + 6u²)`, as Taylor coefficients in `x`.
-                let share = if u < 1.0 {
-                    [
-                        u.powi(3) * (10.0 - 15.0 * u + 6.0 * u * u),
-                        30.0 * (u * (1.0 - u)).powi(2) * rate,
-                        30.0 * u * (1.0 - u) * (1.0 - 2.0 * u) * rate.powi(2),
-                        10.0 * (1.0 - 6.0 * u * (1.0 - u)) * rate.powi(3),
-                        15.0 * (2.0 * u - 1.0) * rate.powi(4),
-                    ]
-                } else {
-                    [1.0, 0.0, 0.0, 0.0, 0.0]
-                };
+                let share = [
+                    u.powi(3) * (10.0 - 15.0 * u + 6.0 * u * u),
+                    30.0 * (u * (1.0 - u)).powi(2) * rate,
+                    30.0 * u * (1.0 - u) * (1.0 - 2.0 * u) * rate.powi(2),
+                    10.0 * (1.0 - 6.0 * u * (1.0 - u)) * rate.powi(3),
+                    15.0 * (2.0 * u - 1.0) * rate.powi(4),
+                ];
                 for (k, i) in (0..=order).rev().flat_map(|k| (0..g).map(move |i| (k, i))) {
                     let slot = |k: usize| (k * g + i) * points + at;
                     basis[slot(k)] = (0..=k)
@@ -370,6 +376,24 @@ impl GaussHermite {
     }
 }
 
+/// `body`, compiled a second time for `avx2`, which the CPU gets where it has it. The numbers are
+/// the same bit for bit: the compiler neither fuses nor reorders floating-point operations.
+#[inline(always)]
+fn vectorised<R>(body: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn wide<R>(body: impl FnOnce() -> R) -> R {
+            body()
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the probe is for the feature `wide` enables.
+            return unsafe { wide(body) };
+        }
+    }
+    body()
+}
+
 /// The Lagrange basis on `nodes`, laid out as [`GaussHermite::lagrange_basis`]:
 /// `L_i(x) = w_i Π_{m≠i} (x − x_m)` with `w_i = weights[i] = 1 / Π_{m≠i} (x_i − x_m)`,
 /// through prefix and suffix products.
@@ -380,6 +404,11 @@ impl GaussHermite {
 /// differences of terms of size `1/(x − x_m)²`. The points run innermost, so that every loop
 /// over them is a plain vector operation.
 fn product_basis(nodes: &[f64], weights: &[f64], xs: &[f64], order: usize) -> Vec<f64> {
+    vectorised(#[inline(always)] || product_basis_body(nodes, weights, xs, order))
+}
+
+#[inline(always)]
+fn product_basis_body(nodes: &[f64], weights: &[f64], xs: &[f64], order: usize) -> Vec<f64> {
     let (terms, points) = (order + 1, xs.len());
     // `p(t) ← (x − x_m + t) p(t)` at every point.
     let extend = |series: &mut [f64], node: f64| {
@@ -503,15 +532,21 @@ pub(crate) fn product<S: JetField>(left: &[S], right: &[S], inner: usize) -> Vec
     }
     let columns = right.len() / inner;
     let zero = left[0].constant_like(0.0);
-    left.chunks_exact(inner)
-        .flat_map(|row| {
-            (0..columns)
-                .map(|c| {
-                    row.iter().enumerate().fold(zero.clone(), |sum, (m, x)| sum.add(&x.mul(&right[m * columns + c])))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    let mut out = Vec::with_capacity(left.len() / inner * columns);
+    for row in left.chunks_exact(inner) {
+        out.extend((0..columns).map(|c| {
+            row.iter().enumerate().fold(zero.clone(), |sum, (m, x)| sum.add(&x.mul(&right[m * columns + c])))
+        }));
+    }
+    out
+}
+
+/// Entry `row` of the product of `matrix` and a `vector`: [`product`] for a caller that keeps
+/// no vector of the results.
+fn along_row<S: JetField>(matrix: &[S], row: usize, vector: &[S], zero: &S) -> S {
+    let width = vector.len();
+    let entries = matrix[row * width..(row + 1) * width].iter().zip(vector);
+    entries.fold(zero.clone(), |sum, (a, x)| sum.add(&a.mul(x)))
 }
 
 /// The transpose of a square row-major matrix.
@@ -880,12 +915,21 @@ impl<S: Jet> InnerPoints<S> {
     /// basis held in jets takes four per node. `δ^k` leaves only the channels of order up to
     /// `ORDER − k` of its factor, and only those are summed.
     fn read(&self, nodes: &[f64], values: &[S], curvature: Option<&[S]>) -> Vec<S> {
+        vectorised(#[inline(always)] || self.read_body(nodes, values, curvature))
+    }
+
+    #[inline(always)]
+    fn read_body(&self, nodes: &[f64], values: &[S], curvature: Option<&[S]>) -> Vec<S> {
         let zero = values[0].constant_like(0.0);
         let mut current = values.to_vec();
         let mut stride = 1;
         for (c, (points, bases)) in self.standardised.iter().zip(&self.bases).enumerate() {
-            let bounds: Vec<Option<ConcaveBounds<'_, S>>> =
-                points.iter().map(|x| curvature.and_then(|kappa| ConcaveBounds::at(nodes, x, &kappa[c]))).collect();
+            // Two nodes give no bounds: the interpolant is their line.
+            let bounds: Option<(&S, Vec<ConcaveBounds>)> =
+                curvature.filter(|_| nodes.len() >= 3).map(|kappa| {
+                    let kappa = &kappa[c];
+                    (kappa, points.iter().map(|x| ConcaveBounds::at(nodes, x.value(), kappa.value())).collect())
+                });
             let offsets: Vec<S> = points.iter().map(|x| x.with_value(0.0)).collect();
             let mut next = Vec::with_capacity(current.len() / (stride * self.order) * points.len());
             for block in current.chunks_exact(stride * self.order) {
@@ -911,13 +955,16 @@ impl<S: Jet> InnerPoints<S> {
                         }
                     }
                 }
-                next.extend(readings.into_iter().zip(&bounds).enumerate().map(|(at, (reading, bounds))| {
-                    let node = |i: usize| &block[at % stride + stride * i];
-                    match bounds {
-                        Some(bounds) => bounds.hold(node, reading),
-                        None => reading,
+                if let Some((kappa, bounds)) = &bounds {
+                    let held = readings.chunks_exact_mut(stride).zip(bounds.chunks_exact(stride));
+                    for ((readings, bounds), xs) in held.zip(points.chunks_exact(stride)) {
+                        for (line, (reading, bounds)) in readings.iter_mut().zip(bounds).enumerate() {
+                            let at = || AxisPoint { nodes, x: &xs[line], curvature: kappa };
+                            bounds.hold(at, |i| &block[line + stride * i], reading);
+                        }
                     }
-                }));
+                }
+                next.extend(readings);
             }
             current = next;
             stride = points.len();
@@ -1016,17 +1063,12 @@ pub(crate) struct ForwardKernel<'a, S> {
     log_inner_weights: Vec<f64>,
     /// The explicit factor `f` of the source density.
     factor: FactorAround<S>,
-    targets: Vec<Target<S>>,
-}
-
-/// What a kernel knows of one target point `z'` before any density is read.
-struct Target<S> {
-    /// The source's mean given `z'`, in standardised coordinates by axis.
+    /// The source's mean given each target `z'`, in standardised coordinates, target by axis.
     standardised: Vec<S>,
-    /// The source state's mean given `z'`, by atom.
-    state: Vec<S>,
-    /// `ln N(z'; Φμ, T)`.
-    log_gauss: S,
+    /// The source state's mean given each target, target by atom.
+    states: Vec<S>,
+    /// `ln N(z'; Φμ, T)` of each target.
+    log_gauss: Vec<S>,
 }
 
 /// The laws of the source state given each of a batch of target points and the data so
@@ -1066,16 +1108,25 @@ impl<S: Jet> KernelRows<S> {
 /// of `ln r` the line through a pair is therefore the parabola
 /// `line(x) + κ (x − x_i)(x − x_{i+1})`. A concave function restricted to a line is
 /// concave, so the bounds hold at every stage of an axis-by-axis interpolation.
-struct ConcaveBounds<'a, S> {
+struct ConcaveBounds {
+    /// Through the pair around the point, or the end pair beyond the hull.
+    chord: PairLine,
+    /// Through the pairs on either side of it. Where there is no pair, the line is infinitely
+    /// high and bounds nothing.
+    beside: [PairLine; 2],
+    place: Place,
+}
+
+/// What [`ConcaveBounds::hold`] needs where a bound is exceeded: the nodes of the axis, the
+/// point on it and the axis's `κ`.
+struct AxisPoint<'a, S> {
     nodes: &'a [f64],
     x: &'a S,
     curvature: &'a S,
-    /// Through the pair around the point, or the end pair beyond the hull.
-    chord: PairLine,
-    /// Through the pairs on either side of it.
-    beside: [Option<PairLine>; 2],
-    place: Place,
 }
+
+/// How far past a bound of [`ConcaveBounds`] a reading is left as it is: `√ε`.
+const BOUND_MARGIN: f64 = 1.0 / (1u64 << 26) as f64;
 
 /// Where an inner point is: between the end nodes, within one node gap past them, or
 /// further out.
@@ -1088,6 +1139,7 @@ enum Place {
 
 /// The line through the node pair `(pair, pair + 1)` at one inner point, plus
 /// the quadratic that turns it into a bound on `ln r` ([`ConcaveBounds`]).
+#[derive(Clone, Copy)]
 struct PairLine {
     pair: usize,
     weight: f64,
@@ -1095,44 +1147,42 @@ struct PairLine {
 }
 
 impl PairLine {
+    #[inline(always)]
     fn value<'f, S: JetField + 'f>(&self, f: &impl Fn(usize) -> &'f S) -> f64 {
         let left = f(self.pair).value();
         left + (f(self.pair + 1).value() - left) * self.weight + self.bend
     }
 }
 
-impl<'a, S: JetField> ConcaveBounds<'a, S> {
-    /// The bounds at `x`; `None` on two nodes, where the interpolant is their line.
-    fn at(nodes: &'a [f64], x: &'a S, curvature: &'a S) -> Option<Self> {
-        let g = nodes.len();
-        if g < 3 {
-            return None;
-        }
-        let at = x.value();
+impl ConcaveBounds {
+    /// The bounds at `at` for the axis's `curvature`, on three nodes or more.
+    #[inline(always)]
+    fn at(nodes: &[f64], at: f64, curvature: f64) -> Self {
+        let last = nodes.len() - 1;
         let line = |pair: usize| {
             let (left, right) = (at - nodes[pair], at - nodes[pair + 1]);
             PairLine {
                 pair,
                 weight: left / (nodes[pair + 1] - nodes[pair]),
-                bend: curvature.value() * left * right,
+                bend: curvature * left * right,
             }
         };
-        let i = nodes[1..g - 1].partition_point(|&node| node <= at);
-        let past = ((nodes[0] - at) / (nodes[1] - nodes[0])).max((at - nodes[g - 1]) / (nodes[g - 1] - nodes[g - 2]));
-        let place = if past <= 0.0 { Place::Inside } else if past < 1.0 { Place::Passing } else { Place::Beyond };
-        let beside = [i.checked_sub(1).map(line), (i + 2 < g).then(|| line(i + 1))];
-        Some(Self { nodes, x, curvature, chord: line(i), beside, place })
-    }
-
-    /// The line through the pair at `pair`, as a bound on `ln r` at the point.
-    fn line<'f>(&self, f: &impl Fn(usize) -> &'f S, pair: usize) -> S
-    where
-        S: 'f,
-    {
-        let left = add_real(self.x, -self.nodes[pair]);
-        let right = add_real(self.x, -self.nodes[pair + 1]);
-        let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (self.nodes[pair + 1] - self.nodes[pair]));
-        f(pair).add(&rise.mul(&left)).add(&self.curvature.mul(&left).mul(&right))
+        let i = nodes[1..last].iter().filter(|&&node| node <= at).count();
+        // How many of the end pair's gaps the point lies past its node.
+        let past = |by: f64, gap: f64| if by / gap < 1.0 { Place::Passing } else { Place::Beyond };
+        let place = if at < nodes[0] {
+            past(nodes[0] - at, nodes[1] - nodes[0])
+        } else if at > nodes[last] {
+            past(at - nodes[last], nodes[last] - nodes[last - 1])
+        } else {
+            Place::Inside
+        };
+        let none = PairLine { pair: i, weight: 0.0, bend: f64::INFINITY };
+        let beside = [
+            if i > 0 { line(i - 1) } else { none },
+            if i + 1 < last { line(i + 1) } else { none },
+        ];
+        Self { chord: line(i), beside, place }
     }
 
     /// The interpolant's `reading` of the nodal values `f`, held to its bounds: itself up to
@@ -1147,24 +1197,32 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
     /// there rounding alone would trade the interpolant's curvature for a line's; the rank
     /// decision reads that atom's curvature in the loading. The margin is fixed because the
     /// rounding grows like `e^{x²/2}` towards the hull edge, where the bounds are needed.
-    fn hold<'f>(&self, f: impl Fn(usize) -> &'f S, reading: S) -> S
-    where
-        S: 'f,
-    {
-        let margin = f64::EPSILON.sqrt();
-        let over = reading.value() - self.chord.value(&f);
-        let gaps = self.beside.iter().flatten().map(|line| line.value(&f) - self.chord.value(&f));
-        let least = gaps.fold(f64::INFINITY, f64::min);
+    #[inline(always)]
+    fn hold<'f, S: JetField + 'f>(&self, at: impl Fn() -> AxisPoint<'f, S>, f: impl Fn(usize) -> &'f S, reading: &mut S) {
+        let margin = BOUND_MARGIN;
+        let chord = self.chord.value(&f);
+        let over = reading.value() - chord;
+        let [before, after] = &self.beside;
+        let least = f64::INFINITY.min(before.value(&f) - chord).min(after.value(&f) - chord);
         let kept = match self.place {
             Place::Inside => over >= -margin && over <= least + margin,
             Place::Passing => over <= margin && over >= -least.max(0.0) - margin,
             Place::Beyond => over <= margin,
         };
-        if kept {
-            return reading;
+        if !kept {
+            *reading = self.bend(&at(), &f, reading.clone());
         }
-        let own = self.line(&f, self.chord.pair);
-        let beside: Vec<S> = self.beside.iter().flatten().map(|line| self.line(&f, line.pair)).collect();
+    }
+
+    /// The `reading` of [`Self::hold`] past a bound.
+    #[cold]
+    fn bend<'f, S: JetField + 'f>(&self, at: &AxisPoint<'f, S>, f: &impl Fn(usize) -> &'f S, reading: S) -> S {
+        let margin = BOUND_MARGIN;
+        let pair = self.chord.pair;
+        let own = at.line(f, pair);
+        // By index, not by a finite height: a non-finite point has its pairs too.
+        let beside = [pair.checked_sub(1), (pair + 2 < at.nodes.len()).then_some(pair + 1)];
+        let beside: Vec<S> = beside.into_iter().flatten().map(|pair| at.line(f, pair)).collect();
         // The room `1 / Σ 1/(line − chord)`, smooth where the nearer line changes, and
         // none where the nodal values are collinear or short of concave to rounding.
         let gaps: Vec<S> = beside.iter().map(|line| line.sub(&own)).collect();
@@ -1184,6 +1242,16 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
             Some(lower) => hold_below(held.neg(), &add_real(&lower.neg(), margin), &slack).neg(),
             None => held,
         }
+    }
+}
+
+impl<'f, S: JetField> AxisPoint<'f, S> {
+    /// The line through the pair at `pair`, as a bound on `ln r` at the point.
+    fn line(&self, f: &impl Fn(usize) -> &'f S, pair: usize) -> S {
+        let left = add_real(self.x, -self.nodes[pair]);
+        let right = add_real(self.x, -self.nodes[pair + 1]);
+        let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (self.nodes[pair + 1] - self.nodes[pair]));
+        f(pair).add(&rise.mul(&left)).add(&self.curvature.mul(&left).mul(&right))
     }
 }
 
@@ -1295,6 +1363,11 @@ struct MarkAround<S> {
 impl<S: JetField> FactorAround<S> {
     /// The factor at every point around each of `centres`, the centre fastest.
     fn at(&self, centres: &[impl AsRef<[S]>]) -> Vec<S> {
+        vectorised(#[inline(always)] || self.at_body(centres))
+    }
+
+    #[inline(always)]
+    fn at_body(&self, centres: &[impl AsRef<[S]>]) -> Vec<S> {
         /// Below this sum of magnitudes no factor of a compensator overflows or
         /// loses digits to underflow, whatever the signs.
         const SAFE_EXPONENT: f64 = 690.0;
@@ -1467,21 +1540,29 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
         let axes = from.dimension();
         let zero = density.smooth[0].constant_like(0.0);
         // `ln N(offset; 0, R Rᵀ)`, from `R` and its inverse.
-        let log_gauss = |root: &[S], inverse: &[S], offset: &[S]| {
-            let peak = from.atoms.iter().enumerate().fold(zero.clone(), |peak, (c, &k)| {
+        let peak = |root: &[S]| {
+            from.atoms.iter().enumerate().fold(zero.clone(), |peak, (c, &k)| {
                 add_real(&peak.sub(&ln(&root[k * axes + c])), -LOG_SQRT_TWO_PI)
-            });
-            product(inverse, offset, axes).iter().fold(peak, |sum, r| sum.sub(&square(r).scale(0.5)))
+            })
         };
+        let log_gauss = |peak: &S, inverse: &[S], offset: &[S]| {
+            (0..axes).fold(peak.clone(), |sum, c| {
+                sum.sub(&square(&along_row(inverse, c, offset, &zero)).scale(0.5))
+            })
+        };
+        let mut offset = vec![zero.clone(); axes];
         let whitening = inverse_factor(&envelope.factor, &from.atoms);
         // ln r_i = s_i − ln e(z_i).
+        let envelope_peak = peak(&envelope.factor);
         let log_ratio = density
             .smooth
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let offset: Vec<S> = (0..axes).map(|k| from.coordinate(i, k).sub(&envelope.centre[k])).collect();
-                s.sub(&log_gauss(&envelope.factor, &whitening, &offset))
+                for (k, offset) in offset.iter_mut().enumerate() {
+                    *offset = from.coordinate(i, k).sub(&envelope.centre[k]);
+                }
+                s.sub(&log_gauss(&envelope_peak, &whitening, &offset))
             })
             .collect();
         let across = product(&whitening, &from.factor, axes);
@@ -1503,22 +1584,26 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
         let covariance = product(&envelope.factor, &transposed(&envelope.factor, axes), axes);
         let root = covariance_factor(&predicted_covariance(&covariance, transitions), &from.atoms);
         let inverse = inverse_factor(&root, &from.atoms);
-        let targets = (0..to.size())
-            .map(|j| {
-                let offset: Vec<S> = (0..axes)
-                    .map(|k| to.coordinate(j, k).sub(&transitions[k].phi.mul(&envelope.centre[k])))
-                    .collect();
-                let whitened = product(&gain, &offset, axes);
-                let moved = |start: &[S], factor: &[S]| -> Vec<S> {
-                    start.iter().zip(product(factor, &whitened, axes)).map(|(a, step)| a.add(&step)).collect()
-                };
-                Target {
-                    state: moved(&envelope.centre, &envelope.factor),
-                    standardised: moved(&origin, &relative).iter().map(|y| y.scale(FRAC_1_SQRT_2)).collect(),
-                    log_gauss: log_gauss(&root, &inverse, &offset),
-                }
-            })
-            .collect();
+        let root_peak = peak(&root);
+        let mut whitened = vec![zero.clone(); axes];
+        let mut standardised = Vec::with_capacity(to.size() * axes);
+        let mut states = Vec::with_capacity(to.size() * axes);
+        let mut log_gausses = Vec::with_capacity(to.size());
+        for j in 0..to.size() {
+            for (k, offset) in offset.iter_mut().enumerate() {
+                *offset = to.coordinate(j, k).sub(&transitions[k].phi.mul(&envelope.centre[k]));
+            }
+            for (c, whitened) in whitened.iter_mut().enumerate() {
+                *whitened = along_row(&gain, c, &offset, &zero);
+            }
+            standardised.extend((0..axes).map(|c| {
+                origin[c].add(&along_row(&relative, c, &whitened, &zero)).scale(FRAC_1_SQRT_2)
+            }));
+            states.extend((0..axes).map(|k| {
+                envelope.centre[k].add(&along_row(&envelope.factor, k, &whitened, &zero))
+            }));
+            log_gausses.push(log_gauss(&root_peak, &inverse, &offset));
+        }
         let (rules, log_inner_weights) = inner_rules(gh, &given, axes);
         let factor = density.factor.around(&state_factor, &rules);
         Self {
@@ -1529,17 +1614,21 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
             rules,
             log_inner_weights,
             factor,
-            targets,
+            standardised,
+            states,
+            log_gauss: log_gausses,
         }
     }
 
     /// The targets in batches, each with its inner points, the log of every inner term
     /// there and the log of each target's sum of them. The target runs fastest.
     fn batches(&self) -> impl Iterator<Item = (Range<usize>, InnerPoints<S>, Vec<S>, Vec<S>)> {
-        let size = batch(self.log_inner_weights.len());
-        self.targets.chunks(size).enumerate().map(move |(at, targets)| {
-            let standardised: Vec<&[S]> = targets.iter().map(|target| &target.standardised[..]).collect();
-            let states: Vec<&[S]> = targets.iter().map(|target| &target.state[..]).collect();
+        let (size, axes) = (batch(self.log_inner_weights.len()), self.rules.len());
+        (0..self.log_gauss.len()).step_by(size).map(move |first| {
+            let targets = first..(first + size).min(self.log_gauss.len());
+            let standardised: Vec<&[S]> =
+                targets.clone().map(|j| &self.standardised[j * axes..(j + 1) * axes]).collect();
+            let states: Vec<&[S]> = targets.clone().map(|j| &self.states[j * axes..(j + 1) * axes]).collect();
             let points = InnerPoints::new(self.gh.order, &standardised, &self.given, &self.rules, |xs| {
                 self.gh.forward_basis(xs, S::ORDER)
             });
@@ -1553,14 +1642,14 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
                 }
             }
             let log_masses = log_sums_exp(&terms, targets.len());
-            (at * size..at * size + targets.len(), points, terms, log_masses)
+            (targets, points, terms, log_masses)
         })
     }
 
     /// The log predicted density at every point of the target grid.
     pub fn log_predicted(&self) -> Vec<S> {
         let log_masses = self.batches().flat_map(|(.., log_masses)| log_masses);
-        log_masses.zip(&self.targets).map(|(log_mass, target)| log_mass.add(&target.log_gauss)).collect()
+        log_masses.zip(&self.log_gauss).map(|(log_mass, log_gauss)| log_mass.add(log_gauss)).collect()
     }
 
     /// Every target point's row, a batch at a time, in the order of the target grid.
