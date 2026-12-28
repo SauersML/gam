@@ -165,7 +165,7 @@ fn marks_read_together_leave_no_covariance_score_2961() {
         (0..2).map(|d| (0..2).map(|e| v[d] * information[d][e] * w[e]).sum::<f64>()).sum()
     };
     let (v, v_slope) = ([0.6, 0.8], [-0.8, 0.6]);
-    let (value, slope) = direction_information(&subjects, 2, 1.0, &v, Some(&v_slope));
+    let [value, slope, _] = direction_information(&subjects, 2, 1.0, &v, Some([&v_slope, &[0.0; 2]]));
     assert_near("the information along a direction", value, 2.0 * form(&v, &v).powi(2), 1e-12);
     assert_near("its slope", slope, 8.0 * form(&v, &v) * form(&v, &v_slope), 1e-12);
 }
