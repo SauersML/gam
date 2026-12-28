@@ -328,6 +328,7 @@ fn states_at(
 
 mod derivatives;
 mod anchor_history_2983;
+mod per_score_outer_derivatives;
 mod resolve_start_2926;
 
 /// gam#2938: the survival likelihood reads a Gaussian-shift frailty only through the

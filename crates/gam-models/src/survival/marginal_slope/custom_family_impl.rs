@@ -67,12 +67,35 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
             return Err("survival third information derivative block count mismatch".into());
         }
         if self.per_z_slope_active() {
-            return Ok(None);
+            return self.per_score_axes::<3, Rate<Rate<Rate>>>(states, &[u, v]).map(Some);
         }
         if self.composed() {
             return self.row_composition(states)?.sweep(&[u, v].map(JointAxis::Coefficients));
         }
         self.rigid_loss(states, 5..=5)?.along_each(&[u, v]).map(Some)
+    }
+
+    /// The per-score frame forms its rows in the drift basis, as its first and second axes do.
+    fn third_directional_rotated_all_axes(
+        &self,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        u: &Array1<f64>,
+        v: &Array1<f64>,
+        basis: ArrayView2<'_, f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        if specs.len() != states.len() {
+            return Err("survival third information derivative block count mismatch".into());
+        }
+        if !self.per_z_slope_active() {
+            return match self.third_directional_all_axes(states, specs, u, v)? {
+                Some(axes) => {
+                    crate::custom_family::jeffreys_rotated_axis_rows(&axes, basis).map(Some)
+                }
+                None => Ok(None),
+            };
+        }
+        self.per_score_axes_within::<3, Rate<Rate<Rate>>>(states, &[u, v], basis).map(Some)
     }
 
     fn contracted_trace_hessian_directional(
@@ -476,15 +499,15 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         Ok(true)
     }
 
-    /// A single-slope family has an exact third information derivative on either law: the rigid row
+    /// Every frame has an exact third information derivative: a single slope through the rigid row
     /// kernel's closed fifth derivatives, through the anchor's Taylor tables on a declared latent law
     /// (gam#2945), or the row composition of the flexible and time-wiggle frames (gam#2893,
-    /// gam#2948). A per-score slope has none; exposing it there would plan an outer Hessian with no
-    /// derivative to consume.
+    /// gam#2948); a per-score slope through its rows carried along three directions, which have no
+    /// flexible columns.
     fn jeffreys_third_information_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        if self.per_z_slope_active() {
+        if self.per_z_slope_active() && self.flex_active() {
             None
         } else {
             Some(self)

@@ -4,6 +4,11 @@
 
 use super::*;
 
+use crate::bms::gradient_paths::{
+    unary_derivatives_inverse_sqrt_through_fifth, unary_derivatives_log_normal_pdf_through_fifth,
+    unary_derivatives_log_through_fifth, unary_derivatives_neglog_phi_through_fifth,
+    unary_derivatives_sqrt_through_fifth,
+};
 use gam_math::jet_scalar::{JetScalar, Order2};
 use gam_row_macros::row_program;
 
@@ -888,13 +893,13 @@ row_program! {
         q0, q1, qd1, linear0, linear1, dlinear1, variance0, variance1, dvariance1;
         wi, wi_entry, di, probit_scale, follow_up_varying
     )
-    emit [generic, order2, third, fourth, witnesses];
+    emit [generic, order2, third, fourth, fifth_contracted, witnesses];
     leaves {
-        sqrt => unary_derivatives_sqrt,
-        inverse_sqrt => unary_derivatives_inverse_sqrt,
-        neglog_phi => unary_derivatives_neglog_phi,
-        log_normal_pdf => unary_derivatives_log_normal_pdf,
-        log => unary_derivatives_log,
+        sqrt => unary_derivatives_sqrt => unary_derivatives_sqrt_through_fifth,
+        inverse_sqrt => unary_derivatives_inverse_sqrt => unary_derivatives_inverse_sqrt_through_fifth,
+        neglog_phi => unary_derivatives_neglog_phi => unary_derivatives_neglog_phi_through_fifth,
+        log_normal_pdf => unary_derivatives_log_normal_pdf => unary_derivatives_log_normal_pdf_through_fifth,
+        log => unary_derivatives_log => unary_derivatives_log_through_fifth,
     }
     witnesses [neg_eta0, neg_eta1, adjusted_derivative];
     {
@@ -1084,6 +1089,39 @@ pub(crate) fn rigid_feature_frame_fourth_contracted(
         follow_up_varying,
         first,
         second,
+    )
+}
+
+#[inline(always)]
+pub(crate) fn rigid_feature_frame_fifth_contracted(
+    features: &[f64; RIGID_FEATURE_DIMENSION],
+    wi: f64,
+    wi_entry: f64,
+    di: f64,
+    probit_scale: f64,
+    follow_up_varying: f64,
+    first: &[f64; RIGID_FEATURE_DIMENSION],
+    second: &[f64; RIGID_FEATURE_DIMENSION],
+    third: &[f64; RIGID_FEATURE_DIMENSION],
+) -> [[f64; RIGID_FEATURE_DIMENSION]; RIGID_FEATURE_DIMENSION] {
+    rigid_feature_program_fifth_contracted(
+        features[0],
+        features[1],
+        features[2],
+        features[3],
+        features[4],
+        features[5],
+        features[6],
+        features[7],
+        features[8],
+        wi,
+        wi_entry,
+        di,
+        probit_scale,
+        follow_up_varying,
+        first,
+        second,
+        third,
     )
 }
 
@@ -1999,6 +2037,159 @@ mod test_support {
 mod tests {
     use super::*;
     use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
+
+    #[test]
+    fn unary_derivatives_preserve_four_orders_and_differentiate_the_fourth() {
+        #[track_caller]
+        fn check(x: f64, h: f64, four: impl Fn(f64) -> [f64; 5], five: [f64; 6]) {
+            for (order, old) in four(x).into_iter().enumerate() {
+                assert_eq!(five[order].to_bits(), old.to_bits(), "x={x}, order={order}");
+            }
+            let slope = (four(x + h)[4] - four(x - h)[4]) / (2.0 * h);
+            // Allow cancellation in the Mills recurrence, but keep the bound
+            // relative even for the tiny right tail and exact for log φ's zero.
+            assert!(
+                (five[5] - slope).abs() <= 1e-7 * slope.abs(),
+                "x={x}, fifth={}, difference={slope}",
+                five[5],
+            );
+        }
+
+        // Balance O(h²) truncation against O(ε/h) roundoff on the scale of
+        // x for powers and log, and one standard deviation for normal margins.
+        let h = f64::EPSILON.cbrt();
+        for x in [1.01, 2.5, 11.0, 49.0] {
+            check(
+                x,
+                h * x,
+                unary_derivatives_sqrt,
+                unary_derivatives_sqrt_through_fifth(x),
+            );
+            check(
+                x,
+                h * x,
+                unary_derivatives_inverse_sqrt,
+                unary_derivatives_inverse_sqrt_through_fifth(x),
+            );
+        }
+        for x in [0.002, 0.37, 1.0, 23.0, 990.0] {
+            check(
+                x,
+                h * x,
+                unary_derivatives_log,
+                unary_derivatives_log_through_fifth(x),
+            );
+        }
+        for x in [-30.0, -8.0, -1.0, 0.0, 2.0, 9.0] {
+            check(
+                x,
+                h,
+                unary_derivatives_log_normal_pdf,
+                unary_derivatives_log_normal_pdf_through_fifth(x),
+            );
+            for weight in [1.0, 0.37] {
+                check(
+                    x,
+                    h,
+                    |m| unary_derivatives_neglog_phi(m, weight),
+                    unary_derivatives_neglog_phi_through_fifth(x, weight),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unary_derivatives_neglog_phi_preserve_saturation_and_invalid_margins() {
+        let stack = unary_derivatives_neglog_phi_through_fifth;
+        assert_eq!(stack(f64::NAN, 0.0), [0.0; 6]);
+        assert_eq!(stack(f64::INFINITY, 0.37), [0.0; 6]);
+        assert!(stack(f64::NAN, 0.37).into_iter().all(f64::is_nan));
+        assert_eq!(
+            stack(f64::NEG_INFINITY, 0.37).map(f64::to_bits),
+            [f64::INFINITY, f64::NEG_INFINITY, 0.37, -0.0, -0.0, -0.0].map(f64::to_bits),
+        );
+    }
+
+    #[test]
+    fn rigid_fifth_derivative_is_the_slope_of_the_fourth() {
+        let first = [0.7, -0.2, 0.5, -0.6, 0.3, 0.8, -0.4, 0.1, -0.9];
+        let second = [-0.3, 0.6, -0.7, 0.2, 0.9, -0.4, 0.5, -0.8, 0.1];
+        let third = [0.4, 0.7, -0.3, 0.8, -0.5, 0.2, -0.1, 0.9, 0.6];
+        let h = f64::EPSILON.cbrt();
+        let wi = 1.3;
+        let probit_scale = 0.8;
+        for (features, follow_up_varying, wi_entry) in [
+            (
+                static_slope_feature_frame(-0.7, 0.4, 1.2, 0.2, 0.6, 0.0),
+                0.0,
+                wi,
+            ),
+            (
+                static_slope_feature_frame(-1.2, 0.8, 0.9, -0.4, 1.1, 0.0),
+                0.0,
+                0.0,
+            ),
+            ([-0.5, 0.6, 1.4, -0.2, 0.3, 0.1, 0.4, 0.7, -0.3], 1.0, wi),
+            ([-1.1, -0.2, 0.8, 0.3, -0.1, -0.2, 1.3, 0.5, 0.4], 1.0, 0.0),
+        ] {
+            for di in [0.0, 1.0] {
+                let fourth_at = |t: f64| {
+                    let moved = std::array::from_fn(|i| features[i] + t * third[i]);
+                    rigid_feature_frame_fourth_contracted(
+                        &moved,
+                        wi,
+                        wi_entry,
+                        di,
+                        probit_scale,
+                        follow_up_varying,
+                        &first,
+                        &second,
+                    )
+                };
+                let (plus, minus) = (fourth_at(h), fourth_at(-h));
+                let matrices = [
+                    (&first, &second, &third),
+                    (&first, &third, &second),
+                    (&second, &first, &third),
+                    (&second, &third, &first),
+                    (&third, &first, &second),
+                    (&third, &second, &first),
+                ]
+                .map(|(u, v, w)| {
+                    rigid_feature_frame_fifth_contracted(
+                        &features,
+                        wi,
+                        wi_entry,
+                        di,
+                        probit_scale,
+                        follow_up_varying,
+                        u,
+                        v,
+                        w,
+                    )
+                });
+                let exact = &matrices[0];
+                for a in 0..RIGID_FEATURE_DIMENSION {
+                    for b in 0..RIGID_FEATURE_DIMENSION {
+                        let value = exact[a][b];
+                        let slope = (plus[a][b] - minus[a][b]) / (2.0 * h);
+                        let scale = value.abs().max(1.0);
+                        assert!(
+                            (value - slope).abs() <= 1e-7 * scale,
+                            "{features:?}, d={di}, fifth[{a}][{b}]={value}, difference={slope}",
+                        );
+                        assert_eq!(value, exact[b][a]);
+                        for permuted in &matrices[1..] {
+                            assert!(
+                                (value - permuted[a][b]).abs() <= 1e-12 * scale,
+                                "{features:?}, d={di}, fifth[{a}][{b}] depends on direction order",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Runs the non-rigid pilot on dense designs and checks the #3790
     /// contract: the returned rows are the model at the returned coefficients (no
