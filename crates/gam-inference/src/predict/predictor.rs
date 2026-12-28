@@ -359,9 +359,10 @@ pub struct CredibleBand {
 pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
-    /// `E[μ]`, whatever bands are asked for: under the conditional posterior where the mean is curved,
-    /// else under the published one, averaged over the smoothing parameters. Not a number, like
-    /// every band of the row, where the variance of the mean is past the range of `f64`.
+    /// `E[μ]`: under the conditional posterior where the mean is curved, whatever bands are asked
+    /// for; else under the conditional one where that is asked for, and the published one otherwise. Not
+    /// a number, like every band of the row, where the variance of the mean is past the range of
+    /// `f64`.
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
     /// The law the point is the mean of, `None` where that is the plug-in.
@@ -376,9 +377,12 @@ pub struct Posterior<'a> {
     predictor: &'a dyn Predictor,
     fit: &'a UnifiedFitResult,
     law: ResolvedFamilyStrategy,
-    /// The model at the centre of the published law, `None` where that is `predictor`. Where the mean
-    /// is straight, it gives the point estimate; a curved mean is averaged over the conditional law.
+    /// The model at the centre of `point_law`, `None` where that is `predictor`. Where the mean is
+    /// straight, it gives the point estimate; a curved mean is averaged over the conditional law.
     center: Option<Box<dyn Predictor>>,
+    /// The law of a straight mean's point: the conditional one where that is asked for, so that its
+    /// band holds its own point (gam#4663), and the published one otherwise.
+    point_law: InferenceCovarianceMode,
     /// The law of the point first and that of the bands last, one entry when they are the same.
     laws: Vec<CoefficientNormal<'a>>,
     integrates: bool,
@@ -402,10 +406,13 @@ struct Bands {
 }
 
 /// Prepares the posterior of `fit` for its `predictor` and hands it to `read`. A fit whose
-/// coefficients are a mode for want of a posterior mean is refused.
+/// coefficients are a mode for want of a posterior mean is refused. Where the mean is straight, the
+/// point is that of the conditional law if `covariance`, or else the bands, ask for it, and that of
+/// the published law otherwise.
 pub fn with_posterior<T>(
     predictor: &dyn Predictor,
     fit: &UnifiedFitResult,
+    covariance: Option<InferenceCovarianceMode>,
     bands: Option<&BandRequest>,
     read: impl FnOnce(&Posterior<'_>) -> T,
 ) -> Result<T, EstimationError> {
@@ -418,8 +425,12 @@ pub fn with_posterior<T>(
         let shift = fit.posterior_shift(mode)?;
         Ok((shift.map(|shift| predictor.moved(shift)), fit.posterior_mean(mode)?))
     };
-    let (center, _) = at_center(fit.published_covariance_mode())?;
     let conditional = InferenceCovarianceMode::Conditional;
+    let point_law = match covariance.or(bands.map(|bands| bands.covariance)) {
+        Some(mode) if mode == conditional => conditional,
+        _ => fit.published_covariance_mode(),
+    };
+    let (center, _) = at_center(point_law)?;
     let constrained = fit
         .geometry
         .as_ref()
@@ -468,6 +479,7 @@ pub fn with_posterior<T>(
         fit,
         law,
         center,
+        point_law,
         laws,
         integrates,
         bands,
@@ -591,7 +603,7 @@ impl Posterior<'_> {
             point_covariance: if self.integrates {
                 Some(InferenceCovarianceMode::Conditional)
             } else {
-                self.center.as_ref().map(|_| self.fit.published_covariance_mode())
+                self.center.as_ref().map(|_| self.point_law)
             },
             credible,
             observation,
@@ -736,7 +748,7 @@ pub fn predict_gam_posterior(
 ) -> Result<PosteriorPrediction, EstimationError> {
     let predictor = StandardPredictor::new(fit, family, None)?;
     let input = design_input(design, offset);
-    with_posterior(&predictor, fit, bands, |posterior| {
+    with_posterior(&predictor, fit, None, bands, |posterior| {
         posterior.predict(&input, terms)
     })?
 }

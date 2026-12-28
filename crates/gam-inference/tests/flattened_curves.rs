@@ -18,6 +18,11 @@ fn place(row: usize) -> f64 {
 
 /// The curve of `y ~ s(x)` at the rows and its default band.
 fn predicted(y: &Array1<f64>) -> PosteriorPrediction {
+    predicted_under(y, InferenceCovarianceMode::SmoothingCorrected)
+}
+
+/// The curve of `y ~ s(x)` at the rows and its band under `covariance`.
+fn predicted_under(y: &Array1<f64>, covariance: InferenceCovarianceMode) -> PosteriorPrediction {
     let records = y
         .indexed_iter()
         .map(|(row, y)| vec![format!("{y:e}"), place(row).to_string()].into())
@@ -30,11 +35,7 @@ fn predicted(y: &Array1<f64>) -> PosteriorPrediction {
         _ => panic!("a curve is a standard fit"),
     };
     let family = model.fit.likelihood_family.clone().expect("the fit names its family");
-    let request = BandRequest {
-        level: 0.95,
-        covariance: InferenceCovarianceMode::SmoothingCorrected,
-        observation: false,
-    };
+    let request = BandRequest { level: 0.95, covariance, observation: false };
     let (design, offset) = (model.design.design.clone(), Array1::zeros(ROWS));
     predict_gam_posterior(design, offset.view(), &family, &model.fit, Some(&request), RowTerms::default())
         .expect("a prediction")
@@ -79,4 +80,27 @@ fn a_flattened_curve_keeps_the_bend_that_the_data_allow() {
     assert!(flattened >= 3, "only {flattened} of 12 data sets have a line at their best strength");
     let along = along / f64::from(flattened);
     assert!(along > 0.02 && along < 0.3, "the flattened curves have {along} of a wave of 0.3");
+}
+
+/// A band at the best smoothing parameter lies around the curve there, and the point is that curve
+/// too, not the one averaged over the smoothing parameters (gam#4663).
+#[test]
+fn a_conditional_band_holds_the_curve_at_the_best_smoothing_parameter() {
+    let wave = Array1::from_shape_fn(ROWS, |row| (std::f64::consts::TAU * place(row)).sin());
+    let mut beside = 0;
+    for seed in 0..12 {
+        let mut rng = TestRng::new(4663 + seed);
+        let y = Array1::from_shape_fn(ROWS, |row| 0.3 * wave[row] + rng.normal());
+        let found = predicted_under(&y, InferenceCovarianceMode::Conditional);
+        assert_eq!(found.point_covariance, None, "data set {seed}");
+        let band = found.credible.as_ref().expect("its band");
+        let middle = 0.5 * (&band.eta_lower + &band.eta_upper);
+        assert!(length(&(&middle - &found.mean)) < 1e-10 * length(&found.mean), "data set {seed}");
+        assert!(length(&(&found.mean - &found.mean_plugin)) < 1e-12 * length(&found.mean));
+        let averaged = predicted(&y).mean;
+        if length(&(&averaged - &found.mean)) > 1e-3 * length(&found.mean) {
+            beside += 1;
+        }
+    }
+    assert!(beside >= 3, "only {beside} of 12 data sets average to another curve");
 }

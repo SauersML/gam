@@ -367,7 +367,8 @@ pub(crate) struct PredictArgs {
     #[arg(long = "observation-interval", default_value_t = false, requires = "uncertainty")]
     pub(crate) observation_interval: bool,
     /// Covariance behind the standard errors and intervals. The default is the one `gam
-    /// summary` uses for this model. A mode that the model cannot supply is refused.
+    /// summary` uses for this model. With `--uncertainty`, a mode that the model cannot supply
+    /// is refused. Under a straight link the prediction is the mean of the same posterior.
     #[arg(
         long = "covariance-mode",
         value_parser = parse_covariance_mode_arg,

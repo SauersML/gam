@@ -246,7 +246,7 @@ mod tests {
             ..intercepts(Array1::zeros(6), Array1::zeros(6))
         };
         let fit = mean_fit(predictor.theta(), array![[v, 0.0], [0.0, 1e-14]]);
-        let found = with_posterior(&predictor, &fit, None, |posterior| {
+        let found = with_posterior(&predictor, &fit, None, None, |posterior| {
             posterior.predict(&input, RowTerms::default())
         })
         .and_then(|prediction| prediction)
@@ -283,7 +283,7 @@ mod tests {
             observation: false,
         };
         let fit = mean_fit(predictor.theta(), covariance.clone());
-        let found = with_posterior(&predictor, &fit, Some(&bands), |posterior| {
+        let found = with_posterior(&predictor, &fit, None, Some(&bands), |posterior| {
             posterior.predict(&input, RowTerms::default())
         })
         .and_then(|prediction| prediction)

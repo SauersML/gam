@@ -224,7 +224,7 @@ pub fn predict_table(
             .unwrap_or_else(|| fit.published_covariance_mode()),
         observation: options.observation_interval,
     });
-    with_posterior(&*predictor, fit, bands.as_ref(), |posterior| {
+    with_posterior(&*predictor, fit, options.covariance_mode, bands.as_ref(), |posterior| {
         let pass = RowPass {
             inputs,
             predictor: &*predictor,
