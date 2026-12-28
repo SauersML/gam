@@ -237,6 +237,12 @@ fn smooth_table(summary: &SummaryPayload, out: &mut String) {
                 .expect("writing to a String cannot fail");
         }
     }
+    for row in &summary.smooth_terms {
+        if let Some(placement) = row.knot_placement {
+            writeln!(out, "  {}: {}", row_label(row.predictor, &row.name), placement.description())
+                .expect("writing to a String cannot fail");
+        }
+    }
     // #2901: a term spending an uncertified penalty block publishes its EDF
     // unclamped, and says so here rather than in a number that looks clamped.
     for row in &summary.smooth_terms {
@@ -254,7 +260,7 @@ fn smooth_table(summary: &SummaryPayload, out: &mut String) {
 
 /// A term's row label, qualified by its predictor on a multi-formula fit (the
 /// Bernoulli marginal-slope marginal and slope formulas can name the same term).
-fn row_label(predictor: Option<&str>, name: &str) -> String {
+pub(super) fn row_label(predictor: Option<&str>, name: &str) -> String {
     match predictor {
         Some(predictor) => format!("[{predictor}] {name}"),
         None => name.to_string(),
@@ -377,6 +383,7 @@ mod tests {
             chi_sq: Some(41.2),
             p_value: Some(3.1e-7),
             lambdas: vec![0.0125],
+            knot_placement: None,
             edf_rank_bound: label.map(str::to_string),
             p_value_unavailable: None,
         }
@@ -593,6 +600,23 @@ Convergence: certified; inner P-IRLS: Converged after 5 iterations; 7 outer iter
             "{text}"
         );
         assert!(!text.contains("s(x1): shape-constrained"), "{text}");
+    }
+
+    /// #4666: a smooth says where its knots are, in the words of the formula, and one without a
+    /// placement adds no line.
+    #[test]
+    fn the_summary_names_the_knot_placement_4666() {
+        use gam_terms::basis::RealizedKnotPlacement;
+        let mut summary = fixed_small_model();
+        let mut placed = smooth_row("s(x1, k=12)", 3.2, None);
+        placed.knot_placement = Some(RealizedKnotPlacement::Quantile);
+        summary.smooth_terms = vec![placed, smooth_row("s(x2)", 2.1, None)];
+        let text = render_summary_text(&summary);
+        assert!(text.contains("\n  s(x1, k=12): knot_placement=quantile\n"), "{text}");
+        assert_eq!(text.matches("knot_placement").count(), 1, "{text}");
+        let rows = serde_json::to_value(&summary.smooth_terms).expect("rows");
+        assert_eq!(rows[0]["knot_placement"], "quantile");
+        assert!(rows[1].get("knot_placement").is_none(), "{rows}");
     }
 
     /// Every absent quantity prints the reason the payload gives, never a number.

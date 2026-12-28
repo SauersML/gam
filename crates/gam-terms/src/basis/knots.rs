@@ -40,6 +40,44 @@ pub(crate) fn automatic_knot_vector(
     }
 }
 
+/// What a [`BSplineKnotSpec::Automatic`] came to with these clamped `knots`.
+///
+/// Refined knots are even if every interval between the first ones was halved as often. They are
+/// then the same numbers as here, so no tolerance has to tell rounding from a knot elsewhere.
+pub(crate) fn realized_knot_placement(
+    placement: BSplineKnotPlacement,
+    knots: &Array1<f64>,
+    degree: usize,
+) -> Result<RealizedKnotPlacement, BasisError> {
+    Ok(match placement {
+        BSplineKnotPlacement::Uniform => RealizedKnotPlacement::Uniform,
+        BSplineKnotPlacement::Quantile | BSplineKnotPlacement::QuantileOrUniform => {
+            RealizedKnotPlacement::Quantile
+        }
+        BSplineKnotPlacement::Refined { root } => {
+            let range = (knots[0], knots[knots.len() - 1]);
+            let inner = knots.len() - 2 * (degree + 1);
+            let first = root.map_or(inner, |root| root.min(inner));
+            let mut halved = generate_full_knot_vector(range, first, degree)?.to_vec();
+            halved.drain(..degree);
+            halved.truncate(first + 2);
+            while halved.len() < inner + 2 {
+                let halves = halved.windows(2).flat_map(|ends| [ends[0], midpoint(ends[0], ends[1])]);
+                halved = halves.chain([range.1]).collect();
+            }
+            if halved.iter().eq(knots.iter().skip(degree).take(inner + 2)) {
+                RealizedKnotPlacement::Uniform
+            } else {
+                RealizedKnotPlacement::Refined
+            }
+        }
+    })
+}
+
+fn midpoint(left: f64, right: f64) -> f64 {
+    left + 0.5 * (right - left)
+}
+
 /// The smallest and the largest value.
 fn finite_data_range(data: ArrayView1<'_, f64>) -> Result<(f64, f64), BasisError> {
     if data.is_empty() {
@@ -217,7 +255,7 @@ fn refined_knots(
 /// least two) on both sides. `None` if no number strictly inside the interval separates them.
 fn separating_dyadic_point(mut left: f64, mut right: f64, held: &[f64]) -> Option<f64> {
     loop {
-        let mid = left + 0.5 * (right - left);
+        let mid = midpoint(left, right);
         if !(mid > left && mid < right) {
             return None;
         }

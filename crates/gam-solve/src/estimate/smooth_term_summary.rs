@@ -236,6 +236,7 @@ pub fn smooth_term_summary_rows(
                 .and_then(|penalties| score_fit.test(global_range, EffectPrior::Penalties(&penalties))),
         };
         rows.push(SmoothTermSummary {
+            knot_placement: term.basis.knot_placement(),
             continuous_order: continuous_order_for_term(
                 design,
                 fit,
@@ -269,6 +270,7 @@ fn term_row(
         chi_sq: test.as_ref().map(|test| test.statistic),
         pvalue: test.as_ref().map(|test| test.p_value),
         continuous_order: None,
+        knot_placement: None,
         edf_rank_bound,
         lambdas,
         pvalue_unavailable,

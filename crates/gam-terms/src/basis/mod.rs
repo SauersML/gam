@@ -69,7 +69,7 @@ pub use knots::{
 };
 pub(crate) use knots::{
     automatic_knot_vector, clamped_knot_vector_from_internal_positions, clamped_knots,
-    select_cr_knots,
+    realized_knot_placement, select_cr_knots,
 };
 
 pub use constant_curvature_smooth::{

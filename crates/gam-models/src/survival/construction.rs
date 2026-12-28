@@ -3103,7 +3103,9 @@ fn time_margin_template(
         },
     )
     .map_err(|e| format!("failed to build {block_name} time-margin B-spline basis: {e}"))?;
-    let BSplineKnotSpec::Provided(knots) = margin.spec.knotspec else {
+    let (BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::Placed { knots, .. }) =
+        margin.spec.knotspec
+    else {
         return Err(format!("the time margin of {block_name} needs an open B-spline"));
     };
     let time_design_exit = margin.design.to_dense();

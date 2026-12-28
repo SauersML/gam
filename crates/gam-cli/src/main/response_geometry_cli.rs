@@ -3,6 +3,7 @@
 
 use super::*;
 
+use gam::families::inference::saved_summary::knot_placement_notes;
 use gam::terms::inference::automatic_formula::formula_has_automatic_term;
 use gam::terms::inference::formula_dsl::formula_with_response;
 use gam_inference::predict::response_geometry::{
@@ -65,6 +66,7 @@ fn summary_text(model: &ResponseGeometryModel) -> String {
             penalty.edf,
         )
     }));
+    lines.extend(knot_placement_notes(model.template()));
     lines.join("\n")
 }
 

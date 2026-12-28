@@ -718,6 +718,11 @@ impl MultinomialSavedModel {
                     )),
                 }
             }
+            for term in &self.resolved_termspec.smooth_terms {
+                if let Some(placement) = term.basis.knot_placement() {
+                    lines.push(format!("    {}: {}", term.name, placement.description()));
+                }
+            }
         }
         Ok(lines.join("\n"))
     }

@@ -109,6 +109,18 @@ def test_a_dot_takes_every_column_but_the_response(formula: str, fitted: str) ->
     assert any("dropped column 'batch'" in note for note in model.summary()["notes"])
 
 
+def test_the_summary_names_the_knots_of_a_smooth_4666() -> None:
+    model = gamfit.fit(
+        _simplex_frame(80, noise=0.05),
+        "y0 ~ s(x, k=12, knot_placement=quantile)",
+        response_geometry="simplex",
+        response_columns=["y0", "y1", "y2"],
+    )
+    for fitted in (model, gamfit.loads(model.dumps())):
+        note = "s(x, k=12, knot_placement=quantile): knot_placement=quantile"
+        assert note in fitted.summary()["notes"]
+
+
 def _simplex_frame(n: int, noise: float = 0.0) -> dict[str, list[float]]:
     x = np.linspace(0.0, 1.0, n)
     y = np.column_stack([0.3 + 0.2 * x, np.full(n, 0.3), 0.4 - 0.2 * x])

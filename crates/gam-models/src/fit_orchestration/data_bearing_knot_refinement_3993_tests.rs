@@ -14,7 +14,7 @@ use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotPlacement,
-    BSplineKnotSpec, build_bspline_basis_1d, generate_full_knot_vector,
+    BSplineKnotSpec, RealizedKnotPlacement, build_bspline_basis_1d, generate_full_knot_vector,
 };
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2};
@@ -36,6 +36,11 @@ fn outlier_covariate(n: usize, seed: u64) -> Vec<f64> {
 
 /// The chain's first `num_internal_knots` internal knots.
 fn chain_internal_knots(x: &[f64], num_internal_knots: usize) -> Vec<f64> {
+    chain(x, num_internal_knots).0
+}
+
+/// The same, with the name of where they are.
+fn chain(x: &[f64], num_internal_knots: usize) -> (Vec<f64>, RealizedKnotPlacement) {
     let spec = BSplineBasisSpec {
         degree: DEGREE,
         penalty_order: 2,
@@ -53,11 +58,11 @@ fn chain_internal_knots(x: &[f64], num_internal_knots: usize) -> Vec<f64> {
     // than the 1-D B-spline it was asked for, is a fixture defect.
     let built = build_bspline_basis_1d(data.view(), &spec)
         .unwrap_or_else(|e| panic!("chain at K={num_internal_knots}: {e:?}"));
-    let BSplineKnotSpec::Provided(knots) = built.spec.knotspec else {
+    let BSplineKnotSpec::Placed { knots, placement } = built.spec.knotspec else {
         panic!("expected an open B-spline");
     };
     assert_eq!(knots.len(), num_internal_knots + 2 * (DEGREE + 1));
-    knots.slice(ndarray::s![DEGREE + 1..knots.len() - DEGREE - 1]).to_vec()
+    (knots.slice(ndarray::s![DEGREE + 1..knots.len() - DEGREE - 1]).to_vec(), placement)
 }
 
 #[test]
@@ -75,6 +80,30 @@ fn chain_is_the_uniform_refinement_on_covered_data_3993() {
             assert!((a - b).abs() <= 4.0 * f64::EPSILON, "K={k}: {a} vs {b}");
         }
     }
+}
+
+/// #4666: `knot_placement=uniform` gives a chain's knots while they are even, also far from zero.
+/// Its name says so, and is another one when they are not.
+#[test]
+fn a_chain_is_called_uniform_while_its_knots_are_even_4666() {
+    use RealizedKnotPlacement::{Refined, Uniform};
+    for (start, width) in [(0.0, 1.0), (-0.3, 0.7), (1.7e9, 3.1), (1e-9, 1e-9)] {
+        let x: Vec<f64> = (0..=2000).map(|i| start + width * f64::from(i) / 2000.0).collect();
+        for k in [3, ROOT, 15, 31, 63] {
+            assert_eq!(chain(&x, k).1, Uniform, "{start} + {width}, K={k}");
+        }
+        assert_eq!(chain(&x, 20).1, Refined, "{start} + {width}");
+    }
+    // No row left of the middle of an interval: its knot is elsewhere, by few steps of rounding.
+    let x: Vec<f64> = (0..=1000)
+        .map(|i| f64::from(i) / 1000.0)
+        .filter(|share| !(0.39..0.51).contains(share))
+        .map(|share| 1.7e9 + 1e-4 * share)
+        .collect();
+    assert_eq!(chain(&x, 2 * ROOT + 1).1, Refined);
+    let x = outlier_covariate(300, 3993);
+    assert_eq!(chain(&x, ROOT).1, Uniform);
+    assert_eq!(chain(&x, 15).1, Refined);
 }
 
 #[test]

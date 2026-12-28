@@ -35,7 +35,8 @@ impl FixedBasis {
     ) -> Result<Self, BasisError> {
         validate_knots_for_degree(knots.view(), degree)?;
         validate_knot_spans_nondegenerate(knots.view(), degree)?;
-        Ok(Self::Curve { functions: CurveFunctions::Open { knots, degree }, penalty_order })
+        let functions = CurveFunctions::Open { knots, degree, placement: None };
+        Ok(Self::Curve { functions, penalty_order })
     }
 
     pub fn closed_bspline(

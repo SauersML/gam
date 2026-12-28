@@ -165,6 +165,63 @@ def test_every_smooth_has_a_row_of_its_own(data, model):
     assert row["edf"] <= min(tensor.edf_total, 35.0) + 1e-6
 
 
+def _uneven(seed):
+    """24 rows on the left and 8 on the right (#4666)."""
+    rng = np.random.default_rng(seed)
+    x = np.concatenate([rng.uniform(0, 0.15, 24), rng.uniform(0.6, 1.0, 8)])
+    return {"x": x, "y": 0.3 * x + 0.4 * np.sin(6 * x) + rng.normal(0, 0.25, 32)}
+
+
+def test_a_smooth_names_the_knots_it_took_4666(tmp_path, gam_program):
+    """The data choose between two placements."""
+    grid, path, taken = {"x": np.linspace(0, 1, 7)}, tmp_path / "model.gam", set()
+    for seed in range(6):
+        rows = _uneven(seed)
+        design = {}
+        for asked in ("uniform", "quantile"):
+            fit = gamfit.fit(rows, f"y ~ s(x, k=12, knot_placement={asked})")
+            assert fit.summary().smooth_terms[0]["knot_placement"] == asked
+            design[asked] = np.asarray(fit.design_matrix(grid).matrix)
+        fit = gamfit.fit(rows, "y ~ s(x, k=12)")
+        fit.save(path)
+        for model in (fit, gamfit.load(path)):
+            summary = model.summary()
+            placement = summary.smooth_terms[0]["knot_placement"]
+            assert f"\n  s(x, k=12): knot_placement={placement}\n" in summary.text
+            own = np.asarray(model.design_matrix(grid).matrix)
+            same = {name for name, other in design.items() if np.allclose(own, other)}
+            assert same == {placement}, seed
+        taken.add(placement)
+        assert f"s(x, k=12): knot_placement={placement}" in fit.report()
+    assert taken == {"uniform", "quantile"}
+    printed = subprocess.run([gam_program, "summary", str(path)], capture_output=True, text=True)
+    assert f"s(x, k=12): knot_placement={placement}\n" in printed.stdout, printed.stderr
+
+
+def test_a_smooth_without_a_size_names_knots_that_can_be_asked_for_4666(data):
+    """`k` is one more than its coefficients, which are centred."""
+    fit = gamfit.fit(data, "y ~ s(z)")
+    assert fit.summary().smooth_terms[0]["knot_placement"] == "uniform"
+    (block,) = (block for block in fit.term_blocks if block.name == "s(z)")
+    size = block.end - block.start + 1
+    named = gamfit.fit(data, f"y ~ s(z, k={size}, knot_placement=uniform)")
+    np.testing.assert_allclose(
+        fit.design_matrix(data).matrix, named.design_matrix(data).matrix, atol=1e-9
+    )
+
+
+def test_a_smooth_of_the_noise_names_its_knots_4666(data):
+    """It has no row in the table of the summary."""
+    fit = gamfit.fit(
+        data, "spread ~ s(z, k=8)", family="gaussian", noise_formula="s(x, k=7, knot_placement=uniform)"
+    )
+    summary = fit.summary()
+    assert [row["name"] for row in summary.smooth_terms] == ["s(z, k=8)"]
+    assert summary.smooth_terms[0]["knot_placement"] in {"uniform", "quantile"}
+    named = [note for note in summary.notes if "knot_placement" in note]
+    assert named == ["[noise] s(x, k=7, knot_placement=uniform): knot_placement=uniform"]
+
+
 def test_a_factor_takes_no_row_out_of_the_table():
     """One without a smooth of its own once took all of them."""
     rng = np.random.default_rng(31)

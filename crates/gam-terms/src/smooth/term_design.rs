@@ -702,7 +702,8 @@ fn smooth_term_first_derivative_block(
         )));
     }
 
-    let BSplineKnotSpec::Provided(knots) = &curve.knotspec else {
+    let (BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::Placed { knots, .. }) = &curve.knotspec
+    else {
         return Err(BasisError::InvalidInput(format!(
             "analytic average-derivative design needs open B-splines, and term '{}' is periodic or \
              a natural cubic spline",

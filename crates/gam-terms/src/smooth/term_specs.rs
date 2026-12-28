@@ -208,6 +208,35 @@ impl SmoothBasisSpec {
         }
     }
 
+    /// Where the knots of a built smooth are, if one `knot_placement=` sets it for the whole term.
+    ///
+    /// A margin that wraps has none and does not matter. Beside a natural cubic margin there is no
+    /// name to give: with `knot_placement=` that margin would become a B-spline.
+    pub fn knot_placement(&self) -> Option<crate::basis::RealizedKnotPlacement> {
+        match self {
+            Self::ByVariable { inner, .. } => inner.knot_placement(),
+            Self::BSpline1D { spec, .. } => spec.knotspec.realized_placement(),
+            Self::FactorSmooth { spec } => spec.marginal.knotspec.realized_placement(),
+            Self::TensorBSpline { spec, .. } => {
+                let mut open = spec
+                    .marginalspecs
+                    .iter()
+                    .filter(|margin| {
+                        !matches!(margin.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
+                    })
+                    .map(|margin| margin.knotspec.realized_placement());
+                let first = open.next()?;
+                first.filter(|_| open.all(|placement| placement == first))
+            }
+            Self::ThinPlate { .. }
+            | Self::Sphere { .. }
+            | Self::ConstantCurvature { .. }
+            | Self::Matern { .. }
+            | Self::Duchon { .. }
+            | Self::Pca { .. } => None,
+        }
+    }
+
     /// Whether this is `ti()`. Its margins are centered, so it holds no main effect, and it gives
     /// up no columns to the smooths of its covariates. Off a grid the residuals on those would take
     /// real interaction from it (#1470).
@@ -778,6 +807,7 @@ impl SmoothBasisSpec {
             matches!(
                 spec.knotspec,
                 BSplineKnotSpec::Provided(_)
+                    | BSplineKnotSpec::Placed { .. }
                     | BSplineKnotSpec::PeriodicUniform { .. }
                     | BSplineKnotSpec::NaturalCubicRegression { .. }
             )
