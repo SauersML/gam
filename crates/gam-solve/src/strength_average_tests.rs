@@ -608,20 +608,24 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
     assert_close(&corrected(&example), &without, 1e-12);
 }
 
-/// Coefficients that no row touches have no best strength and no average.
+/// Coefficients that no row touches have no best strength and no average. A root that has the rounding
+/// of a column that rows do touch changes nothing about that: the data's part of the curvature is then
+/// not zero but `1e-34`.
 #[test]
 fn a_penalty_without_data_has_no_average() {
     let gram = array![[3.0, 0.0], [0.0, 0.0]];
-    let averaged = QuadraticFit {
-        rows: 8,
-        gram: &gram,
-        response: &array![1.0, 0.0],
-        penalties: &[penalty(array![[1.0]], 1, 2)],
-        strengths: &array![1.0],
-        noise: NoiseVariance::Known(1.0),
+    for (root, first) in [(array![[1.0]], 1), (array![[1e-17, 1.0]], 0)] {
+        let averaged = QuadraticFit {
+            rows: 8,
+            gram: &gram,
+            response: &array![1.0, 0.0],
+            penalties: &[penalty(root, first, 2)],
+            strengths: &array![1.0],
+            noise: NoiseVariance::Known(1.0),
+        }
+        .averaged(0, None);
+        assert!(averaged.is_none(), "from column {first}");
     }
-    .averaged(0, None);
-    assert!(averaged.is_none());
 }
 
 /// The likelihood is curved the wrong way along the last coefficient, and only the penalty gives it
