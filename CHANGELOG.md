@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Small tables with a `noise_formula` rarely end in a collapsed fit now.** The mean ran through some of the rows, the fitted noise sd fell to almost zero there, and the terms got tiny p-values without a warning. The search for the smoothing parameters started at the same values for all data and stopped at a poor optimum. It now takes three starts from the data and goes on from the one with the best criterion. This holds for every family with a `noise_formula`, but not yet for a binary response with a `flexible(...)` link or for a smooth that learns its length scale, such as `matern(x)`. Far fewer small gamma and beta fits are refused. A small table can still have a collapsed fit as its best one ([#4665](https://github.com/SauersML/gam/issues/4665)).
+
 ## gamfit 0.1.280 (2026-12-20)
 
 The 0.1.279 build did not ship. This release excludes three test fixtures from the source package.

@@ -1698,7 +1698,7 @@ impl LocationScaleLikelihood for DispersionFamilyKind {
             kind: *self,
             y: spec.y.clone(),
             weights: spec.weights.clone(),
-            jeffreys_armed: true,
+            jeffreys_armed: false,
         }
     }
 

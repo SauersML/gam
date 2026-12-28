@@ -70,23 +70,27 @@ use gam_linalg::roundoff::{
     factor_rank_partition, factor_singular_band, resolved_eigenvalue_count,
     symmetric_spectrum_rounding_band,
 };
+use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::utils::validate_finite_symmetric_matrix;
 use gam_linalg::utils::frobenius_norm;
 use gam_math::roundoff::CompensatedSum;
 use gam_problem::{Derivative, OuterEval, OuterEvalOrder};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use gam_runtime::resource::MemoryGovernor;
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 
 use crate::estimate::EstimationError;
 use crate::estimate::outer_eval_capture::{
     InnerResidualCharge, InnerResidualSource, record_certificate_inner_residual,
 };
+use crate::estimate::reml::laml_logdet::weighted_row_root;
 use crate::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 use crate::rho_optimizer::{FallbackPolicy, OuterProblem};
 
 /// A validated multi-response, multi-penalty Gaussian REML problem, reduced once to `p`-sized statistics.
 #[derive(Clone, Debug)]
 pub struct GaussianRemlMultiPenaltyProblem {
-    observations: usize,
+    /// How many observations the rows count as.
+    observations: f64,
     responses: usize,
     coefficients: usize,
     nullity: usize,
@@ -223,7 +227,7 @@ impl GaussianRemlMultiPenaltyProblem {
         penalties: &[Array2<f64>],
         declared_nullity: usize,
     ) -> Result<Self, EstimationError> {
-        Self::reduce(x, y, None, penalties, Some(declared_nullity))
+        Self::reduce(x, y, x.nrows(), x.nrows() as f64, penalties, Some(declared_nullity))
     }
 
     /// The problem of `observations` rows `[X Y] = Q·[x y]`, where `Q` has orthonormal columns: `[x y]` is the triangle
@@ -234,7 +238,23 @@ impl GaussianRemlMultiPenaltyProblem {
         observations: usize,
         penalties: &[Array2<f64>],
     ) -> Result<Self, EstimationError> {
-        Self::reduce(x, y, Some(observations), penalties, None)
+        Self::reduce(x, y, observations, observations as f64, penalties, None)
+    }
+
+    /// The problem of one response whose row `i` has the variance `σ²/weights[i]`, where the rows together count as
+    /// `observations`. A row of weight zero is a deleted row.
+    pub fn from_weighted_rows(
+        design: &DesignMatrix,
+        response: ArrayView1<'_, f64>,
+        weights: ArrayView1<'_, f64>,
+        observations: f64,
+        penalties: &[Array2<f64>],
+    ) -> Result<Self, EstimationError> {
+        let root = weighted_row_root(design, weights, Some(response), MemoryGovernor::global())
+            .map_err(EstimationError::InvalidInput)?;
+        let (x, y) = root.view().split_at(Axis(1), design.ncols());
+        let n = weights.iter().filter(|&&weight| weight > 0.0).count();
+        Self::reduce(x, y, n, observations, penalties, None)
     }
 
     /// Read each penalty's root off its own spectrum above [`symmetric_spectrum_rounding_band`], and partition the
@@ -326,7 +346,8 @@ impl GaussianRemlMultiPenaltyProblem {
     fn reduce(
         x: ArrayView2<'_, f64>,
         y: ArrayView2<'_, f64>,
-        reduced_from: Option<usize>,
+        n: usize,
+        observations: f64,
         penalties: &[Array2<f64>],
         declared_nullity: Option<usize>,
     ) -> Result<Self, EstimationError> {
@@ -348,8 +369,6 @@ impl GaussianRemlMultiPenaltyProblem {
                 "multi-penalty Gaussian REML design and responses must be finite"
             );
         }
-        let n = reduced_from.unwrap_or(rows);
-
         let PenaltyStructure {
             roots,
             penalty_rounding,
@@ -377,10 +396,10 @@ impl GaussianRemlMultiPenaltyProblem {
                 pseudo.rank()
             );
         }
-        if n <= nullity {
+        if !(observations > nullity as f64) {
             crate::bail_invalid_estim!(
                 "multi-penalty Gaussian REML needs more observed rows than the null-space dimension; \
-                 got n={n}, nullity={nullity}"
+                 got n={observations}, nullity={nullity}"
             );
         }
 
@@ -425,7 +444,7 @@ impl GaussianRemlMultiPenaltyProblem {
             );
 
         let mut problem = Self {
-            observations: n,
+            observations,
             responses: m,
             coefficients: p,
             nullity,
@@ -718,7 +737,7 @@ impl GaussianRemlMultiPenaltyProblem {
             + pseudo_inverse_trace * pseudo_penalty_rounding
             + accumulation_growth(pseudo.rank()) * log_pseudo_magnitude;
 
-        let nu = m * (self.observations - self.nullity) as f64;
+        let nu = m * (self.observations - self.nullity as f64);
         let dispersion = 0.5 * nu * (1.0 + (2.0 * PI * residual / nu).ln());
         let determinant = 0.5 * m * (log_det_normal - log_pseudo_det);
         let reml_score = dispersion + determinant;
@@ -851,7 +870,8 @@ impl GaussianRemlMultiPenaltyProblem {
         // carried by `m·n` observations, not `n`: that count is the `n_eff` the
         // outer certificate's resolution `τ_stat = 1/(2·n_eff)` is over (#3192).
         // It is also the number of squared residuals `V` accumulates.
-        let (observations, coefficients) = (self.responses * self.observations, self.coefficients);
+        let observations = (self.responses as f64 * self.observations).ceil() as usize;
+        let coefficients = self.coefficients;
         let (lower, upper) = (self.rho_lower.clone(), self.rho_upper.clone());
         // One start: the caller's ρ, else each penalty's commensurate-curvature
         // start (`XᵀX = RᵀR` over the penalty's support against `tr S_k`),
@@ -900,7 +920,7 @@ impl GaussianRemlMultiPenaltyProblem {
             .with_fallback_policy(FallbackPolicy::Disabled)
             .with_problem_size(observations, coefficients)
             .with_initial_rho(start_rho);
-        let mut objective = problem.objective(self.clone(), multi_penalty_outer_eval);
+        let mut objective = problem.objective(self, multi_penalty_outer_eval);
         let optimum = problem.run(&mut objective, "multi-penalty Gaussian REML")?;
         let evaluation = objective.state.evaluate(optimum.rho.view())?;
         let (coefficients, coefficients_roundoff) =
@@ -952,7 +972,7 @@ fn published_evaluation(
 }
 
 fn multi_penalty_outer_eval(
-    state: &mut GaussianRemlMultiPenaltyProblem,
+    state: &mut &GaussianRemlMultiPenaltyProblem,
     rho: &Array1<f64>,
     _: OuterEvalOrder,
 ) -> Result<OuterEval, EstimationError> {
@@ -970,8 +990,9 @@ mod tests {
     use super::*;
     use crate::gaussian_reml::gaussian_reml_multi_closed_form;
     use gam_linalg::faer_ndarray::fast_atb;
+    use gam_linalg::matrix::DenseDesignMatrix;
     use gam_linalg::utils::certified_spd_inverse;
-    use ndarray::{Axis, array};
+    use ndarray::array;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use rand_distr::{Distribution, StandardNormal};
@@ -1259,6 +1280,29 @@ mod tests {
         let whole = Problem::new(x.view(), y.view(), &penalties, 2).expect("a problem");
         let reduced = Problem::from_root(root_x, root_y, n, &penalties).expect("the same problem");
         let [a, b] = [whole, reduced]
+            .map(|problem| problem.evaluate(array![0.4].view()).expect("an evaluation"));
+        assert_eq!(a.dispersion_dof, b.dispersion_dof);
+        assert!((a.reml_score - b.reml_score).abs() <= a.reml_score_roundoff + b.reml_score_roundoff);
+        assert!((a.edf - b.edf).abs() <= a.edf_roundoff + b.edf_roundoff);
+    }
+
+    #[test]
+    fn a_weight_scales_its_row_and_a_weight_of_zero_deletes_it() {
+        let (n, p) = (90, 6);
+        let x = cosine_design(n, p);
+        let y = responses(n, &[0.3], &mut StdRng::seed_from_u64(29_460_024));
+        let penalties = [curvature_penalty(p, 2)];
+        let weights = Array1::from_shape_fn(n, |row| (row % 4) as f64);
+        let kept: Vec<usize> = (0..n).filter(|row| row % 4 > 0).collect();
+        let [kept_x, kept_y] = [&x, &y].map(|rows| {
+            let scaled = rows * &weights.mapv(f64::sqrt).insert_axis(Axis(1));
+            scaled.select(Axis(0), &kept)
+        });
+        let kept = Problem::new(kept_x.view(), kept_y.view(), &penalties, 2).expect("a problem");
+        let design = DesignMatrix::Dense(DenseDesignMatrix::from(x));
+        let weighted =
+            Problem::from_weighted_rows(&design, y.column(0), weights.view(), kept.observations, &penalties);
+        let [a, b] = [kept, weighted.expect("the same problem")]
             .map(|problem| problem.evaluate(array![0.4].view()).expect("an evaluation"));
         assert_eq!(a.dispersion_dof, b.dispersion_dof);
         assert!((a.reml_score - b.reml_score).abs() <= a.reml_score_roundoff + b.reml_score_roundoff);

@@ -269,3 +269,71 @@ fn duchon_scale_smooth_does_not_abort_on_1561_double_penalty_injection() {
     let error = stated.err().expect("an unknown option").to_string();
     assert!(error.contains("double_penalty"), "{error}");
 }
+
+/// The criterion has more than one optimum. In a poor one the mean ran through some of the rows
+/// and the scale fell to its floor there, and the search, which started from strengths of 1, ended
+/// in it (#4665). All of this scale but its constant is penalized, so a constant scale is a limit
+/// of the model, and the best fit of the model is at least as likely.
+#[test]
+fn a_smooth_scale_is_as_likely_as_a_constant_one_where_the_noise_is_constant_4665() {
+    let rows = 23;
+    for seed in 0..12 {
+        let mut rng = TestRng::new(seed);
+        let x: Vec<f64> = (0..rows).map(|_| 6.0 * rng.unit() - 4.0).collect();
+        let y: Vec<f64> = x.iter().map(|x| 0.08 * x + 0.7 * rng.normal()).collect();
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        let mean = "y ~ s(x, k=20, knot_placement=uniform, double_penalty=false)";
+        let [constant, smooth] = ["1", "s(x)"]
+            .map(|noise| fit(mean, noise, &data).fit.fit.reml_score().expect("a criterion"));
+        // Two certified searches of one optimum agree within `1/(2n)`.
+        assert!(
+            smooth <= constant + 0.5 / f64::from(rows),
+            "seed {seed}: {smooth} with a smooth scale, {constant} with a constant one"
+        );
+    }
+}
+
+/// A search that starts with a curve switched off can stay there: with fast waves it then ends in
+/// a flat mean or in a constant scale (#4665).
+#[test]
+fn fast_waves_of_the_mean_and_of_the_scale_are_found() {
+    let fast = |x: &f64| (6.0 * TAU * x).sin();
+    for seed in 0..5 {
+        let mut rng = TestRng::new(seed);
+        let x: Vec<f64> = (0..200).map(|_| rng.unit()).collect();
+        let waves: Vec<f64> = x.iter().map(fast).collect();
+
+        let y: Vec<f64> = waves.iter().map(|mean| mean + 0.3 * rng.normal()).collect();
+        let data = dataset(&[("x", &x[..100]), ("y", &y[..100])]);
+        let [mean, _] = curves(&fit("y ~ s(x, k=40)", "s(x)", &data), data.values.view());
+        let likeness = pearson(&mean, &waves[..100]);
+        assert!(likeness > 0.9, "seed {seed}: the correlation of the means is {likeness}");
+
+        let sigma = waves.iter().map(|wave| (1.2 * wave - 1.0).exp());
+        let y: Vec<f64> =
+            x.iter().zip(sigma).map(|(&x, sigma)| wave(x) + sigma * rng.normal()).collect();
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        let [_, log_sigma] = curves(&fit("y ~ s(x)", "s(x, k=30)", &data), data.values.view());
+        let likeness = pearson(&log_sigma, &waves);
+        assert!(likeness > 0.8, "seed {seed}: the correlation of the log scales is {likeness}");
+    }
+}
+
+/// Beside a constant scale this wave is lost in the noise of the other rows. A search that starts
+/// only from there ends in a flat mean, with the wave as noise (#4665).
+#[test]
+fn a_wave_in_quiet_rows_is_found_beside_loud_ones() {
+    for seed in 0..8 {
+        let mut rng = TestRng::new(seed);
+        let mut x: Vec<f64> = (0..100).map(|_| rng.unit()).collect();
+        x.sort_by(f64::total_cmp);
+        let quiet = x.partition_point(|&x| x < 0.35);
+        let truth: Vec<f64> = x[..quiet].iter().map(|x| 0.3 * (6.0 * TAU * x).sin()).collect();
+        let mut y: Vec<f64> = truth.iter().map(|mean| mean + 0.03 * rng.normal()).collect();
+        y.extend((quiet..100).map(|_| rng.normal()));
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        let [mean, _] = curves(&fit("y ~ s(x, k=30)", "s(x)", &data), data.values.view());
+        let likeness = pearson(&mean[..quiet], &truth);
+        assert!(likeness > 0.9, "seed {seed}: the correlation of the means is {likeness}");
+    }
+}

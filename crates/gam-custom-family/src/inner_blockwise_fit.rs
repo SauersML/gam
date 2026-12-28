@@ -98,7 +98,7 @@ mod accepted_face_tests {
 /// within the solver's own feasibility contract keeps its exact bits, but a row beyond its
 /// bound goes onto it ([`onto_bounds`]). A start beyond the contract is projected strictly
 /// inside. A set without a certified interior point refuses the trial point.
-fn seat_inner_start_inside_constraints<F: CustomFamily + Clone + Send + Sync + 'static>(
+pub(crate) fn seat_inner_start_inside_constraints<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
     states: &mut [ParameterBlockState],

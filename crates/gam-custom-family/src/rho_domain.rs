@@ -21,6 +21,50 @@ pub fn penalized_term_switch_off_rho(design: &DesignMatrix, penalty: &Array2<f64
     resolvability_interval(&gammas).map(|(_, upper)| upper.min(gam_problem::LOG_STRENGTH_MAX))
 }
 
+/// The blocks at the coefficients they start from, and what the family finds there.
+fn evaluation_at_start<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+) -> Result<(Vec<ParameterBlockState>, FamilyEvaluation), CustomFamilyError> {
+    let mut states = buildblock_states(family, specs)?;
+    refresh_all_block_etas(family, specs, &mut states)?;
+    seat_inner_start_inside_constraints(family, specs, &mut states)?;
+    let evaluation = family.evaluate(&states).map_err(CustomFamilyError::trial_point)?;
+    Ok((states, evaluation))
+}
+
+/// The weighted regression on the design of block `block` that the block's next step solves from the
+/// coefficients the blocks start from: its response and its weights. `None` where the step is no such
+/// regression: the block's curvature is not that of single rows, or a row has a score without
+/// curvature.
+pub fn working_regression_at_start<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    block: usize,
+) -> Result<Option<[Array1<f64>; 2]>, CustomFamilyError> {
+    let (states, evaluation) = evaluation_at_start(family, specs)?;
+    let (mut response, weights) = match &evaluation.blockworking_sets[block] {
+        BlockWorkingSet::Diagonal { working_response, working_weights } => {
+            (working_response.clone(), working_weights)
+        }
+        BlockWorkingSet::NaturalDiagonal { score, observed_curvature } => {
+            if score.iter().zip(observed_curvature).any(|(&s, &c)| c == 0.0 && s != 0.0) {
+                return Ok(None);
+            }
+            (&states[block].eta + &(score / observed_curvature), observed_curvature)
+        }
+        BlockWorkingSet::ExactNewton { .. } => return Ok(None),
+    };
+    response -= &specs[block].offset;
+    // The response of a row without weight is arbitrary, and 0/0 above.
+    response.zip_mut_with(weights, |response, &weight| {
+        if weight == 0.0 {
+            *response = 0.0;
+        }
+    });
+    Ok(Some([response, weights.clone()]))
+}
+
 /// For each penalty of block `block`, the log strength at which it weighs as much as the data do over
 /// the columns it acts on, read at the coefficients the blocks start from. `None` for a penalty whose
 /// columns carry no curvature there.
@@ -29,10 +73,11 @@ pub fn balanced_block_start<F: CustomFamily + Clone + Send + Sync + 'static>(
     specs: &[ParameterBlockSpec],
     block: usize,
 ) -> Result<Vec<Option<f64>>, CustomFamilyError> {
-    let mut states = buildblock_states(family, specs)?;
-    refresh_all_block_etas(family, specs, &mut states)?;
-    let evaluation = family.evaluate(&states).map_err(CustomFamilyError::trial_point)?;
     let spec = &specs[block];
+    if spec.penalties.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_, evaluation) = evaluation_at_start(family, specs)?;
     let curvature = match &evaluation.blockworking_sets[block] {
         BlockWorkingSet::Diagonal { working_weights: weights, .. }
         | BlockWorkingSet::NaturalDiagonal { observed_curvature: weights, .. } => {

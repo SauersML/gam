@@ -137,3 +137,37 @@ fn no_sample_gets_all_degrees_of_freedom_1426() {
     let most = found.fold(0.0, f64::max);
     assert!(most >= 6.0, "all samples are too smooth, with at most {most} degrees of freedom");
 }
+
+/// Most small samples had no fit with a smooth shape while the search for the strengths started
+/// from strengths of 1 (#4665).
+#[test]
+fn a_small_sample_with_a_smooth_shape_has_a_fit_4665() {
+    let settings = FitConfig { noise_formula: Some("s(x)".to_string()), ..config("gamma") };
+    let unit = Uniform::new(0.0_f64, 1.0).expect("a range");
+    for seed in 0..10 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let x: Vec<f64> = (0..23).map(|_| unit.sample(&mut rng)).collect();
+        let y: Vec<f64> = x.iter().map(|x| gamma_of_shape_4((0.5 * x).exp(), &mut rng)).collect();
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        if let Err(error) = fit_from_formula("y ~ s(x)", &data, &settings) {
+            panic!("seed {seed}: {error}");
+        }
+    }
+}
+
+/// The search looks at the likelihood where the blocks start before it solves anything. The
+/// unconstrained start of this shape gives the last row a precision of zero.
+#[test]
+fn a_search_starts_inside_the_constraints_of_the_shape() {
+    let mut y = [0.9, 1.1].repeat(500);
+    y.push(20.0);
+    let mut z = vec![0.0; 1000];
+    z.push(1.0);
+    let data = dataset(&[("y", &y), ("z", &z)]);
+    for noise in ["linear(z, min=0)", "linear(z, min=0, double_penalty=false)"] {
+        let settings = FitConfig { noise_formula: Some(noise.to_string()), ..config("gamma") };
+        if let Err(error) = fit_from_formula("y ~ 1", &data, &settings) {
+            panic!("`{noise}`: {error}");
+        }
+    }
+}

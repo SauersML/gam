@@ -123,6 +123,72 @@ fn gaussian_working_sets_are_exact_from_the_floor_to_the_far_tail() {
     assert!((above - 2.0 * at + below).abs() < 1e-5, "and there is no curvature");
 }
 
+/// Beside a constant scale the location is a Gaussian regression, so its strengths are the variance
+/// of that one's noise over that of its curve. A change of units moves both, and an offset neither.
+#[test]
+fn a_location_beside_a_constant_scale_has_the_strengths_of_its_regression_4665() {
+    let (n, p) = (60, 7);
+    let mut rng = TestRng::new(4665);
+    let x = Array2::from_shape_fn((n, p), |(i, j)| (PI * (i as f64 + 0.5) * j as f64 / n as f64).cos());
+    let y = Array1::from_shape_fn(n, |i| (0.12 * i as f64).sin() + 0.3 * rng.normal());
+    let penalty = Array2::from_diag(&Array1::from_shape_fn(p, |j| (j as f64).powi(4)));
+    let regression = GaussianRemlMultiPenaltyProblem::new(
+        x.view(),
+        y.view().insert_axis(ndarray::Axis(1)),
+        std::slice::from_ref(&penalty),
+        1,
+    )
+    .and_then(|problem| problem.fit(None))
+    .expect("an optimum")
+    .evaluation;
+    for unit in [1e-2_f64, 1.0, 1e2] {
+        let offset = Array1::from_shape_fn(n, |i| unit * (i as f64 - 9.0));
+        let family = GaussianLocationScaleFamily {
+            y: &y * unit + &offset,
+            sigma_floor: 1e-9 * unit,
+            ..gaussian_at_zero(n)
+        };
+        let mut location = spec_from_dense("mu", x.clone());
+        location.offset = offset;
+        location.penalties = vec![PenaltyMatrix::Dense(penalty.clone())];
+        location.initial_log_lambdas = array![0.0];
+        let mut scale = spec_from_dense("log_sigma", Array2::ones((n, 1)));
+        scale.initial_beta = Some(array![(0.7 * unit).ln()]);
+        let found = builders::strengths_beside_the_scale(&family, &[location, scale])
+            .expect("a representable start")
+            .expect("an optimum");
+        let exact = (regression.lambdas[0] / (regression.sigma2 * unit * unit)).ln();
+        assert!((found[0] - exact).abs() < 1e-4, "unit {unit}: {}, exactly {exact}", found[0]);
+    }
+}
+
+/// A prior weight of two counts a row twice, in the strengths that the search starts from too.
+#[test]
+fn a_weight_of_two_starts_the_location_where_two_equal_rows_do_4665() {
+    let (n, p) = (24, 5);
+    let mut rng = TestRng::new(4666);
+    let x = Array2::from_shape_fn((n, p), |(i, j)| (PI * (i as f64 + 0.5) * j as f64 / n as f64).cos());
+    let y = Array1::from_shape_fn(n, |i| (0.3 * i as f64).sin() + 0.4 * rng.normal());
+    let strength = |copies: usize, weight: f64| {
+        let rows: Vec<usize> = (0..n * copies).map(|row| row % n).collect();
+        let family = GaussianLocationScaleFamily {
+            y: y.select(ndarray::Axis(0), &rows),
+            weights: Array1::from_elem(rows.len(), weight),
+            ..gaussian_at_zero(rows.len())
+        };
+        let mut location = spec_from_dense("mu", x.select(ndarray::Axis(0), &rows));
+        location.penalties =
+            vec![PenaltyMatrix::Dense(Array2::from_diag(&Array1::from_shape_fn(p, |j| (j as f64).powi(4))))];
+        location.initial_log_lambdas = array![0.0];
+        let scale = spec_from_dense("log_sigma", Array2::ones((rows.len(), 1)));
+        builders::strengths_beside_the_scale(&family, &[location, scale])
+            .expect("a representable start")
+            .expect("an optimum")[0]
+    };
+    let (weighted, repeated) = (strength(1, 2.0), strength(2, 1.0));
+    assert!((weighted - repeated).abs() < 1e-4, "{weighted} against {repeated}");
+}
+
 #[test]
 fn a_gaussian_scale_that_overflows_is_refused_by_its_row() {
     let one = Array2::ones((1, 1));

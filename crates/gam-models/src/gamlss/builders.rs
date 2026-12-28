@@ -61,12 +61,8 @@ impl LocationScaleNestedStart {
         })
     }
 
-    /// `rho_seed` with the pilot's values in its first coordinates; the wiggle's keep their seed.
-    ///
-    /// A pilot coordinate on a face of the refit's resolvability interval `[ln(√ε γ_min),
-    /// ln(γ_max/√ε)]` (#2812) keeps its seed too. On either face the penalized direction is
-    /// resolved to zero or left unpenalized to working precision, so the criterion is flat there
-    /// and a search that starts on it has nothing to move on.
+    /// `rho_seed` with the pilot's values in its first coordinates ([`enter_at_pilot`]); the wiggle's
+    /// keep their seed.
     fn warm_rho_seed(
         &self,
         mut rho_seed: Array1<f64>,
@@ -81,12 +77,27 @@ impl LocationScaleNestedStart {
                 self.log_lambdas.len()
             )));
         }
-        for (i, &rho) in self.log_lambdas.iter().enumerate() {
-            if rho > rho_lower[i] && rho < rho_upper[i] {
-                rho_seed[i] = rho;
-            }
-        }
+        enter_at_pilot(&mut rho_seed, self.log_lambdas.view(), rho_lower, rho_upper);
         Ok(rho_seed)
+    }
+}
+
+/// Puts a pilot's log strengths in the first coordinates of `rho_seed`.
+///
+/// A pilot coordinate on a face of the model's resolvability interval `[ln(√ε γ_min),
+/// ln(γ_max/√ε)]` (#2812) keeps its seed. On either face the penalized direction is resolved to
+/// zero or left unpenalized to working precision, so the criterion is flat there and a search that
+/// starts on it has nothing to move on.
+fn enter_at_pilot(
+    rho_seed: &mut Array1<f64>,
+    pilot: ArrayView1<'_, f64>,
+    rho_lower: &Array1<f64>,
+    rho_upper: &Array1<f64>,
+) {
+    for (i, &rho) in pilot.iter().enumerate() {
+        if rho > rho_lower[i] && rho < rho_upper[i] {
+            rho_seed[i] = rho;
+        }
     }
 }
 
@@ -691,6 +702,113 @@ pub(crate) fn location_scale_blocks<L: LocationScaleLikelihood>(
     Ok(vec![mean, noise, wiggle])
 }
 
+/// The log strengths of the location's penalties beside the scale that `blocks` start with: those of
+/// the weighted regression that the location is there. `None` if it has no optimum.
+pub(super) fn strengths_beside_the_scale<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    blocks: &[ParameterBlockSpec],
+) -> Result<Option<Array1<f64>>, FitFailure> {
+    let location = &blocks[0];
+    let Some([response, weights]) =
+        gam_custom_family::working_regression_at_start(family, blocks, 0)?
+    else {
+        return Ok(None);
+    };
+    let problem = GaussianRemlMultiPenaltyProblem::from_weighted_rows(
+        &location.design,
+        response.view(),
+        weights.view(),
+        family.observation_count(blocks),
+        &location.penalties.iter().map(|penalty| penalty.to_dense()).collect::<Vec<_>>(),
+    );
+    match problem.and_then(|problem| problem.fit(None)) {
+        Ok(GaussianRemlMultiPenaltyFit { evaluation, .. }) => {
+            Ok(Some(evaluation.lambdas.mapv(|lambda| (lambda / evaluation.sigma2).ln())))
+        }
+        Err(error) => {
+            log::debug!("[location-scale] the location has no strengths of its own: {error}");
+            Ok(None)
+        }
+    }
+}
+
+/// A point that the search over the strengths can start from.
+struct SearchStart {
+    criterion: f64,
+    rho: Array1<f64>,
+    /// The coefficients of the location and of the scale at the criterion's mode.
+    mode: [Array1<f64>; 2],
+}
+
+/// Where the search over the strengths starts: at the lowest criterion of three points. `None` if
+/// it has no value at any of them.
+///
+/// The criterion of a location-scale model can have several optima. In a poor one the location runs
+/// through some of the rows and the scale vanishes there (#4665); in another the scale takes a wave
+/// of the location for noise. Which one a search ends in depends on its start, and no single rule
+/// for the start avoids both:
+///
+/// - `balance`, where each penalty weighs as much as the data, has a flexible location.
+/// - The location's own strengths beside the scale of `blocks`, which is constant or nearly so, show
+///   how much of the response the location explains. They miss a wave that is small beside the
+///   loudest noise.
+/// - Its strengths beside the scale at the mode of `balance` show such a wave.
+fn lowest_search_start<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    blocks: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    balance: &Array1<f64>,
+    rho_lower: &Array1<f64>,
+    rho_upper: &Array1<f64>,
+) -> Result<Option<SearchStart>, FitFailure> {
+    let layout = crate::custom_family::CustomFamilyHyperLayout::new(
+        vec![Vec::new(); blocks.len()],
+        Vec::new(),
+        Array1::zeros(0),
+    )
+    .map(Arc::new)
+    .map_err(assembly_failure)?;
+    let start_at = |blocks: &[ParameterBlockSpec],
+                    rho: Array1<f64>|
+     -> Result<Option<SearchStart>, FitFailure> {
+        let found = JointPoint::new(family, blocks, options, &rho, layout.clone())
+            .and_then(|point| point.lowest_mode(&[], gam_problem::EvalMode::ValueOnly));
+        match found.map(|found| found.result) {
+            Ok(found) => {
+                let beta = |block| found.warm_start.block_beta_view(block).map(|b| b.to_owned());
+                let mode = beta(0).zip(beta(1)).ok_or_else(|| {
+                    assembly_failure("a location-scale mode lacks one of its blocks".to_string())
+                })?;
+                log::debug!("[location-scale] criterion {} at the start {rho:.3}", found.objective);
+                Ok(Some(SearchStart { criterion: found.objective, rho, mode: mode.into() }))
+            }
+            Err(refusal) if refusal.is_trial_point_infeasible() => {
+                log::debug!("[location-scale] no criterion at a start: {refusal}");
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    };
+    let start_beside_the_scale = |blocks: &[ParameterBlockSpec]| {
+        let Some(own) = strengths_beside_the_scale(family, blocks)? else {
+            return Ok(None);
+        };
+        let mut rho = balance.clone();
+        enter_at_pilot(&mut rho, own.view(), rho_lower, rho_upper);
+        start_at(blocks, rho)
+    };
+
+    let mut starts = vec![start_beside_the_scale(blocks)?];
+    if let Some(balanced) = start_at(blocks, balance.clone())? {
+        let mut there = blocks.to_vec();
+        for (block, beta) in there.iter_mut().zip(&balanced.mode) {
+            block.initial_beta = Some(beta.clone());
+        }
+        starts.extend([start_beside_the_scale(&there)?, Some(balanced)]);
+    }
+    Ok(starts.into_iter().flatten().min_by(|a, b| a.criterion.total_cmp(&b.criterion)))
+}
+
 /// Fits a location-scale model: its coefficients, its smoothing strengths and the length scales it
 /// learns. A refit starts at `nested_start`, the mode of the model it nests.
 pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
@@ -709,10 +827,14 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
         .map_or_else(|| Ok(Array1::zeros(0)), |wiggle| initial_log_lambdas_orzeros(&wiggle.block))
         .map_err(assembly_failure)?;
 
-    let mean_boot_design = build_term_collection_design(data, &spec.meanspec)?;
-    let noise_boot_design = build_term_collection_design(data, &spec.noisespec)?;
+    let term_specs = [spec.meanspec.clone(), spec.noisespec.clone()];
+    let spatial_terms = term_specs.each_ref().map(spatial_length_scale_term_indices);
+    let length_scales_are_searched =
+        kappa_options.enabled && spatial_terms.iter().any(|terms| !terms.is_empty());
+    // Smooths of both formulas can share their centers, so the two designs are built together.
+    let (boot_designs, _) = build_term_collection_designs_and_freeze_joint(data, &term_specs)?;
+    let [mean_boot_design, noise_boot_design] = [&boot_designs[0], &boot_designs[1]];
     let shared = mean_boot_design.penalties.len() + noise_boot_design.penalties.len();
-    // Every penalty of the two formulas starts at unit strength.
     let mut rho_seed = Array1::<f64>::zeros(shared + wiggle_rho0.len());
     rho_seed.slice_mut(s![shared..]).assign(&wiggle_rho0);
     // The search takes its ρ domain from the blocks realized at the seed, every block that owns a ρ
@@ -722,7 +844,7 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
         &spec,
         &likelihood,
         &rho_seed,
-        [&mean_boot_design, &noise_boot_design],
+        [mean_boot_design, noise_boot_design],
         last_mode.borrow().clone(),
     )
     .map_err(assembly_failure)?;
@@ -731,10 +853,33 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
         options,
         rho_seed.len(),
     )?;
-    let rho_seed = match &nested_start {
-        Some(start) => start.warm_rho_seed(rho_seed, shared, &rho_lower, &rho_upper)?,
-        None => rho_seed,
-    };
+    if let Some(start) = &nested_start {
+        rho_seed = start.warm_rho_seed(rho_seed, shared, &rho_lower, &rho_upper)?;
+    } else if wiggle_rho0.is_empty() && !length_scales_are_searched {
+        // A model that learns its link or a length scale keeps unit strengths: the starts below are
+        // priced at the link and the length scales that its search then leaves, and from them it
+        // ended without an optimum twice as often.
+        let seed_family =
+            likelihood.family(&spec, [&mean_boot_design.design, &noise_boot_design.design]);
+        let mut balanced = gam_custom_family::balanced_block_start(&seed_family, &seed_blocks, 0)?;
+        balanced.extend(gam_custom_family::balanced_block_start(&seed_family, &seed_blocks, 1)?);
+        for (i, start) in balanced.into_iter().enumerate() {
+            rho_seed[i] = start.unwrap_or(rho_seed[i]).clamp(rho_lower[i], rho_upper[i]);
+        }
+        if !seed_blocks[0].penalties.is_empty()
+            && let Some(start) = lowest_search_start(
+                &seed_family,
+                &seed_blocks,
+                options,
+                &rho_seed,
+                &rho_lower,
+                &rho_upper,
+            )?
+        {
+            rho_seed = start.rho;
+            *last_mode.borrow_mut() = Some(start.mode);
+        }
+    }
     let joint_setup = build_location_scale_exact_joint_setup(
         data,
         &[&spec.meanspec, &spec.noisespec],
@@ -742,8 +887,6 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
         rho_lower,
         rho_upper,
     )?;
-    let term_specs = [spec.meanspec.clone(), spec.noisespec.clone()];
-    let spatial_terms = term_specs.each_ref().map(spatial_length_scale_term_indices);
 
     // The blocks at ρ, entered from the last mode; the first blocks' own start is the first mode.
     let blocks_at = |rho: &Array1<f64>,
@@ -789,7 +932,7 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
             let family = family_at(designs);
             // With length scales to learn, the outer search over (ρ, ψ) has chosen ρ, and the fit
             // holds it. Without, this runs once, at the seed, and the fit still has to choose ρ.
-            let fit = if joint_setup.log_kappa_dim() > 0 && kappa_options.enabled {
+            let fit = if length_scales_are_searched {
                 let SpatialFitProvenance::Certified { outer, mode } = provenance else {
                     return Err(assembly_failure(
                         "active GAMLSS spatial optimization returned no certified outer provenance"
