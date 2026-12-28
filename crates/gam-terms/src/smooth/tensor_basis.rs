@@ -11,7 +11,8 @@
 
 use super::*;
 use crate::basis::{
-    CanonicalPenaltyBlock, CurveFunctions, analyze_penalty_block, charted_design,
+    CanonicalPenaltyBlock, CurveFunctions, analyze_penalty_block,
+    auto_streaming_chunk_size_for_dense, charted_design,
     constructive_ridge_from_null_metric_factor,
     cyclic_bspline_derivative_penalty_factor, sum_to_zero_transform,
 };
@@ -219,15 +220,61 @@ fn product<'a>(
     factors.fold(first, |product, factor| product.kronecker(factor))
 }
 
-/// The columns of the product: in every row the Kronecker product of the margins' rows.
-fn product_design(margins: &[TensorMargin]) -> Result<DesignMatrix, BasisError> {
-    let sparse: Option<Vec<&SparseColMat<usize, f64>>> =
-        margins.iter().map(|margin| margin.design.as_sparse().map(|sparse| &**sparse)).collect();
-    if let Some(sparse) = sparse {
-        return Ok(DesignMatrix::Sparse(SparseDesignMatrix::new(sparse_product(&sparse)?)));
+/// The columns of the product, in every row the Kronecker product of the margins' rows, as `S` and
+/// `T` with the product `S·T`, or `None` for the identity.
+///
+/// Margins `Sⱼ·Tⱼ` with a sparse `Sⱼ` have the product `(S₁ ⊙ S₂ ⊙ …)·(T₁ ⊗ T₂ ⊗ …)`, whose first
+/// factor has a few nonzeros in a row where the product has none that is zero.
+fn product_design(
+    margins: &[TensorMargin],
+) -> Result<(DesignMatrix, Option<Array2<f64>>), BasisError> {
+    let factors: Option<Vec<_>> =
+        margins.iter().map(|margin| margin.design.sparse_and_transform()).collect();
+    let Some(factors) = factors.filter(|factors| {
+        factors.iter().all(|(_, transform)| transform.is_none()) || factors_pay(margins, factors)
+    }) else {
+        return tensor_product_design(margins.iter().map(|margin| margin.design.clone()).collect())
+            .map(|design| (design, None))
+            .map_err(|error| BasisError::InvalidInput(format!("tensor product design: {error}")));
+    };
+    let (sparse, transforms): (Vec<_>, Vec<_>) =
+        factors.into_iter().map(|(sparse, transform)| (&**sparse, transform)).unzip();
+    let columns = SparseDesignMatrix::new(sparse_product(&sparse)?);
+    let transform = transforms.iter().any(Option::is_some).then(|| {
+        sparse.iter().zip(&transforms).fold(Array2::eye(1), |product, (margin, transform)| {
+            match transform {
+                Some(transform) => kronecker_product(&product, transform),
+                None => kronecker_product(&product, &Array2::eye(margin.ncols())),
+            }
+        })
+    });
+    Ok((DesignMatrix::Sparse(columns), transform))
+}
+
+/// Whether to build the product of transformed margins from their factors. A few rows cost less
+/// than the product of the transforms, a sparse factor as full as the product saves nothing, and
+/// neither may outgrow the memory: `sparse_product` holds six numbers for each nonzero at its peak,
+/// and the factor of two for each stays beside the product.
+fn factors_pay(
+    margins: &[TensorMargin],
+    factors: &[(&SparseDesignMatrix, Option<&Array2<f64>>)],
+) -> bool {
+    let rows = margins[0].design.nrows();
+    let (mut columns, mut raw, mut nonzeros) = (1usize, 1usize, 1usize);
+    for (margin, (sparse, _)) in margins.iter().zip(factors) {
+        columns = columns.saturating_mul(margin.design.ncols());
+        raw = raw.saturating_mul(sparse.ncols());
+        let mut in_row = vec![0usize; rows];
+        for &row in sparse.symbolic().row_idx() {
+            in_row[row] += 1;
+        }
+        nonzeros = nonzeros.saturating_mul(in_row.into_iter().max().unwrap_or(0));
     }
-    tensor_product_design(margins.iter().map(|margin| margin.design.clone()).collect())
-        .map_err(|error| BasisError::InvalidInput(format!("tensor product design: {error}")))
+    let numbers =
+        nonzeros.saturating_mul(6).max(columns.saturating_add(nonzeros.saturating_mul(2)));
+    raw <= rows
+        && nonzeros < columns
+        && auto_streaming_chunk_size_for_dense(rows, numbers).is_none()
 }
 
 fn sparse_product(
@@ -288,22 +335,30 @@ fn sparse_product(
     })
 }
 
-/// The chart `Z` whose columns are the coefficients a fit may choose.
+/// The chart `Z` whose columns are the coefficients a fit may choose, for the product `S·T` of
+/// `columns` and `transform`.
 fn identifiability_chart(
     identifiability: &TensorBSplineIdentifiability,
     margins: &[TensorMargin],
-    design: &DesignMatrix,
+    columns: &DesignMatrix,
+    transform: Option<&Array2<f64>>,
 ) -> Result<Option<Array2<f64>>, BasisError> {
+    let width = transform.map_or(columns.ncols(), Array2::ncols);
     Ok(match identifiability {
         TensorBSplineIdentifiability::None => None,
         TensorBSplineIdentifiability::SumToZero => {
-            if design.ncols() < 2 {
+            if width < 2 {
                 crate::bail_invalid_basis!(
                     "TensorBSpline requires at least 2 basis coefficients to enforce sum-to-zero \
                      identifiability"
                 );
             }
-            Some(sum_to_zero_transform(&column_sums(design))?)
+            let sums = column_sums(columns);
+            let sums = match transform {
+                Some(transform) => transform.t().dot(&sums),
+                None => sums,
+            };
+            Some(sum_to_zero_transform(&sums)?)
         }
         // `ti()` leaves the main effects out. `Z = Z₀ ⊗ Z₁ ⊗ …` with each `Zⱼ` centring its own
         // margin gives `B Z = (B₀ Z₀) ⊗ (B₁ Z₁) ⊗ …`, a product of margins without a constant.
@@ -327,11 +382,11 @@ fn identifiability_chart(
             Some(chart)
         }
         TensorBSplineIdentifiability::FrozenTransform { transform } => {
-            if transform.nrows() != design.ncols() {
+            if transform.nrows() != width {
                 crate::bail_dim_basis!(
                     "frozen tensor identifiability transform mismatch: design has {} columns but \
                      transform has {} rows",
-                    design.ncols(),
+                    width,
                     transform.nrows()
                 );
             }
@@ -677,8 +732,9 @@ pub(super) fn build_tensor_bspline_basis(
         .enumerate()
         .map(|(dim, (&column, margin))| TensorMargin::build(dim, data.column(column), margin))
         .collect::<Result<Vec<_>, _>>()?;
-    let design = product_design(&margins)?;
-    let chart = identifiability_chart(&spec.identifiability, &margins, &design)?;
+    let (columns, transform) = product_design(&margins)?;
+    let chart =
+        identifiability_chart(&spec.identifiability, &margins, &columns, transform.as_ref())?;
     let candidates = if realize_penalties {
         penalties(spec, &margins, chart.as_ref())?
     } else {
@@ -686,9 +742,12 @@ pub(super) fn build_tensor_bspline_basis(
     };
     let filtered = filter_penalty_candidates(candidates)?;
     Ok(BasisBuildResult {
-        design: match &chart {
-            Some(chart) => charted_design(design, chart)?,
-            None => design,
+        design: match (&transform, &chart) {
+            (Some(transform), Some(chart)) => {
+                charted_design(columns, &fast_ab(transform, chart))?
+            }
+            (Some(only), None) | (None, Some(only)) => charted_design(columns, only)?,
+            (None, None) => columns,
         },
         affine_offset: None,
         active_penalties: filtered.active,
