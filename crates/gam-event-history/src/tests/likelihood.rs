@@ -128,6 +128,23 @@ fn two_atoms_on_one_mark_are_one_atom_of_their_joint_loading_4594() {
     }
 }
 
+/// Two atoms are a pair without an order, so taking them the other way round leaves the
+/// likelihood alone. With an atom that all but stands still beside a moving one, the smoother
+/// lost more than half its digits when the axes took the moving one first: the most likely path
+/// never settled to the `1e-8` it is held to, and the history was refused (gam#4636).
+#[test]
+fn a_nearly_static_atom_beside_a_moving_one_leaves_the_history_its_path_4636() {
+    let (count, dt) = (400, 0.02);
+    let events: Vec<f64> = (0..count).map(|n| f64::from(n % 37 == 36)).collect();
+    let times: Vec<f64> = (0..count).map(|n| dt * f64::from(n)).collect();
+    let exposures: Vec<f64> = events.iter().map(|event| dt * (1.0 - event)).collect();
+    let nodes = subject(1, &times, &exposures, &events);
+    let gh = GaussHermite::new(17).expect("rule");
+    let value = |loadings: &[f64], rates: &[f64]| loglik(&inputs_of(&nodes, &vec![-0.8; events.len()], loadings, rates, &gh));
+    let (moving_first, slow_first) = (value(&[0.74, 0.3], &[0.38, 1e-10]), value(&[0.3, 0.74], &[1e-10, 0.38]));
+    assert_near("the atoms the other way round", moving_first, slow_first, 1e-9);
+}
+
 /// A static factor's loading far beyond the data moves all of a mark's rate to people nobody
 /// saw, so a history without events has likelihood one. Between 37 and 39 the rate at the mode
 /// is a number too small for full precision.

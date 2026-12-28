@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::chain::{
-    AtomTransition, BackwardKernel, FactorMark, ForwardKernel, Grid, LogFactor, SplitDensity, axis_order,
+    AtomTransition, BackwardKernel, FactorMark, ForwardKernel, Grid, LogFactor, SourceGivenTarget, SplitDensity,
+    axis_order, covariance_factor, observed_factor, product, transposed,
 };
 use crate::family::Directional;
 use crate::scalar::exp;
@@ -168,6 +169,71 @@ fn the_backward_kernel_carries_constants_and_straight_lines_exactly() {
             let at = phi * start[0] + (2.0 * q).sqrt() * x;
             if (at - to.centre[0]).abs() < hull {
                 assert_near(format_args!("a line at ({i}, {l})"), linear[l], line(at), 1e-9);
+            }
+        }
+    }
+}
+
+/// `M` and `R = Mᵀ Aᵀ` for three atoms whose rows differ by a million, in every order: `M` is lower
+/// triangular, `Mᵀ M + R Rᵀ = Mᵀ (I + AᵀA) M = I`, and `R` is what the two make it. All of it holds
+/// along a direction that moves each row by its own amount.
+#[test]
+fn the_factor_of_three_unequal_rows_is_exact_with_its_slope_4636() {
+    let shape = [0.9, 0.0, 0.0, -0.4, 0.7, 0.0, 0.3, 0.5, 0.8];
+    for scales in [[1e6, 30.0, 1.0], [1e6, 1.0, 30.0], [30.0, 1e6, 1.0], [1.0, 1e6, 30.0], [30.0, 1.0, 1e6], [1.0, 30.0, 1e6]] {
+        let a: Vec<OneSeed> = (0..9)
+            .map(|at| shape[at] * scales[at / 3])
+            .enumerate()
+            .map(|(at, entry)| Rows::seed(entry, [entry * [0.6, -1.1, 0.4][at / 3]]))
+            .collect();
+        let (factor, reach) = observed_factor(&a, 3);
+        let (own, seen) = (product(&transposed(&factor, 3), &factor, 3), product(&reach, &transposed(&reach, 3), 3));
+        let formed = product(&transposed(&factor, 3), &transposed(&a, 3), 3);
+        for at in 0..9 {
+            let (row, column) = (at / 3, at % 3);
+            let what = format!("rows of {scales:?}, row {row}, column {column}");
+            assert!(column <= row || factor[at].value() == 0.0, "{what}: {} above the diagonal", factor[at].value());
+            let one = f64::from(row == column);
+            assert_near(format_args!("{what}: value"), own[at].value() + seen[at].value(), one, 1e-14);
+            assert_near(format_args!("{what}: slope"), own[at].rows[0] + seen[at].rows[0], 0.0, 1e-14);
+            assert_near(format_args!("{what}: reach"), reach[at].value(), formed[at].value(), 1e-9);
+            assert_near(format_args!("{what}: its slope"), reach[at].rows[0], formed[at].rows[0], 1e-9);
+        }
+    }
+}
+
+/// The law of the state before a gap given the one after it, `N(C Φ Q⁻¹ z', C)` with
+/// `C = (V⁻¹ + Φ Q⁻¹ Φ)⁻¹`, against the inverses written out for two atoms, where nothing
+/// cancels. A slow atom's `q` is far below a fast one's, and must cost the fast one no digits
+/// whichever of them the axes take first (gam#4636).
+#[test]
+fn a_slow_atom_beside_a_fast_one_costs_the_gap_no_digits_4636() {
+    let inverse = |m: &[f64]| {
+        let determinant = m[0] * m[3] - m[1] * m[2];
+        [m[3], -m[1], -m[2], m[0]].map(|entry| entry / determinant)
+    };
+    let covariance = [0.7, -0.2, -0.2, 0.9];
+    for slow in [1e-4, 1e-8, 1e-12, 1e-15] {
+        for kappas in [[1e-3, slow], [slow, 1e-3]] {
+            let transitions = kappas.map(|kappa| AtomTransition::new(&kappa));
+            let seen = [0, 1].map(|k| transitions[k].phi / transitions[k].innovation);
+            let mut precision = inverse(&covariance);
+            precision[0] += transitions[0].phi * seen[0];
+            precision[3] += transitions[1].phi * seen[1];
+            let conditional = inverse(&precision);
+            for order in [[0, 1], [1, 0]] {
+                let factor = covariance_factor(&covariance, &order);
+                let given = SourceGivenTarget::new(&factor, &order, &transitions);
+                let whitened = product(&inverse(&factor), &conditional, 2);
+                let exact = product(&whitened, &transposed(&inverse(&factor), 2), 2);
+                let spread = product(&given.factor, &transposed(&given.factor, 2), 2);
+                for at in 0..4 {
+                    let (row, column) = (at / 2, at % 2);
+                    let what = format!("κ = {kappas:?}, axes {order:?}, row {row}, column {column}");
+                    let unit = (exact[3 * row] * exact[3 * column]).sqrt();
+                    assert_near(format_args!("{what}: covariance"), spread[at] / unit, exact[at] / unit, 1e-12);
+                    assert_near(format_args!("{what}: gain"), given.gain[at], whitened[at] * seen[column], 1e-12);
+                }
             }
         }
     }
