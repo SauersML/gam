@@ -608,20 +608,30 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
     assert_close(&corrected(&example), &without, 1e-12);
 }
 
-/// Coefficients that no row touches have no best strength and no average.
+/// Coefficients that no row touches have no best strength and no average. The rounding of a column that
+/// rows do touch, in the root or in a direction, changes nothing about that.
 #[test]
 fn a_penalty_without_data_has_no_average() {
     let gram = array![[3.0, 0.0], [0.0, 0.0]];
-    let averaged = QuadraticFit {
-        rows: 8,
-        gram: &gram,
-        response: &array![1.0, 0.0],
-        penalties: &[penalty(array![[1.0]], 1, 2)],
-        strengths: &array![1.0],
-        noise: NoiseVariance::Known(1.0),
+    for (root, first) in [(array![[1.0]], 1), (array![[1e-17, 1.0]], 0)] {
+        let averaged = QuadraticFit {
+            rows: 8,
+            gram: &gram,
+            response: &array![1.0, 0.0],
+            penalties: &[penalty(root, first, 2)],
+            strengths: &array![1.0],
+            noise: NoiseVariance::Known(1.0),
+        }
+        .averaged(0, None);
+        assert!(averaged.is_none(), "from column {first}");
     }
-    .averaged(0, None);
-    assert!(averaged.is_none());
+    let half_used = |free: f64| {
+        let directions = Directions { held: array![0.3, 0.3], free: array![0.0, free] };
+        directions.half_used(&array![0.0, free], accumulation_growth(4))
+    };
+    assert_eq!(half_used(1e-34), None);
+    let half = half_used(0.6).expect("the data see the second direction");
+    assert!((half - 0.5).abs() < 1e-6, "{half}");
 }
 
 /// The likelihood is curved the wrong way along the last coefficient, and only the penalty gives it

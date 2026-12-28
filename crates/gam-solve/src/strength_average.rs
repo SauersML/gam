@@ -301,8 +301,9 @@ impl Directions {
 
     /// The `d²` at which the directions have half of the degrees of freedom that data with this
     /// `curvature` along them can give them. Direction `i` has `w_i·d²/(d² + r_i)`, with `r = θ/a` and
-    /// `w = (WᵀGW)_ii/(aθ)`. Where `a` is within `rounding`, the data see nothing.
-    fn half_used(&self, curvature: &Array1<f64>, rounding: f64) -> f64 {
+    /// `w = (WᵀGW)_ii/(aθ)`. Where `a` is within `rounding`, the data see nothing. `None` where they see
+    /// none of the directions, and so can give no degrees of freedom.
+    fn half_used(&self, curvature: &Array1<f64>, rounding: f64) -> Option<f64> {
         let seen: Vec<(f64, f64)> = curvature
             .iter()
             .zip(self.free.iter().zip(&self.held))
@@ -310,6 +311,9 @@ impl Directions {
             .map(|(curvature, (free, held))| (curvature / (free * held), (held / free).ln()))
             .collect();
         let half = 0.5 * seen.iter().map(|(all, _)| all).sum::<f64>();
+        if !(half > 0.0) {
+            return None;
+        }
         // It rises with `d²`, and is below half of it all before the first `r_i` and above behind the last.
         let mut low = seen.iter().map(|&(_, place)| place).fold(f64::INFINITY, f64::min);
         let mut high = seen.iter().map(|&(_, place)| place).fold(f64::NEG_INFINITY, f64::max);
@@ -318,7 +322,7 @@ impl Directions {
             let used: f64 = seen.iter().map(|(all, place)| all / (1.0 + (place - middle).exp())).sum();
             *if used < half { &mut low } else { &mut high } = middle;
         }
-        (0.5 * (low + high)).exp()
+        Some((0.5 * (low + high)).exp())
     }
 }
 
@@ -564,7 +568,7 @@ impl QuadraticFit<'_> {
         if matches!(counted, Some(None)) {
             return Ok(None);
         }
-        self.averaged_along(index, reference, own, counted.flatten()).map(Some)
+        self.averaged_along(index, reference, own, counted.flatten())
     }
 
     /// The directions of penalty `index` in the `fit`, scaled for the Hessian `H₀` at the strength
@@ -599,20 +603,24 @@ impl QuadraticFit<'_> {
     }
 
     /// The average along the directions `seen`. The prior's median is that of `counted`, or of `seen`
-    /// where there is none.
+    /// where there is none. Without a median there is no average: a coefficient that no row reads can
+    /// keep a curvature that is rounding, too small to be told from none beside the penalty.
     fn averaged_along(
         &self,
         index: usize,
         reference: f64,
         seen: Seen,
         counted: Option<Seen>,
-    ) -> Result<StrengthAverage, LineError<String>> {
+    ) -> Result<Option<StrengthAverage>, LineError<String>> {
         let Seen { directions, forces, pull, curvature, own } = seen;
         let p = directions.nrows();
         let rounding = accumulation_growth(p);
         let half = match &counted {
             Some(counted) => counted.own.half_used(&counted.curvature, rounding),
             None => own.half_used(&curvature, rounding),
+        };
+        let Some(half) = half else {
+            return Ok(None);
         };
         let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
 
@@ -669,7 +677,7 @@ impl QuadraticFit<'_> {
         let logs = || average.nodes.iter().map(|node| (node.weight, -2.0 * node.place.ln()));
         let centre: f64 = logs().map(|(weight, log)| weight * log).sum();
         let variance: f64 = logs().map(|(weight, log)| weight * (log - centre).powi(2)).sum();
-        Ok(StrengthAverage {
+        Ok(Some(StrengthAverage {
             log_strength: [centre, variance.sqrt()],
             shift: directions.dot(&average.mean),
             noise,
@@ -678,7 +686,7 @@ impl QuadraticFit<'_> {
             fitted,
             within,
             between: average.root_of_the_means(),
-        })
+        }))
     }
 
     /// The directions of penalty `index` that another penalty restrains too.
