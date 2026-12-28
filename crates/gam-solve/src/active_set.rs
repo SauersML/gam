@@ -548,8 +548,8 @@ where
         }
         // The solve errs by its own multiple of the rounding, which `residual_band` does not count.
         // Inside the cone the residual is nothing but rounding, so a row could still correlate with
-        // it, enter and leave again, and a projection that was found went uncertified. One
-        // correction on the residual in doubled digits leaves the rounding of the coefficients.
+        // it, enter and leave again, and a projection that was found went uncertified. After one
+        // correction on the residual in doubled digits, a few roundings of each term are left.
         let solved = least_squares(&design, target)?;
         let left = Array1::from_shape_fn(p, |axis| {
             design
@@ -3305,9 +3305,9 @@ mod tests {
         }
     }
 
-    /// Rows on both sides of every direction span the plane, so nothing is left of any target. The
-    /// solve for the multipliers alone left up to more than the residual's rounding, and about one of
-    /// a thousand such tables was refused.
+    /// Rows on both sides of every direction span the plane, so nothing is left of any target. In
+    /// about one of a thousand such tables the solve for the multipliers left more than the rounding
+    /// of the residual, and the projection was refused.
     #[test]
     fn a_target_inside_the_cone_leaves_nothing_in_every_table() {
         let mut state = 7_u64;
